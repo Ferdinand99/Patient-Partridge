@@ -208,6 +208,8 @@ pub fn marked_pdf(pages: usize) -> Vec<u8> {
 }
 
 /// `n` Letter pages with no content: the quickest way to a document with a given number of pages.
+/// Each page has an empty `/Resources` dictionary, which a page must have (directly or from a
+/// node above it) even when it uses nothing; qpdf 12 reports a page without one.
 pub fn blank_pages_pdf(n: usize) -> Vec<u8> {
     let mut objects: Vec<Vec<u8>> = Vec::with_capacity(n + 2);
     let mut kids = String::with_capacity(n * 8);
@@ -217,7 +219,9 @@ pub fn blank_pages_pdf(n: usize) -> Vec<u8> {
     objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
     objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {n} >>").into_bytes());
     for _ in 0..n {
-        objects.push(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_vec());
+        objects.push(
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> >>".to_vec(),
+        );
     }
     assemble(&objects, "")
 }
