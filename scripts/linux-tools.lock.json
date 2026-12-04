@@ -1,5 +1,5 @@
 {
-  "comment": "The tools that `tauri build` or `tauri bundle` downloads to make an AppImage, pinned. The bundler of Tauri downloads them without a check and takes whatever is at the address, one of them from a release called 'continuous' that is replaced all the time. scripts/linux-tools.mjs puts these files, checked against the SHA-256 here, into the folder where the bundler looks first, so that it downloads nothing. The files are made for x86_64. To update one: download it, read what changed, compute the SHA-256 yourself, and change it here. 'file' is the name the bundler looks for (tauri-bundler, bundle/linux/appimage/linuxdeploy.rs). The two script plugins of the bundler (gtk and gstreamer) are inside the Tauri CLI and are not downloaded.",
+  "comment": "The tools that `tauri build` or `tauri bundle` downloads to make an AppImage, pinned. The bundler of Tauri downloads them without a check and takes whatever is at the address, the AppImage plugin from a release called 'continuous' that upstream rebuilds and replaces every month. The plugin here comes from the versioned release 1-alpha-20250213-1 instead, which has not changed since it was published; a tool marked 'rolling' would come from a release that is replaced. scripts/linux-tools.mjs puts these files, checked against the SHA-256 here, into the folder where the bundler looks first, so that it downloads nothing. The files are made for x86_64. To update one: download it, read what changed, compute the SHA-256 yourself, and change it here. 'file' is the name the bundler looks for (tauri-bundler, bundle/linux/appimage/linuxdeploy.rs). The two script plugins of the bundler (gtk and gstreamer) are inside the Tauri CLI and are not downloaded.",
   "tools": [
     {
       "file": "AppRun-x86_64",
@@ -13,9 +13,8 @@
     },
     {
       "file": "linuxdeploy-plugin-appimage.AppImage",
-      "rolling": true,
-      "url": "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/continuous/linuxdeploy-plugin-appimage-x86_64.AppImage",
-      "sha256": "49d6a17160675a6bd1781699aae6bdf7692d98552e02a3671d2183d10547842e"
+      "url": "https://github.com/linuxdeploy/linuxdeploy-plugin-appimage/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-appimage-x86_64.AppImage",
+      "sha256": "992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3"
     }
   ]
 }
