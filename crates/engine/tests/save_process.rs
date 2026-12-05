@@ -109,6 +109,8 @@ fn a_document_is_saved_in_place_and_the_new_file_opens() {
             signatures: 0,
             maybe_signed: false,
             touched: false,
+            pinned: false,
+            unexpected: false,
         }
     );
 
@@ -183,6 +185,8 @@ fn a_password_protected_document_is_saved_protected() {
             signatures: 0,
             maybe_signed: false,
             touched: false,
+            pinned: false,
+            unexpected: false,
         }
     );
 }
@@ -201,6 +205,8 @@ fn the_check_refuses_a_file_that_lost_its_protection_or_is_not_the_document() {
         signatures,
         maybe_signed: false,
         touched: false,
+        pinned: false,
+        unexpected: false,
     };
     let check = |path: &Path, password: Option<&str>, expected: DocInfo| {
         verify_written(&config(), path, password, expected, None)
@@ -722,4 +728,92 @@ fn a_protected_file_that_keeps_its_metadata_clear_is_saved_by_the_whole_save_pat
         .windows(kit::XMP_CATALOG_TITLE.len())
         .any(|w| w == kit::XMP_CATALOG_TITLE.as_bytes()));
     assert_eq!(describe(&path, Some("secret")).security, 2);
+}
+
+// ---- the pin: from the first change on, the file on the disk no longer reaches the document ----
+
+/// The annotations of the first page of the file at `path`, as a fresh engine lists them.
+fn notes_in(path: &Path) -> usize {
+    let client = EngineClient::new(config());
+    let opened = client.open(&text(path), None).unwrap();
+    client.list_annots(opened.doc, 0).unwrap().len()
+}
+
+const YELLOW: [u8; 4] = [255, 235, 59, 255];
+
+#[test]
+fn after_a_change_a_file_rewritten_in_place_still_lets_the_work_out() {
+    let dir = Dir::new("pin1");
+    // Mostly an object the engine never reads before the change.
+    let path = dir.write("a.pdf", &kit::padded_pdf(1024 * 1024));
+    let pool = pool();
+    let (handle, _) = pool.open(&text(&path), None).unwrap();
+    pool.add_note(handle, 0, 100.0, 100.0, YELLOW, "mine")
+        .unwrap();
+
+    // Another program rewrites the file in place (on Windows too: the handle allows it).
+    let theirs = kit::simple_pdf(5);
+    rewrite_in_place(&path, &theirs);
+
+    // A save over the file asks first, as for any file someone else changed ...
+    let err = save_error(pool.save(handle, SaveOptions::default()));
+    assert_eq!(err, SaveError::Changed, "{err:?}");
+    assert_eq!(fs::read(&path).unwrap(), theirs, "their file was touched");
+    // ... and writes the work when the user says so.
+    let replace = SaveOptions {
+        overwrite_changed: true,
+        ..SaveOptions::default()
+    };
+    pool.save(handle, replace).unwrap();
+    assert_eq!(describe(&path, None).pages, 1);
+    assert_eq!(notes_in(&path), 1);
+
+    // Rewritten in place once more: a copy always works, and holds the change.
+    rewrite_in_place(&path, &theirs);
+    let copy = dir.0.join("copy.pdf");
+    pool.save_as(handle, &copy, SaveOptions::default()).unwrap();
+    assert_eq!(describe(&copy, None).pages, 1);
+    assert_eq!(notes_in(&copy), 1);
+    assert_eq!(fs::read(&path).unwrap(), theirs);
+}
+
+#[test]
+fn after_a_change_a_file_cut_off_or_deleted_still_lets_the_work_out() {
+    let dir = Dir::new("pin2");
+    let original = kit::simple_pdf(6);
+    let path = dir.write("a.pdf", &original);
+    let pool = pool();
+    let (handle, _) = pool.open(&text(&path), None).unwrap();
+    pool.add_note(handle, 0, 100.0, 100.0, YELLOW, "mine")
+        .unwrap();
+    rewrite_in_place(&path, &original[..original.len() / 3]);
+    // Every page can still be drawn: they come from the copy in memory.
+    for page in 0..6 {
+        assert!(pool.render(handle, page, 60, 80).is_ok(), "page {page}");
+    }
+    let copy = dir.0.join("copy.pdf");
+    pool.save_as(handle, &copy, SaveOptions::default()).unwrap();
+    assert_eq!(describe(&copy, None).pages, 6);
+    assert_eq!(notes_in(&copy), 1);
+}
+
+#[test]
+fn a_file_changed_before_the_first_change_refuses_the_change_and_keeps_both_files() {
+    let dir = Dir::new("pin3");
+    let original = kit::simple_pdf(2);
+    let path = dir.write("a.pdf", &original);
+    let pool = pool();
+    let (handle, _) = pool.open(&text(&path), None).unwrap();
+    assert!(pool.page_text(handle, 0).unwrap().text.contains("Page 1"));
+    let mut theirs = original.clone();
+    let at = theirs.windows(6).position(|w| w == b"Page 1").unwrap();
+    theirs[at..at + 6].copy_from_slice(b"Page X");
+    rewrite_in_place(&path, &theirs);
+    match pool.add_note(handle, 0, 100.0, 100.0, YELLOW, "mine") {
+        Err(ClientError::Engine { code, .. }) => {
+            assert_eq!(code, partridge_protocol::ErrorCode::SourceChanged)
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fs::read(&path).unwrap(), theirs);
 }

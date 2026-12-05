@@ -51,6 +51,12 @@ pub struct DocInfo {
     /// The file was touched while parts of it were unread: nothing seen differs, but the engine's
     /// copy of the document may not be the file's. It may be copied, not written over the file.
     pub touched: bool,
+    /// The engine holds the whole file in memory (from the first change on, for a file within the
+    /// save limit): what happens to the file on the disk no longer reaches the document.
+    pub pinned: bool,
+    /// A change did more than it was asked to and could not be taken back. The document may be
+    /// copied, not written over the file.
+    pub unexpected: bool,
 }
 
 impl DocInfo {
@@ -121,6 +127,9 @@ pub enum SaveError {
     /// change, nothing seen that differs), but parts of it had never been read, so the file cannot
     /// be told from what the engine has. It is not replaced; a copy is allowed.
     SourceTouched,
+    /// A change of the document did more than it was asked to (a fill also cleared or hid another
+    /// field) and could not be taken back. The file is not replaced; a copy is allowed.
+    EditUnexpected,
     /// A read of the file the document comes from failed, so the document may be missing parts.
     SourceUnreadable,
     /// The file is open in a way that does not let it be replaced here.
@@ -168,6 +177,7 @@ impl SaveError {
             SaveError::Busy => "save_busy",
             SaveError::SourceChanged => "save_source_changed",
             SaveError::SourceTouched => "save_source_touched",
+            SaveError::EditUnexpected => "save_edit_unexpected",
             SaveError::SourceUnreadable => "save_source_unreadable",
             SaveError::Locked => "save_locked",
             SaveError::HardLink => "save_hard_link",
@@ -215,6 +225,10 @@ impl fmt::Display for SaveError {
             SaveError::SourceTouched => write!(
                 f,
                 "the file was touched while it was open, so it is not replaced, but a copy can be saved"
+            ),
+            SaveError::EditUnexpected => write!(
+                f,
+                "a change of the document did more than it was asked to, so the file is not replaced, but a copy can be saved"
             ),
             SaveError::SourceUnreadable => write!(
                 f,
@@ -749,6 +763,11 @@ pub(crate) fn save_document(
     let replaces_original = original.is_some_and(|o| same_file(o, target));
     if info.touched && replaces_original {
         return Err(SaveError::SourceTouched.into());
+    }
+    // A document with a change that did more than it was asked to is not written over its file
+    // either: the change is the user's to look at in a copy first.
+    if info.unexpected && replaces_original {
+        return Err(SaveError::EditUnexpected.into());
     }
     if info.is_signed() && !options.allow_signed {
         return Err(SaveError::Signed {
@@ -1387,6 +1406,7 @@ mod tests {
             SaveError::Busy,
             SaveError::SourceChanged,
             SaveError::SourceTouched,
+            SaveError::EditUnexpected,
             SaveError::SourceUnreadable,
             SaveError::Locked,
             SaveError::HardLink,
@@ -1640,7 +1660,9 @@ mod tests {
                         security: 0,
                         signatures: 0,
                         maybe_signed: false,
-                        touched: false
+                        touched: false,
+                        pinned: true,
+                        unexpected: false,
                     }
                 );
                 assert_eq!(print.pages, 1);
@@ -1695,6 +1717,8 @@ mod tests {
             signatures: 0,
             maybe_signed: false,
             touched: false,
+            pinned: false,
+            unexpected: false,
         };
         assert!(matches!(
             verify_written(&config, &path, None, none, None),
@@ -1768,6 +1792,41 @@ mod tests {
         .unwrap();
         assert!(!outcome.touched);
         assert_eq!(fs::read(&path).unwrap(), fake_bytes());
+    }
+
+    #[test]
+    fn a_document_with_a_change_that_did_too_much_is_copied_but_never_put_over_the_original() {
+        let dir = Dir::new("unexpected");
+        let path = original_in(&dir);
+        let (client, doc) = client("save-unexpected");
+        let go = |target: &Path, options: SaveOptions| {
+            save_document(
+                &client,
+                doc,
+                target,
+                None,
+                options,
+                &accept,
+                &|| true,
+                Some(&path),
+            )
+        };
+        let everything = SaveOptions {
+            allow_signed: true,
+            overwrite_changed: true,
+        };
+        for options in [SaveOptions::default(), everything] {
+            assert_eq!(
+                save_error(go(&path, options)),
+                SaveError::EditUnexpected,
+                "{options:?}"
+            );
+        }
+        assert_untouched(&dir, &path);
+        let copy = dir.file("copy.pdf");
+        go(&copy, SaveOptions::default()).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), fake_bytes());
+        assert_eq!(fs::read(&path).unwrap(), ORIGINAL);
     }
 
     #[test]
