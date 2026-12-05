@@ -41,6 +41,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 matrix_value() {
   local workflow=$1 target=$2 key=$3
   awk -v t="$target" -v k="$key" '
+    { sub(/\r$/, "") }
     /^[[:space:]]*- target:/ { cur = $3; next }
     cur == t && $1 == k":" {
       sub("^[[:space:]]*" k ":[[:space:]]*", "")
@@ -191,7 +192,8 @@ start() {
   local commit
   commit=$(git -C "$root" rev-parse HEAD)
   # The committed sources, so that a campaign is tied to one commit. Corpus and results stay.
-  git -C "$root" archive --format=tar HEAD |
+  # Line ends as in the repository, whatever the settings of this checkout.
+  git -C "$root" -c core.autocrlf=false -c core.eol=lf archive --format=tar HEAD |
     docker_cmd run --rm -i "${labels[@]}" --name "$prefix-copy-$$" -v "$volume:/data" "$image" \
       sh -c 'rm -rf /data/src && mkdir -p /data/src /data/out && tar -x -C /data/src'
   tar -C "$root/vendor/pdfium" -cf - linux-x64 |
