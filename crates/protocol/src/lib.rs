@@ -18,19 +18,29 @@ use std::io::{self, Read, Write};
 
 mod annots;
 pub use annots::*;
+mod author;
+pub use author::*;
 #[cfg(test)]
 mod annots_tests;
 mod forms;
 pub use forms::*;
+mod marks;
+pub use marks::*;
+#[cfg(test)]
+mod marks_tests;
 mod pages;
 pub use pages::*;
+mod sign;
+pub use sign::*;
+#[cfg(test)]
+mod sign_tests;
 mod signatures;
 pub use signatures::*;
 #[cfg(test)]
 mod signatures_tests;
 
 /// Version of this protocol. Both sides check it in the `Hello` exchange.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// Largest frame (payload) either side accepts: 128 MiB, enough for the biggest allowed bitmap.
 pub const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
@@ -110,6 +120,8 @@ const TAG_REQ_ADD_STAMP: u8 = 19;
 const TAG_REQ_UPDATE_ANNOT: u8 = 20;
 const TAG_REQ_REMOVE_ANNOT: u8 = 21;
 const TAG_REQ_RESTORE_ANNOT: u8 = 22;
+const TAG_REQ_ADD_SIGNATURE: u8 = 23;
+const TAG_REQ_PLACE_SIGNATURE: u8 = 24;
 
 const TAG_RES_HELLO: u8 = 129;
 const TAG_RES_OPENED: u8 = 130;
@@ -241,6 +253,13 @@ pub enum ErrorCode {
     /// The file to insert pages from could not be used: its engine stopped, took too long or could not
     /// start, or the file does not allow its pages to be copied. The document itself is not affected.
     InsertSourceFailed = 55,
+    /// The form designer cannot make the change (a name that is taken or not allowed, a box
+    /// outside the page, a value the font cannot draw, a field it did not make). The message says
+    /// why in words for the reader.
+    AuthorRefused = 70,
+    /// The form designer cannot work on this document at all: it is encrypted, it has an XFA form,
+    /// or its structure is not one the designer can write into.
+    AuthorUnsupported = 71,
     /// The permissions of the document do not allow the change (inserting, deleting, moving or
     /// turning pages, changing a page's boxes, or copying pages out).
     PagesNotAllowed = 56,
@@ -256,6 +275,21 @@ pub enum ErrorCode {
     AnnotationRefused = 19,
     /// The document's own permissions do not allow annotations to be added or changed.
     AnnotationsNotAllowed = 20,
+    /// The document is encrypted, so the engine does not write a signature into it.
+    SignEncrypted = 90,
+    /// The document has an XFA form, which a signature would not survive.
+    SignXfa = 91,
+    /// The document holds signatures already (or something that looks like one), and signing it
+    /// again would break them.
+    SignAlreadySigned = 92,
+    /// The structure of the document is not one the engine can write a signature into (it could not
+    /// be checked, or it is damaged where the signature has to go).
+    SignStructure = 93,
+    /// The place, the field or the texts of the signature cannot be used.
+    SignRefused = 94,
+    /// The document is protected and has an XMP metadata stream, which PDFium cannot write encrypted
+    /// and which must not be written in the clear. Nothing is serialised.
+    SaveMetadataNotEncrypted = 21,
 }
 
 impl ErrorCode {
@@ -285,11 +319,19 @@ impl ErrorCode {
             54 => ErrorCode::Busy,
             55 => ErrorCode::InsertSourceFailed,
             56 => ErrorCode::PagesNotAllowed,
+            70 => ErrorCode::AuthorRefused,
+            71 => ErrorCode::AuthorUnsupported,
             24 => ErrorCode::FormUnsupported,
             25 => ErrorCode::FormFieldRefused,
             18 => ErrorCode::NoSuchAnnotation,
             19 => ErrorCode::AnnotationRefused,
             20 => ErrorCode::AnnotationsNotAllowed,
+            90 => ErrorCode::SignEncrypted,
+            91 => ErrorCode::SignXfa,
+            92 => ErrorCode::SignAlreadySigned,
+            93 => ErrorCode::SignStructure,
+            94 => ErrorCode::SignRefused,
+            21 => ErrorCode::SaveMetadataNotEncrypted,
             _ => return None,
         })
     }
@@ -321,11 +363,19 @@ impl ErrorCode {
             ErrorCode::Busy => "busy",
             ErrorCode::InsertSourceFailed => "insert_source_failed",
             ErrorCode::PagesNotAllowed => "pages_not_allowed",
+            ErrorCode::AuthorRefused => "author_refused",
+            ErrorCode::AuthorUnsupported => "author_unsupported",
             ErrorCode::FormUnsupported => "form_unsupported",
             ErrorCode::FormFieldRefused => "form_field_refused",
             ErrorCode::NoSuchAnnotation => "no_such_annotation",
             ErrorCode::AnnotationRefused => "annotation_refused",
             ErrorCode::AnnotationsNotAllowed => "annotations_not_allowed",
+            ErrorCode::SignEncrypted => "sign_encrypted",
+            ErrorCode::SignXfa => "sign_xfa",
+            ErrorCode::SignAlreadySigned => "sign_already_signed",
+            ErrorCode::SignStructure => "sign_structure",
+            ErrorCode::SignRefused => "sign_refused",
+            ErrorCode::SaveMetadataNotEncrypted => "save_metadata_not_encrypted",
         }
     }
 }
@@ -403,6 +453,11 @@ pub enum RequestBody {
     FontReport,
     /// A page tool: delete, reorder, rotate, crop, insert, extract (see the `pages` module).
     Pages(PagesRequest),
+    /// Signing with a certificate: the engine prepares the file, the app and the signer make the
+    /// signature (see the `sign` module).
+    Sign(SignRequest),
+    /// The form designer: make, change and take away form fields (see the `author` module).
+    Author(AuthorRequest),
     /// The annotations of one page that the reader can show and change: markup (highlight,
     /// underline, strike-out), notes, drawings and stamps, and a few kinds that can only be removed.
     /// Links and form fields are not in the list.
@@ -444,6 +499,25 @@ pub enum RequestBody {
         x: f32,
         y: f32,
         stamp: StampKind,
+    },
+    /// A picture of a signature on a page, as a stamp that prints. `rect` is a box in points from
+    /// the top left of the page as it is drawn: the picture is fitted into it, whole, with its own
+    /// proportions, and the answer says the box it took. `color` is the colour of a drawn or typed
+    /// picture. The picture proves nothing about who placed it.
+    AddSignature {
+        doc: u32,
+        page: u32,
+        rect: [f32; 4],
+        color: [u8; 4],
+        mark: SignatureMark,
+    },
+    /// Moves and resizes a signature picture that was placed in this session: it takes the top left
+    /// corner and the width of `rect` and keeps its proportions. The answer says the box it has.
+    PlaceSignature {
+        doc: u32,
+        page: u32,
+        id: u32,
+        rect: [f32; 4],
     },
     /// Changes an annotation: its text, its colour and its place (`dx` and `dy` in points on the
     /// drawn page). What the annotation does not allow is refused.
@@ -601,6 +675,9 @@ pub enum ResponseBody {
     },
     /// The answer to a page tool.
     Pages(PagesResponse),
+    /// The answer to a request about signing.
+    Sign(SignResponse),
+    Author(AuthorResponse),
     /// Answer to `ListAnnots`, at most [`MAX_ANNOTS_PER_PAGE`] entries.
     Annots {
         items: Vec<AnnotInfo>,
@@ -793,6 +870,8 @@ impl Request {
                 put_u32(&mut out, self.id);
             }
             RequestBody::Pages(request) => request.encode(self.id, &mut out),
+            RequestBody::Sign(request) => request.encode(self.id, &mut out),
+            RequestBody::Author(request) => request.encode(self.id, &mut out),
             RequestBody::ListAnnots { doc, page } => {
                 out.push(TAG_REQ_LIST_ANNOTS);
                 put_u32(&mut out, self.id);
@@ -862,6 +941,38 @@ impl Request {
                 put_f32(&mut out, *x);
                 put_f32(&mut out, *y);
                 out.push(*stamp as u8);
+            }
+            RequestBody::AddSignature {
+                doc,
+                page,
+                rect,
+                color,
+                mark,
+            } => {
+                out.push(TAG_REQ_ADD_SIGNATURE);
+                put_u32(&mut out, self.id);
+                put_u32(&mut out, *doc);
+                put_u32(&mut out, *page);
+                for v in rect {
+                    put_f32(&mut out, *v);
+                }
+                out.extend_from_slice(color);
+                put_mark(&mut out, mark);
+            }
+            RequestBody::PlaceSignature {
+                doc,
+                page,
+                id,
+                rect,
+            } => {
+                out.push(TAG_REQ_PLACE_SIGNATURE);
+                put_u32(&mut out, self.id);
+                put_u32(&mut out, *doc);
+                put_u32(&mut out, *page);
+                put_u32(&mut out, *id);
+                for v in rect {
+                    put_f32(&mut out, *v);
+                }
             }
             RequestBody::UpdateAnnot {
                 doc,
@@ -953,6 +1064,12 @@ impl Request {
             t if (pages::FIRST_REQUEST_TAG..=pages::LAST_REQUEST_TAG).contains(&t) => {
                 RequestBody::Pages(PagesRequest::decode(t, &mut r)?)
             }
+            t if (sign::FIRST_REQUEST_TAG..=sign::LAST_REQUEST_TAG).contains(&t) => {
+                RequestBody::Sign(SignRequest::decode(t, &mut r)?)
+            }
+            t if (author::FIRST_REQUEST_TAG..=author::LAST_REQUEST_TAG).contains(&t) => {
+                RequestBody::Author(AuthorRequest::decode(t, &mut r)?)
+            }
             TAG_REQ_FORM_INFO => RequestBody::FormInfo { doc: r.u32()? },
             TAG_REQ_LIST_FORM_FIELDS => RequestBody::ListFormFields {
                 doc: r.u32()?,
@@ -1020,6 +1137,29 @@ impl Request {
                 x: r.coordinate()?,
                 y: r.coordinate()?,
                 stamp: StampKind::from_u8(r.u8()?)?,
+            },
+            TAG_REQ_ADD_SIGNATURE => RequestBody::AddSignature {
+                doc: r.u32()?,
+                page: r.u32()?,
+                rect: [
+                    r.coordinate()?,
+                    r.coordinate()?,
+                    r.coordinate()?,
+                    r.coordinate()?,
+                ],
+                color: r.color()?,
+                mark: read_mark(&mut r)?,
+            },
+            TAG_REQ_PLACE_SIGNATURE => RequestBody::PlaceSignature {
+                doc: r.u32()?,
+                page: r.u32()?,
+                id: r.u32()?,
+                rect: [
+                    r.coordinate()?,
+                    r.coordinate()?,
+                    r.coordinate()?,
+                    r.coordinate()?,
+                ],
             },
             TAG_REQ_UPDATE_ANNOT => {
                 let doc = r.u32()?;
@@ -1236,6 +1376,8 @@ impl Response {
                 }
             }
             ResponseBody::Pages(response) => response.encode(self.id, &mut out),
+            ResponseBody::Sign(response) => response.encode(self.id, &mut out),
+            ResponseBody::Author(response) => response.encode(self.id, &mut out),
             ResponseBody::Annots { items } => {
                 out.push(TAG_RES_ANNOTS);
                 put_u32(&mut out, self.id);
@@ -1502,6 +1644,12 @@ impl Response {
             t if (pages::FIRST_RESPONSE_TAG..=pages::LAST_RESPONSE_TAG).contains(&t) => {
                 ResponseBody::Pages(PagesResponse::decode(t, &mut r)?)
             }
+            t if (sign::FIRST_RESPONSE_TAG..=sign::LAST_RESPONSE_TAG).contains(&t) => {
+                ResponseBody::Sign(SignResponse::decode(t, &mut r)?)
+            }
+            t if (author::FIRST_RESPONSE_TAG..=author::LAST_RESPONSE_TAG).contains(&t) => {
+                ResponseBody::Author(AuthorResponse::decode(t, &mut r)?)
+            }
             TAG_RES_ANNOTS => {
                 let count = r.u32()? as usize;
                 if count > MAX_ANNOTS_PER_PAGE || count > r.remaining() / ANNOT_INFO_MIN {
@@ -1719,6 +1867,31 @@ mod tests {
     fn requests() -> Vec<Request> {
         vec![
             Request {
+                id: 90,
+                body: RequestBody::Sign(SignRequest::Begin(SignSpec {
+                    doc: 7,
+                    place: SignPlace::Rect {
+                        page: 1,
+                        rect: [10.0, 20.0, 210.0, 80.0],
+                    },
+                    name: "Anna".into(),
+                    reason: "Read".into(),
+                    location: "Oslo".into(),
+                    signed_at: 1_700_000_000,
+                    mark: None,
+                    color: [0, 0, 0, 255],
+                    reserve: 4_000,
+                })),
+            },
+            Request {
+                id: 91,
+                body: RequestBody::Sign(SignRequest::Fields { doc: 7 }),
+            },
+            Request {
+                id: 92,
+                body: RequestBody::Sign(SignRequest::Fingerprint { doc: 7 }),
+            },
+            Request {
                 id: 1,
                 body: RequestBody::Hello {
                     protocol_version: PROTOCOL_VERSION,
@@ -1776,6 +1949,25 @@ mod tests {
 
     fn responses() -> Vec<Response> {
         vec![
+            Response {
+                id: 90,
+                body: ResponseBody::Sign(SignResponse::Ready {
+                    size: 20_000,
+                    hole_start: 10_000,
+                    hole_end: 10_000 + 2 + 8_000,
+                    field: "Signature1".into(),
+                }),
+            },
+            Response {
+                id: 91,
+                body: ResponseBody::Sign(SignResponse::Fields {
+                    fields: vec![SignField {
+                        page: 0,
+                        rect: [1.0, 2.0, 3.0, 4.0],
+                        name: "S".into(),
+                    }],
+                }),
+            },
             Response {
                 id: 1,
                 body: ResponseBody::Hello {
@@ -2109,8 +2301,10 @@ mod tests {
     fn the_numbers_of_the_page_tools_meet_no_other_feature() {
         let pages_requests = pages::FIRST_REQUEST_TAG..=pages::LAST_REQUEST_TAG;
         let pages_answers = pages::FIRST_RESPONSE_TAG..=pages::LAST_RESPONSE_TAG;
-        let others_requests: [std::ops::RangeInclusive<u8>; 3] = [15..=22, 40..=42, 60..=60];
-        let others_answers: [std::ops::RangeInclusive<u8>; 3] = [144..=146, 170..=171, 190..=190];
+        let others_requests: [std::ops::RangeInclusive<u8>; 4] =
+            [15..=22, 40..=42, 60..=60, 110..=112];
+        let others_answers: [std::ops::RangeInclusive<u8>; 4] =
+            [144..=146, 170..=171, 190..=190, 220..=221];
         for other in &others_requests {
             assert!(
                 other.end() < pages_requests.start() || other.start() > pages_requests.end(),
@@ -2700,17 +2894,22 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip_and_have_names() {
-        for v in 1..=20u8 {
+        for v in (1..=21u8).chain([24, 25]) {
             let code = ErrorCode::from_u8(v).unwrap();
             assert_eq!(code as u8, v);
             assert!(!code.name().is_empty());
         }
         assert!(ErrorCode::from_u8(0).is_none());
-        assert!(ErrorCode::from_u8(21).is_none());
+        assert!(ErrorCode::from_u8(22).is_none());
+        assert!(ErrorCode::from_u8(23).is_none());
         assert_eq!(ErrorCode::from_u8(16).unwrap().name(), "source_changed");
         assert_eq!(ErrorCode::from_u8(17).unwrap().name(), "source_unreadable");
         assert_eq!(ErrorCode::from_u8(14).unwrap().name(), "save_failed");
         assert_eq!(ErrorCode::from_u8(15).unwrap().name(), "save_too_large");
+        assert_eq!(
+            ErrorCode::from_u8(21).unwrap().name(),
+            "save_metadata_not_encrypted"
+        );
     }
 }
 
@@ -3029,6 +3228,8 @@ mod tags {
             TAG_REQ_UPDATE_ANNOT,
             TAG_REQ_REMOVE_ANNOT,
             TAG_REQ_RESTORE_ANNOT,
+            TAG_REQ_ADD_SIGNATURE,
+            TAG_REQ_PLACE_SIGNATURE,
         ];
         let responses: Vec<u8> = vec![
             TAG_RES_HELLO,
@@ -3061,6 +3262,14 @@ mod tags {
                 !(pages::FIRST_REQUEST_TAG..=pages::LAST_REQUEST_TAG).contains(tag),
                 "request tag {tag} is in the range of the page tools"
             );
+            assert!(
+                !(author::FIRST_REQUEST_TAG..=author::LAST_REQUEST_TAG).contains(tag),
+                "request tag {tag} is in the range of the form designer"
+            );
+            assert!(
+                !(sign::FIRST_REQUEST_TAG..=sign::LAST_REQUEST_TAG).contains(tag),
+                "request tag {tag} is in the range of signing"
+            );
         }
         let mut seen = std::collections::HashSet::new();
         for tag in &responses {
@@ -3069,7 +3278,47 @@ mod tags {
                 !(pages::FIRST_RESPONSE_TAG..=pages::LAST_RESPONSE_TAG).contains(tag),
                 "answer tag {tag} is in the range of the page tools"
             );
+            assert!(
+                !(author::FIRST_RESPONSE_TAG..=author::LAST_RESPONSE_TAG).contains(tag),
+                "answer tag {tag} is in the range of the form designer"
+            );
+            assert!(
+                !(sign::FIRST_RESPONSE_TAG..=sign::LAST_RESPONSE_TAG).contains(tag),
+                "answer tag {tag} is in the range of signing"
+            );
         }
+        // The three ranges (page tools, form designer, signing) do not touch one another, for
+        // requests or for answers, and none is empty or back to front.
+        let requests = [
+            (pages::FIRST_REQUEST_TAG, pages::LAST_REQUEST_TAG),
+            (author::FIRST_REQUEST_TAG, author::LAST_REQUEST_TAG),
+            (sign::FIRST_REQUEST_TAG, sign::LAST_REQUEST_TAG),
+        ];
+        let answers = [
+            (pages::FIRST_RESPONSE_TAG, pages::LAST_RESPONSE_TAG),
+            (author::FIRST_RESPONSE_TAG, author::LAST_RESPONSE_TAG),
+            (sign::FIRST_RESPONSE_TAG, sign::LAST_RESPONSE_TAG),
+        ];
+        for ranges in [requests, answers] {
+            for (i, (first, last)) in ranges.iter().enumerate() {
+                assert!(first <= last, "range {first}..={last} is back to front");
+                for (other_first, other_last) in &ranges[i + 1..] {
+                    assert!(
+                        last < other_first || other_last < first,
+                        "ranges {first}..={last} and {other_first}..={other_last} touch"
+                    );
+                }
+            }
+        }
+        // The signing ranges are the ones the decoders know.
+        assert_eq!(
+            (sign::FIRST_REQUEST_TAG, sign::LAST_REQUEST_TAG),
+            (110, 112)
+        );
+        assert_eq!(
+            (sign::FIRST_RESPONSE_TAG, sign::LAST_RESPONSE_TAG),
+            (220, 221)
+        );
         // Every error code reads back as itself and has a name of its own.
         let mut names = std::collections::HashSet::new();
         for raw in 0..=255u8 {
@@ -3083,12 +3332,14 @@ mod tags {
             }
         }
         // The codes of the annotations and forms, and those of the page tools, are all there.
-        for raw in [18u8, 19, 20, 24, 25, 50, 51, 52, 53, 54, 55, 56] {
+        for raw in [
+            18u8, 19, 20, 21, 24, 25, 50, 51, 52, 53, 54, 55, 56, 70, 71, 90, 91, 92, 93, 94,
+        ] {
             assert!(
                 ErrorCode::from_u8(raw).is_some(),
                 "error code {raw} is missing"
             );
         }
-        assert_eq!(PROTOCOL_VERSION, 9);
+        assert_eq!(PROTOCOL_VERSION, 12);
     }
 }
