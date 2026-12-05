@@ -18,8 +18,9 @@ use partridge_protocol::{ErrorCode, PageSize};
 
 use crate::save::{save_document, verify_written, FileStamp};
 use crate::{
-    Bitmap, ClientError, EngineClient, EngineConfig, EngineInfo, FontScript, OutlineItem, PageLink,
-    PageText, SaveError, SaveOptions, SaveOutcome, TextMatch,
+    AnnotInfo, AnnotKind, Bitmap, ClientError, EngineClient, EngineConfig, EngineInfo, FontScript,
+    FormField, FormKind, FormValue, OutlineItem, PageLink, PageText, SaveError, SaveOptions,
+    SaveOutcome, SignatureMark, StampKind, TextMatch,
 };
 
 /// The file a document belongs to, and how it looked when the document was opened (or last saved).
@@ -305,8 +306,15 @@ impl EnginePool {
         let (path, expected) = match target {
             None => (current_path, current_stamp),
             Some(t) if same_file(t, &current_path) => (current_path, current_stamp),
-            // Another file: whatever is there now is what the user chose to replace.
-            Some(t) => (t.to_path_buf(), FileStamp::read(t).ok()),
+            // Another file: whatever is there now is what the user chose to replace, unless a
+            // signed document is open from it (that tab would go on showing a signed file that is
+            // gone).
+            Some(t) => {
+                if self.signed_reader_of(handle, t) {
+                    return Err(SaveError::TargetOpen.into());
+                }
+                (t.to_path_buf(), FileStamp::read(t).ok())
+            }
         };
         let mut outcome = save_document(
             &client,
@@ -337,6 +345,160 @@ impl EnginePool {
         drop(source);
         outcome.replaced = self.mark_replaced(handle, &outcome.path);
         Ok(outcome)
+    }
+
+    /// The signature fields the pages of the document have.
+    pub fn sign_fields(&self, handle: u64) -> Result<Vec<crate::SignField>, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.sign_fields(doc)
+    }
+
+    /// Signs the document with the certificate the signer holds and writes the signed file to
+    /// `target`, a file that may exist already. The document itself is not changed and does not
+    /// belong to the new file: the caller opens the signed file as a document of its own. The
+    /// signed file cannot be the file this document was opened from.
+    pub fn sign_as(
+        &self,
+        handle: u64,
+        target: &Path,
+        signer: &mut crate::SignerSession,
+        options: &crate::SignOptions,
+        save_options: SaveOptions,
+    ) -> Result<crate::SignOutcome, ClientError> {
+        let (client, doc, source, saving) = {
+            let st = state(&self.state);
+            let entry = st.docs.get(&handle).ok_or_else(unknown)?;
+            (
+                entry.client.clone(),
+                entry.doc,
+                entry.source.clone(),
+                entry.saving.clone(),
+            )
+        };
+        // One save at a time per document, and a signature is one.
+        let _saving = saving
+            .try_lock()
+            .map_err(|_| ClientError::Save(SaveError::Busy))?;
+        let (current_path, original) = {
+            let source = source.lock().unwrap_or_else(|e| e.into_inner());
+            (source.path.clone(), source.original.clone())
+        };
+        if same_file(target, &current_path) || same_file(target, &original) {
+            return Err(ClientError::Signer {
+                code: "sign_same_file",
+                message: "the signed copy cannot replace the file that is open".into(),
+            });
+        }
+        // Nor a file that another document is read from: that document would go on showing the
+        // file as it was, and could be saved over the signed copy.
+        if self.read_by_another(handle, target) {
+            return Err(ClientError::Signer {
+                code: "sign_target_open",
+                message: "the file is open as another document".into(),
+            });
+        }
+        // Nor a file that holds a signature: the signed copy is a new file.
+        match crate::save::scan_for_signature(target) {
+            crate::save::FileScan::Clear => {}
+            crate::save::FileScan::Signed => {
+                return Err(ClientError::Signer {
+                    code: "sign_target_signed",
+                    message: "the file holds a digital signature".into(),
+                })
+            }
+            crate::save::FileScan::Unreadable => {
+                return Err(ClientError::Signer {
+                    code: "sign_target_unreadable",
+                    message: "the file could not be read".into(),
+                })
+            }
+        }
+        // Whatever is there now is what the person chose to replace.
+        let expected = FileStamp::read(target).ok();
+        let mut outcome = crate::sign::sign_document(
+            &self.config,
+            &client,
+            doc,
+            signer,
+            options,
+            target,
+            expected.as_ref(),
+            save_options,
+            &|| state(&self.state).docs.contains_key(&handle),
+        )?;
+        outcome.path = target.to_path_buf();
+        // Another open document that reads the file that was replaced no longer holds that file.
+        self.mark_replaced(handle, target);
+        Ok(outcome)
+    }
+
+    /// True when a document other than `handle` is read from the file at `path`.
+    pub fn read_by_another(&self, handle: u64, path: &Path) -> bool {
+        let others: Vec<Arc<Mutex<Source>>> = {
+            let st = state(&self.state);
+            st.docs
+                .iter()
+                .filter(|(other, _)| **other != handle)
+                .map(|(_, entry)| entry.source.clone())
+                .collect()
+        };
+        others.iter().any(|source| {
+            let (original, current) = {
+                let source = source.lock().unwrap_or_else(|e| e.into_inner());
+                (source.original.clone(), source.path.clone())
+            };
+            same_file(&original, path) || same_file(&current, path)
+        })
+    }
+
+    /// True when a document other than `handle` is read from the file at `path` and is signed. A
+    /// document that cannot say is taken to be signed.
+    pub(crate) fn signed_reader_of(&self, handle: u64, path: &Path) -> bool {
+        let others: Vec<(Arc<EngineClient>, u64, Arc<Mutex<Source>>)> = {
+            let st = state(&self.state);
+            st.docs
+                .iter()
+                .filter(|(other, _)| **other != handle)
+                .map(|(_, e)| (e.client.clone(), e.doc, e.source.clone()))
+                .collect()
+        };
+        others.iter().any(|(client, doc, source)| {
+            // The file the tab shows now. A tab that followed a copy no longer shows the file it
+            // was opened from, and does not stop it from being chosen.
+            let current = source
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .path
+                .clone();
+            same_file(&current, path) && client.doc_info(*doc).map_or(true, |info| info.is_signed())
+        })
+    }
+
+    /// True when `path` is the file this document is read from or was opened from.
+    pub fn is_own_file(&self, handle: u64, path: &Path) -> bool {
+        let st = state(&self.state);
+        let Some(entry) = st.docs.get(&handle) else {
+            return false;
+        };
+        let source = entry.source.lock().unwrap_or_else(|e| e.into_inner());
+        let (current, original) = (source.path.clone(), source.original.clone());
+        drop(source);
+        drop(st);
+        same_file(path, &current) || same_file(path, &original)
+    }
+
+    /// True when the document holds a signature (or something that looks like one). When the engine
+    /// cannot say (the document is gone, the engine does not answer), the answer is true: the
+    /// callers use it to keep a signed file from being replaced, and a document that cannot be
+    /// looked at is treated as the one that matters.
+    pub fn is_signed(&self, handle: u64) -> bool {
+        match self
+            .entry(handle)
+            .and_then(|(client, doc)| client.doc_info(doc))
+        {
+            Ok(info) => info.is_signed(),
+            Err(_) => true,
+        }
     }
 
     /// Every other open document whose engine reads the file at `path` is told apart: what its
@@ -434,6 +596,135 @@ impl EnginePool {
     pub fn page_links(&self, handle: u64, page: u32) -> Result<Vec<PageLink>, ClientError> {
         let (client, doc) = self.entry(handle)?;
         client.page_links(doc, page)
+    }
+
+    /// What kind of form a document has, and whether it has actions that are never run.
+    pub fn form_info(&self, handle: u64) -> Result<(FormKind, bool), ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.form_info(doc)
+    }
+
+    /// The fields of one page that the reader fills in.
+    pub fn form_fields(&self, handle: u64, page: u32) -> Result<Vec<FormField>, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.form_fields(doc, page)
+    }
+
+    /// Sets one field; returns the fields of the page as they are then.
+    pub fn set_form_field(
+        &self,
+        handle: u64,
+        page: u32,
+        index: u32,
+        name: &str,
+        value: &FormValue,
+    ) -> Result<Vec<FormField>, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.set_form_field(doc, page, index, name, value)
+    }
+
+    /// The annotations of a page.
+    pub fn list_annots(&self, handle: u64, page: u32) -> Result<Vec<AnnotInfo>, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.list_annots(doc, page)
+    }
+
+    pub fn add_markup(
+        &self,
+        handle: u64,
+        page: u32,
+        kind: AnnotKind,
+        color: [u8; 4],
+        start: u32,
+        end: u32,
+    ) -> Result<AnnotInfo, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.add_markup(doc, page, kind, color, start, end)
+    }
+
+    pub fn add_note(
+        &self,
+        handle: u64,
+        page: u32,
+        x: f32,
+        y: f32,
+        color: [u8; 4],
+        text: &str,
+    ) -> Result<AnnotInfo, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.add_note(doc, page, x, y, color, text)
+    }
+
+    pub fn add_ink(
+        &self,
+        handle: u64,
+        page: u32,
+        color: [u8; 4],
+        width: f32,
+        strokes: Vec<Vec<[f32; 2]>>,
+    ) -> Result<AnnotInfo, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.add_ink(doc, page, color, width, strokes)
+    }
+
+    pub fn add_stamp(
+        &self,
+        handle: u64,
+        page: u32,
+        x: f32,
+        y: f32,
+        stamp: StampKind,
+    ) -> Result<AnnotInfo, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.add_stamp(doc, page, x, y, stamp)
+    }
+
+    pub fn add_signature(
+        &self,
+        handle: u64,
+        page: u32,
+        rect: [f32; 4],
+        color: [u8; 4],
+        mark: SignatureMark,
+    ) -> Result<AnnotInfo, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.add_signature(doc, page, rect, color, mark)
+    }
+
+    pub fn place_signature(
+        &self,
+        handle: u64,
+        page: u32,
+        id: u32,
+        rect: [f32; 4],
+    ) -> Result<AnnotInfo, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.place_signature(doc, page, id, rect)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_annot(
+        &self,
+        handle: u64,
+        page: u32,
+        id: u32,
+        text: Option<&str>,
+        color: Option<[u8; 4]>,
+        dx: f32,
+        dy: f32,
+    ) -> Result<AnnotInfo, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.update_annot(doc, page, id, text, color, dx, dy)
+    }
+
+    pub fn remove_annot(&self, handle: u64, page: u32, id: u32) -> Result<(), ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.remove_annot(doc, page, id)
+    }
+
+    pub fn restore_annot(&self, handle: u64, page: u32, id: u32) -> Result<AnnotInfo, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.restore_annot(doc, page, id)
     }
 
     pub fn search_page(
@@ -575,6 +866,13 @@ mod tests {
         );
         busy(pool.pages_insert_blank(handle, 0, 100.0, 100.0).map(|_| ()));
         busy(pool.pages_restore(handle, 1).map(|_| ()));
+        busy(
+            pool.author_apply(
+                handle,
+                &[partridge_protocol::AuthorOp::Remove { name: "a".into() }],
+            )
+            .map(|_| ()),
+        );
         busy(
             pool.insert_pdf(handle, 0, "x.pdf", None, Default::default(), &|_, _| {})
                 .map(|_| ()),

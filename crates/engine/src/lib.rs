@@ -17,27 +17,37 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use partridge_protocol::{
-    ErrorCode, FontScript, PageSize, Request, RequestBody, Response, ResponseBody,
+    ErrorCode, FontScript, FormKind, PageSize, Request, RequestBody, Response, ResponseBody,
     MAX_RENDER_PIXELS, MAX_RENDER_SIDE, MAX_SAVE_CHUNK, PROTOCOL_VERSION,
 };
 use pdfium_render::prelude::*;
 use source::{GuardedReader, SourceFile, SourceGuard};
 
-#[cfg(unix)]
-pub mod fds;
+pub mod annots;
+pub mod author;
 pub mod fonts;
-pub mod limits;
+pub mod form_actions;
+pub mod forms;
+pub mod metadata;
 pub mod pages;
 pub mod pagetree;
-pub mod sandbox;
 pub mod save;
 pub mod sigcheck;
+pub mod sigmark;
 pub mod signatures;
+pub mod signing;
+pub mod signlook;
+pub mod signprep;
 pub mod source;
 pub mod startup;
-pub mod stdio;
 mod sysfontinfo;
 pub mod text;
+
+// The sandbox, the memory limit and the clean start-up live in a crate of their own, because the
+// signer uses them too.
+#[cfg(unix)]
+pub use partridge_sandbox::fds;
+pub use partridge_sandbox::{limits, sandbox, stdio};
 
 /// Command line of the engine.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -139,18 +149,65 @@ fn fail<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, Failure> {
     Err((code, message.into()))
 }
 
+/// Overwrites a string with zeros, so that what it held does not stay in memory.
+fn wipe(text: &mut str) {
+    // SAFETY: the bytes are overwritten in place with zeros, which are valid text, and the writes
+    // are volatile so that they are not removed.
+    unsafe {
+        for byte in text.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+}
+
+/// True for a request that can change an open document (or hands out a copy of it), so that what the
+/// form designer kept of its written-out form is out of date after it. The designer's own requests
+/// look after their cache themselves.
+fn changes_the_document(body: &RequestBody) -> bool {
+    !matches!(
+        body,
+        RequestBody::Hello { .. }
+            | RequestBody::Render { .. }
+            | RequestBody::Outline { .. }
+            | RequestBody::PageText { .. }
+            | RequestBody::PageLinks { .. }
+            | RequestBody::Search { .. }
+            | RequestBody::FontReport
+            | RequestBody::DocInfo { .. }
+            | RequestBody::Fingerprint { .. }
+            | RequestBody::Signatures { .. }
+            | RequestBody::SaveBegin { .. }
+            | RequestBody::SaveChunk { .. }
+            | RequestBody::SaveEnd { .. }
+            | RequestBody::FormInfo { .. }
+            | RequestBody::ListFormFields { .. }
+            | RequestBody::ListAnnots { .. }
+            | RequestBody::Author(_)
+    )
+}
+
 /// The engine state: the loaded PDFium library and the documents that are open.
 pub struct Engine {
     pdfium: Result<&'static Pdfium, String>,
     pdfium_version: String,
+    /// The form environment of a document, made when the first form request for it comes. It is
+    /// listed before `docs` because it must be closed before the document it belongs to.
+    forms: HashMap<u32, forms::FormEnv>,
     docs: HashMap<u32, PdfDocument<'static>>,
     /// The serialised form of a document between `SaveBegin` and `SaveEnd`.
     saves: HashMap<u32, Vec<u8>>,
     /// What the page tools keep for each document (copies for taking a change back, a document
     /// being handed over to be inserted).
     tools: HashMap<u32, pages::PageTools>,
-    /// The passwords the documents were opened with, to load copies of them.
+    /// The passwords the documents were opened with, to load copies of them (also when a document
+    /// is saved).
     passwords: HashMap<u32, pages::Secret>,
+    /// What the engine knows of the annotations of each document (their ids, and how to put back
+    /// what it removed).
+    annots: HashMap<u32, annots::DocAnnots>,
+    /// The document as PDFium last wrote it out, for the form designer to read: writing out is the
+    /// slow part. Gone as soon as anything but the designer's reads could have changed the document.
+    author_bytes: HashMap<u32, Vec<u8>>,
     next_doc: u32,
     /// The one document the app handed over. `Open` takes it.
     document: Option<Box<dyn SourceFile>>,
@@ -208,10 +265,13 @@ impl Engine {
             missed_fonts: missed,
             pdfium,
             pdfium_version: version,
+            forms: HashMap::new(),
             docs: HashMap::new(),
             saves: HashMap::new(),
             tools: HashMap::new(),
             passwords: HashMap::new(),
+            annots: HashMap::new(),
+            author_bytes: HashMap::new(),
             next_doc: 1,
             document: None,
             source: None,
@@ -285,6 +345,9 @@ impl Engine {
                 | RequestBody::PageLinks { .. }
                 | RequestBody::Search { .. }
         );
+        if changes_the_document(&request.body) {
+            self.author_bytes.clear();
+        }
         let body = match self.dispatch(request.body, &mut rising) {
             Ok(body) => body,
             Err(failure) => {
@@ -327,7 +390,13 @@ impl Engine {
                     sandbox: self.sandbox.clone(),
                 })
             }
-            RequestBody::Open { password } => self.open(pdfium, password.as_deref()),
+            RequestBody::Open { mut password } => {
+                let opened = self.open(pdfium, password.as_deref());
+                if let Some(password) = password.as_mut() {
+                    wipe(password);
+                }
+                opened
+            }
             RequestBody::Render {
                 doc,
                 page,
@@ -336,13 +405,18 @@ impl Engine {
             } => self.render(doc, page, width, height),
             RequestBody::Close { doc } => {
                 // Closing an unknown id is not an error: the end state is the same.
+                self.forms.remove(&doc);
                 self.docs.remove(&doc);
                 self.saves.remove(&doc);
                 self.tools.remove(&doc);
                 self.passwords.remove(&doc);
+                self.annots.remove(&doc);
+                self.author_bytes.remove(&doc);
                 Ok(ResponseBody::Closed)
             }
             RequestBody::Pages(request) => pages::handle(self, pdfium, request, progress),
+            RequestBody::Sign(request) => signing::handle(self, pdfium, request, progress),
+            RequestBody::Author(request) => author::glue::handle(self, pdfium, request, progress),
             RequestBody::Outline { doc } => {
                 let document = self.document(doc)?;
                 let items = text::outline(document);
@@ -442,8 +516,9 @@ impl Engine {
                 // The file must be what it was when the parts that are in memory were read: the
                 // parts that are not are read now, and a mix of two versions is not a document.
                 self.check_source(progress)?;
-                let bytes =
-                    save::serialise_up_to(document, partridge_protocol::MAX_SAVE_BYTES, progress)?;
+                // Written twice, so that what nothing refers to is not in the file (see there).
+                let password = self.passwords.get(&doc).map(|s| s.0.as_str());
+                let bytes = save::serialise_clean(pdfium, document, password, progress)?;
                 self.check_source(progress)?;
                 let size = bytes.len() as u32;
                 self.saves.insert(doc, bytes);
@@ -469,9 +544,146 @@ impl Engine {
                     data: bytes[start..end].to_vec(),
                 })
             }
+            RequestBody::FormInfo { doc } => {
+                let document = self.document(doc)?;
+                let info = forms::info(pdfium, document, self.source.as_deref(), progress)?;
+                // The environment is made here and not at the first listing, because making it
+                // writes the whole document out to look for actions, and this is a request that
+                // may take long and report its progress. Listing and setting use it afterwards.
+                // If it cannot be made, the first listing says why.
+                if matches!(
+                    info,
+                    ResponseBody::FormInfo {
+                        kind: FormKind::Acro,
+                        ..
+                    }
+                ) && !self.forms.contains_key(&doc)
+                {
+                    let document = self.document(doc)?;
+                    if let Ok(env) =
+                        forms::FormEnv::create(pdfium, document, self.source.as_deref(), progress)
+                    {
+                        self.forms.insert(doc, env);
+                    }
+                }
+                Ok(info)
+            }
+            RequestBody::ListFormFields { doc, page } => self.with_form(pdfium, doc, |env| {
+                Ok(ResponseBody::FormFields {
+                    fields: env.list(page)?,
+                })
+            }),
+            RequestBody::SetFormField {
+                doc,
+                page,
+                index,
+                name,
+                value,
+            } => self.with_form(pdfium, doc, |env| {
+                env.set(page, index, &name, &value)?;
+                Ok(ResponseBody::FormFields {
+                    fields: env.list(page)?,
+                })
+            }),
             RequestBody::SaveEnd { doc } => {
                 self.saves.remove(&doc);
                 Ok(ResponseBody::SaveEnded)
+            }
+            RequestBody::ListAnnots { doc, page } => {
+                let (document, state) = self.annotating(doc)?;
+                Ok(ResponseBody::Annots {
+                    items: state.list(document, page)?,
+                })
+            }
+            RequestBody::AddMarkup {
+                doc,
+                page,
+                kind,
+                color,
+                start,
+                end,
+            } => {
+                let (document, state) = self.annotating(doc)?;
+                let item = state.add_markup(document, page, kind, color, start, end)?;
+                Ok(ResponseBody::Annot { item })
+            }
+            RequestBody::AddNote {
+                doc,
+                page,
+                x,
+                y,
+                color,
+                text,
+            } => {
+                let (document, state) = self.annotating(doc)?;
+                let item = state.add_note(document, page, x, y, color, &text)?;
+                Ok(ResponseBody::Annot { item })
+            }
+            RequestBody::AddInk {
+                doc,
+                page,
+                color,
+                width,
+                strokes,
+            } => {
+                let (document, state) = self.annotating(doc)?;
+                let item = state.add_ink(document, page, color, width, strokes)?;
+                Ok(ResponseBody::Annot { item })
+            }
+            RequestBody::AddStamp {
+                doc,
+                page,
+                x,
+                y,
+                stamp,
+            } => {
+                let (document, state) = self.annotating(doc)?;
+                let item = state.add_stamp(document, page, x, y, stamp)?;
+                Ok(ResponseBody::Annot { item })
+            }
+            RequestBody::AddSignature {
+                doc,
+                page,
+                rect,
+                color,
+                mark,
+            } => {
+                let (document, state) = self.annotating(doc)?;
+                let item = state.add_signature(document, page, rect, color, mark)?;
+                Ok(ResponseBody::Annot { item })
+            }
+            RequestBody::PlaceSignature {
+                doc,
+                page,
+                id,
+                rect,
+            } => {
+                let (document, state) = self.annotating(doc)?;
+                let item = state.place_signature(document, page, id, rect)?;
+                Ok(ResponseBody::Annot { item })
+            }
+            RequestBody::UpdateAnnot {
+                doc,
+                page,
+                id,
+                text,
+                color,
+                dx,
+                dy,
+            } => {
+                let (document, state) = self.annotating(doc)?;
+                let item = state.update(document, page, id, text.as_deref(), color, dx, dy)?;
+                Ok(ResponseBody::Annot { item })
+            }
+            RequestBody::RemoveAnnot { doc, page, id } => {
+                let (document, state) = self.annotating(doc)?;
+                state.remove(document, page, id)?;
+                Ok(ResponseBody::AnnotRemoved)
+            }
+            RequestBody::RestoreAnnot { doc, page, id } => {
+                let (document, state) = self.annotating(doc)?;
+                let item = state.restore(document, page, id)?;
+                Ok(ResponseBody::Annot { item })
             }
         }
     }
@@ -494,6 +706,49 @@ impl Engine {
     #[doc(hidden)]
     pub fn set_page_tools_for_tests(&mut self, doc: u32, tools: pages::PageTools) {
         self.tools.insert(doc, tools);
+    }
+
+    /// Test builds only: `None` while the form environment of a document has not been made, and
+    /// otherwise how many times it searched the pages for the other widgets of a field.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn form_scans_for_tests(&self, doc: u32) -> Option<u32> {
+        self.forms.get(&doc).map(forms::FormEnv::scans_for_tests)
+    }
+
+    /// Runs `f` on the form environment of a document, making the environment first if it is not
+    /// there yet.
+    fn with_form<T>(
+        &mut self,
+        pdfium: &'static Pdfium,
+        doc: u32,
+        f: impl FnOnce(&forms::FormEnv) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
+        if !self.forms.contains_key(&doc) {
+            let document = self.document(doc)?;
+            let env =
+                forms::FormEnv::create(pdfium, document, self.source.as_deref(), &mut |_| {})?;
+            self.forms.insert(doc, env);
+        }
+        let env = self
+            .forms
+            .get(&doc)
+            .ok_or((ErrorCode::UnknownDocument, "no such document".to_string()))?;
+        f(env)
+    }
+
+    /// The document and what the engine keeps of its annotations. A save looks at the file the
+    /// document is read from (see `check_source`), so a change made while the file was altered
+    /// by someone else is not written.
+    fn annotating(
+        &mut self,
+        doc: u32,
+    ) -> Result<(&mut PdfDocument<'static>, &mut annots::DocAnnots), Failure> {
+        let document = self
+            .docs
+            .get_mut(&doc)
+            .ok_or((ErrorCode::UnknownDocument, "no such document".to_string()))?;
+        Ok((document, self.annots.entry(doc).or_default()))
     }
 
     /// Fails when the file the document is read from changed, or a read of it failed.

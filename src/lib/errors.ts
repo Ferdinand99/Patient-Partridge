@@ -188,15 +188,95 @@ export function describeError(error: AppErrorLike, fileName?: string): Described
         action: "none",
       };
     case "save_failed":
+      if (/XMP metadata/i.test(error.message)) {
+        return {
+          title: "The document details are too big to be saved safely",
+          detail: `${file} has a block of document details (XMP metadata), stored compressed or in another encoded form, that is far bigger than usual. Patient Partridge will not write it out, because it could not be sure to write it correctly, and saving a copy does not help either. Nothing was saved, and the file on the disk was not changed. Your changes are still in the open document.`,
+          action: "none",
+        };
+      }
       return {
         title: "The document could not be written",
         detail: `The PDF engine could not write ${file} out. Nothing was saved, and the file on the disk was not changed. Your changes are still in the open document.`,
         action: "none",
       };
+    case "save_metadata_not_encrypted":
+      return {
+        title: "This protected file cannot be saved yet",
+        detail: `${file} is protected, and it holds a block of document details (XMP metadata) that Patient Partridge cannot yet save in protected form. It will not save it without protection, and saving a copy does not help either. Nothing was saved, and the file on the disk was not changed. Your changes are still in the open document.`,
+        action: "none",
+      };
+    case "save_same_file":
+      return {
+        title: "Choose another name",
+        detail: `${file} is signed, and a copy with its own name would replace it and break the signature. Give the copy a name of its own.`,
+        action: "none",
+      };
+    case "save_target_open":
+      return {
+        title: "That file is open",
+        detail:
+          "The name you chose is a file that is open in another tab, and the new file would replace it. Close that tab, or choose another name. Nothing was written.",
+        action: "none",
+      };
+    case "save_target_signed":
+      return {
+        title: "Choose another name",
+        detail:
+          "The name you chose is a file with a digital signature, and the new file would replace it. Give the new file a name of its own. Nothing was written.",
+        action: "none",
+      };
+    case "save_target_unreadable":
+      return {
+        title: "That file cannot be read",
+        detail:
+          "The file with the name you chose could not be read, so it is not replaced. Choose another name. Nothing was written.",
+        action: "none",
+      };
     case "save_too_large":
+      if (/not enough memory/i.test(error.message)) {
+        return {
+          title: "Not enough memory to finish saving",
+          detail: `There was not enough memory to finish saving ${file}. Nothing was saved, and the file on the disk was not changed. Closing other documents or programs may help.`,
+          action: "none",
+        };
+      }
       return {
         title: "The document is too big to save",
         detail: `${file} would be larger than 512 MiB, which is more than Patient Partridge saves. Nothing was saved, and the file on the disk was not changed.`,
+        action: "none",
+      };
+    case "no_such_annotation":
+      return {
+        title: "The annotation is not there any more",
+        detail: "The annotation was changed or removed already, so this change was not made. Nothing was lost.",
+        action: "none",
+      };
+    case "annotation_partial":
+      return {
+        title: "Only some of the text was marked",
+        detail:
+          "The pages that were done first are marked, and a later page was refused. The marks that were made stay, and Undo takes all of them back. The document is marked as changed.",
+        action: "none",
+      };
+    case "annotation_refused":
+      // The one refusal that the engine words for the reader: a page that cannot take more.
+      if (error.message.startsWith("This page already has as many annotations")) {
+        return {
+          title: "No more annotations fit on this page",
+          detail: `${error.message} Nothing was added.`,
+          action: "none",
+        };
+      }
+      return {
+        title: "The annotation was not changed",
+        detail: "Patient Partridge could not make this change to the annotation. Nothing was lost.",
+        action: "none",
+      };
+    case "annotations_not_allowed":
+      return {
+        title: "This PDF does not allow annotations",
+        detail: "The permissions set in this file forbid adding or changing annotations. Nothing was changed.",
         action: "none",
       };
     case "updating":

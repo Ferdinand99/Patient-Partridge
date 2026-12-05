@@ -220,7 +220,8 @@ jobs:
       - run: npm ci
 
       # The tools that make an AppImage, checked against pinned hashes. The bundler downloads
-      # without any check what is not there.
+      # without any check what is not there. This also sets LDAI_RUNTIME_FILE to the pinned
+      # AppImage runtime, which appimagetool would otherwise download.
       - name: Fetch the AppImage tools (pinned)
         if: runner.os == 'Linux'
         run: node scripts/linux-tools.mjs
@@ -245,6 +246,10 @@ jobs:
       - name: Bundle (Linux)
         if: runner.os == 'Linux'
         run: npx tauri bundle --bundles deb,appimage --config src-tauri/tauri.bundle.generated.conf.json
+      # The AppImage must start with the pinned runtime, before anything is signed.
+      - name: The AppImage has the pinned runtime
+        if: runner.os == 'Linux'
+        run: node scripts/linux-tools.mjs --check-appimage target/release/bundle/appimage/*.AppImage
 
       # The only step with the secrets. Its "tauri script" signs the update files (Windows, Linux)
       # or makes, signs and notarises the macOS bundle and the disk image; tauri-action then

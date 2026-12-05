@@ -45,6 +45,11 @@ pub fn demo_content(number: usize, width: u32, height: u32) -> String {
     s
 }
 
+mod forms;
+pub use forms::*;
+mod forms_actions;
+pub use forms_actions::*;
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -84,6 +89,18 @@ fn build(
     trailer_extra: &str,
     extra_objects: Vec<Vec<u8>>,
 ) -> Vec<u8> {
+    assemble(
+        &build_objects(pages, catalog_extra, extra_objects),
+        trailer_extra,
+    )
+}
+
+/// The objects of [`build`], numbered from 1 (`objects[i]` is object `i + 1`).
+fn build_objects(
+    pages: &[PageSpec],
+    catalog_extra: &str,
+    extra_objects: Vec<Vec<u8>>,
+) -> Vec<Vec<u8>> {
     // 1 catalog, 2 page tree, 3 font, then per page: the page and (optionally) its content.
     let mut objects: Vec<Vec<u8>> = Vec::new();
     let mut kids = String::new();
@@ -120,7 +137,77 @@ fn build(
     objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
     objects.extend(body_objects);
     objects.extend(extra_objects);
-    assemble(&objects, trailer_extra)
+    objects
+}
+
+/// As [`assemble`], but the objects that are numbered `first_packed` or higher and are not streams
+/// are kept in an object stream, and the cross-reference is a stream, as in a file that a recent
+/// writer made. Nothing is compressed.
+fn assemble_packed(objects: &[Vec<u8>], first_packed: usize) -> Vec<u8> {
+    let packable = |number: usize| {
+        number >= first_packed && !objects[number - 1].windows(6).any(|w| w == b"stream")
+    };
+    let packed: Vec<usize> = (1..=objects.len()).filter(|n| packable(*n)).collect();
+    let store = objects.len() + 1;
+    let xref = objects.len() + 2;
+    let mut out = b"%PDF-1.5\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let mut offsets = vec![0usize; xref + 1];
+    for (i, body) in objects.iter().enumerate() {
+        if packable(i + 1) {
+            continue;
+        }
+        offsets[i + 1] = out.len();
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let mut head = String::new();
+    let mut data = Vec::new();
+    for number in &packed {
+        let _ = write!(head, "{number} {} ", data.len());
+        data.extend_from_slice(&objects[number - 1]);
+        data.push(b'\n');
+    }
+    let mut stream = head.clone().into_bytes();
+    stream.extend_from_slice(&data);
+    offsets[store] = out.len();
+    out.extend_from_slice(
+        format!(
+            "{store} 0 obj\n<< /Type /ObjStm /N {} /First {} /Length {} >>\nstream\n",
+            packed.len(),
+            head.len(),
+            stream.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&stream);
+    out.extend_from_slice(b"\nendstream\nendobj\n");
+    offsets[xref] = out.len();
+    let mut rows = vec![0, 0, 0, 0, 0, 0xff, 0xff];
+    for (number, offset) in offsets.iter().enumerate().skip(1) {
+        if let Some(at) = packed.iter().position(|n| *n == number) {
+            rows.push(2);
+            rows.extend_from_slice(&(store as u32).to_be_bytes());
+            rows.extend_from_slice(&(at as u16).to_be_bytes());
+        } else {
+            rows.push(1);
+            rows.extend_from_slice(&(*offset as u32).to_be_bytes());
+            rows.extend_from_slice(&0u16.to_be_bytes());
+        }
+    }
+    out.extend_from_slice(
+        format!(
+            "{xref} 0 obj\n<< /Type /XRef /Size {} /W [1 4 2] /Root 1 0 R /Length {} >>\nstream\n",
+            xref + 1,
+            rows.len()
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(&rows);
+    out.extend_from_slice(
+        format!("\nendstream\nendobj\nstartxref\n{}\n%%EOF\n", offsets[xref]).as_bytes(),
+    );
+    out
 }
 
 /// A valid document of `pages` Letter-size pages with text and a bar on each.
@@ -328,6 +415,522 @@ pub fn signed_without_field_pdf() -> Vec<u8> {
     )
     .into_bytes()];
     build(&specs, "/Perms << /DocMDP 6 0 R >>", "", extras)
+}
+
+/// The text of the page of `annotated_pdf`: "Hello Partridge" as a title at (72, 740) and three
+/// lines from (72, 400) going down by 16 points.
+pub const ANNOTATED_PAGE_TEXT: &str = "Hello Partridge";
+
+/// A hex string of the UTF-16 text of a PDF text string (with the byte order mark).
+fn pdf_text(text: &str) -> String {
+    let mut out = String::from("<FEFF");
+    for unit in text.encode_utf16() {
+        let _ = write!(out, "{unit:04X}");
+    }
+    out.push('>');
+    out
+}
+
+/// A document whose first page holds annotations made by "another program", none of them with an
+/// appearance stream of its own: a yellow-red highlight over the title with a comment, a sticky
+/// note, a drawing, a stamp, a text box, and a link. The second page is plain.
+///
+/// The author names, the comments and the places are for the tests to check; the engine has to
+/// show these, let them be changed or removed, and write nothing of its own over them.
+pub fn annotated_pdf() -> Vec<u8> {
+    let page1 = "BT /F1 24 Tf 72 740 Td (Hello Partridge) Tj ET\n\
+BT /F1 12 Tf 72 400 Td 16 TL (A needle in a haystack.) Tj T* (Another NEEDLE here and quick) Tj T* (brown fox) Tj ET\n"
+        .to_string();
+    let specs = [
+        PageSpec {
+            width: 612,
+            height: 792,
+            content: Some(page1),
+            extra: "/Annots [8 0 R 9 0 R 10 0 R 11 0 R 12 0 R 13 0 R]".into(),
+        },
+        PageSpec {
+            width: 612,
+            height: 792,
+            content: Some(demo_content(2, 612, 792)),
+            extra: String::new(),
+        },
+    ];
+    let extras: Vec<Vec<u8>> = vec![
+        // 8: a highlight over the title, red
+        format!(
+            "<< /Type /Annot /Subtype /Highlight /Rect [72 735 200 765] /QuadPoints [72 765 200 765 72 735 200 735] /C [1 0 0] /Contents {} /T {} /F 4 >>",
+            pdf_text("Check this title"),
+            pdf_text("Alice")
+        )
+        .into_bytes(),
+        // 9: a sticky note
+        format!(
+            "<< /Type /Annot /Subtype /Text /Rect [300 700 320 720] /C [1 1 0] /Name /Comment /Contents {} /T {} /F 4 >>",
+            pdf_text("A note from the file \u{2713}"),
+            pdf_text("Bob")
+        )
+        .into_bytes(),
+        // 10: a drawing
+        b"<< /Type /Annot /Subtype /Ink /Rect [100 300 200 350] /InkList [[100 300 150 350 200 300]] /C [0 0 1] /BS << /W 3 >> /Contents (Ink) /F 4 >>".to_vec(),
+        // 11: a stamp
+        b"<< /Type /Annot /Subtype /Stamp /Rect [400 600 500 650] /Name /Approved /Contents (Stamp) /F 4 >>".to_vec(),
+        // 12: a text box
+        b"<< /Type /Annot /Subtype /FreeText /Rect [72 500 300 540] /Contents (A text box) /DA (/Helv 12 Tf 0 g) /F 4 >>".to_vec(),
+        // 13: a link, which the annotation list leaves out
+        b"<< /Type /Annot /Subtype /Link /Rect [72 650 172 670] /Border [0 0 0] /A << /S /URI /URI (https://example.com/page) >> >>".to_vec(),
+    ];
+    build(&specs, "", "", extras)
+}
+
+/// A document whose first page lists its annotations in place (as dictionaries inside `/Annots`,
+/// the way a program that makes them with PDFium's calls writes them), with text and authors in
+/// PDFDocEncoding (single bytes above 127) and in UTF-16, and a trailer `/ID` of binary bytes. None
+/// of the strings is valid UTF-8.
+pub fn direct_annots_pdf() -> Vec<u8> {
+    let specs = [PageSpec {
+        width: 612,
+        height: 792,
+        content: Some(demo_content(1, 612, 792)),
+        extra: String::new(),
+    }];
+    let mut objects = build_objects(&specs, "", Vec::new());
+    let mut annots: Vec<u8> = b"/Annots [".to_vec();
+    for item in DIRECT_ANNOTS {
+        annots.extend_from_slice(item);
+        annots.push(b' ');
+    }
+    annots.extend_from_slice(b"] ");
+    let page = &mut objects[3];
+    page.truncate(page.len() - 2);
+    page.extend_from_slice(&annots);
+    page.extend_from_slice(b">>");
+    let mut out = assemble(&objects, "");
+    let marker = b" >>\nstartxref\n";
+    let at = out
+        .windows(marker.len())
+        .rposition(|w| w == marker)
+        .expect("the trailer ends where the table is pointed at");
+    out.splice(at..at, DIRECT_ID.iter().copied());
+    out
+}
+
+/// The annotations of [`direct_annots_pdf`], as written in the page's list.
+pub const DIRECT_ANNOTS: [&[u8]; 3] = [
+    b"<< /Type /Annot /Subtype /Text /Rect [300 700 320 720] /C [1 1 0] /Name /Comment /Contents (Bl\xE5b\xE6r) /T (\xC6rlig \xD8yvind) /F 4 >>",
+    b"<< /Type /Annot /Subtype /Highlight /Rect [72 650 200 670] /QuadPoints [72 670 200 670 72 650 200 650] /C [1 0 0] /Contents (\xFE\xFF\x00B\x00l\x00\xE5\x00b\x00\xE6\x00r\x03\xA9\x65\xE5) /T (\xFE\xFF\x00\xC6\x00r\x00l\x00i\x00g\x00 \x00\xD8) /F 4 >>",
+    b"<< /Type /Annot /Subtype /Stamp /Rect [400 600 500 650] /Name /Approved /Contents (St\xF8tte \xE6\xF8\xE5) /T (\xD8yvind) /F 4 >>",
+];
+
+/// The `/ID` that [`direct_annots_pdf`] has in its trailer: two strings of binary bytes.
+pub const DIRECT_ID: &[u8] = b" /ID [(\x80\xFF\x00\x01\xE5\xA0bin\x7F) (\xFE\xFF\xC3\xA8id2\xE6)]";
+
+/// A document with annotations that try to make a reader misbehave: a comment and an author far
+/// longer than any limit, control characters and direction marks in the text, text that looks like
+/// markup, and a box that is a million points wide. The first page has them; the engine has to
+/// cut, clean and bound all of it, and show it only as text.
+pub fn hostile_annots_pdf() -> Vec<u8> {
+    let specs = [PageSpec {
+        width: 612,
+        height: 792,
+        content: Some(demo_content(1, 612, 792)),
+        extra: "/Annots [6 0 R 7 0 R 8 0 R]".into(),
+    }];
+    let long = "x".repeat(60_000);
+    let extras: Vec<Vec<u8>> = vec![
+        format!(
+            "<< /Type /Annot /Subtype /Text /Rect [100 100 120 120] /Contents {} /T {} /F 4 >>",
+            pdf_text(&long),
+            pdf_text(&"A".repeat(10_000))
+        )
+        .into_bytes(),
+        format!(
+            "<< /Type /Annot /Subtype /Text /Rect [200 100 220 120] /Contents {} /T {} /F 4 >>",
+            pdf_text("<img src=x onerror=alert(1)>\u{7}bell\u{202E}evil\u{200B}\r\nsecond line"),
+            pdf_text("<b>author</b>")
+        )
+        .into_bytes(),
+        b"<< /Type /Annot /Subtype /Square /Rect [-1000000 -1000000 1000000 1000000] /C [0 1 0] /Contents (huge) /F 4 >>".to_vec(),
+    ];
+    build(&specs, "", "", extras)
+}
+
+/// Markers in the text of `foreign_annots_pdf`, for the tests to look for.
+pub const FOREIGN_LONG_END: &str = "LONGCOMMENTEND";
+
+/// The comment of the first highlight of `foreign_annots_pdf`: about 6 KiB, with lines ended by
+/// CR as many desktop readers write them.
+pub fn foreign_long_comment() -> String {
+    let mut text = String::new();
+    let mut n = 0;
+    while text.len() < 6000 {
+        text.push_str(&format!("paragraph {n} of the long comment\r"));
+        n += 1;
+    }
+    text.push_str(FOREIGN_LONG_END);
+    text
+}
+
+fn binary_stream(dict: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = format!("<< {dict} /Length {} >>\nstream\n", body.len()).into_bytes();
+    out.extend_from_slice(body);
+    out.extend_from_slice(b"\nendstream");
+    out
+}
+
+fn deflate(data: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(data).expect("compressing in memory");
+    encoder.finish().expect("compressing in memory")
+}
+
+/// A one page document with annotations written the way many desktop readers write them, for the tests of
+/// what the reader must not lose or leave behind (objects 6 to 19 are the annotations):
+/// - 6: a highlight with a long comment (CR line ends), rich text, name, dates, opacity, a layer,
+///   a subject, an author and a popup (7); 8 is a reply to it.
+/// - 10, 12: text boxes whose words are in their appearance stream (11 plain, 13 compressed).
+/// - 14, 15: stamps that are locked and read-only; 16: a note whose contents are locked.
+/// - 17: a highlight whose comment has a CR; 18: a highlight with a comment, rich text and a
+///   subject that must be gone from the file when it is deleted, with a popup (19) that has text.
+pub fn foreign_annots_pdf() -> Vec<u8> {
+    let specs = [PageSpec {
+        width: 612,
+        height: 792,
+        content: Some(demo_content(1, 612, 792)),
+        extra:
+            "/Annots [6 0 R 7 0 R 8 0 R 10 0 R 12 0 R 14 0 R 15 0 R 16 0 R 17 0 R 18 0 R 19 0 R]"
+                .into(),
+    }];
+    let quad = |x0: u32, y0: u32| {
+        format!(
+            "/Rect [{x0} {y0} {} {}] /QuadPoints [{x0} {} {} {} {x0} {y0} {} {y0}]",
+            x0 + 128,
+            y0 + 20,
+            y0 + 20,
+            x0 + 128,
+            y0 + 20,
+            x0 + 128
+        )
+    };
+    let font =
+        "/Resources << /Font << /Helv << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>";
+    let plain_ap = binary_stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 228 40] {font}"),
+        b"BT /Helv 12 Tf 2 20 Td (APSECRETONE) Tj ET",
+    );
+    let packed_ap = binary_stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 228 40] {font} /Filter /FlateDecode"),
+        &deflate(b"BT /Helv 12 Tf 2 20 Td (APSECRETTWO) Tj ET"),
+    );
+    let extras: Vec<Vec<u8>> = vec![
+        // 6
+        format!(
+            "<< /Type /Annot /Subtype /Highlight {} /C [1 0.5 0] /CA 0.5 /Contents {} /RC {} /NM (NMMARKER) /M (D:20240102030405Z) /CreationDate (D:20230101000000Z) /OC 9 0 R /Popup 7 0 R /Subj {} /T {} /F 4 >>",
+            quad(72, 700),
+            pdf_text(&foreign_long_comment()),
+            pdf_text("<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\"><p>RCMARKERONE</p></body>"),
+            pdf_text("SUBJMARKERONE"),
+            pdf_text("Alice"),
+        )
+        .into_bytes(),
+        // 7
+        b"<< /Type /Annot /Subtype /Popup /Rect [300 700 400 780] /Parent 6 0 R /Open true /F 28 >>"
+            .to_vec(),
+        // 8: a reply
+        format!(
+            "<< /Type /Annot /Subtype /Text /Rect [210 700 230 720] /IRT 6 0 R /RT /R /Contents {} /T {} /F 28 >>",
+            pdf_text("REPLYMARKER"),
+            pdf_text("Bob")
+        )
+        .into_bytes(),
+        // 9
+        b"<< /Type /OCG /Name (Comments) >>".to_vec(),
+        // 10
+        format!(
+            "<< /Type /Annot /Subtype /FreeText /Rect [72 500 300 540] /Contents {} /Subj {} /RC {} /DA (/Helv 12 Tf 0 g) /F 4 /AP << /N 11 0 R >> >>",
+            pdf_text("FREECONTENTSONE"),
+            pdf_text("FREESUBJONE"),
+            pdf_text("<body xmlns=\"http://www.w3.org/1999/xhtml\"><p>FREERCONE</p></body>"),
+        )
+        .into_bytes(),
+        // 11
+        plain_ap,
+        // 12
+        format!(
+            "<< /Type /Annot /Subtype /FreeText /Rect [72 440 300 480] /Contents {} /DA (/Helv 12 Tf 0 g) /F 4 /AP << /N 13 0 R >> >>",
+            pdf_text("FREECONTENTSTWO"),
+        )
+        .into_bytes(),
+        // 13
+        packed_ap,
+        // 14: locked stamp
+        b"<< /Type /Annot /Subtype /Stamp /Rect [400 600 500 650] /Name /Approved /Contents (LOCKEDSTAMP) /F 132 >>".to_vec(),
+        // 15: read-only stamp
+        b"<< /Type /Annot /Subtype /Stamp /Rect [400 540 500 590] /Name /Draft /Contents (READONLYSTAMP) /F 68 >>".to_vec(),
+        // 16: a note whose contents are locked
+        format!(
+            "<< /Type /Annot /Subtype /Text /Rect [300 300 320 320] /Contents {} /T {} /F 516 >>",
+            pdf_text("LOCKEDCONTENTS"),
+            pdf_text("Carol")
+        )
+        .into_bytes(),
+        // 17
+        format!(
+            "<< /Type /Annot /Subtype /Highlight {} /C [0 1 0] /Contents {} /T {} /F 4 >>",
+            quad(72, 650),
+            pdf_text("line one\rline two"),
+            pdf_text("Dave")
+        )
+        .into_bytes(),
+        // 18
+        format!(
+            "<< /Type /Annot /Subtype /Highlight {} /C [0 0 1] /Contents {} /RC {} /Subj {} /T {} /Popup 19 0 R /M (D:20240303040506Z) /F 4 >>",
+            quad(72, 600),
+            pdf_text("salary 90k"),
+            pdf_text("<body xmlns=\"http://www.w3.org/1999/xhtml\"><p>RCSALARY</p></body>"),
+            pdf_text("SUBJSALARY"),
+            pdf_text("Erin")
+        )
+        .into_bytes(),
+        // 19
+        format!(
+            "<< /Type /Annot /Subtype /Popup /Rect [300 600 400 680] /Parent 18 0 R /Contents {} /F 28 >>",
+            pdf_text("POPUPSECRET")
+        )
+        .into_bytes(),
+    ];
+    build(&specs, "", "", extras)
+}
+
+/// A one page document with annotations from a file whose appearance is not a plain filled path
+/// (objects 6, 9, 11 and 13 are the annotations):
+/// - 6: a red highlight (`NESTEDONE`); the red is in the form that the appearance draws.
+/// - 9: a highlight (`NESTEDTWO`) with a blue `/C` whose appearance draws nothing a colour can be
+///   read from (it holds the comment `NOCOLOURAP`).
+/// - 11: a highlight (`STROKEDHL`) whose appearance strokes a thick red line instead of filling a
+///   box, after a path that paints nothing (a green one that ends in `n`).
+/// - 13: an underline (`FILLEDUL`) whose appearance fills a thin red box instead of stroking a line.
+pub fn nested_appearance_pdf() -> Vec<u8> {
+    let specs = [PageSpec {
+        width: 612,
+        height: 792,
+        content: Some(demo_content(1, 612, 792)),
+        extra: "/Annots [6 0 R 9 0 R 11 0 R 13 0 R]".into(),
+    }];
+    let quad = "/Rect [72 700 200 720] /QuadPoints [72 720 200 720 72 700 200 700]";
+    let extras: Vec<Vec<u8>> = vec![
+        // 6
+        format!(
+            "<< /Type /Annot /Subtype /Highlight {quad} /C [1 0 0] /Contents (NESTEDONE) /F 4 /AP << /N 7 0 R >> >>"
+        )
+        .into_bytes(),
+        // 7: draws the form 8
+        binary_stream(
+            "/Type /XObject /Subtype /Form /BBox [72 700 200 720] /Resources << /XObject << /Fm0 8 0 R >> >>",
+            b"/Fm0 Do",
+        ),
+        // 8
+        binary_stream(
+            "/Type /XObject /Subtype /Form /BBox [72 700 200 720]",
+            b"1 0 0 rg 72 700 128 20 re f",
+        ),
+        // 9
+        format!(
+            "<< /Type /Annot /Subtype /Highlight {quad} /C [0 0 1] /Contents (NESTEDTWO) /F 4 /AP << /N 10 0 R >> >>"
+        )
+        .into_bytes(),
+        // 10
+        binary_stream(
+            "/Type /XObject /Subtype /Form /BBox [72 700 200 720]",
+            b"% NOCOLOURAP\nq Q",
+        ),
+        // 11
+        format!(
+            "<< /Type /Annot /Subtype /Highlight {quad} /C [1 0 0] /Contents (STROKEDHL) /F 4 /AP << /N 12 0 R >> >>"
+        )
+        .into_bytes(),
+        // 12
+        binary_stream(
+            "/Type /XObject /Subtype /Form /BBox [72 700 200 720]",
+            b"0 1 0 RG 72 690 m 200 690 l n 1 0 0 RG 18 w 72 710 m 200 710 l S",
+        ),
+        // 13
+        format!(
+            "<< /Type /Annot /Subtype /Underline {quad} /C [1 0 0] /Contents (FILLEDUL) /F 4 /AP << /N 14 0 R >> >>"
+        )
+        .into_bytes(),
+        // 14
+        binary_stream(
+            "/Type /XObject /Subtype /Form /BBox [72 700 200 720]",
+            b"1 0 0 rg 72 700 128 2 re f",
+        ),
+    ];
+    build(&specs, "", "", extras)
+}
+
+/// A one page document with a highlight whose `/Popup` names a locked stamp, not a popup
+/// (objects 6 and 7; the stamp holds `STAMPSTAYS`), and a note that a file puts partly outside
+/// its page, at `/Rect [-10 600 10 620]` (object 8, `EDGENOTE`).
+pub fn odd_links_pdf() -> Vec<u8> {
+    let specs = [PageSpec {
+        width: 612,
+        height: 792,
+        content: Some(demo_content(1, 612, 792)),
+        extra: "/Annots [6 0 R 7 0 R 8 0 R]".into(),
+    }];
+    let extras: Vec<Vec<u8>> = vec![
+        // 6
+        b"<< /Type /Annot /Subtype /Highlight /Rect [72 700 200 720] /QuadPoints [72 720 200 720 72 700 200 700] /C [1 1 0] /Contents (OWNERWORDS) /Popup 7 0 R /F 4 >>"
+            .to_vec(),
+        // 7
+        b"<< /Type /Annot /Subtype /Stamp /Rect [400 600 500 650] /Name /Approved /Contents (STAMPSTAYS) /F 132 >>"
+            .to_vec(),
+        // 8
+        b"<< /Type /Annot /Subtype /Text /Rect [-10 600 10 620] /Name /Note /Contents (EDGENOTE) /F 4 >>"
+            .to_vec(),
+    ];
+    build(&specs, "", "", extras)
+}
+
+/// A one page document with a free text box that has no appearance stream (the entry is optional):
+/// PDFium makes the appearance, with the words in it, when the page is drawn.
+pub fn free_text_without_appearance_pdf() -> Vec<u8> {
+    let specs = [PageSpec {
+        width: 612,
+        height: 792,
+        content: Some(demo_content(1, 612, 792)),
+        extra: "/Annots [6 0 R]".into(),
+    }];
+    let extras: Vec<Vec<u8>> = vec![
+        b"<< /Type /Annot /Subtype /FreeText /Rect [72 500 300 540] /Contents (BAREFREEWORDS) /DA (/Helv 12 Tf 0 g) /F 4 >>"
+            .to_vec(),
+    ];
+    build(&specs, "", "", extras)
+}
+
+/// The content of every stream of a file that inflates (an empty or a damaged one is left out),
+/// in the order of the file, at most 64 MiB each. A stream that is not compressed is not here: look
+/// for it in the file itself.
+pub fn inflated_streams(file: &[u8]) -> Vec<Vec<u8>> {
+    use std::io::Read as _;
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(start) = file[at..]
+        .windows(6)
+        .position(|w| w == b"stream")
+        .map(|p| p + at)
+    {
+        let mut body = start + 6;
+        if file.get(body) == Some(&b'\r') {
+            body += 1;
+        }
+        if file.get(body) == Some(&b'\n') {
+            body += 1;
+        }
+        let Some(end) = file[body..]
+            .windows(9)
+            .position(|w| w == b"endstream")
+            .map(|p| p + body)
+        else {
+            break;
+        };
+        let mut out = Vec::new();
+        if flate2::read::ZlibDecoder::new(&file[body..end])
+            .take(64 << 20)
+            .read_to_end(&mut out)
+            .is_ok()
+            && !out.is_empty()
+        {
+            found.push(out);
+        }
+        at = end + 9;
+    }
+    found
+}
+
+/// The forms in which a text can be in a saved file: as it is, as UTF-16 and as the hex strings
+/// of both. A text is there when any form is in the file or in a stream that has been inflated.
+pub fn text_in_file(file: &[u8], text: &str) -> bool {
+    fn find(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+    }
+    let ascii = text.as_bytes().to_vec();
+    let utf16: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+    let hex_of = |bytes: &[u8], upper: bool| -> Vec<u8> {
+        bytes
+            .iter()
+            .flat_map(|b| {
+                if upper {
+                    format!("{b:02X}")
+                } else {
+                    format!("{b:02x}")
+                }
+                .into_bytes()
+            })
+            .collect()
+    };
+    let needles = [
+        ascii.clone(),
+        utf16.clone(),
+        hex_of(&ascii, true),
+        hex_of(&ascii, false),
+        hex_of(&utf16, true),
+        hex_of(&utf16, false),
+    ];
+    let mut haystacks: Vec<Vec<u8>> = vec![file.to_vec()];
+    // Every stream, inflated when it can be.
+    haystacks.extend(inflated_streams(file));
+    haystacks.iter().any(|h| needles.iter().any(|n| find(h, n)))
+}
+
+/// A one page document with `count` sticky notes in a grid, numbered in their text.
+pub fn many_annots_pdf(count: usize) -> Vec<u8> {
+    let first = 6;
+    let refs: String = (0..count).map(|i| format!("{} 0 R ", first + i)).collect();
+    let specs = [PageSpec {
+        width: 612,
+        height: 792,
+        content: Some(demo_content(1, 612, 792)),
+        extra: format!("/Annots [{refs}]"),
+    }];
+    let extras: Vec<Vec<u8>> = (0..count)
+        .map(|i| {
+            let x = 10 + (i % 25) * 22;
+            let y = 10 + (i / 25) * 22;
+            format!(
+                "<< /Type /Annot /Subtype /Text /Rect [{x} {y} {} {}] /Contents (Note {i}) /F 4 >>",
+                x + 20,
+                y + 20
+            )
+            .into_bytes()
+        })
+        .collect();
+    build(&specs, "", "", extras)
+}
+
+/// Five pages with the same text, turned in every way a page can be: not turned, a quarter turn,
+/// a half turn, three quarters, and a quarter turn with a crop box that does not start at zero.
+/// Every page says "Line 0 of page N: the quick brown fox jumps over the lazy dog." on its first
+/// line of text.
+pub fn turned_pdf() -> Vec<u8> {
+    let turns = ["/Rotate 0", "/Rotate 90", "/Rotate 180", "/Rotate 270"];
+    let mut specs: Vec<PageSpec> = turns
+        .iter()
+        .enumerate()
+        .map(|(i, extra)| PageSpec {
+            width: 612,
+            height: 792,
+            content: Some(demo_content(i + 1, 612, 792)),
+            extra: extra.to_string(),
+        })
+        .collect();
+    specs.push(PageSpec {
+        width: 612,
+        height: 792,
+        content: Some(demo_content(5, 612, 792)),
+        extra: "/Rotate 90 /CropBox [50 60 500 700]".to_string(),
+    });
+    build(&specs, "", "", Vec::new())
 }
 
 /// Letters of the right-to-left test page, in reading order: the first ten letters of the Hebrew
@@ -767,7 +1370,7 @@ fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
 /// `user_password` to open. The pages are blank so nothing has to be encrypted besides the
 /// handler's own entries.
 pub fn encrypted_pdf(user_password: &str, pages: usize) -> Vec<u8> {
-    encrypted_pdf_with(user_password, pages, -4, false)
+    encrypted_pdf_impl(user_password, None, pages, -4, false, None)
 }
 
 /// As [`encrypted_pdf`], with the permissions `permissions` (the `/P` entry) and, when `r3` is true,
@@ -778,16 +1381,68 @@ pub fn encrypted_pdf_with(
     permissions: i32,
     r3: bool,
 ) -> Vec<u8> {
+    encrypted_pdf_impl(user_password, None, pages, permissions, r3, None)
+}
+
+/// As `encrypted_pdf`, with the permission bits the file grants (`-4` grants everything; clear
+/// bit 6, value 32, to forbid annotating).
+pub fn encrypted_pdf_with_permissions(
+    user_password: &str,
+    pages: usize,
+    permissions: i32,
+) -> Vec<u8> {
+    encrypted_pdf_impl(user_password, None, pages, permissions, false, None)
+}
+
+/// As `encrypted_pdf_with_permissions`, with an owner password that opens the document with every
+/// permission whatever the file grants the user (the 40 bit handler of revision 2).
+pub fn encrypted_pdf_with_owner(
+    user_password: &str,
+    owner_password: &str,
+    pages: usize,
+    permissions: i32,
+) -> Vec<u8> {
+    encrypted_pdf_impl(
+        user_password,
+        Some(owner_password),
+        pages,
+        permissions,
+        false,
+        None,
+    )
+}
+
+fn encrypted_pdf_impl(
+    user_password: &str,
+    owner_password: Option<&str>,
+    pages: usize,
+    permissions: i32,
+    r3: bool,
+    xmp: Option<bool>,
+) -> Vec<u8> {
     let mut padded = [0u8; 32];
     let pw = user_password.as_bytes();
     let n = pw.len().min(32);
     padded[..n].copy_from_slice(&pw[..n]);
     padded[n..].copy_from_slice(&PADDING[..32 - n]);
 
-    // The owner entry only matters for the owner password, which these files do not use.
-    let owner: Vec<u8> = (0u8..32)
-        .map(|i| i.wrapping_mul(7).wrapping_add(3))
-        .collect();
+    // The owner entry (algorithm 3, revision 2): the padded user password, encrypted with a key
+    // made from the owner password. Without an owner password it is filler nobody can open with.
+    let owner: Vec<u8> = match owner_password {
+        Some(owner_password) => {
+            let mut padded_owner = [0u8; 32];
+            let ow = owner_password.as_bytes();
+            let m = ow.len().min(32);
+            padded_owner[..m].copy_from_slice(&ow[..m]);
+            padded_owner[m..].copy_from_slice(&PADDING[..32 - m]);
+            let mut md5 = Md5::new();
+            md5.update(padded_owner);
+            rc4(&md5.finalize()[..5], &padded)
+        }
+        None => (0u8..32)
+            .map(|i| i.wrapping_mul(7).wrapping_add(3))
+            .collect(),
+    };
     let id: [u8; 16] = *b"partridge-test-1";
 
     // Algorithm 2: the file key.
@@ -829,8 +1484,14 @@ pub fn encrypted_pdf_with(
     } else {
         "/V 1 /R 2"
     };
+    // `/EncryptMetadata false` is the word of a file whose XMP stream is meant to stay in the clear.
+    let clear = if xmp == Some(true) {
+        " /EncryptMetadata false"
+    } else {
+        ""
+    };
     let encrypt_object = format!(
-        "<< /Filter /Standard {handler} /P {permissions} /O <{}> /U <{}> >>",
+        "<< /Filter /Standard {handler} /P {permissions} /O <{}> /U <{}>{clear} >>",
         hex(&owner),
         hex(&user)
     )
@@ -845,12 +1506,257 @@ pub fn encrypted_pdf_with(
             extra: String::new(),
         })
         .collect();
+    // The XMP stream is the object after the encrypt dictionary. Its data is as it is in the file
+    // (this generator encrypts no stream), which a reader takes for encrypted data.
+    let mut extras = vec![encrypt_object];
+    let mut catalog = String::new();
+    if xmp.is_some() {
+        catalog = format!("/Metadata {} 0 R", encrypt_id + 1);
+        extras.push(stream_object(
+            "/Type /Metadata /Subtype /XML",
+            &xmp_packet(XMP_CATALOG_TITLE),
+        ));
+    }
     build(
         &specs,
-        "",
+        &catalog,
         &format!("/Encrypt {encrypt_id} 0 R /ID [<{0}> <{0}>]", hex(&id)),
-        vec![encrypt_object],
+        extras,
     )
+}
+
+/// A protected one page document (the user password is `user_password`) with an XMP metadata
+/// stream on the catalog, which is [`XMP_CATALOG_TITLE`] as it is in the file. With `clear` the
+/// encryption dictionary says `/EncryptMetadata false`, as a file that keeps its metadata readable
+/// does; without it the stream is meant to be encrypted, and a save of it has to be refused.
+pub fn encrypted_xmp_pdf(user_password: &str, clear: bool) -> Vec<u8> {
+    encrypted_pdf_impl(user_password, None, 1, -4, false, Some(clear))
+}
+
+/// The title in the XMP packet of the catalog of [`xmp_pdf`].
+pub const XMP_CATALOG_TITLE: &str = "Quokka Ledger 7731";
+/// The title in the XMP packet of the page of [`xmp_pdf`].
+pub const XMP_PAGE_TITLE: &str = "Wombat Folio 4410";
+/// One phrase in each of the other streams of [`xmp_pdf`]: the page content, the character map of
+/// the font, the colour profile and the embedded file.
+pub const XMP_OTHER_PHRASES: [&str; 4] = [
+    "Dingo Content 2208",
+    "Kiwi Cmap 9913",
+    "Emu Profile 5521",
+    "Numbat Attachment 3067",
+];
+
+/// An XMP packet with `title` as the title of the document.
+pub fn xmp_packet(title: &str) -> String {
+    format!(
+        "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+<rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\">\
+<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{title}</rdf:li></rdf:Alt></dc:title>\
+<dc:creator><rdf:Seq><rdf:li>Author of {title}</rdf:li></rdf:Seq></dc:creator>\
+<pdf:Keywords>keywords of {title}</pdf:Keywords>\
+</rdf:Description></rdf:RDF></x:xmpmeta>\n<?xpacket end=\"w\"?>"
+    )
+}
+
+/// A one page document with a stream of each kind that a protected file has to encrypt: the page
+/// content, a character map (`/ToUnicode`), a colour profile (`/ICCBased`) and an embedded file,
+/// each with a phrase of [`XMP_OTHER_PHRASES`] in it, and, when asked for, an XMP metadata stream
+/// on the catalog (object 10, [`XMP_CATALOG_TITLE`]) and one on the page ([`XMP_PAGE_TITLE`], the
+/// object after it). The file is not protected; a test protects it with another program.
+pub fn xmp_pdf(catalog_xmp: bool, page_xmp: bool) -> Vec<u8> {
+    xmp_pdf_with(catalog_xmp, page_xmp, false)
+}
+
+/// As [`xmp_pdf`]; with `compressed` the XMP streams are Flate compressed, as some writers make them.
+pub fn xmp_pdf_with(catalog_xmp: bool, page_xmp: bool, compressed: bool) -> Vec<u8> {
+    xmp_pdf_impl(catalog_xmp, page_xmp, compressed, false, "", None)
+}
+
+/// As [`xmp_pdf`] with a catalog stream whose `/Type` is an indirect reference to the name
+/// `/Metadata` (object 11). A reader that does not follow the reference does not take the stream
+/// for a metadata stream, and encrypts it like any other.
+pub fn xmp_indirect_type_pdf() -> Vec<u8> {
+    xmp_pdf_impl(true, false, false, true, "", None)
+}
+
+/// As [`xmp_pdf`] with a catalog stream and `keys` keys of no meaning in the trailer. A writer
+/// copies the keys of a trailer that it does not know, so their number is the file's own.
+pub fn xmp_pdf_with_trailer_keys(keys: usize) -> Vec<u8> {
+    let extra: String = (0..keys).map(|i| format!(" /K{i} 1")).collect();
+    xmp_pdf_impl(true, false, false, false, &extra, None)
+}
+
+/// As [`xmp_pdf`] with a catalog XMP stream that holds `data` as it is, with `dict` (more keys,
+/// such as a `/Filter`) in its dictionary next to `/Type /Metadata /Subtype /XML`.
+pub fn xmp_pdf_raw(dict: &str, data: &[u8]) -> Vec<u8> {
+    xmp_pdf_impl(true, false, false, false, "", Some((dict, data)))
+}
+
+/// `data` compressed the way a PDF Flate filter does.
+pub fn flate(data: &[u8]) -> Vec<u8> {
+    deflate(data)
+}
+
+/// `data` the way the PDF filter `ASCIIHexDecode` writes it.
+pub fn ascii_hex(data: &[u8]) -> Vec<u8> {
+    let mut text: String = data.iter().map(|b| format!("{b:02X}")).collect();
+    text.push('>');
+    text.into_bytes()
+}
+
+/// `data` the way the PDF filter `ASCII85Decode` writes it.
+pub fn ascii_85(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(4) {
+        let mut block = [0u8; 4];
+        block[..chunk.len()].copy_from_slice(chunk);
+        let mut value = u32::from_be_bytes(block);
+        if chunk.len() == 4 && value == 0 {
+            out.push(b'z');
+            continue;
+        }
+        let mut digits = [0u8; 5];
+        for slot in digits.iter_mut().rev() {
+            *slot = (value % 85) as u8 + b'!';
+            value /= 85;
+        }
+        out.extend_from_slice(&digits[..chunk.len() + 1]);
+    }
+    out.extend_from_slice(b"~>");
+    out
+}
+
+fn xmp_pdf_impl(
+    catalog_xmp: bool,
+    page_xmp: bool,
+    compressed: bool,
+    indirect_type: bool,
+    trailer_extra: &str,
+    raw: Option<(&str, &[u8])>,
+) -> Vec<u8> {
+    let catalog_id = 10;
+    let page_id = if catalog_xmp { 11 } else { 10 };
+    let mut catalog = String::from(
+        "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(note.txt) 8 0 R] >> >>",
+    );
+    if catalog_xmp {
+        let _ = write!(catalog, " /Metadata {catalog_id} 0 R");
+    }
+    catalog.push_str(" >>");
+    let mut page = String::from(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R \
+/Resources << /Font << /F1 5 0 R >> /ColorSpace << /CS0 [/ICCBased 7 0 R] >> >>",
+    );
+    if page_xmp {
+        let _ = write!(page, " /Metadata {page_id} 0 R");
+    }
+    page.push_str(" >>");
+    let content = format!(
+        "BT /F1 24 Tf 72 700 Td ({}) Tj ET\n/CS0 cs 0.1 0.2 0.3 sc 72 600 100 50 re f",
+        XMP_OTHER_PHRASES[0]
+    );
+    let cmap = format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+/CMapName /Adobe-Identity-UCS def /CMapType 2 def\n\
+1 begincodespacerange <00> <FF> endcodespacerange\n\
+1 beginbfrange <20> <7E> <0020> endbfrange\n\
+endcmap CMapName currentdict /CMap defineresource pop end end\n% {}\n",
+        XMP_OTHER_PHRASES[1]
+    );
+    // Not a real profile (nothing draws this page), but a stream with a header-sized prefix of
+    // its own, which is what a save has to carry over.
+    let profile = format!("{}{}", "\u{1}".repeat(128), XMP_OTHER_PHRASES[2]);
+    let mut objects: Vec<Vec<u8>> = vec![
+        catalog.into_bytes(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        page.into_bytes(),
+        stream_object("", &content),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>".to_vec(),
+        stream_object("", &cmap),
+        stream_object("/N 3 /Alternate /DeviceRGB", &profile),
+        b"<< /Type /Filespec /F (note.txt) /UF (note.txt) /EF << /F 9 0 R >> >>".to_vec(),
+        stream_object("/Type /EmbeddedFile", XMP_OTHER_PHRASES[3]),
+    ];
+    let xmp_stream = |title: &str| {
+        let packet = xmp_packet(title);
+        if compressed {
+            binary_stream(
+                "/Type /Metadata /Subtype /XML /Filter /FlateDecode",
+                &deflate(packet.as_bytes()),
+            )
+        } else if indirect_type {
+            stream_object("/Type 11 0 R /Subtype /XML", &packet)
+        } else {
+            stream_object("/Type /Metadata /Subtype /XML", &packet)
+        }
+    };
+    if catalog_xmp {
+        match raw {
+            Some((dict, data)) => objects.push(binary_stream(
+                &format!("/Type /Metadata /Subtype /XML {dict}"),
+                data,
+            )),
+            None => objects.push(xmp_stream(XMP_CATALOG_TITLE)),
+        }
+    }
+    if page_xmp {
+        objects.push(xmp_stream(XMP_PAGE_TITLE));
+    }
+    if indirect_type {
+        objects.push(b"/Metadata".to_vec());
+    }
+    assemble(&objects, trailer_extra)
+}
+
+/// What [`flate_streams_pdf`] holds in its streams once they are inflated.
+pub const FLATE_STREAM_PAYLOADS: [&str; 4] = [
+    "BT /F1 24 Tf 72 700 Td (Flate Content 6612) Tj ET",
+    "Font Program Marker 1187",
+    "Icc Profile Marker 4451",
+    "Image Samples Marker 9034",
+];
+
+/// A one page document whose page content, font program, colour profile and picture are all Flate
+/// compressed, with a Flate compressed XMP stream on the catalog ([`XMP_CATALOG_TITLE`]). The
+/// payloads, inflated, are [`FLATE_STREAM_PAYLOADS`].
+pub fn flate_streams_pdf() -> Vec<u8> {
+    let flated = |extra: &str, text: &str| {
+        binary_stream(
+            &format!("/Filter /FlateDecode {extra}"),
+            &deflate(text.as_bytes()),
+        )
+    };
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /Metadata 8 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> /XObject << /Im0 7 0 R >> /ColorSpace << /CS0 [/ICCBased 6 0 R] >> >> >>"
+            .to_vec(),
+        // The picture and the colour profile are used, so that a page whose content is written
+        // again (an edit) keeps them.
+        flated(
+            "",
+            &format!(
+                "{}\n/CS0 cs 0.1 0.2 0.3 sc q 50 0 0 50 100 600 cm /Im0 Do Q",
+                FLATE_STREAM_PAYLOADS[0]
+            ),
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 9 0 R >>".to_vec(),
+        flated("/N 3 /Alternate /DeviceRGB", FLATE_STREAM_PAYLOADS[2]),
+        flated(
+            "/Type /XObject /Subtype /Image /Width 5 /Height 5 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            FLATE_STREAM_PAYLOADS[3],
+        ),
+        binary_stream(
+            "/Type /Metadata /Subtype /XML /Filter /FlateDecode",
+            &deflate(xmp_packet(XMP_CATALOG_TITLE).as_bytes()),
+        ),
+        b"<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 /FontBBox [0 0 1000 1000] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile 10 0 R >>"
+            .to_vec(),
+        flated("/Length1 24", FLATE_STREAM_PAYLOADS[1]),
+    ];
+    assemble(&objects, "")
 }
 
 /// Folder name used for a platform in `vendor/pdfium` and in the pinned PDFium list.
