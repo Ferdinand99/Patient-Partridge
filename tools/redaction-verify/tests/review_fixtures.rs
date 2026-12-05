@@ -19,7 +19,8 @@
 //! twice also with only the byte and text layers. `c0_clean` is their control (exit 0).
 //!
 //! Re-review 10 (`rr10`): the files that its findings rest on, each checked by the test that names
-//! the finding (tagged pages, which are clean, among them).
+//! the finding (tagged pages, which are clean, among them). The check of round 11 (`rr11`): a
+//! reference in the dictionary of an inline image, content dictionaries that cannot be read.
 
 mod common;
 
@@ -400,5 +401,71 @@ fn each_finding_of_re_review_10_is_closed_where_it_was_open() {
     for name in ["c_bel_n", "c_nul_n"] {
         let r = ten(name, &["--text", "Ola Nordmann"]);
         assert_eq!(r.code, 1, "{name}\n{}", r.out);
+    }
+}
+
+fn eleven(name: &str, args: &[&str]) -> Run {
+    cli_on(&dir("rr11").join(format!("{name}.pdf")), args, &[])
+}
+
+/// The files of the check of round 11 (`rr11`), byte for byte: a reference in the dictionary of an
+/// inline image, and content dictionaries that cannot be read.
+#[test]
+fn each_finding_of_the_check_of_round_11_is_closed() {
+    let region = ["--region", REGION, "--text", "Ola Nordmann"];
+    let scrubbed = ["--scrubbed", "--region", REGION, "--text", "Ola Nordmann"];
+    // I59: a reference in the dictionary of an inline image over the region (PDFium ends the
+    // dictionary at it and draws other samples than Poppler) is outside the profile, also when white
+    // space follows it; the same image with no reference is clean.
+    for name in ["z_inline_ref_ws_r", "z_inline_ref_plain_r"] {
+        for args in [&region[..], &scrubbed[..]] {
+            let r = eleven(name, args);
+            assert_eq!(r.code, 2, "{name} {args:?}\n{}", r.out);
+            assert!(
+                r.out
+                    .contains("an inline image whose dictionary holds a reference"),
+                "{name}\n{}",
+                r.out
+            );
+        }
+    }
+    for args in [&region[..], &scrubbed[..]] {
+        let r = eleven("z_inline_noref_r", args);
+        assert_eq!(r.code, 0, "{args:?}\n{}", r.out);
+    }
+    // n1: the message of an inline image names its problem (here a bad # escape).
+    let r = eleven("m_inline_r", &region);
+    assert_eq!(r.code, 2, "{}", r.out);
+    assert!(
+        r.out.contains("whose # is not followed by two hex digits"),
+        "{}",
+        r.out
+    );
+    // m44: a content dictionary that cannot be read is outside the profile, whatever layers run
+    // (PDFium draws the phrase after it, Poppler takes it for the dictionary); the control with a
+    // closed dictionary is a leak of the decode layer.
+    for args in [
+        &["--text", "Ola Nordmann"][..],
+        &["--only", "raw,qdf,carve,decode", "--text", "Ola Nordmann"][..],
+    ] {
+        let r = eleven("z_unbal_diff_n", args);
+        assert_eq!(r.code, 2, "{args:?}\n{}", r.out);
+        assert!(
+            r.out.contains("a dictionary that cannot be read"),
+            "{}",
+            r.out
+        );
+        let r = eleven("z_diff_ok_n", args);
+        assert_eq!(r.code, 1, "{args:?}\n{}", r.out);
+    }
+    // Content dictionaries that were refused only by the warnings of Poppler or qpdf: now by the
+    // profile as well.
+    for name in ["a_triple_lt_r", "a_unbal_close_r", "r_ref_tight_r"] {
+        let r = eleven(
+            name,
+            &["--only", "raw,qdf,carve,decode", "--text", "Ola Nordmann"],
+        );
+        assert_eq!(r.code, 2, "{name}\n{}", r.out);
+        assert!(r.out.contains("canonical profile"), "{name}\n{}", r.out);
     }
 }

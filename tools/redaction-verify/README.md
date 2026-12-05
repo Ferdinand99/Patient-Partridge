@@ -49,7 +49,8 @@ hold them to the profile (`tests/canon.rs`).
   the cross-reference stream of an input that had one, which PDFium keeps as an object of its own:
   its entries are bytes that no role explains, and they give the sizes of the objects of the input
   (an engine requirement: the engine must not write it). Object streams, a cross-reference stream
-  as the table, an incremental update, encryption: outside.- **Streams.** `/Length` is a direct integer of the stream's own dictionary, read with the parser of
+  as the table, an incremental update, encryption: outside.
+- **Streams.** `/Length` is a direct integer of the stream's own dictionary, read with the parser of
   objects, and `endstream` follows that many bytes. The scans of the other layers, which find
   streams and objects by their keywords, must find exactly these, with the same filters. Filters:
   none, Flate (with a PNG or TIFF predictor of 8 bits or none), and DCT for an image. Flate data ends
@@ -71,10 +72,11 @@ hold them to the profile (`tests/canon.rs`).
   holds operators of the specification with the operands that it gives, no compatibility section
   (`BX`/`EX`) and no comment (the inline property lists of marked content, `/P <</MCID 0>> BDC`,
   are dictionaries, not comments; a tagged page is inside), and its dictionaries name each key once
-  and hold no reference. Every resource that it names is in the resources that it is drawn with,
-  and a form, pattern, appearance or Type 3 font that names a resource has `/Resources` of its own:
-  one that has none takes the resources of whoever draws it, so one operator could draw another
-  object in each place.- **Images.** 8 bits per component in `DeviceGray`, `DeviceRGB`, an ICC profile of 1 or 3
+  and hold no reference, and can be read (one that cannot is read by each reader in its own way).
+  Every resource that it names is in the resources that it is drawn with, and a form, pattern,
+  appearance or Type 3 font that names a resource has `/Resources` of its own: one that has none
+  takes the resources of whoever draws it, so one operator could draw another object in each place.
+- **Images.** 8 bits per component in `DeviceGray`, `DeviceRGB`, an ICC profile of 1 or 3
   components, or the ramp of grays that PDFium writes for a gray image whose samples were set
   (`[/Indexed /DeviceRGB 255 ...]` whose entry `i` is the gray `i`, compared as gray); a bilevel
   scan of 1 bit in `DeviceGray`, stored with no filter or Flate (its samples are compared with the
@@ -85,7 +87,7 @@ hold them to the profile (`tests/canon.rs`).
   ICC or other application segment (an EXIF segment can hold a thumbnail of the picture), no
   comment, nothing after its end. An inline image is 8-bit gray or RGB (or a stencil), with no
   filter or Flate, its data is as long as the samples, and its dictionary has no key twice (also
-  not a key and its abbreviation, such as `/W` and `/Width`).
+  not a key and its abbreviation, such as `/W` and `/Width`), no bad `#` escape and no reference.
 - **Data.** No decoded stream, no string of an object and no string of a content stream holds
   another file: a PDF, a zip archive, 7-Zip, RAR or xz by their signatures, or zlib or gzip data
   (tried at every header that could start it, and counted only when it decodes to its end with a

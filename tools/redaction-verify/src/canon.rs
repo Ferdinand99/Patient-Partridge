@@ -2851,9 +2851,16 @@ fn content_dict_lint(data: &[u8], inline: &[Range<usize>]) -> Option<String> {
                     }
                     i = end.max(i + 2);
                 }
-                None => i += 2,
+                None => return Some("a dictionary that cannot be read (readers end it in their own ways, and PDFium may draw what the others take for the dictionary)".to_owned()),
             },
             b'<' => i = crate::strings::parse_hex(data, i).map_or(i + 1, |(_, end)| end),
+            // Strings, hex strings and dictionaries are skipped whole, so a `>` here closes nothing.
+            b'>' => {
+                return Some(
+                    "a > that closes no dictionary or hex string (readers end the dictionary before it in their own ways)"
+                        .to_owned(),
+                )
+            }
             _ => i += 1,
         }
     }
@@ -2986,8 +2993,23 @@ fn inline_image(dict: &[u8], data: &[u8]) -> Result<(), String> {
     let Some((d, _, lint)) = pdfobj::parse_lint(&text, 0) else {
         return Err("an inline image whose dictionary cannot be read".to_owned());
     };
-    if !lint.is_empty() {
-        return Err("an inline image whose dictionary names a key twice or a reference".to_owned());
+    if let Some(k) = lint.dup_keys.first() {
+        return Err(format!(
+            "an inline image whose dictionary names the key /{k} more than once"
+        ));
+    }
+    if let Some(n) = lint.bad_escapes.first() {
+        return Err(format!(
+            "an inline image whose dictionary has the name /{n}, whose # is not followed by two hex digits"
+        ));
+    }
+    // A reference, of any generation: content has no objects to refer to, and PDFium ends the
+    // dictionary at it and reads the samples from there, where Poppler reads them after `ID`.
+    if !lint.ref_gens.is_empty() || holds_ref(&d) {
+        return Err(
+            "an inline image whose dictionary holds a reference (PDFium ends the dictionary there and reads other samples than Poppler)"
+                .to_owned(),
+        );
     }
     // A key and its abbreviation are one key named twice: readers take one or the other.
     for (a, b) in [
@@ -3197,6 +3219,30 @@ mod tests {
                 o[0].1 = b"<</PageMode/Use#4GNone/Pages 2 0 R /Type/Catalog>>".to_vec();
                 build(&o, "", b"")
             }),
+            (
+                "marked-content properties that do not end",
+                build(
+                    &page(b"/P <</MCID 0 BDC 0 g 72 400 50 50 re f EMC"),
+                    "",
+                    b"",
+                ),
+            ),
+            (
+                "a >> that closes nothing",
+                build(
+                    &page(b"/P <</MCID 0>>>> BDC 0 g 72 400 50 50 re f EMC"),
+                    "",
+                    b"",
+                ),
+            ),
+            (
+                "a reference in an inline image",
+                build(
+                    &page(b"BI /W 1 /H 1 /BPC 8 /CS /G /I 5 0 R ID \x00 EI"),
+                    "",
+                    b"",
+                ),
+            ),
             (
                 "a reference in marked-content properties",
                 build(
