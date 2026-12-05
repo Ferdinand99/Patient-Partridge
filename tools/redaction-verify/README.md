@@ -37,34 +37,42 @@ hold them to the profile (`tests/canon.rs`).
   them (no comment, no stray byte, no control byte outside a string), one classic cross-reference
   table that gives each object at the offset where it is, one trailer with `/Size`, `/Root`, `/Info`
   and `/ID` only (PDFium always writes `/ID`), one `startxref` that points at the table, one
-  `%%EOF`, and only white space after it. Every object number once. A reference to an object that
-  the file does not have is null, as the specification says: it is allowed where a key may be null
-  (an unused entry of the resources, say) and "could not check" where something must be there (a
-  content stream, a `Do` of it, a page, the catalog). No object that nothing refers
-  to, except the cross-reference stream of the file that PDFium read, which it keeps as an object of
-  its own; that stream must hold entries of the widths it names and nothing else. Object streams, a
-  cross-reference stream as the table, an incremental update, encryption: outside.
+  `%%EOF`, and only white space after it. Every object number once, with generation 0, and every
+  reference with generation 0 (qpdf and Poppler take a reference whose generation is not the
+  object's for null, PDFium ignores the generation). Every dictionary names each key once: PDFium
+  and qpdf read the last of two, Poppler the first in a large dictionary, and the parser of the tool
+  reads the last, as the viewers do. A reference to an object that the file does not have is null,
+  as the specification says: it is allowed where a key may be null (an unused entry of the
+  resources, say) and "could not check" where something must be there (a content stream, a `Do` of
+  it, a page, the catalog). No object that nothing refers to, also not the cross-reference stream
+  of an input that had one, which PDFium keeps as an object of its own: its entries are bytes that
+  no role explains, and they give the sizes of the objects of the input (an engine requirement: the
+  engine must not write it). Object streams, a cross-reference stream as the table, an incremental
+  update, encryption: outside.
 - **Streams.** `/Length` is a direct integer of the stream's own dictionary, read with the parser of
   objects, and `endstream` follows that many bytes. The scans of the other layers, which find
   streams and objects by their keywords, must find exactly these, with the same filters. Filters:
   none, Flate (with a PNG or TIFF predictor of 8 bits or none), and DCT for an image. Flate data ends
   where the stream ends.
-- **Structure.** The walk from the trailer gives each dictionary a role (the catalog, the page tree,
-  pages, resources, content, forms, images, fonts and their descriptors, programs and maps,
+- **Structure.** Every stream must have a role that the walk from the trailer gives it (content,
+  forms and appearances, images, fonts and their programs and maps, functions, ICC profiles, XMP
+  metadata). The dictionaries that the walk enters (the catalog, the page tree, pages, resources,
   graphics states and soft masks, patterns, shadings of types 1 to 3, functions of types 2 and 3,
-  colour spaces and ICC profiles, annotations of the common subtypes, appearances, form fields,
-  actions that go to a page, a URI, a named action or a form action, XMP metadata, the output
-  intents of PDF/A and PDF/X with their ICC profiles), and each role has a list of keys. Every
-  stream must have such a role. Attachments, related files, associated
-  files, 3D and rich media, collections, JavaScript (a name tree, an action, `/JS`), XFA, page
-  thumbnails, private data of applications (`/PieceInfo`), alternate images, a document security
-  store: outside, wherever they are.
+  colour spaces, annotations of the common subtypes, form fields, actions that go to a page, a URI,
+  a named action or a form action, the output intents of PDF/A and PDF/X) are checked against the
+  list of keys of their role. The dictionaries of document data that the walk does not enter (the
+  Info dictionary, the outline, the structure tree, destinations, page labels, viewer preferences,
+  optional content, marked-content properties) are not checked against a list of keys; they may
+  hold no stream, and the needle layers read their strings and names. Attachments, related files,
+  associated files, 3D and rich media, collections, JavaScript (a name tree, an action, `/JS`), XFA,
+  page thumbnails, private data of applications (`/PieceInfo`), alternate images, a document
+  security store: outside, wherever they are.
 - **Content.** Every content stream (pages, forms, appearances, tiling patterns, Type 3 glyphs) holds
   operators of the specification with the operands that it gives, no compatibility section
-  (`BX`/`EX`) and no comment. Every resource that it names is in the resources that it is drawn
-  with, and a form, pattern, appearance or Type 3 font that names a resource has `/Resources` of its
-  own: one that has none takes the resources of whoever draws it, so one operator could draw another
-  object in each place.
+  (`BX`/`EX`) and no comment, and its dictionaries name each key once. Every resource that it names
+  is in the resources that it is drawn with, and a form, pattern, appearance or Type 3 font that
+  names a resource has `/Resources` of its own: one that has none takes the resources of whoever
+  draws it, so one operator could draw another object in each place.
 - **Images.** 8 bits per component in `DeviceGray`, `DeviceRGB`, an ICC profile of 1 or 3
   components, or the ramp of grays that PDFium writes for a gray image whose samples were set
   (`[/Indexed /DeviceRGB 255 ...]` whose entry `i` is the gray `i`, compared as gray); a bilevel
@@ -75,18 +83,24 @@ hold them to the profile (`tests/canon.rs`).
   data is exactly as long as the samples. A JPEG holds the segments of the picture only: no EXIF,
   ICC or other application segment (an EXIF segment can hold a thumbnail of the picture), no
   comment, nothing after its end. An inline image is 8-bit gray or RGB (or a stencil), with no
-  filter or Flate, and its data is as long as the samples.
+  filter or Flate, its data is as long as the samples, and its dictionary has no key twice (also
+  not a key and its abbreviation, such as `/W` and `/Width`).
 - **Data.** No decoded stream, no string of an object and no string of a content stream holds
   another file: a PDF, a zip archive, 7-Zip, RAR or xz by their signatures, or zlib or gzip data
   (tried at every header that could start it, and counted only when it decodes to its end with a
-  correct checksum). None holds the syntax of a file (`N G obj`, `endobj`, `endstream`, a trailer,
-  `startxref`, `%%EOF`), which the scans of the other layers would take for a part of this one. XMP
-  holds no thumbnail.
+  correct checksum). None holds the syntax of a file (`N G obj`, `endobj`, `stream` after a
+  dictionary, `endstream`, a cross-reference table, a trailer, `startxref`, `%%EOF`), which the
+  scans of the other layers would take for a part of this one; every keyword is looked for, and
+  the one exception is a single `%%EOF` at the very end of a character map (an embedded CMap file
+  ends so). XMP holds no thumbnail.
 
-What PDFium's full rewrite leaves that is inside the profile, as the tests show: the cross-reference
-stream of an input that had one; resources that a page inherits from the page tree; a gray image
-that the engine blanked, written as the ramp of grays; a JPEG that the engine blanked, written again
-with Flate; the Info dictionary, XMP, an outline, links and forms of the input.
+What PDFium's full rewrite leaves that is inside the profile, as the tests show: resources that a
+page inherits from the page tree; a gray image that the engine blanked, written as the ramp of
+grays; a JPEG that the engine blanked, written again with Flate; the Info dictionary, XMP, an
+outline, links and forms of the input. What it leaves that is outside, and what the engine must
+therefore not write: the cross-reference stream of an input that had one (above), a
+Flate-compressed XMP stream (PDFium drops its `/Filter`), comments in the content of pages that it
+does not make again, and trailer keys that it copies from the input.
 
 ## What it looks at
 
@@ -103,7 +117,25 @@ with Flate; the Info dictionary, XMP, an outline, links and forms of the input.
 
 `decode` reads each content stream in the order of the stream and in the order of the page (lines
 from the top, then from the left), so words that were drawn in another order than they are read are
-found. A word hyphenated at the end of a line is found too.
+found. A word hyphenated at the end of a line is found too. `decode` also compares the names of the
+content (marked-content tags, property and resource names) and the names, keys and strings of its
+dictionaries (`/ActualText`, `/Alt` of marked content) as text.
+
+The layers that compare text (`decode`, `text`, `structure`, and the markup of `/RC` and XMP)
+compare the needle and the text in the same normalised form, on both sides: a language code of a
+UTF-16 text string (between two escape characters) taken out, and read as it is; invisible
+characters taken out (the format characters of Unicode such as the soft hyphen, the zero-width
+space and joiners, bidirectional marks and the byte order mark, variation selectors and the other
+default-ignorable code points); then NFKC and case folding. Each is compared with white space folded
+and with white space (and a hyphen between two letters) taken out. Values that may be a URI (any
+string or name of the structure: `/URI`, file specifications, the targets of `Launch`, `GoToR` and
+`SubmitForm`; the attributes of XMP such as `rdf:resource`; and text that `pdftotext` reads) are
+compared also with their percent escapes undone (again until nothing changes, at most three times)
+and with `+` read as a space, which covers the query of a URL and a `mailto:` address. Names are
+compared with their `#xx` escapes undone, in every place (field names, the names of optional
+content, glyph names of `/Differences` read as the characters they stand for, font names, the names
+in content). The byte layers (`raw`, `qdf`, `carve`) look for the bytes of the needle in each
+encoding, as they are.
 
 A spec with a region needs the `images` layer: a run that leaves it out (`--only`, `--skip`) has not
 checked the region, and is "could not check".
@@ -219,10 +251,13 @@ An annotation that is not a widget, lies over the region and has text that a vie
 or a click (`/Contents`, `/RC`, `/T`, `/Subj`, or a pop-up) is a leak, whatever its appearance draws
 (FreeText, Text, Square and every other markup annotation). So is any annotation over the region
 with an action that carries text (a URI, a script, a file or a URL, in `/A` or `/AA`), and a widget
-over the region with text in its own or inherited `/V`, `/DV`, `/TU`, `/TM`, `/T`, `/Contents`, `/RC`
-or a caption of `/MK`. Any other annotation over the region (a square with no text, a link that
-goes to a page, a widget with an action) is "could not check": only a widget with no text and no
-action may lie over a region. The engine deletes every annotation that meets a region.
+over the region with text in its own or inherited `/V`, `/DV`, `/TU`, `/TM`, `/T`, `/Contents`, `/RC`,
+`/RV` or `/Opt` (the options of a choice field, which a viewer lists when the field is opened), or a
+caption of `/MK`; a name is text there too (PDFium reads a field name or value that is a name as
+its text, `#xx` escapes undone), except the off state `/Off`. Any other annotation over the region
+(a square with no text, a link that goes to a page, a widget with an action) is "could not check":
+only a widget with no text and no action may lie over a region. The engine deletes every
+annotation that meets a region.
 
 ### The parser is not the judge
 
@@ -397,8 +432,9 @@ understands fully (`src/profile.rs`). What is outside it is "could not check", n
   the edge, a page too large to render, a render that fails or that Poppler reports an error for;
 - text positions that Poppler cannot give (check 5).
 
-Fonts are not in the profile: their widths, boxes, encodings and programs are not read for where
-the ink is, and no font is refused (except a Type 3 font, whose procedures the walk follows). The
+Fonts are not in this profile of the region check: their widths, boxes, encodings and programs are
+not read for where the ink is, and no font is refused here (except a Type 3 font, whose procedures
+the walk follows); the canonical profile above holds their kinds, programs and maps. The
 renderers draw the text of the x-ray copy, and its ink decides.
 
 Name the fill colour: without it the samples of an image under the region cannot be compared with
