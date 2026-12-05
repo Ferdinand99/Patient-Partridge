@@ -33,23 +33,23 @@ on it; anything else is a problem (exit status 2, or 1 when a leak is found as w
 is harmless. The tests make files with PDFium itself, with the calls of the engine's save path, and
 hold them to the profile (`tests/canon.rs`).
 
-- **The file.** The header, then the objects one after the other with only white space between
-  them (no comment, no stray byte, no control byte outside a string), one classic cross-reference
-  table that gives each object at the offset where it is, one trailer with `/Size`, `/Root`, `/Info`
-  and `/ID` only (PDFium always writes `/ID`), one `startxref` that points at the table, one
-  `%%EOF`, and only white space after it. Every object number once, with generation 0, and every
-  reference with generation 0 (qpdf and Poppler take a reference whose generation is not the
-  object's for null, PDFium ignores the generation). Every dictionary names each key once: PDFium
-  and qpdf read the last of two, Poppler the first in a large dictionary, and the parser of the tool
-  reads the last, as the viewers do. A reference to an object that the file does not have is null,
-  as the specification says: it is allowed where a key may be null (an unused entry of the
-  resources, say) and "could not check" where something must be there (a content stream, a `Do` of
-  it, a page, the catalog). No object that nothing refers to, also not the cross-reference stream
-  of an input that had one, which PDFium keeps as an object of its own: its entries are bytes that
-  no role explains, and they give the sizes of the objects of the input (an engine requirement: the
-  engine must not write it). Object streams, a cross-reference stream as the table, an incremental
-  update, encryption: outside.
-- **Streams.** `/Length` is a direct integer of the stream's own dictionary, read with the parser of
+- **The file.** The header, then the objects one after the other with only white space between them
+  (no comment, no stray byte, no control byte outside a string), one classic cross-reference table
+  that gives each object at the offset where it is, one trailer with `/Size`, `/Root`, `/Info` and
+  `/ID` only (PDFium always writes `/ID`), one `startxref` that points at the table, one `%%EOF`,
+  and only white space after it. Every object number once, with generation 0, and every reference
+  with generation 0 (qpdf and Poppler take a reference whose generation is not the object's for
+  null, PDFium ignores the generation). Every dictionary names each key once: PDFium and qpdf read
+  the last of two, Poppler the first in a large dictionary, and the parser of the tool reads the
+  last, as the viewers do. Every `#` in a name is followed by two hex digits (PDFium reads the two
+  characters after it whatever they are, qpdf and Poppler keep the bytes). A reference to an object
+  that the file does not have is null, as the specification says: it is allowed where a key may be
+  null (an unused entry of the resources, say) and "could not check" where something must be there
+  (a content stream, a `Do` of it, a page, the catalog). No object that nothing refers to, also not
+  the cross-reference stream of an input that had one, which PDFium keeps as an object of its own:
+  its entries are bytes that no role explains, and they give the sizes of the objects of the input
+  (an engine requirement: the engine must not write it). Object streams, a cross-reference stream
+  as the table, an incremental update, encryption: outside.- **Streams.** `/Length` is a direct integer of the stream's own dictionary, read with the parser of
   objects, and `endstream` follows that many bytes. The scans of the other layers, which find
   streams and objects by their keywords, must find exactly these, with the same filters. Filters:
   none, Flate (with a PNG or TIFF predictor of 8 bits or none), and DCT for an image. Flate data ends
@@ -67,13 +67,14 @@ hold them to the profile (`tests/canon.rs`).
   associated files, 3D and rich media, collections, JavaScript (a name tree, an action, `/JS`), XFA,
   page thumbnails, private data of applications (`/PieceInfo`), alternate images, a document
   security store: outside, wherever they are.
-- **Content.** Every content stream (pages, forms, appearances, tiling patterns, Type 3 glyphs) holds
-  operators of the specification with the operands that it gives, no compatibility section
-  (`BX`/`EX`) and no comment, and its dictionaries name each key once. Every resource that it names
-  is in the resources that it is drawn with, and a form, pattern, appearance or Type 3 font that
-  names a resource has `/Resources` of its own: one that has none takes the resources of whoever
-  draws it, so one operator could draw another object in each place.
-- **Images.** 8 bits per component in `DeviceGray`, `DeviceRGB`, an ICC profile of 1 or 3
+- **Content.** Every content stream (pages, forms, appearances, tiling patterns, Type 3 glyphs)
+  holds operators of the specification with the operands that it gives, no compatibility section
+  (`BX`/`EX`) and no comment (the inline property lists of marked content, `/P <</MCID 0>> BDC`,
+  are dictionaries, not comments; a tagged page is inside), and its dictionaries name each key once
+  and hold no reference. Every resource that it names is in the resources that it is drawn with,
+  and a form, pattern, appearance or Type 3 font that names a resource has `/Resources` of its own:
+  one that has none takes the resources of whoever draws it, so one operator could draw another
+  object in each place.- **Images.** 8 bits per component in `DeviceGray`, `DeviceRGB`, an ICC profile of 1 or 3
   components, or the ramp of grays that PDFium writes for a gray image whose samples were set
   (`[/Indexed /DeviceRGB 255 ...]` whose entry `i` is the gray `i`, compared as gray); a bilevel
   scan of 1 bit in `DeviceGray`, stored with no filter or Flate (its samples are compared with the
@@ -126,16 +127,20 @@ compare the needle and the text in the same normalised form, on both sides: a la
 UTF-16 text string (between two escape characters) taken out, and read as it is; invisible
 characters taken out (the format characters of Unicode such as the soft hyphen, the zero-width
 space and joiners, bidirectional marks and the byte order mark, variation selectors and the other
-default-ignorable code points); then NFKC and case folding. Each is compared with white space folded
-and with white space (and a hyphen between two letters) taken out. Values that may be a URI (any
-string or name of the structure: `/URI`, file specifications, the targets of `Launch`, `GoToR` and
-`SubmitForm`; the attributes of XMP such as `rdf:resource`; and text that `pdftotext` reads) are
-compared also with their percent escapes undone (again until nothing changes, at most three times)
-and with `+` read as a space, which covers the query of a URL and a `mailto:` address. Names are
-compared with their `#xx` escapes undone, in every place (field names, the names of optional
-content, glyph names of `/Differences` read as the characters they stand for, font names, the names
-in content). The byte layers (`raw`, `qdf`, `carve`) look for the bytes of the needle in each
-encoding, as they are.
+default-ignorable code points, and control characters other than white space); then NFKC and case
+folding. Each is compared with white space folded and with white space (and a hyphen between two
+letters) taken out. Values that may be a URI (any string or name of the structure: `/URI`, file
+specifications, the targets of `Launch`, `GoToR` and `SubmitForm`; the attributes of XMP such as
+`rdf:resource`; and text that `pdftotext` reads) are compared also with their percent escapes
+undone (again until nothing changes, at most three times; bytes that are not UTF-8 are read as
+UTF-8 with those bytes replaced, as Latin-1 and as PDFDocEncoding) and with `+` read as a space,
+which covers the query of a URL and a `mailto:` address. Names (field names, the names of optional
+content, font names, the names, keys and strings in content) and strings that qpdf does not take
+for text are read with their `#xx` escapes undone, in Latin-1, in PDFDocEncoding (as PDFium reads a
+name as text), in UTF-8 and in UTF-16; glyph names of `/Differences` are read as the characters
+they stand for. A name with a `#` that is not followed by two hex digits is outside the canonical
+profile (PDFium reads it otherwise than qpdf and Poppler). The byte layers (`raw`, `qdf`, `carve`)
+look for the bytes of the needle in each encoding, as they are.
 
 A spec with a region needs the `images` layer: a run that leaves it out (`--only`, `--skip`) has not
 checked the region, and is "could not check".
@@ -475,6 +480,22 @@ not redacted.
   inline image in its own way.
 - Pages are drawn at 144 dpi; an edge of one pixel (half a point) of the region is left out of the
   x-ray render, and an edge of two pixels out of the render of the page.
+- The normal form of text does not fold look-alike characters (Cyrillic or Greek letters for Latin
+  ones, small capitals such as `ᴏʟᴀ`, which NFKC keeps), and does not undo a bidirectional override
+  that stores the phrase reversed and shows it in order. Those are other strings; the engine's own
+  search does not match them either.
+- URI values are decoded for percent escapes (three rounds at most) and for `+` as a space only.
+  Base64 (`data:` URIs), punycode host names (`xn--`), `%u` escapes and HTML entities in a URI are
+  not decoded, and more generally a phrase in an encoding of its own (base64, hex as text, rot13, a
+  compressed format without a header) is not found.
+- The needle is a phrase, not a person: other forms of a name (`ola.nordmann@`, initials,
+  `Nordmann, Ola`) are other needles, and the spec must name each one.
+- The canonical profile describes the output of the pinned PDFium build (chromium/8125, through
+  pdfium-render 0.9.5). An update of PDFium can change what its writer writes (marked content, the
+  layout of the cross-reference data, `/ID`): before CI trusts exit status 0 again, the PDFium-made
+  positives of `tests/canon.rs` (which the suite runs against the pinned build) and the engine
+  corpus (PDFium's rewrite of a corpus sample, saved and redacted, checked by the tool) must be run
+  again with the new build.
 
 ## Running the tests
 
