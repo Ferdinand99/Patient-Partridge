@@ -22,9 +22,10 @@
 //! exit status 2), never "clean". A code that a font cannot map, a stream that may be content and
 //! cannot be read, a region too small to render, a mask that cannot be decoded: each is a problem.
 //!
-//! A redacted region is checked four ways, and it must pass all of them (see `regions`
-//! and the README). The contract: once the box that redacts is taken away, neither renderer draws
-//! anything inside the region, and the images under it are one value in every sample.
+//! A redacted region is checked five ways, and it must pass all of them (see `regions` and the
+//! README). The contract: once the box that redacts is taken away, neither renderer draws anything
+//! inside the region, no text that a reader can copy lies in it, and the images under it are one
+//! value in every sample.
 //!
 //! 1. The render. The page as it is, drawn by Poppler (`pdftoppm`) at [`RENDER_DPI`], has the fill
 //!    colour of the region inside it (or one colour, when the spec names none), less an edge of
@@ -46,6 +47,9 @@
 //!    layer on, every annotation and state shown, the boxes of forms widened, the box itself taken
 //!    away, images empty), and Poppler and PDFium draw each region page of it. A pixel inside the
 //!    region that is not white in either render is a leak.
+//! 5. The text positions. `pdftotext -bbox` reads the region pages of the x-ray copy, and a word
+//!    whose box overlaps a region is a leak, whether it draws ink or not (invisible, white, empty
+//!    outlines, hidden by a clip). Positions that cannot be read are "could not check".
 //!
 //! Poppler and the tool's own code are the judge, PDFium a veto: exit status 0 needs both renders
 //! clean, and a PDFium helper or library that is missing or fails is "could not check", like a
@@ -77,8 +81,6 @@
 //!   two annotation appearances, is not joined: each stream is read on its own. The same holds
 //!   for a word that is shown by one glyph of a Type 3 font that draws it (the glyph is a gap of
 //!   three characters at most).
-//! - Text in glyphs that draw no ink is not seen by the x-ray render; the text layers read it when
-//!   the spec names it.
 //! - Content of objects that no region page draws (an orphan form, a pattern that is not used) is
 //!   read for text, not drawn.
 //! - A tool that starts a session of its own (`setsid` on Unix) is out of reach of the time limit;

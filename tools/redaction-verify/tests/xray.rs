@@ -705,6 +705,47 @@ exec pdftoppm \"$@\"",
     }
 
     #[test]
+    fn text_positions_that_cannot_be_read_are_could_not_check() {
+        // pdftotext -bbox gives no page, a word without a box, or fails: never clean.
+        let bytes = page(b"", "", &[]);
+        for (what, body) in [
+            ("no page", "echo \"<html></html>\""),
+            (
+                "a word without a box",
+                "echo \"<page width=\\\"612\\\" height=\\\"792\\\"><word xMin=\\\"1\\\">x</word>\"",
+            ),
+            (
+                "a failure",
+                "echo \"Syntax Error: made to fail\" >&2; exit 1",
+            ),
+        ] {
+            let dir = Dir::new();
+            let wrapper = script(
+                &dir,
+                "pdftotext",
+                &format!(
+                    "case \" $* \" in *\" -bbox \"*) {body};; *) exec pdftotext \"$@\";; esac"
+                ),
+            );
+            let r = cli(&bytes, Some(SPEC), &[], &[("PDFTOTEXT", &wrapper)]);
+            assert_eq!(
+                r.code, 2,
+                "{what}
+{}",
+                r.out
+            );
+            assert!(
+                r.problems()
+                    .iter()
+                    .any(|p| p.contains("text positions in the regions were not read")),
+                "{what}
+{}",
+                r.out
+            );
+        }
+    }
+
+    #[test]
     fn the_pdfium_helper_is_held_to_its_size_and_its_time() {
         let dir = Dir::new();
         let bytes = page(b"", "", &[]);
@@ -751,4 +792,102 @@ exec pdftoppm \"$@\"",
         );
         assert_eq!(r.code, 0, "{}", r.out);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ruling: text that a reader can copy inside a region is a leak, whether or not it draws ink.
+
+const TEXT: &str = "text inside a redaction region";
+
+#[test]
+fn text_that_a_reader_can_copy_inside_a_region_is_a_leak_ink_or_not() {
+    let ola = b"BT /F1 12 Tf 80 420 Td (Ola Nordmann) Tj ET\n";
+    // Invisible text (render mode 3) under the box.
+    leak(
+        "render mode 3",
+        &page(
+            b"BT 3 Tr /F1 12 Tf 80 420 Td (Ola Nordmann) Tj ET\n",
+            "",
+            &[],
+        ),
+        SPEC,
+        TEXT,
+    );
+    // White text on a white page, no box.
+    leak(
+        "white on white",
+        &{
+            let mut fx = Fx::new(&[BENIGN, b"1 g ".as_slice(), ola].concat());
+            fx.compress = true;
+            fx.build()
+        },
+        WHITE,
+        TEXT,
+    );
+    // A font whose glyphs have empty outlines: no ink at all, the x-ray render sees nothing.
+    let cid = Fx::new(b"").show("Ola Nordmann");
+    let inkless = {
+        let mut fx = Fx::new(
+            &[
+                BENIGN,
+                format!("BT /F2 12 Tf 80 420 Td {cid} Tj ET\n").as_bytes(),
+                BOX,
+            ]
+            .concat(),
+        );
+        fx.program = Some(fonts::cid_program());
+        fx.build()
+    };
+    let r = cli(&inkless, Some(SPEC), &[], &[]);
+    assert_eq!(r.code, 1, "empty glyphs\n{}", r.out);
+    assert!(r.out.contains(TEXT), "{}", r.out);
+    assert!(!r.out.contains(XRAY), "no ink is drawn\n{}", r.out);
+    // Text that the box of a form clips away, inside the region.
+    leak(
+        "text clipped by the box of a form",
+        &page(
+            b"q /Fm1 Do Q\n",
+            " /XObject << /Fm1 31 0 R >>",
+            &[(31, form("300 300 400 400", ola))],
+        ),
+        SPEC,
+        TEXT,
+    );
+    // The same on a page that is turned: the positions follow the turn.
+    for rotate in [90, 180, 270] {
+        let turned = |content: &[u8]| {
+            let mut fx = Fx::new(&[BENIGN, content, BOX].concat());
+            fx.page_extra.push_str(&format!(" /Rotate {rotate}"));
+            fx.build()
+        };
+        leak(
+            &format!("invisible text on a page turned by {rotate}"),
+            &turned(b"BT 3 Tr /F1 12 Tf 80 420 Td (Ola Nordmann) Tj ET\n"),
+            SPEC,
+            TEXT,
+        );
+        clean(
+            &format!("invisible text elsewhere on a page turned by {rotate}"),
+            &turned(b"BT 3 Tr /F1 12 Tf 300 600 Td (Ola Nordmann) Tj ET\n"),
+            SPEC,
+        );
+    }
+    // A clean redaction of the word: the neighbours end and start outside the region.
+    clean(
+        "the word taken out, the neighbours kept",
+        &{
+            let mut fx = Fx::new(
+                &[
+                    BENIGN,
+                    b"BT /F1 12 Tf 1.968 420 Td (Contact: Ola ) Tj ET BT /F1 12 Tf 126 420 Td (Storgata) Tj ET\n"
+                        .as_slice(),
+                    BOX,
+                ]
+                .concat(),
+            );
+            fx.compress = true;
+            fx.build()
+        },
+        SPEC,
+    );
 }

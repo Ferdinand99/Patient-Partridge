@@ -1,7 +1,8 @@
 //! The region check: given the rectangles that were redacted, find out whether anything can still
 //! be seen inside them, or be seen again. The contract with the redaction engine: once the box is
-//! taken away, neither renderer draws anything inside the region, and the images under it are one
-//! value in every sample. There are four checks, and a region must pass all.
+//! taken away, neither renderer draws anything inside the region, no text that a reader can copy
+//! lies in it, and the images under it are one value in every sample. There are five checks, and a
+//! region must pass all.
 //!
 //! 1. The render. The page as it is is drawn by Poppler (`pdftoppm`) at [`RENDER_DPI`]. Every
 //!    device pixel whose whole square lies inside the region, less a margin of [`RENDER_MARGIN`]
@@ -21,6 +22,9 @@
 //!    program). A pixel inside the region, less [`XRAY_MARGIN`], that is not white in either is a
 //!    leak. Poppler is the judge and PDFium a veto: a render that fails, from either, is a problem,
 //!    and a clean PDFium render never stands in for a Poppler render that is missing.
+//! 5. The text positions: Poppler (`pdftotext -bbox`) reads the region pages of the x-ray copy,
+//!    and a word whose box overlaps a region, less [`XRAY_MARGIN`], is a leak, ink or not. Where
+//!    the positions cannot be read, it is a problem.
 //!
 //! Where the check cannot be done (a codec that is not decoded, a mask that cannot be read, a
 //! region too small to leave a pixel after the margin, a render that fails, content that the walk
@@ -1518,6 +1522,8 @@ fn xray_check(
                 continue;
             }
         };
+        // The text that a reader can copy, wherever it is drawn and whether it draws ink or not.
+        text_in_regions(ctx, &path, page_no, &geo, ris, rep);
         let (pw, ph) = (geo.media[2] - geo.media[0], geo.media[3] - geo.media[1]);
         let s = f64::from(RENDER_DPI) / 72.0;
         if pw * s * ph * s > MAX_RENDER_PIXELS as f64 {
@@ -1602,6 +1608,179 @@ fn xray_check(
                     });
                 }
             }
+        }
+    }
+}
+
+/// The words of one page as `pdftotext -bbox` gives them: the size of the page before it is
+/// turned, and the box of each word, in points from the top left of the page as it is shown
+/// (turned).
+struct Words {
+    width: f64,
+    height: f64,
+    boxes: Vec<[f64; 4]>,
+}
+
+/// The value of an attribute `name="..."` in a tag.
+fn attr(tag: &str, name: &str) -> Option<f64> {
+    let key = format!("{name}=\"");
+    let at = tag.find(&key)? + key.len();
+    let end = tag[at..].find('"')? + at;
+    tag[at..end].parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Reads the output of `pdftotext -bbox` for one page. An error when it is not what Poppler writes:
+/// no page, a word whose box cannot be read.
+fn parse_words(html: &str) -> std::result::Result<Words, String> {
+    let page = html
+        .find("<page ")
+        .map(|i| &html[i..i + html[i..].find('>').unwrap_or(0)])
+        .ok_or("no <page> element")?;
+    let (Some(width), Some(height)) = (attr(page, "width"), attr(page, "height")) else {
+        return Err("a <page> element without its size".to_owned());
+    };
+    let mut boxes = Vec::new();
+    let mut rest = html;
+    while let Some(i) = rest.find("<word") {
+        let tail = &rest[i..];
+        let Some(end) = tail.find('>') else {
+            return Err("a <word> element that does not end".to_owned());
+        };
+        let tag = &tail[..end];
+        match (
+            attr(tag, "xMin"),
+            attr(tag, "yMin"),
+            attr(tag, "xMax"),
+            attr(tag, "yMax"),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d)) => boxes.push([a, b, c, d]),
+            _ => return Err("a word without a box of four numbers".to_owned()),
+        }
+        rest = &tail[end..];
+    }
+    Ok(Words {
+        width,
+        height,
+        boxes,
+    })
+}
+
+/// The text positions of the region check: `pdftotext -bbox` reads page `page_no` of the x-ray copy
+/// (the boxes of forms are wide there, every layer is on, every appearance state is there), and a
+/// word whose box overlaps a region, less the edge of [`XRAY_MARGIN`] pixel, is a leak. That holds
+/// for text that draws no ink: invisible text, white text, glyphs with empty outlines, text that a
+/// clip hides. Where Poppler cannot read the page, or gives no position, it is "could not check".
+fn text_in_regions(
+    ctx: &Ctx,
+    path: &Path,
+    page_no: usize,
+    geo: &Geometry,
+    ris: &[usize],
+    rep: &mut Report,
+) {
+    let place = format!("page {page_no}");
+    let n = page_no.to_string();
+    let args: [&OsStr; 7] = [
+        OsStr::new("-bbox"),
+        OsStr::new("-f"),
+        OsStr::new(&n),
+        OsStr::new("-l"),
+        OsStr::new(&n),
+        path.as_os_str(),
+        OsStr::new("-"),
+    ];
+    let out = match tools::pdftotext(&args) {
+        Ok(o) => o,
+        Err(e) => {
+            rep.problem(format!(
+                "images: {place}: the text positions in the regions were not read: {}",
+                e.0
+            ));
+            return;
+        }
+    };
+    let first = out
+        .stderr
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
+    if out.status != 0 {
+        rep.problem(format!(
+            "images: {place}: the text positions in the regions were not read: pdftotext -bbox failed (exit {}): {first}",
+            out.status
+        ));
+        return;
+    }
+    if let Some(l) = out.stderr.lines().find(|l| l.contains("Error")) {
+        rep.problem(format!(
+            "images: {place}: the text positions in the regions were not read: pdftotext -bbox reported: {}",
+            l.trim()
+        ));
+        return;
+    }
+    let words = match parse_words(&String::from_utf8_lossy(&out.stdout)) {
+        Ok(w) => w,
+        Err(why) => {
+            rep.problem(format!(
+                "images: {place}: the text positions in the regions were not read: the output of pdftotext -bbox has {why}"
+            ));
+            return;
+        }
+    };
+    // The page in points, as a render of one pixel per point would have it.
+    let s = f64::from(RENDER_DPI) / 72.0;
+    let (pw, ph) = (geo.media[2] - geo.media[0], geo.media[3] - geo.media[1]);
+    let (rw, rh) = if geo.rotate % 180 == 0 {
+        (pw, ph)
+    } else {
+        (ph, pw)
+    };
+    // Poppler gives the size of the page before it is turned, and the boxes of the words on the
+    // page as it is shown.
+    if (words.width - pw).abs() > 1.0 || (words.height - ph).abs() > 1.0 {
+        rep.problem(format!(
+            "images: {place}: the text positions in the regions were not read: pdftotext gives a page of {:.1} x {:.1} points, and the page is {pw:.1} x {ph:.1}",
+            words.width, words.height
+        ));
+        return;
+    }
+    let map = match geo.mapper((rw * s).round() as usize, (rh * s).round() as usize) {
+        Ok(m) => m,
+        Err(why) => {
+            rep.problem(format!(
+                "images: {place}: the text positions could not be placed: {why}"
+            ));
+            return;
+        }
+    };
+    let edge = XRAY_MARGIN as f64;
+    for ri in ris {
+        let rect = normalised(ctx.spec.regions[*ri].rect);
+        let c = bounds(&[
+            map(rect[0], rect[1]),
+            map(rect[2], rect[1]),
+            map(rect[0], rect[3]),
+            map(rect[2], rect[3]),
+        ]);
+        let inner = [c[0] + edge, c[1] + edge, c[2] - edge, c[3] - edge];
+        if inner[2] <= inner[0] || inner[3] <= inner[1] {
+            continue;
+        }
+        let hit = words
+            .boxes
+            .iter()
+            .filter(|b| overlaps(&[b[0] * s, b[1] * s, b[2] * s, b[3] * s], &inner))
+            .count();
+        if hit > 0 {
+            rep.hits.push(Hit {
+                layer: Layer::Images,
+                subject: Subject::Rule(format!(
+                    "text inside a redaction region: {hit} word(s) that pdftotext reads lie in the region, whether or not they draw ink (invisible text, white text, glyphs with no outline, text that a clip hides)"
+                )),
+                offset: None,
+                location: format!("{place}, region {}, read from the x-ray copy", ri + 1),
+                form: None,
+            });
         }
     }
 }

@@ -13,6 +13,8 @@ use common::*;
 const IMAGE_MESSAGE: &str = "inside a redaction region is not blank";
 const RENDER_MESSAGE: &str = "rendered pixels inside a redaction region";
 const PAINTED_MESSAGE: &str = "x-ray render: ";
+/// What the report says of text that pdftotext reads inside a region.
+const TEXT_MESSAGE: &str = "text inside a redaction region";
 /// What the report says of the text or the shape of an annotation that has no appearance stream.
 const BARE_MESSAGE: &str = "painted geometry inside a redaction region";
 
@@ -1527,13 +1529,19 @@ fn text_under_a_region_is_a_leak_in_every_font() {
         &black_region(),
         Leak(&[PAINTED_MESSAGE], &[]),
     );
-    // A known limit: glyphs that draw no ink (a program with empty outlines) are not seen by the
-    // x-ray render. The text layers read the text, so a spec that names it finds it.
+    // Glyphs that draw no ink (a program with empty outlines) are not seen by the x-ray render; the
+    // text positions are: the words that pdftotext reads lie in the region. The text layers find
+    // the text too when the spec names it.
     let inkless = drawn_with(
         &[cid_text.as_slice(), BOX].concat(),
         Some(fonts::cid_program()),
     );
-    check("glyphs that draw nothing", &inkless, &black_region(), Clean);
+    check(
+        "glyphs that draw nothing",
+        &inkless,
+        &black_region(),
+        Leak(&[TEXT_MESSAGE], &[PAINTED_MESSAGE]),
+    );
     let r = cli(
         &inkless,
         Some(&black_region().replacen('{', r#"{"text":["Ola Nordmann"],"#, 1)),
@@ -1775,8 +1783,8 @@ fn the_glyphs_of_a_type3_font_are_placed_like_all_others() {
         &with_text_needle(&black_region()),
         type3(),
     );
-    // A glyph that paints nothing draws no ink: the region check has nothing to see, and the text
-    // layers read the text it shows.
+    // A glyph that paints nothing draws no ink, but it is text that a reader copies (its glyph name
+    // is a letter), and it lies in the region.
     let silent = {
         let mut fx = Fx::new(
             &[
@@ -1794,7 +1802,7 @@ fn the_glyphs_of_a_type3_font_are_placed_like_all_others() {
         "a glyph that paints nothing",
         &silent,
         &black_region(),
-        Clean,
+        Leak(&[TEXT_MESSAGE], &[PAINTED_MESSAGE]),
     );
     // A glyph procedure with d1 and a glyph box: a renderer that caches the glyph in a bitmap of
     // that box clips what the procedure paints outside it. The x-ray copy makes it d0.

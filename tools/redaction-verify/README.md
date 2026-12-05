@@ -30,7 +30,7 @@ the position and the start of a digest) unless `--show-values` is given.
 | `decode`    | the text that every content stream shows, read through the fonts of the file      |
 | `text`      | what Poppler `pdftotext` reads from the pages                                     |
 | `structure` | the decoded strings, names and keys of the document, XMP, and forbidden keys      |
-| `images`    | hashes of every image, and the redacted regions (samples, render, x-ray render)   |
+| `images`    | hashes of every image, and the redacted regions (samples, renders, text positions)|
 | `fonts`     | traces of removed text that stay in a subset font (only with `--fonts`)           |
 
 `decode` reads each content stream in the order of the stream and in the order of the page (lines
@@ -68,11 +68,12 @@ in its default user space, that was redacted.
 
 **The contract.** Once the box that redacts is taken away, neither renderer draws anything inside
 the region: not with the colours, clips, masks, transparency, render modes, optional content and
-hidden annotations that the file has, and not with all of them taken away. Images under the region
-are one value in every sample, with their masks. This is what the redaction engine must leave, and
-it is stricter than "the page looks black there".
+hidden annotations that the file has, and not with all of them taken away. No text that a reader
+can copy lies inside the region, whether it draws ink or not. Images under the region are one value
+in every sample, with their masks. This is what the redaction engine must leave, and it is stricter
+than "the page looks black there".
 
-A region must pass four checks.
+A region must pass five checks.
 
 1. **The render.** The page as it is, drawn by Poppler (`pdftoppm`) at 144 dpi, is the fill colour
    inside the region (an edge of two device pixels is left out). With no fill named, it is one
@@ -97,6 +98,14 @@ A region must pass four checks.
    could hide drawn content, and has Poppler and PDFium draw each region page of it at 144 dpi.
    Every pixel inside the region (less an edge of one pixel, half a point) must be white in both.
    A pixel that is not is a leak: something is drawn there.
+5. **The text positions.** Poppler (`pdftotext -bbox`) reads each region page of the x-ray copy,
+   and a word whose box overlaps the region (less the same half-point edge) is a leak, whatever
+   the spec names. That holds for text that draws no ink: invisible text (render mode 3), white
+   text, glyphs with empty outlines, text that a clip or the box of a form hides. A word box is the
+   union of the boxes of its glyphs (advance across, the ascent and descent of the font up and
+   down); a turned or slanted word counts by the bounds of its box. When pdftotext fails, reports
+   an error, writes no page, or gives a word without a box, or a page of another size, the check
+   is "could not check".
 
 ### The x-ray copy
 
@@ -215,7 +224,8 @@ understands fully (`src/profile.rs`). What is outside it is "could not check", n
   makes again), over a region, when it has no text (with text it is a leak);
 - every image that is not covered, as above;
 - a walk that needs more steps or time than its budget, a region too small to leave a pixel after
-  the edge, a page too large to render, a render that fails or that Poppler reports an error for.
+  the edge, a page too large to render, a render that fails or that Poppler reports an error for;
+- text positions that Poppler cannot give (check 5).
 
 Fonts are not in the profile: their widths, boxes, encodings and programs are not read for where
 the ink is, and no font is refused (except a Type 3 font, whose procedures the walk follows). The
@@ -226,9 +236,10 @@ told from a region that was not redacted.
 
 ## Known limits
 
-- Text in glyphs that draw no ink (an empty outline, a space) is not seen by the x-ray render. The
-  text layers read it, so a spec that names the removed text finds it; a spec with only a region
-  does not. The app names the text under each region when it plans a redaction.
+- A space draws nothing and is no word, so a space inside a region is not a leak. A glyph that
+  maps to a space and draws a letter is ink in the x-ray render.
+- The text positions are word boxes: a word that only reaches into the region by the box of its
+  font (a line above or below set tight) counts, and the engine removes such glyphs too.
 - A clip path through which nothing is painted draws nothing, so it is not a leak.
 - A composite font without `ToUnicode`, an embedded symbolic font without an encoding or
   `ToUnicode`, and a Type 3 font whose glyph names are not glyph names make the text shown with

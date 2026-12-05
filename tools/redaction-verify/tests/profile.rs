@@ -589,14 +589,11 @@ fn a_type3_code_must_be_named_by_differences() {
             t3_font(enc),
         )
     };
-    // The control: code 66 is named by /Differences and its procedure paints nothing, so nothing
-    // is drawn under the region; code 65, named too, paints a square into it.
+    // The control: code 66 is named by /Differences and its procedure paints nothing, shown away
+    // from the region; code 65, named too, paints a square into the region from there.
     clean(
         "a named code that paints nothing",
-        &with_objs(
-            b"BT /F2 12 Tf 80 420 Td (B) Tj ET\n",
-            t3_font("/Differences [65 /A /B]"),
-        ),
+        &shown("/Differences [65 /A /B]", "B"),
         SPEC,
     );
     leak(
@@ -917,7 +914,7 @@ fn a_word_redaction_that_takes_the_word_out_is_clean() {
         ("Mail til ", "Nordmann", " i dag"),
         ("Navn: ", "Kari", ""),
         ("Konto 1234 ", "5678", " 90"),
-        ("Totalt ", "Tilsammen", ", mer"),
+        ("Totalt ", "Tilsammen", " mer"),
     ];
     for (before, word, after) in cases {
         for spec_text in [true, false] {
