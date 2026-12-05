@@ -409,12 +409,17 @@ jobs:
       # Fetches PDFium (checksum checked), builds the engine, and builds the installers with the
       # engine and the library inside. This is a build for testing: nothing is signed or released.
       # The tools that make the AppImage, checked against pinned hashes (the bundler would download
-      # them without a check).
+      # them without a check). This also sets LDAI_RUNTIME_FILE to the pinned AppImage runtime.
       - name: Fetch the AppImage tools (pinned)
         if: runner.os == 'Linux'
         run: node scripts/linux-tools.mjs
       - name: Build installers
         run: npm run bundle -- --bundles ${{ matrix.bundles }} -- --locked
+      # Without LDAI_RUNTIME_FILE, appimagetool downloads the runtime that starts every AppImage,
+      # unchecked. The AppImage must start with the pinned one.
+      - name: The AppImage has the pinned runtime
+        if: runner.os == 'Linux'
+        run: node scripts/linux-tools.mjs --check-appimage target/release/bundle/appimage/*.AppImage
 
       # The test switches and the self-test code exist in debug builds only; the engine in the
       # installers must have none of them, on every system.

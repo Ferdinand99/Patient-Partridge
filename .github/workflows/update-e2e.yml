@@ -88,7 +88,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
-      # The tools that make the AppImage, checked against pinned hashes.
+      # The tools that make the AppImage, checked against pinned hashes (and LDAI_RUNTIME_FILE, the
+      # pinned AppImage runtime).
       - name: Fetch the AppImage tools (pinned)
         if: runner.os == 'Linux'
         run: node scripts/linux-tools.mjs
@@ -97,6 +98,10 @@ jobs:
         env:
           E2E_FUSE: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: node scripts/update-e2e.mjs ${{ matrix.args }}
+      # Both builds of the test must start with the pinned AppImage runtime.
+      - name: The AppImages have the pinned runtime
+        if: runner.os == 'Linux'
+        run: node scripts/linux-tools.mjs --check-appimage e2e-update/build/*/*.AppImage
       - name: Summary
         if: always()
         run: |
