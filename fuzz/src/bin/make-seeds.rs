@@ -90,6 +90,7 @@ fn requests() -> Vec<(&'static str, Request)> {
             ),
         ),
         ("doc_info", b(10, RequestBody::DocInfo { doc: 1 })),
+        ("pin_state", b(10, RequestBody::PinState { doc: 1 })),
         ("save_begin", b(11, RequestBody::SaveBegin { doc: 1 })),
         (
             "save_chunk",
@@ -747,6 +748,7 @@ fn responses() -> Vec<(&'static str, Response)> {
                 },
             ),
         ),
+        ("pin_state", b(10, ResponseBody::PinState { pinned: true })),
         (
             "save_ready",
             b(11, ResponseBody::SaveReady { size: 70_000 }),
