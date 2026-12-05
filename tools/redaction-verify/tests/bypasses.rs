@@ -35,7 +35,11 @@ fn page_file(content: &[u8], res: &str, extra: &[(u32, Bytes)], content_dict: &s
         .into_bytes(),
     );
     o.insert(4, stream_obj(content_dict, content, true));
-    o.insert(5, HELV.to_vec());
+    // Helvetica only where the resources name it: an object that nothing uses is outside the
+    // canonical profile.
+    if res.contains("5 0 R") {
+        o.insert(5, HELV.to_vec());
+    }
     for (n, b) in extra {
         o.insert(*n, b.clone());
     }
@@ -623,10 +627,14 @@ fn annotated(annot: &str) -> Bytes {
             false,
         ),
     );
-    o.insert(
-        10,
-        b"<< /Type /Annot /Subtype /Popup /Rect [300 300 400 400] /Parent 8 0 R >>".to_vec(),
-    );
+    // The pop-up, when the annotation names it (an object that nothing uses is outside the
+    // canonical profile).
+    if annot.contains("/Popup 10 0 R") {
+        o.insert(
+            10,
+            b"<< /Type /Annot /Subtype /Popup /Rect [300 300 400 400] /Parent 8 0 R >>".to_vec(),
+        );
+    }
     file(&o)
 }
 
@@ -644,10 +652,19 @@ fn the_text_of_an_annotation_over_a_region_is_a_leak_whatever_its_appearance_dra
     ] {
         leak(name, &annotated(&annot), "text of an annotation over a redaction region");
     }
-    // The control: a square with a blank appearance and no text.
-    clean(
+    // A square with a blank appearance and no text: no text is shown, but only an empty widget
+    // may lie over a region (re-review 8, I51), so it is not judged.
+    could_not_check(
         "a square with no text",
         &annotated(&format!("<< /Type /Annot /Subtype /Square {ap} >>")),
+        "only a widget with no text and no action may lie over a region",
+    );
+    // The same square far from the region: clean.
+    clean(
+        "a square with no text far from the region",
+        &annotated(
+            "<< /Type /Annot /Subtype /Square /Rect [300 600 350 650] /F 4 /AP << /N 9 0 R >> >>",
+        ),
     );
 }
 
@@ -802,10 +819,11 @@ fn every_attached_file_is_searched_or_could_not_check() {
     // A scrub forbids attachments: the attachment is a leak of the structure layer.
     let r = run(&docx, &["--scrubbed", "--text", "Ola Nordmann"]);
     assert_eq!(r.code, 1, "{}", r.out);
-    // A plain text attachment is searched as it is.
+    // A plain text attachment is searched as it is and holds nothing; attachments are outside
+    // the canonical profile, so it is "could not check" all the same.
     let r = run(
         &with_attachment(b"notes: nothing here\n", "", true),
         &needle,
     );
-    assert_eq!(r.code, 0, "{}", r.out);
+    assert!(r.outside_profile_only(), "{}", r.out);
 }

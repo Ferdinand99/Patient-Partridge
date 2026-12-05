@@ -227,7 +227,8 @@ fn a_stream_that_is_neither_image_font_nor_content_is_listed_and_checked_by_the_
     let mut fx = Fx::new(BENIGN);
     fx.extra.insert(13, stream_obj("", &junk, false));
     let r = cli(&fx.build(), Some(&scrubbed_spec()), &[], &[]);
-    assert_eq!(r.code, 0, "{}", r.out);
+    // No hit; a stream that nothing uses is outside the canonical profile.
+    assert!(r.outside_profile_only(), "{}", r.out);
     assert!(
         r.out.lines().any(|l| l.starts_with("NOTE ")
             && l.contains("object 13 0")

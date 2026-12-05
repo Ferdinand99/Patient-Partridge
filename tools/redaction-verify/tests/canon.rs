@@ -1,0 +1,1109 @@
+//! The canonical profile (`src/canon.rs`): exit status 0 is only for a file in the shape that the
+//! redaction engine writes, a full rewrite by PDFium.
+//!
+//! The positive cases are made by PDFium itself, through `pdfium-render` with the PDFium build of
+//! the app, with the calls of the engine's save path (`save_to_writer`, which is `FPDF_SaveAsCopy`
+//! with no flags, as `crates/engine/src/save.rs` calls it): the objects that meet the region are
+//! removed, the samples of a picture that runs across the region are blanked, a black rectangle is
+//! added, the content of the page is made again, and the file is written. Each one is clean.
+//!
+//! The negative cases take such a file and change one thing in it; each is "could not check" (or a
+//! leak, where that is what it is), never 0.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use common::jpeg::*;
+use common::*;
+use pdfium_render::prelude::*;
+use redaction_verify::pdfobj::{Doc, Obj};
+
+const REGION: &str = "1:72,400,122,450:0:000000";
+const TEXT: &str = "BT /F1 12 Tf 72 700 Td (Kept line at the top) Tj ET\n\
+                    BT /F1 12 Tf 75 420 Td (Ola Nordmann) Tj ET\n\
+                    BT /F1 12 Tf 72 300 Td (Another kept line) Tj ET\n";
+const HELV: &str =
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+
+// ---------------------------------------------------------------------------------------------
+// The inputs, and what the engine makes of them.
+
+/// A page with this content and these resources, and these objects (from 6 on).
+fn input(content: &str, res: &str, page_res: bool, extra: &[(u32, Vec<u8>)]) -> Bytes {
+    let mut pdf = Pdf::new("1.7");
+    pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    if page_res {
+        pdf.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pdf.obj(
+            3,
+            format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << {res} >> /Contents 4 0 R >>")
+                .as_bytes(),
+        );
+    } else {
+        pdf.obj(
+            2,
+            format!("<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources << {res} >> >>").as_bytes(),
+        );
+        pdf.obj(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+        );
+    }
+    pdf.stream(4, "/Filter /FlateDecode", &flate(content.as_bytes()));
+    pdf.obj(5, HELV.as_bytes());
+    for (n, b) in extra {
+        pdf.obj(*n, b);
+    }
+    pdf.xref("/Root 1 0 R");
+    pdf.finish()
+}
+
+/// 100 x 100 samples of noise, 1 or 3 components.
+fn noise(comps: usize) -> Vec<u8> {
+    (0..100 * 100 * comps as u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect()
+}
+
+fn image_obj(dict: &str, data: &[u8]) -> Vec<u8> {
+    let mut b = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+    b.extend_from_slice(data);
+    b.extend_from_slice(b"\nendstream");
+    b
+}
+
+/// A picture over 110 x 110 points at (42, 370), across the region, and the text.
+fn picture_input(dict: &str, data: &[u8]) -> Bytes {
+    input(
+        &format!("q 110 0 0 110 42 370 cm /Im0 Do Q\n{TEXT}"),
+        "/Font << /F1 5 0 R >> /XObject << /Im0 6 0 R >>",
+        true,
+        &[(6, image_obj(dict, data))],
+    )
+}
+
+/// The same file with object streams and a cross-reference stream (qpdf writes them).
+fn with_object_streams(bytes: &[u8]) -> Bytes {
+    let dir = Dir::new();
+    let input = dir.put("in.pdf", bytes);
+    let out = dir.0.path().join("out.pdf");
+    let s = std::process::Command::new("qpdf")
+        .arg("--object-streams=generate")
+        .arg(&input)
+        .arg(&out)
+        .status()
+        .expect("qpdf runs");
+    assert!(s.success());
+    std::fs::read(out).unwrap()
+}
+
+/// What the engine writes for an input: the region of page 1 redacted, or the file saved as it is.
+struct Engine {
+    text: Bytes,
+    rgb: Bytes,
+    gray: Bytes,
+    jpeg: Bytes,
+    object_streams: Bytes,
+    inherited: Bytes,
+    office: Bytes,
+    /// The text input saved with no change: the name is still there.
+    saved: Bytes,
+}
+
+/// The engine's redaction of `[72 400 122 450]` on page 1, with PDFium: every page object whose
+/// bounds meet the region widened by 1 point is removed, except a picture that holds the region,
+/// whose samples that meet it are set to black (V5 of the plan); then a black rectangle is added,
+/// the content is made again, and the document is written as the engine writes it.
+fn redact(pdfium: &Pdfium, bytes: &[u8], change: bool) -> Bytes {
+    let doc = pdfium
+        .load_pdf_from_byte_vec(bytes.to_vec(), None)
+        .expect("PDFium opens the input");
+    if change {
+        let (x0, y0, x1, y1) = (72.0f32, 400.0f32, 122.0f32, 450.0f32);
+        let mut page = doc.pages().get(0).unwrap();
+        for i in (0..page.objects().len()).rev() {
+            let o = page.objects().get(i).unwrap();
+            let b = o.bounds().unwrap().to_rect();
+            let (l, bo, r, t) = (
+                b.left().value,
+                b.bottom().value,
+                b.right().value,
+                b.top().value,
+            );
+            if !(r > x0 - 1.0 && l < x1 + 1.0 && t > y0 - 1.0 && bo < y1 + 1.0) {
+                continue;
+            }
+            let holds = l <= x0 && r >= x1 && bo <= y0 && t >= y1;
+            if o.as_image_object().is_some() && holds {
+                drop(o);
+                let mut o = page.objects().get(i).unwrap();
+                let im = o.as_image_object_mut().unwrap();
+                let bm = im.get_raw_bitmap().unwrap();
+                let (w, h, f) = (
+                    bm.width() as usize,
+                    bm.height() as usize,
+                    bm.format().unwrap(),
+                );
+                let mut px = bm.as_raw_bytes().to_vec();
+                drop(bm);
+                let bpp = px.len() / (w * h);
+                for y in 0..h {
+                    for x in 0..w {
+                        let sx0 = l + (r - l) * x as f32 / w as f32;
+                        let sx1 = l + (r - l) * (x + 1) as f32 / w as f32;
+                        let sy1 = t - (t - bo) * y as f32 / h as f32;
+                        let sy0 = t - (t - bo) * (y + 1) as f32 / h as f32;
+                        if sx1 > x0 - 1.0 && sx0 < x1 + 1.0 && sy1 > y0 - 1.0 && sy0 < y1 + 1.0 {
+                            let p = (y * w + x) * bpp;
+                            for k in 0..bpp.min(3) {
+                                px[p + k] = 0;
+                            }
+                        }
+                    }
+                }
+                let nb = PdfBitmap::from_bytes(w as _, h as _, f, &mut px).unwrap();
+                im.set_bitmap(&nb).unwrap();
+            } else {
+                drop(o);
+                page.objects_mut().remove_object_at_index(i).unwrap();
+            }
+        }
+        page.objects_mut()
+            .create_path_object_rect(
+                PdfRect::new_from_values(y0, x0, y1, x1),
+                None,
+                None,
+                Some(PdfColor::BLACK),
+            )
+            .unwrap();
+        page.regenerate_content().unwrap();
+    }
+    let mut out = Vec::new();
+    doc.save_to_writer(&mut out)
+        .expect("PDFium writes the file");
+    out
+}
+
+/// The files of the engine, made once for all the tests of this file (PDFium is bound once in a
+/// process).
+fn engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let dir = redaction_verify::tools::default_pdfium_dir()
+            .expect("the PDFium library: run scripts/fetch-pdfium.mjs or set VERIFIER_PDFIUM_DIR");
+        let pdfium = Pdfium::new(
+            Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(&dir))
+                .expect("PDFium binds"),
+        );
+        let text = input(TEXT, "/Font << /F1 5 0 R >>", true, &[]);
+        let rgb = picture_input(
+            "/Type /XObject /Subtype /Image /Width 100 /Height 100 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode",
+            &flate(&noise(3)),
+        );
+        let gray = picture_input(
+            "/Type /XObject /Subtype /Image /Width 100 /Height 100 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+            &flate(&noise(1)),
+        );
+        let jpeg = picture_input(
+            "/Type /XObject /Subtype /Image /Width 48 /Height 48 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+            &unhex(Q75_420_ORIGINAL_HEX),
+        );
+        let inherited = input(TEXT, "/Font << /F1 5 0 R >>", false, &[]);
+        let xmp = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?><x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">Report</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end=\"w\"?>";
+        let office = {
+            let mut pdf = Pdf::new("1.7");
+            pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R /Metadata 7 0 R /Outlines 8 0 R /PageMode /UseOutlines >>");
+            pdf.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+            pdf.obj(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> /XObject << /Fm0 10 0 R >> >> /Contents 4 0 R /Annots [11 0 R] >>");
+            pdf.stream(4, "/Filter /FlateDecode", &flate(format!("q 1 0 0 1 0 0 cm /Fm0 Do Q\n{TEXT}").as_bytes()));
+            pdf.obj(5, HELV.as_bytes());
+            pdf.obj(6, b"<< /Title (Report) /Author (Finance) /Producer (a writer) >>");
+            pdf.stream(7, "/Type /Metadata /Subtype /XML", xmp.as_bytes());
+            pdf.obj(8, b"<< /Type /Outlines /First 9 0 R /Last 9 0 R /Count 1 >>");
+            pdf.obj(9, b"<< /Title (Start) /Parent 8 0 R /Dest [3 0 R /XYZ 0 792 0] >>");
+            pdf.stream(10, "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >>", b"BT /F1 10 Tf 300 600 Td (Form text) Tj ET\n");
+            pdf.obj(11, b"<< /Type /Annot /Subtype /Link /Rect [300 100 400 120] /Border [0 0 0] /A << /S /URI /URI (https://example.org/) >> >>");
+            pdf.xref("/Root 1 0 R /Info 6 0 R");
+            pdf.finish()
+        };
+        Engine {
+            text: redact(&pdfium, &text, true),
+            rgb: redact(&pdfium, &rgb, true),
+            gray: redact(&pdfium, &gray, true),
+            jpeg: redact(&pdfium, &jpeg, true),
+            object_streams: redact(&pdfium, &with_object_streams(&rgb), true),
+            inherited: redact(&pdfium, &inherited, true),
+            office: redact(&pdfium, &office, true),
+            saved: redact(&pdfium, &text, false),
+        }
+    })
+}
+
+fn run(bytes: &[u8], args: &[&str]) -> Run {
+    cli(bytes, None, args, &[])
+}
+
+/// The region and the name, as the tests of the engine check a redaction.
+fn checked(bytes: &[u8]) -> Run {
+    run(bytes, &["--text", "Ola Nordmann", "--region", REGION])
+}
+
+#[test]
+fn what_the_engine_writes_is_inside_the_profile_and_clean() {
+    let e = engine();
+    for (name, bytes) in [
+        ("a line of text removed", &e.text),
+        ("an RGB picture blanked under the region", &e.rgb),
+        (
+            "a gray picture blanked (PDFium writes a ramp of grays)",
+            &e.gray,
+        ),
+        (
+            "a JPEG blanked (PDFium writes it again with Flate)",
+            &e.jpeg,
+        ),
+        (
+            "an input with object streams (PDFium keeps its cross-reference stream)",
+            &e.object_streams,
+        ),
+        ("resources inherited from the page tree", &e.inherited),
+        (
+            "Info, XMP, an outline, a link and a form elsewhere",
+            &e.office,
+        ),
+    ] {
+        // PDFium's writer: its header, a classic table with lines that end in CR LF.
+        assert!(
+            bytes.starts_with(b"%PDF-1.7\r\n%\xA1\xB3\xC5\xD7\r\n"),
+            "{name}"
+        );
+        let r = checked(bytes);
+        assert_eq!(r.code, 0, "{name}: not clean\n{}", r.out);
+        assert!(!r.out.contains("PROBLEM"), "{name}\n{}", r.out);
+    }
+    // A scrub of the document-level places is clean too where there are none.
+    for bytes in [&e.text, &e.rgb, &e.gray] {
+        let r = run(
+            bytes,
+            &["--scrubbed", "--text", "Ola Nordmann", "--region", REGION],
+        );
+        assert_eq!(r.code, 0, "{}", r.out);
+    }
+    // The leftover cross-reference stream is named, and it is no revision.
+    let r = checked(&e.object_streams);
+    assert!(
+        r.out.contains("NOTE canonical profile: object"),
+        "{}",
+        r.out
+    );
+    // The same input saved with no redaction: the name is found.
+    let r = checked(&e.saved);
+    assert_eq!(r.code, 1, "{}", r.out);
+}
+
+// ---------------------------------------------------------------------------------------------
+// One thing changed at a time.
+
+/// The objects of a file and its trailer, to be written again in the shape that PDFium writes.
+#[derive(Clone)]
+struct Parts {
+    objs: BTreeMap<u32, (Obj, Option<Vec<u8>>)>,
+    trailer: Obj,
+}
+
+fn parts(bytes: &[u8]) -> Parts {
+    let doc = Doc::scan(bytes);
+    let mut objs = BTreeMap::new();
+    for n in doc.nums() {
+        let e = doc.latest(n).unwrap();
+        let data = e.stream.clone().map(|r| bytes[r].to_vec());
+        objs.insert(n, (e.value.clone(), data));
+    }
+    Parts {
+        objs,
+        trailer: doc.trailers()[0].clone(),
+    }
+}
+
+fn write_name(out: &mut Vec<u8>, n: &str) {
+    out.push(b'/');
+    for c in n.chars() {
+        let b = c as u32 as u8;
+        if (0x21..0x7f).contains(&b) && !b"()<>[]{}/%#".contains(&b) {
+            out.push(b);
+        } else {
+            out.extend(format!("#{b:02X}").into_bytes());
+        }
+    }
+}
+
+fn write_obj(out: &mut Vec<u8>, v: &Obj) {
+    match v {
+        Obj::Null => out.extend(b"null"),
+        Obj::Bool(b) => out.extend(if *b { b"true".as_slice() } else { b"false" }),
+        Obj::Int(i) => out.extend(i.to_string().into_bytes()),
+        Obj::Real(r) => out.extend(r.to_string().into_bytes()),
+        Obj::Name(n) => write_name(out, n),
+        Obj::Str(s) => {
+            out.push(b'<');
+            for b in s {
+                out.extend(format!("{b:02X}").into_bytes());
+            }
+            out.push(b'>');
+        }
+        Obj::Array(a) => {
+            out.push(b'[');
+            for x in a {
+                out.push(b' ');
+                write_obj(out, x);
+            }
+            out.extend(b" ]");
+        }
+        Obj::Dict(d) => {
+            out.extend(b"<<");
+            for (k, x) in d {
+                write_name(out, k);
+                out.push(b' ');
+                write_obj(out, x);
+            }
+            out.extend(b">>");
+        }
+        Obj::Ref(n) => out.extend(format!("{n} 0 R ").into_bytes()),
+    }
+}
+
+/// Sets `key` of a dictionary.
+fn set(d: &mut Obj, key: &str, v: Obj) {
+    if let Obj::Dict(entries) = d {
+        entries.retain(|(k, _)| k != key);
+        entries.push((key.to_owned(), v));
+    }
+}
+
+fn name(n: &str) -> Obj {
+    Obj::Name(n.to_owned())
+}
+
+/// The file in the shape that PDFium writes: header, objects in order, a classic table, the
+/// trailer, CR LF at the end of each line. `/Length` is written from the data.
+fn write(p: &Parts) -> Bytes {
+    let mut out = b"%PDF-1.7\r\n%\xA1\xB3\xC5\xD7\r\n".to_vec();
+    let mut offs: BTreeMap<u32, usize> = BTreeMap::new();
+    for (n, (v, data)) in &p.objs {
+        offs.insert(*n, out.len());
+        out.extend(format!("{n} 0 obj\r\n").into_bytes());
+        let mut v = v.clone();
+        if let Some(d) = data {
+            set(&mut v, "Length", Obj::Int(d.len() as i64));
+        }
+        write_obj(&mut out, &v);
+        if let Some(d) = data {
+            out.extend(b"stream\r\n");
+            out.extend_from_slice(d);
+            out.extend(b"\r\nendstream");
+        }
+        out.extend(b"\r\nendobj\r\n");
+    }
+    let size = offs.keys().max().map_or(1, |m| m + 1);
+    let x = out.len();
+    out.extend(b"xref\r\n");
+    let mut entries: Vec<(u32, String)> = vec![(0, "0000000000 65535 f\r\n".to_owned())];
+    entries.extend(
+        offs.iter()
+            .map(|(n, o)| (*n, format!("{o:010} 00000 n\r\n"))),
+    );
+    let mut i = 0;
+    while i < entries.len() {
+        let mut j = i;
+        while j + 1 < entries.len() && entries[j + 1].0 == entries[j].0 + 1 {
+            j += 1;
+        }
+        out.extend(format!("{} {}\r\n", entries[i].0, j - i + 1).into_bytes());
+        for e in &entries[i..=j] {
+            out.extend(e.1.as_bytes());
+        }
+        i = j + 1;
+    }
+    let mut t = p.trailer.clone();
+    set(&mut t, "Size", Obj::Int(i64::from(size)));
+    out.extend(b"trailer\r\n");
+    write_obj(&mut out, &t);
+    out.extend(format!("\r\nstartxref\r\n{x}\r\n%%EOF\r\n").into_bytes());
+    out
+}
+
+/// The page object, the content array or stream and the first free object number of the text
+/// redaction.
+fn page_of(p: &Parts) -> u32 {
+    *p.objs
+        .iter()
+        .find(|(_, (v, _))| v.get("Type").and_then(Obj::name) == Some("Page"))
+        .unwrap()
+        .0
+}
+
+fn next(p: &Parts) -> u32 {
+    p.objs.keys().max().unwrap() + 1
+}
+
+/// Adds an object; returns its number.
+fn add(p: &mut Parts, v: Obj, data: Option<Vec<u8>>) -> u32 {
+    let n = next(p);
+    p.objs.insert(n, (v, data));
+    n
+}
+
+fn dict(entries: &[(&str, Obj)]) -> Obj {
+    Obj::Dict(
+        entries
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+    )
+}
+
+/// Adds `content` as one more content stream of the page (after the others), with these
+/// resources added to the page.
+fn add_content(p: &mut Parts, content: &[u8], res: &[(&str, &str, Obj)]) {
+    let page = page_of(p);
+    let s = add(
+        p,
+        dict(&[("Filter", name("FlateDecode"))]),
+        Some(flate(content)),
+    );
+    let mut pv = p.objs[&page].0.clone();
+    let list = match pv.get("Contents").cloned() {
+        Some(Obj::Ref(a)) if p.objs[&a].1.is_none() => {
+            let mut arr = p.objs[&a].0.clone();
+            if let Obj::Array(items) = &mut arr {
+                items.push(Obj::Ref(s));
+            }
+            p.objs.get_mut(&a).unwrap().0 = arr;
+            None
+        }
+        Some(c) => Some(Obj::Array(vec![c, Obj::Ref(s)])),
+        None => Some(Obj::Array(vec![Obj::Ref(s)])),
+    };
+    if let Some(l) = list {
+        set(&mut pv, "Contents", l);
+    }
+    let mut r = pv
+        .get("Resources")
+        .cloned()
+        .unwrap_or(Obj::Dict(Vec::new()));
+    for (kind, key, v) in res {
+        let mut sub = r.get(kind).cloned().unwrap_or(Obj::Dict(Vec::new()));
+        set(&mut sub, key, v.clone());
+        set(&mut r, kind, sub);
+    }
+    set(&mut pv, "Resources", r);
+    p.objs.get_mut(&page).unwrap().0 = pv;
+}
+
+fn base() -> Parts {
+    parts(&engine().text)
+}
+
+/// Outside the profile: exit status 2 (or 1 where a leak is seen as well), and a problem of the
+/// profile that says `msg`.
+#[track_caller]
+fn outside(name: &str, bytes: &[u8], msg: &str) {
+    let r = checked(bytes);
+    assert!(
+        r.code == 1 || r.code == 2,
+        "{name}: exit {}\n{}",
+        r.code,
+        r.out
+    );
+    assert!(
+        r.problems()
+            .iter()
+            .any(|p| p.starts_with(PROFILE) && p.contains(msg)),
+        "{name}: no profile problem with \"{msg}\"\n{}",
+        r.out
+    );
+}
+
+#[test]
+fn the_engine_file_written_again_in_its_shape_is_clean() {
+    // The control of the cases below: the writer of this test keeps the file inside the profile.
+    let r = checked(&write(&base()));
+    assert_eq!(r.code, 0, "{}", r.out);
+}
+
+#[test]
+fn the_file_is_one_revision_of_objects_in_order_with_nothing_after_the_end() {
+    let good = write(&base());
+    // An update appended: a second table, a /Prev.
+    let mut two = good.clone();
+    let at = two.len();
+    two.extend(b"5 0 obj\r\n<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>\r\nendobj\r\n");
+    let x = two.len();
+    let prev = String::from_utf8_lossy(&good)
+        .rsplit("startxref\r\n")
+        .next()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    two.extend(
+        format!("xref\r\n5 1\r\n{at:010} 00000 n\r\ntrailer\r\n<</Root 1 0 R /Size 20/Prev {prev}/ID[<01><01>]>>\r\nstartxref\r\n{x}\r\n%%EOF\r\n")
+            .into_bytes(),
+    );
+    outside("an incremental update", &two, "");
+    // Garbage after %%EOF.
+    let mut junk = good.clone();
+    junk.extend(b"\x00\x00some bytes after the end\r\n");
+    outside("bytes after %%EOF", &junk, "follow %%EOF");
+    // A cross-reference stream and object streams instead of the table.
+    outside("object streams", &with_object_streams(&good), "");
+    // One object twice: the table names the second.
+    let mut p = base();
+    let page = page_of(&p);
+    let dup = {
+        let mut s = write(&p);
+        let text = String::from_utf8_lossy(&s).into_owned();
+        let at = text.find(&format!("{page} 0 obj")).unwrap();
+        let mut copy = format!("{page} 0 obj\r\n<</Type/Page>>\r\nendobj\r\n").into_bytes();
+        copy.extend_from_slice(&s[at..]);
+        s.truncate(at);
+        s.extend(copy);
+        s
+    };
+    outside("an object twice", &dup, "");
+    // An object that nothing uses.
+    add(
+        &mut p,
+        dict(&[("Filter", name("FlateDecode"))]),
+        Some(flate(b"BT /F1 12 Tf 75 420 Td (Old text) Tj ET")),
+    );
+    outside("an orphan", &write(&p), "used by nothing");
+    // No file identifier.
+    let mut p = base();
+    if let Obj::Dict(d) = &mut p.trailer {
+        d.retain(|(k, _)| k != "ID");
+    }
+    outside("no /ID", &write(&p), "no /ID");
+    // Encryption named in the trailer.
+    let mut p = base();
+    set(
+        &mut p.trailer,
+        "Encrypt",
+        dict(&[("Filter", name("Standard"))]),
+    );
+    outside("/Encrypt", &write(&p), "/Encrypt");
+    // A comment inside an object.
+    let s = write(&base());
+    let text = String::from_utf8_lossy(&s).replacen("<</Pages", "<<%\r\n/Pages", 1);
+    outside("a comment in an object", text.as_bytes(), "comment");
+}
+
+#[test]
+fn a_stream_is_as_long_as_its_direct_length_with_filters_of_the_profile() {
+    let s = write(&base());
+    let text = String::from_utf8_lossy(&s).into_owned();
+    // /Length as a reference.
+    let at = text.find("/Length ").unwrap();
+    let end = at + text[at..].find('>').unwrap();
+    let mut by_ref = s[..at].to_vec();
+    by_ref.extend(b"/Length 999 0 R");
+    by_ref.extend_from_slice(&s[end..]);
+    outside("/Length by reference", &by_ref, "");
+    // A filter outside the profile: ASCII hex of the content.
+    let mut p = base();
+    add_content(&mut p, b"", &[]);
+    let last = next(&p) - 1;
+    p.objs.insert(
+        last,
+        (
+            dict(&[("Filter", name("ASCIIHexDecode"))]),
+            Some(b"30206720>".to_vec()),
+        ),
+    );
+    outside("ASCIIHexDecode", &write(&p), "filters");
+    // Bytes after the end of the Flate data, inside the stream.
+    let mut p = base();
+    add_content(&mut p, b"", &[]);
+    let last = next(&p) - 1;
+    let mut data = flate(b"0 g");
+    data.extend(flate(b"BT /F1 12 Tf 75 420 Td (Ola Nordmann) Tj ET"));
+    p.objs.get_mut(&last).unwrap().1 = Some(data);
+    outside(
+        "data after the Flate data",
+        &write(&p),
+        "follow the end of its Flate data",
+    );
+}
+
+#[test]
+fn content_has_operators_of_the_specification_and_named_resources_only() {
+    let mut p = base();
+    add_content(&mut p, b"BX 1 2 zork EX", &[]);
+    outside("a compatibility section", &write(&p), "BX .. EX");
+    let mut p = base();
+    add_content(&mut p, b"1 2 zork", &[]);
+    outside("an unknown operator", &write(&p), "zork");
+    let mut p = base();
+    add_content(&mut p, b"0 g % a comment\n", &[]);
+    outside("a comment in content", &write(&p), "comment");
+    let mut p = base();
+    add_content(&mut p, b"q /Nope Do Q", &[]);
+    outside("a resource that is not there", &write(&p), "/Nope");
+    // A form without resources of its own that draws a named resource (re-review 8, C11).
+    let mut p = base();
+    let form = add(
+        &mut p,
+        dict(&[
+            ("Type", name("XObject")),
+            ("Subtype", name("Form")),
+            (
+                "BBox",
+                Obj::Array(vec![Obj::Int(0), Obj::Int(0), Obj::Int(612), Obj::Int(792)]),
+            ),
+            ("Filter", name("FlateDecode")),
+        ]),
+        Some(flate(b"BT /FXF1 10 Tf 300 600 Td (x) Tj ET")),
+    );
+    add_content(
+        &mut p,
+        b"q /Fm9 Do Q",
+        &[("XObject", "Fm9", Obj::Ref(form))],
+    );
+    outside(
+        "a form without resources",
+        &write(&p),
+        "no /Resources of its own",
+    );
+    // The syntax of a file in a string of the content.
+    let mut p = base();
+    add_content(
+        &mut p,
+        b"BT /FXF1 1 Tf 500 50 Td (4 0 obj << >> endobj) Tj ET",
+        &[],
+    );
+    outside(
+        "an object header in a string",
+        &write(&p),
+        "the syntax of a file",
+    );
+}
+
+/// An image object of the text redaction, drawn far from the region.
+fn with_image(dict_entries: &[(&str, Obj)], data: Vec<u8>) -> Bytes {
+    let mut p = base();
+    let mut entries = vec![
+        ("Type", name("XObject")),
+        ("Subtype", name("Image")),
+        ("Width", Obj::Int(4)),
+        ("Height", Obj::Int(4)),
+        ("Filter", name("FlateDecode")),
+    ];
+    entries.extend_from_slice(dict_entries);
+    let im = add(&mut p, dict(&entries), Some(flate(&data)));
+    add_content(
+        &mut p,
+        b"q 40 0 0 40 400 600 cm /Im9 Do Q",
+        &[("XObject", "Im9", Obj::Ref(im))],
+    );
+    write(&p)
+}
+
+#[test]
+fn images_are_eight_bit_gray_or_rgb_with_no_decode_colour_key_or_extra_data() {
+    let gray = |bits: i64| {
+        [
+            ("ColorSpace", name("DeviceGray")),
+            ("BitsPerComponent", Obj::Int(bits)),
+        ]
+    };
+    // The control: a gray image of 4 x 4 samples far from the region is clean.
+    let r = checked(&with_image(&gray(8), vec![128; 16]));
+    assert_eq!(r.code, 0, "{}", r.out);
+    outside("16 bits", &with_image(&gray(16), vec![128; 32]), "16");
+    let mut d = gray(8).to_vec();
+    d.push(("Decode", Obj::Array(vec![Obj::Int(1), Obj::Int(0)])));
+    outside("/Decode", &with_image(&d, vec![128; 16]), "/Decode");
+    let mut d = gray(8).to_vec();
+    d.push(("Mask", Obj::Array(vec![Obj::Int(0), Obj::Int(0)])));
+    outside("a colour key", &with_image(&d, vec![128; 16]), "colour key");
+    let indexed = Obj::Array(vec![
+        name("Indexed"),
+        name("DeviceRGB"),
+        Obj::Int(1),
+        Obj::Str(vec![0, 0, 0, 255, 0, 0]),
+    ]);
+    outside(
+        "an indexed image that is not the ramp of grays",
+        &with_image(
+            &[("ColorSpace", indexed), ("BitsPerComponent", Obj::Int(8))],
+            vec![1; 16],
+        ),
+        "Indexed",
+    );
+    outside(
+        "CMYK",
+        &with_image(
+            &[
+                ("ColorSpace", name("DeviceCMYK")),
+                ("BitsPerComponent", Obj::Int(8)),
+            ],
+            vec![0; 64],
+        ),
+        "DeviceCMYK",
+    );
+    // More data than the samples: a file can hide after them (re-review 8, I52, img1).
+    let mut data = vec![128; 16];
+    data.extend(b"%PDF-1.7 a whole file after the samples");
+    outside("data after the samples", &with_image(&gray(8), data), "");
+}
+
+#[test]
+fn a_jpeg_holds_the_segments_of_the_picture_only() {
+    let mut p = base();
+    // The gray 16 x 16 JPEG with an EXIF segment after its start.
+    let mut jpeg = unhex(SECRET_HEX);
+    let exif = [0xFF, 0xE1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0, 0];
+    jpeg.splice(2..2, exif);
+    let im = add(
+        &mut p,
+        dict(&[
+            ("Type", name("XObject")),
+            ("Subtype", name("Image")),
+            ("Width", Obj::Int(16)),
+            ("Height", Obj::Int(16)),
+            ("ColorSpace", name("DeviceGray")),
+            ("BitsPerComponent", Obj::Int(8)),
+            ("Filter", name("DCTDecode")),
+        ]),
+        Some(jpeg),
+    );
+    add_content(
+        &mut p,
+        b"q 40 0 0 40 400 600 cm /Im9 Do Q",
+        &[("XObject", "Im9", Obj::Ref(im))],
+    );
+    outside("a JPEG with EXIF", &write(&p), "FFE1");
+}
+
+#[test]
+fn a_stencil_mask_that_meets_a_region_is_never_like_a_background() {
+    // Re-review 8, C12: a stencil of one sample over the region, painted with the colour of the
+    // moment. Inside the profile otherwise; the region check says so.
+    let mut p = base();
+    let im = add(
+        &mut p,
+        dict(&[
+            ("Type", name("XObject")),
+            ("Subtype", name("Image")),
+            ("Width", Obj::Int(1)),
+            ("Height", Obj::Int(1)),
+            ("ImageMask", Obj::Bool(true)),
+            ("Filter", name("FlateDecode")),
+        ]),
+        Some(vec![0]),
+    );
+    p.objs.get_mut(&im).unwrap().1 = Some(flate(&[0]));
+    add_content(
+        &mut p,
+        b"q 0 g 60 0 0 60 67 395 cm /Im9 Do Q",
+        &[("XObject", "Im9", Obj::Ref(im))],
+    );
+    let r = checked(&write(&p));
+    assert!(r.code == 1 || r.code == 2, "{}", r.out);
+    assert!(r.out.contains("stencil mask"), "{}", r.out);
+}
+
+/// An annotation added to the page of the text redaction.
+fn with_annotation(a: Obj, extra: &[(u32, Obj, Option<Vec<u8>>)]) -> Bytes {
+    let mut p = base();
+    for (n, v, d) in extra {
+        p.objs.insert(*n, (v.clone(), d.clone()));
+    }
+    let n = add(&mut p, a, None);
+    let page = page_of(&p);
+    let mut pv = p.objs[&page].0.clone();
+    set(&mut pv, "Annots", Obj::Array(vec![Obj::Ref(n)]));
+    p.objs.get_mut(&page).unwrap().0 = pv;
+    write(&p)
+}
+
+fn rect(r: [i64; 4]) -> Obj {
+    Obj::Array(r.iter().map(|v| Obj::Int(*v)).collect())
+}
+
+#[test]
+fn annotations_are_of_the_common_kinds_and_only_an_empty_widget_lies_over_a_region() {
+    let over = rect([72, 400, 122, 450]);
+    let far = rect([300, 600, 350, 650]);
+    // A blank appearance (object 100).
+    let blank = (
+        100,
+        dict(&[
+            ("Type", name("XObject")),
+            ("Subtype", name("Form")),
+            ("BBox", rect([0, 0, 50, 50])),
+        ]),
+        Some(Vec::new()),
+    );
+    let ap = dict(&[("N", Obj::Ref(100))]);
+    let annot = |sub: &str, r: &Obj, more: &[(&str, Obj)]| {
+        let mut e = vec![
+            ("Type", name("Annot")),
+            ("Subtype", name(sub)),
+            ("Rect", r.clone()),
+            ("AP", ap.clone()),
+        ];
+        e.extend_from_slice(more);
+        dict(&e)
+    };
+    // An empty widget over the region: the one annotation that may lie there.
+    let r = checked(&with_annotation(
+        annot("Widget", &over, &[("FT", name("Tx"))]),
+        std::slice::from_ref(&blank),
+    ));
+    assert_eq!(r.code, 0, "{}", r.out);
+    // A link elsewhere is in the profile.
+    let link = annot(
+        "Link",
+        &far,
+        &[(
+            "A",
+            dict(&[
+                ("S", name("URI")),
+                ("URI", Obj::Str(b"https://example.org/".to_vec())),
+            ]),
+        )],
+    );
+    let r = checked(&with_annotation(link, std::slice::from_ref(&blank)));
+    assert_eq!(r.code, 0, "{}", r.out);
+    // Over the region: a widget with a tooltip, a link with a URI, a square with no text.
+    let tu = annot(
+        "Widget",
+        &over,
+        &[
+            ("FT", name("Btn")),
+            ("TU", Obj::Str(b"Ola Nordmann".to_vec())),
+        ],
+    );
+    let r = checked(&with_annotation(tu, std::slice::from_ref(&blank)));
+    assert_eq!(r.code, 1, "{}", r.out);
+    let uri = annot(
+        "Link",
+        &over,
+        &[(
+            "A",
+            dict(&[
+                ("S", name("URI")),
+                ("URI", Obj::Str(b"mailto:ola@example.org".to_vec())),
+            ]),
+        )],
+    );
+    let r = checked(&with_annotation(uri, std::slice::from_ref(&blank)));
+    assert_eq!(r.code, 1, "{}", r.out);
+    let r = checked(&with_annotation(
+        annot("Square", &over, &[]),
+        std::slice::from_ref(&blank),
+    ));
+    assert_eq!(r.code, 2, "{}", r.out);
+    assert!(
+        r.out.contains("only a widget with no text and no action"),
+        "{}",
+        r.out
+    );
+    // A kind of annotation outside the profile, far from the region.
+    outside(
+        "a file attachment annotation",
+        &with_annotation(
+            annot("FileAttachment", &far, &[]),
+            std::slice::from_ref(&blank),
+        ),
+        "FileAttachment",
+    );
+    outside(
+        "a 3D annotation",
+        &with_annotation(annot("3D", &far, &[]), std::slice::from_ref(&blank)),
+        "3D",
+    );
+    // A script on a link far from the region.
+    let js = annot(
+        "Link",
+        &far,
+        &[(
+            "A",
+            dict(&[
+                ("S", name("JavaScript")),
+                ("JS", Obj::Str(b"app.alert(1)".to_vec())),
+            ]),
+        )],
+    );
+    outside("a script", &with_annotation(js, &[blank]), "JavaScript");
+}
+
+#[test]
+fn attachments_scripts_thumbnails_and_unknown_keys_are_outside() {
+    let catalog_with = |key: &str, v: Obj| {
+        let mut p = base();
+        let root = match p.trailer.get("Root") {
+            Some(Obj::Ref(n)) => *n,
+            _ => unreachable!(),
+        };
+        let mut c = p.objs[&root].0.clone();
+        set(&mut c, key, v);
+        p.objs.get_mut(&root).unwrap().0 = c;
+        write(&p)
+    };
+    outside(
+        "an attached file",
+        &catalog_with(
+            "Names",
+            dict(&[("EmbeddedFiles", dict(&[("Names", Obj::Array(Vec::new()))]))]),
+        ),
+        "attached files",
+    );
+    outside(
+        "a JavaScript name tree",
+        &catalog_with(
+            "Names",
+            dict(&[("JavaScript", dict(&[("Names", Obj::Array(Vec::new()))]))]),
+        ),
+        "JavaScript",
+    );
+    outside(
+        "an open action that runs a script",
+        &catalog_with(
+            "OpenAction",
+            dict(&[("S", name("JavaScript")), ("JS", Obj::Str(b"1".to_vec()))]),
+        ),
+        "JavaScript",
+    );
+    outside(
+        "a collection",
+        &catalog_with("Collection", dict(&[])),
+        "collection",
+    );
+    outside(
+        "an unknown key",
+        &catalog_with("Zork", Obj::Int(1)),
+        "/Zork",
+    );
+    // A thumbnail of the page.
+    let mut p = base();
+    let th = add(
+        &mut p,
+        dict(&[
+            ("Width", Obj::Int(1)),
+            ("Height", Obj::Int(1)),
+            ("ColorSpace", name("DeviceGray")),
+            ("BitsPerComponent", Obj::Int(8)),
+            ("Filter", name("FlateDecode")),
+        ]),
+        Some(flate(&[0])),
+    );
+    let page = page_of(&p);
+    let mut pv = p.objs[&page].0.clone();
+    set(&mut pv, "Thumb", Obj::Ref(th));
+    p.objs.get_mut(&page).unwrap().0 = pv;
+    outside("a thumbnail", &write(&p), "thumbnail");
+}
+
+#[test]
+fn shadings_and_functions_with_data_streams_are_outside() {
+    let mut p = base();
+    let sh = add(
+        &mut p,
+        dict(&[
+            ("ShadingType", Obj::Int(4)),
+            ("ColorSpace", name("DeviceGray")),
+            ("BitsPerCoordinate", Obj::Int(8)),
+            ("BitsPerComponent", Obj::Int(8)),
+            ("BitsPerFlag", Obj::Int(8)),
+            (
+                "Decode",
+                Obj::Array(vec![
+                    Obj::Int(0),
+                    Obj::Int(1),
+                    Obj::Int(0),
+                    Obj::Int(1),
+                    Obj::Int(0),
+                    Obj::Int(1),
+                ]),
+            ),
+            ("Filter", name("FlateDecode")),
+        ]),
+        Some(flate(&[0; 12])),
+    );
+    add_content(
+        &mut p,
+        b"q 300 600 10 10 re W n /Sh9 sh Q",
+        &[("Shading", "Sh9", Obj::Ref(sh))],
+    );
+    outside("a mesh shading", &write(&p), "type 4");
+    let mut p = base();
+    let f = add(
+        &mut p,
+        dict(&[
+            ("FunctionType", Obj::Int(0)),
+            ("Domain", Obj::Array(vec![Obj::Int(0), Obj::Int(1)])),
+            ("Range", Obj::Array(vec![Obj::Int(0), Obj::Int(1)])),
+            ("Size", Obj::Array(vec![Obj::Int(2)])),
+            ("BitsPerSample", Obj::Int(8)),
+            ("Filter", name("FlateDecode")),
+        ]),
+        Some(flate(&[0, 255])),
+    );
+    let sh = dict(&[
+        ("ShadingType", Obj::Int(2)),
+        ("ColorSpace", name("DeviceGray")),
+        (
+            "Coords",
+            Obj::Array(vec![Obj::Int(0), Obj::Int(0), Obj::Int(1), Obj::Int(0)]),
+        ),
+        ("Function", Obj::Ref(f)),
+    ]);
+    add_content(
+        &mut p,
+        b"q 300 600 10 10 re W n /Sh9 sh Q",
+        &[("Shading", "Sh9", sh)],
+    );
+    outside("a sampled function", &write(&p), "type 0");
+}
+
+#[test]
+fn another_file_inside_a_string_or_data_is_outside() {
+    // A zip archive in a string of the Info dictionary.
+    let mut p = base();
+    let info = add(
+        &mut p,
+        dict(&[("Title", Obj::Str(b"PK\x03\x04 a zip archive".to_vec()))]),
+        None,
+    );
+    set(&mut p.trailer, "Info", Obj::Ref(info));
+    outside("a zip archive in a string", &write(&p), "zip archive");
+    // zlib data in a string that the content shows.
+    let mut p = base();
+    let mut content = b"BT /FXF1 1 Tf 500 50 Td <".to_vec();
+    for b in flate(b"Ola Nordmann, Ola Nordmann, Ola Nordmann") {
+        content.extend(format!("{b:02X}").into_bytes());
+    }
+    content.extend(b"> Tj ET");
+    add_content(&mut p, &content, &[]);
+    outside("zlib data in content", &write(&p), "zlib data");
+    // XMP with a thumbnail.
+    let mut p = base();
+    let xmp = add(
+        &mut p,
+        dict(&[("Type", name("Metadata")), ("Subtype", name("XML"))]),
+        Some(b"<x:xmpmeta><xmp:Thumbnails>...</xmp:Thumbnails></x:xmpmeta>".to_vec()),
+    );
+    let root = match p.trailer.get("Root") {
+        Some(Obj::Ref(n)) => *n,
+        _ => unreachable!(),
+    };
+    let mut c = p.objs[&root].0.clone();
+    set(&mut c, "Metadata", Obj::Ref(xmp));
+    p.objs.get_mut(&root).unwrap().0 = c;
+    outside("XMP with a thumbnail", &write(&p), "thumbnail");
+}

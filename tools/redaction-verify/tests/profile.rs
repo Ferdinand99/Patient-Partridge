@@ -173,7 +173,10 @@ fn an_operator_with_other_operands_than_the_specification_gives_is_could_not_che
         SPEC,
         "cannot be neutralised",
     );
-    clean("an empty BX .. EX", &page(b"BX EX\n", |_| {}), SPEC);
+    // An empty compatibility section draws nothing, but the canonical profile has none (PDFium
+    // writes none): could not check.
+    let r = cli(&page(b"BX EX\n", |_| {}), Some(SPEC), &[], &[]);
+    assert!(r.outside_profile_only(), "an empty BX .. EX\n{}", r.out);
     // The decode layer reads the operands the same way: a text that hides behind the extra
     // operands is found or the file is could not check, never clean.
     let leaky = page(
@@ -439,7 +442,7 @@ fn cid_ink_page(content: &[u8], program: Bytes) -> Bytes {
 /// text, and the box.
 fn simple_ink_page(content: &[u8], widths: &[u16], program: &[u8]) -> Bytes {
     let mut objs = fonts::outline_simple(60, 32, widths, program);
-    let font = objs[0].1.clone();
+    let font = objs.remove(0).1;
     objs.push((5, font));
     with_objs(content, objs)
 }
@@ -699,11 +702,11 @@ fn vertical_writing_is_judged_by_its_ink() {
 // Annotations with the NoRotate flag on a page that is turned: refused near a region (exit 2).
 
 fn norotate(rotate: i32, rect: &str, flags: u32, with_box: bool) -> Bytes {
-    let mut fx = Fx::new(BENIGN);
-    fx.page_extra.push_str(&format!(
-        " /Rotate {rotate} /Annots [{}]",
-        if with_box { "44 0 R 42 0 R" } else { "44 0 R" }
-    ));
+    // The box is in the content of the page: an annotation over a region (other than an empty
+    // widget) is "could not check" on its own (re-review 8, I51).
+    let mut fx = Fx::new(&[BENIGN, if with_box { BOX } else { b"" }].concat());
+    fx.page_extra
+        .push_str(&format!(" /Rotate {rotate} /Annots [44 0 R]"));
     fx.extra.insert(
         44,
         format!("<< /Type /Annot /Subtype /Stamp /Rect [{rect}] /F {flags} /AP << /N 45 0 R >> >>")
@@ -714,19 +717,6 @@ fn norotate(rotate: i32, rect: &str, flags: u32, with_box: bool) -> Bytes {
         stream_obj(
             "/Type /XObject /Subtype /Form /BBox [0 0 50 50]",
             b"q 1 0 0 1 -72 -400 cm 0 0 1 rg 75 405 m 90 440 l 100 410 l 115 445 l 118 405 l f Q",
-            true,
-        ),
-    );
-    fx.extra.insert(
-        42,
-        b"<< /Type /Annot /Subtype /Square /Rect [72 400 122 450] /F 4 /AP << /N 43 0 R >> >>"
-            .to_vec(),
-    );
-    fx.extra.insert(
-        43,
-        stream_obj(
-            "/Type /XObject /Subtype /Form /BBox [0 0 50 50]",
-            b"0 g 0 0 50 50 re f",
             true,
         ),
     );

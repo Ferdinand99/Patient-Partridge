@@ -178,9 +178,10 @@ fn a_decrypted_copy_that_qpdf_cannot_make_is_a_problem_in_carve() {
     let q = qpdf_failing_on(&dir, "--preserve-unreferenced", "exit 2");
     let r = only("carve", &encrypted, SPEC, &[("QPDF", q.to_str().unwrap())]);
     assert_could_not_check(&r, "could not decrypt");
-    // With the real qpdf the same file is clean.
+    // With the real qpdf the same file has nothing in carve; only its encryption is outside the
+    // canonical profile.
     let ok = only("carve", &encrypted, SPEC, &[]);
-    assert_eq!(ok.code, 0, "{}", ok.out);
+    assert!(ok.outside_profile_only(), "{}", ok.out);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -286,7 +287,8 @@ fn the_user_password_opens_the_file_for_every_layer() {
     }
     for layer in ["text", "structure"] {
         let r = cli_on(&file, &args(layer), &[]);
-        assert_eq!(r.code, 0, "{layer}\n{}", r.out);
+        // Nothing found; the encryption is outside the canonical profile.
+        assert!(r.outside_profile_only(), "{layer}\n{}", r.out);
     }
     // A wrong password is no better than none.
     let wrong = dir.put("wrong.txt", b"not it");
@@ -325,7 +327,8 @@ fn an_encrypted_file_has_no_false_scrub_hit_on_the_version_of_its_encryption() {
         &[],
         &[],
     );
-    assert_eq!(r.code, 0, "{}", r.out);
+    // No hit; the encryption itself is outside the canonical profile.
+    assert!(r.outside_profile_only(), "{}", r.out);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -388,8 +391,9 @@ fn a_stream_that_carve_cannot_decode_is_a_problem() {
             vec![0xff, 0xd8, 0xff, 0xd9],
         ),
     ] {
+        // carve reads it; the orphan (and the codec) are outside the canonical profile.
         let r = only("carve", &orphan(dict, &data), SPEC, &[]);
-        assert_eq!(r.code, 0, "{name}\n{}", r.out);
+        assert!(r.outside_profile_only(), "{name}\n{}", r.out);
     }
 }
 
@@ -497,7 +501,10 @@ fn an_image_codec_that_is_not_decoded_over_a_region_is_a_problem() {
     let r = cli(&with_image(jpx).build(), Some(far), &[], &[]);
     assert_eq!(r.code, 2, "{}", r.out);
     assert!(
-        r.problems().iter().all(|p| !p.contains("JPXDecode")),
+        r.problems()
+            .iter()
+            .filter(|p| !p.starts_with(PROFILE))
+            .all(|p| !p.contains("JPXDecode")),
         "{}",
         r.out
     );
@@ -701,8 +708,9 @@ fn a_mask_that_cannot_be_read_over_a_region_is_a_problem() {
     assert_eq!(r.code, 2, "{}", r.out);
     // A colour key is a function of the samples, and needs nothing more.
     let gray7 = r##"{"regions":[{"page":1,"rect":[72,450,172,500],"fill":"#070707"}]}"##;
+    // (The colour key itself is outside the canonical profile.)
     let r = cli(&image("/Mask [0 0 0 0 0 0]"), Some(gray7), &[], &[]);
-    assert_eq!(r.code, 0, "{}", r.out);
+    assert!(r.outside_profile_only(), "{}", r.out);
 }
 
 #[test]
@@ -740,7 +748,9 @@ fn an_object_stream_that_the_table_uses_is_no_problem_in_an_encrypted_file() {
     );
     let encrypted = encrypt_keep(&dir, &packed, "");
     for layer in ["carve", "qdf", "decode"] {
+        // No problem of the layer; the object streams and the encryption are outside the
+        // canonical profile.
         let r = only(layer, &encrypted, SPEC, &[]);
-        assert_eq!(r.code, 0, "{layer}\n{}", r.out);
+        assert!(r.outside_profile_only(), "{layer}\n{}", r.out);
     }
 }

@@ -25,11 +25,12 @@ pub fn stream_obj(dict: &str, data: &[u8], compress: bool) -> Bytes {
 }
 
 /// A Flate stream of text. A short text would be stored by the compressor as it is, which a byte
-/// search would find; a comment of filler after it makes the compressor really pack the data.
+/// search would find; white space after it makes the compressor really pack the data (a comment
+/// would do too, but the canonical profile has no comments in content).
 pub fn packed(dict: &str, data: &[u8]) -> Bytes {
     let mut d = data.to_vec();
-    d.extend_from_slice(b"\n% ");
-    d.extend(std::iter::repeat_n(*b"filler ", 60).flatten());
+    d.push(b'\n');
+    d.extend(std::iter::repeat_n(b' ', 420));
     d.push(b'\n');
     stream_obj(dict, &d, true)
 }
@@ -219,6 +220,14 @@ impl Fx {
         for (n, b) in &self.extra {
             o.insert(*n, b.clone());
         }
+        // The objects of the defaults (the fonts, their map and descriptor, the program) that the
+        // case does not use are left out, as PDFium leaves out what nothing refers to: an object
+        // that nothing uses is outside the canonical profile. Objects that the case adds stay.
+        let defaults: Vec<u32> = [5, 6, 7, 8, 9, 40]
+            .into_iter()
+            .filter(|n| !self.extra.contains_key(n))
+            .collect();
+        prune(&mut o, &defaults);
         o
     }
 
@@ -268,6 +277,36 @@ impl Fx {
             samples,
             true,
         )
+    }
+}
+
+/// Removes those of `candidates` that no chain of references from the catalog (object 1)
+/// reaches.
+pub fn prune(o: &mut Objs, candidates: &[u32]) {
+    let refs = |body: &[u8]| -> Vec<u32> {
+        let text = String::from_utf8_lossy(body);
+        let t: Vec<&str> = text
+            .split(|c: char| c.is_whitespace() || "[]<>/()".contains(c))
+            .filter(|s| !s.is_empty())
+            .collect();
+        t.windows(3)
+            .filter(|w| w[2] == "R" && w[1] == "0")
+            .filter_map(|w| w[0].parse().ok())
+            .collect()
+    };
+    let mut reached = std::collections::BTreeSet::new();
+    let mut todo = vec![1u32];
+    while let Some(n) = todo.pop() {
+        if let Some(b) = o.get(&n) {
+            if reached.insert(n) {
+                todo.extend(refs(b));
+            }
+        }
+    }
+    for n in candidates {
+        if !reached.contains(n) {
+            o.remove(n);
+        }
     }
 }
 

@@ -59,12 +59,27 @@ const REGION_NO_FILL: &str = r#"{"regions":[{"page":1,"rect":[72,400,122,450]}]}
 /// A page with this content, media box and turn, an image resource, and these objects.
 fn page(content: &[u8], media: &str, rotate: i32, extra: &[(u32, Bytes)]) -> Bytes {
     let mut fx = Fx::new(&[BENIGN, content].concat());
+    // The resources name only the objects that the case has: a resource that names nothing is
+    // outside the canonical profile.
+    let has = |n: u32| extra.iter().any(|(m, _)| *m == n);
+    let mut xobjects = String::new();
+    for (name, n) in [("Im1", 16), ("Im2", 17)] {
+        if has(n) {
+            xobjects.push_str(&format!(" /{name} {n} 0 R"));
+        }
+    }
+    let mut res = String::from("/Font << /F1 5 0 R /F2 6 0 R >>");
+    if !xobjects.is_empty() {
+        res.push_str(&format!(" /XObject <<{xobjects} >>"));
+    }
+    if has(19) {
+        res.push_str(" /Pattern << /P1 19 0 R >>");
+    }
     fx.extra.insert(
         3,
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox {media} /Rotate {rotate} /Contents 4 0 R \
-             /Resources << /Font << /F1 5 0 R /F2 6 0 R >> /XObject << /Im1 16 0 R /Im2 17 0 R >> \
-             /Pattern << /P1 19 0 R >> >> >>"
+             /Resources << {res} >> >>"
         )
         .into_bytes(),
     );
@@ -1110,7 +1125,7 @@ fn button_page(ap: &str, mk: &str, extra: &[(u32, Bytes)]) -> Bytes {
     fx.extra.insert(
         30,
         format!(
-            "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (b1) /Rect [72 400 122 450] \
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /Rect [72 400 122 450] \
              /P 3 0 R /MK << {mk} >> /AP << {ap} >> /AS /Off >>"
         )
         .into_bytes(),
@@ -2422,7 +2437,9 @@ fn an_inline_image_whose_end_is_in_doubt_is_could_not_check() {
         b"q 50 0 0 50 300 300 cm BI /W 4 /H 4 /BPC 8 /CS /G /F /AHx ID 0000000000000000> EI Q\n";
     let r = cli(&plain_page(ok, &[]), Some(REGION), &[], &[]);
     assert!(
-        !r.problems().iter().any(|p| p.contains("inline image")),
+        !r.problems()
+            .iter()
+            .any(|p| p.contains("inline image") && !p.starts_with(PROFILE)),
         "{}",
         r.out
     );
@@ -2712,16 +2729,18 @@ fn an_appearance_without_resources_uses_the_resources_of_the_page() {
     }
 }
 
-/// A text field with this value, an appearance that draws nothing, and a box annotation on top.
+/// A text field with this value and an appearance that draws nothing, and the box in the content
+/// of the page. The field has no name: a widget over a region may have no text at all (a name is
+/// text too, re-review 8, I51).
 fn field_page(value: &str, need_appearances: bool, ap: bool, rect: &str) -> Bytes {
-    let mut fx = Fx::new(BENIGN);
-    fx.page_extra.push_str(" /Annots [40 0 R 42 0 R]");
+    let mut fx = Fx::new(&[BENIGN, b"0 g 72 400 50 50 re f\n".as_slice()].concat());
+    fx.page_extra.push_str(" /Annots [40 0 R]");
     fx.catalog_extra.push_str(" /AcroForm 49 0 R");
     let ap = if ap { " /AP << /N 41 0 R >>" } else { "" };
     fx.extra.insert(
         40,
         format!(
-            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) {value} /DA (/Helv 9 Tf 0 g) \
+            "<< /Type /Annot /Subtype /Widget /FT /Tx {value} /DA (/Helv 9 Tf 0 g) \
              /Rect [{rect}] /P 3 0 R /F 4{ap} >>"
         )
         .into_bytes(),
@@ -2734,19 +2753,9 @@ fn field_page(value: &str, need_appearances: bool, ap: bool, rect: &str) -> Byte
             false,
         ),
     );
-    fx.extra.insert(
-        42,
-        b"<< /Type /Annot /Subtype /Square /Rect [72 400 122 450] /P 3 0 R /F 4 /AP << /N 43 0 R >> >>"
-            .to_vec(),
-    );
-    fx.extra.insert(
-        43,
-        stream_obj(
-            "/Type /XObject /Subtype /Form /BBox [0 0 50 50]",
-            b"0 g 0 0 50 50 re f",
-            false,
-        ),
-    );
+    if ap.is_empty() {
+        fx.extra.remove(&41);
+    }
     let need = if need_appearances {
         " /NeedAppearances true"
     } else {

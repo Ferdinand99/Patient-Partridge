@@ -705,11 +705,28 @@ fn clean_files() -> Vec<(&'static str, Bytes)> {
     ]
 }
 
+/// A clean file is clean when it is in the canonical profile; the others (an attachment, scripts,
+/// a thumbnail, object streams, an old revision, encryption) have no leak and only the problems of
+/// the profile.
+#[track_caller]
+fn clean_or_outside(name: &str, r: &Report) {
+    let inside = matches!(name, "bare page");
+    if inside {
+        assert!(r.is_clean(), "{name} is not clean:\n{}", show(r));
+    } else {
+        assert!(
+            clean_but_outside_profile(r),
+            "{name}: a leak or another problem than the profile's:\n{}",
+            show(r)
+        );
+    }
+}
+
 #[test]
 fn clean_files_report_nothing() {
     for (name, bytes) in clean_files() {
         let r = check(&bytes, &Options::default());
-        assert!(r.is_clean(), "{name} is not clean:\n{}", show(&r));
+        clean_or_outside(name, &r);
         assert_eq!(
             r.layers_run,
             Layer::DEFAULT.to_vec(),
@@ -723,7 +740,12 @@ fn clean_files_stay_clean_in_each_layer() {
     for (name, bytes) in clean_files() {
         for layer in Layer::ALL {
             let r = check(&bytes, &Options::only(&[layer]));
-            assert!(r.is_clean(), "{name} in {layer}:\n{}", show(&r));
+            if r.layers_run.is_empty() {
+                // A layer with nothing to look for runs nothing, and says so.
+                assert!(r.hits.is_empty(), "{name} in {layer}:\n{}", show(&r));
+                continue;
+            }
+            clean_or_outside(name, &r);
         }
     }
 }
@@ -791,7 +813,11 @@ fn a_second_revision_fails_the_single_revision_rule() {
         ..Spec::default()
     };
     let one = dir.put("one.pdf", &benign().build());
-    assert!(verify(&one, &spec, &Options::default()).unwrap().is_clean());
+    // One revision: no hit of the rule (the attachment and scripts of the file are outside the
+    // canonical profile, which is all that keeps it from being clean).
+    assert!(clean_but_outside_profile(
+        &verify(&one, &spec, &Options::default()).unwrap()
+    ));
     let two = dir.put(
         "two.pdf",
         &benign().build_with_new_content(&page(b"(Quarterly report) Tj"), false),

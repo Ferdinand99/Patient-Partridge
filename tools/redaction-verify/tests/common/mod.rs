@@ -1,6 +1,7 @@
-//! Test files, written byte by byte in code (no binary fixtures in the repository), and the
-//! helpers to run the verifier on them. Nothing here uses PDFium or any PDF library: a mistake in
-//! the code under test cannot make a fixture look clean.
+//! Test files, written byte by byte in code, and the helpers to run the verifier on them. Nothing
+//! here uses PDFium or any PDF library: a mistake in the code under test cannot make a fixture look
+//! clean. (The only files kept as bytes are those of the reviews, `tests/fixtures/review`, which
+//! must stay what was found; `tests/canon.rs` has PDFium write the files of the engine.)
 #![allow(dead_code)]
 
 pub mod fonts;
@@ -178,6 +179,14 @@ impl Pdf {
         let prev = self
             .last_xref
             .map_or(String::new(), |p| format!(" /Prev {p}"));
+        // A full rewrite by PDFium always writes a file identifier, and the canonical profile
+        // wants one.
+        let id = if trailer.contains("/ID") {
+            ""
+        } else {
+            " /ID [<5061727472696467652D74657374> <5061727472696467652D74657374>]"
+        };
+        let prev = format!("{id}{prev}");
         self.buf.extend(
             format!("trailer\n<< /Size {size} {trailer}{prev} >>\nstartxref\n{start}\n%%EOF\n")
                 .into_bytes(),
@@ -296,6 +305,19 @@ impl Doc {
     }
 
     /// A document that has every place where text can hide, all with harmless values.
+    /// [`Doc::rich`] without what the canonical profile leaves out (an attachment, scripts and
+    /// associated files, a thumbnail, private data): the document-level places that a file of the
+    /// engine can have.
+    pub fn rich_in_profile() -> Doc {
+        Doc {
+            thumb: None,
+            piece_info: None,
+            attachment: None,
+            actions: false,
+            ..Doc::rich()
+        }
+    }
+
     pub fn rich() -> Doc {
         Doc {
             info: Some(b"/Title (Quarterly report) /Author (Finance team)".to_vec()),
@@ -860,7 +882,24 @@ pub struct Run {
     pub out: String,
 }
 
+/// The start of every problem of the canonical profile (`src/canon.rs`).
+pub const PROFILE: &str = "canonical profile: ";
+
+/// A report with no leak whose only problems are those of the canonical profile: the checks found
+/// nothing, and the file is outside the shape that the engine writes, so it is "could not check".
+pub fn clean_but_outside_profile(r: &redaction_verify::Report) -> bool {
+    r.hits.is_empty() && !r.problems.is_empty() && r.problems.iter().all(|p| p.starts_with(PROFILE))
+}
+
 impl Run {
+    /// Exit status 2 with no leak, and every problem one of the canonical profile.
+    pub fn outside_profile_only(&self) -> bool {
+        self.code == 2
+            && !self.out.contains("LEAK ")
+            && !self.problems().is_empty()
+            && self.problems().iter().all(|p| p.starts_with(PROFILE))
+    }
+
     /// The layers named in the `LEAK layer=..` lines.
     pub fn layers(&self) -> std::collections::BTreeSet<String> {
         self.out

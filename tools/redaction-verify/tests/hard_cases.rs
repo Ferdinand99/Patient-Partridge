@@ -28,6 +28,9 @@ enum Expect {
     /// is found.
     Leak(&'static [&'static str]),
     Clean,
+    /// Nothing is found in any layer, and the file is outside the canonical profile (encrypted, for
+    /// example): could not check, with the profile's problems only.
+    OutsideProfile,
 }
 
 struct Case {
@@ -577,7 +580,7 @@ BT /F2 12 Tf 72 600 Td {} Tj ET
         "an encrypted file whose old revision has another title",
         old_info(b"Ola Norman"),
         spec.clone(),
-        Clean,
+        OutsideProfile,
     ));
 
     // Glyph numbers that are small numbers, written as raw bytes in literal strings. A
@@ -662,7 +665,8 @@ BT /F2 12 Tf 72 600 Td {} Tj ET
         "a stream of binary data that is neither image, font nor content",
         fx.build(),
         scrubbed_spec(NEEDLE),
-        Clean,
+        // Nothing uses it: outside the canonical profile.
+        OutsideProfile,
     ));
 
     // A single code inside a range of a character map.
@@ -942,6 +946,9 @@ fn each_leak_is_seen_by_exactly_the_expected_layers() {
                 assert_eq!(r.code, 0, "{}: not clean\n{}", c.name, r.out);
                 assert!(r.out.contains("clean"), "{}: {}", c.name, r.out);
             }
+            Expect::OutsideProfile => {
+                assert!(r.outside_profile_only(), "{}\n{}", c.name, r.out);
+            }
         }
     }
 }
@@ -983,7 +990,8 @@ fn with_the_expected_layers_off_nothing_is_found() {
 #[test]
 fn clean_files_are_clean_in_each_layer() {
     for c in cases() {
-        if !matches!(c.expect, Expect::Clean) {
+        let outside = matches!(c.expect, Expect::OutsideProfile);
+        if !matches!(c.expect, Expect::Clean) && !outside {
             continue;
         }
         for layer in [
@@ -999,7 +1007,9 @@ fn clean_files_are_clean_in_each_layer() {
             // A layer that has nothing to look for in this spec says so (exit 2); it does not
             // say "clean".
             assert!(
-                r.code == 0 || (r.code == 2 && r.out.contains("nothing was checked")),
+                r.code == 0
+                    || (r.code == 2 && r.out.contains("nothing was checked"))
+                    || (outside && r.outside_profile_only()),
                 "{} in {layer}:\n{}",
                 c.name,
                 r.out

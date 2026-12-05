@@ -466,19 +466,23 @@ fn check_box(ap: &str) -> Bytes {
     fx.extra.insert(
         44,
         format!(
-            "<< /Type /Annot /Subtype /Widget /FT /Btn /T (c1) /Rect [72 400 122 450] /P 3 0 R \
+            "<< /Type /Annot /Subtype /Widget /FT /Btn /Rect [72 400 122 450] /P 3 0 R \
              /F 4 /AS /Off /AP {ap} >>"
         )
         .into_bytes(),
     );
-    fx.extra.insert(
-        46,
-        stream_obj(
-            "/Type /XObject /Subtype /Form /BBox [0 0 50 50]",
-            &[b"q 1 0 0 1 -72 -400 cm ".as_slice(), SIG, b"Q"].concat(),
-            true,
-        ),
-    );
+    // The signature state, when the appearance names it (an object that nothing uses is outside
+    // the canonical profile).
+    if ap.contains("46 0 R") {
+        fx.extra.insert(
+            46,
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 50 50]",
+                &[b"q 1 0 0 1 -72 -400 cm ".as_slice(), SIG, b"Q"].concat(),
+                true,
+            ),
+        );
+    }
     fx.extra.insert(
         47,
         stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 50 50]", b"", true),
@@ -515,9 +519,10 @@ fn a_state_that_is_not_shown_now_is_a_leak() {
 fn the_appearance_that_a_viewer_picks_decides_whether_it_draws_from_the_entries() {
     // I43 (fta2, wdg1): /AS names a state that /N does not have. Poppler has no normal appearance,
     // and draws the annotation from its entries: the text of /Contents, the value of the field.
+    // The box is in the content of the page.
     let annotated = |annot: &str, form: bool| {
-        let mut fx = Fx::new(BENIGN);
-        fx.page_extra.push_str(" /Annots [44 0 R 42 0 R]");
+        let mut fx = Fx::new(&[BENIGN, b"0 g 72 400 50 50 re f\n".as_slice()].concat());
+        fx.page_extra.push_str(" /Annots [44 0 R]");
         if form {
             fx.catalog_extra.push_str(" /AcroForm 48 0 R");
             fx.extra
@@ -527,19 +532,6 @@ fn the_appearance_that_a_viewer_picks_decides_whether_it_draws_from_the_entries(
         fx.extra.insert(
             45,
             stream_obj("/Type /XObject /Subtype /Form /BBox [0 0 50 50]", b"", true),
-        );
-        fx.extra.insert(
-            42,
-            b"<< /Type /Annot /Subtype /Square /Rect [72 400 122 450] /F 4 /AP << /N 43 0 R >> >>"
-                .to_vec(),
-        );
-        fx.extra.insert(
-            43,
-            stream_obj(
-                "/Type /XObject /Subtype /Form /BBox [0 0 50 50]",
-                b"0 g 0 0 50 50 re f",
-                true,
-            ),
         );
         fx.build()
     };
@@ -575,13 +567,33 @@ fn the_appearance_that_a_viewer_picks_decides_whether_it_draws_from_the_entries(
         SPEC,
         "text of an annotation over a redaction region",
     );
-    // The control: the same with no text in its entries.
-    clean(
-        "a free text with no text whose /AS names its empty state",
+    // The same with no text in its entries: nothing is shown, but only an empty widget may lie
+    // over a region (re-review 8, I51), so it is not judged.
+    let r = cli(
         &annotated(
             "<< /Type /Annot /Subtype /FreeText /Rect [72 400 122 450] /F 4 \
              /DA (/Helv 9 Tf 0 g) /AP << /N << /Off 45 0 R >> >> /AS /Off >>",
             false,
+        ),
+        Some(SPEC),
+        &[],
+        &[],
+    );
+    assert_eq!(r.code, 2, "{}", r.out);
+    assert!(
+        r.problems()
+            .iter()
+            .any(|p| p.contains("only a widget with no text and no action may lie over a region")),
+        "{}",
+        r.out
+    );
+    // An empty widget over the region is the one annotation that may lie there: clean.
+    clean(
+        "an empty text field whose /AS names its empty state",
+        &annotated(
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /Rect [72 400 122 450] \
+             /F 4 /DA (/Helv 9 Tf 0 g) /AP << /N << /Off 45 0 R >> >> /AS /Off >>",
+            true,
         ),
         SPEC,
     );
