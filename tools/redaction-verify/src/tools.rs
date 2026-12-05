@@ -371,7 +371,9 @@ fn pdfium_helper() -> String {
         return p;
     }
     let name = format!("redaction-verify-pdfium{}", std::env::consts::EXE_SUFFIX);
-    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf))
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
     {
         for d in [Some(dir.clone()), dir.parent().map(Path::to_path_buf)]
             .into_iter()

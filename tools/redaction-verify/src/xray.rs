@@ -18,17 +18,28 @@
 //!     page background that holds the region, at most two rules that cross it) is taken away,
 //!     so that what it covered shows;
 //!   - a shading painted with `sh` is dropped unless it can reach a region, and then its colours
-//!     are made black.
+//!     are made black;
+//!   - the glyph box of a Type 3 procedure (`d1`) becomes `d0`, so that no renderer caches the
+//!     glyph in a bitmap of that box and clips what the procedure paints outside it.
 //! - Every graphics state: constant alpha 1, no soft mask, no blend mode, no transfer function.
-//! - Every image object is replaced by an image mask that paints nothing.
+//! - Every image object is replaced by an image mask that paints nothing. The x-ray render does not
+//!   see images; `regions` compares every sample of every image under a region instead, and an
+//!   image it cannot cover is "could not check".
 //! - Optional content: the `/OCProperties` and every `/OC` entry go, so that every layer is on.
 //! - Pages: no `/CropBox` and no `/UserUnit` (the render is of the media box), no `/Group`.
-//! - Annotations: the Invisible, Hidden and NoView flags are cleared, the opacity is 1.
+//! - Annotations: the Invisible, Hidden, NoView and ToggleNoView flags are cleared, the opacity is
+//!   1, and every state of every appearance and every icon of a widget is added as an annotation of
+//!   its own (see [`Builder::add_state_annotations`]).
+//! - Forms: the `/BBox` of every form that the walk saw drawn is widened to hold the page wherever
+//!   the form is drawn (`Marks::form_reach`), so that what the box clips away is drawn too. An
+//!   annotation appearance keeps its box, because the box places it on the page; a copy of it with
+//!   the wide box is drawn from the page content with the matrix that the walk placed it with, and
+//!   a form of the page that is also an appearance is drawn through that copy.
 //!
 //! Whatever the rewrite meets and cannot neutralise with certainty (an operator that is not in the
 //! profile, an operand that is not clean, an inline image whose end is in doubt, a stream that
-//! cannot be decoded, a shading of a type that cannot be made black) is a problem and the render
-//! is not done: the check ends with "could not check".
+//! cannot be decoded, a shading of a type that cannot be made black, an appearance that cannot be
+//! copied) is a problem and the render is not done: the check ends with "could not check".
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -36,7 +47,7 @@ use std::fmt::Write as _;
 use crate::content::{for_each_op, Op, Operand};
 use crate::pdfobj::{Doc, Obj};
 use crate::profile;
-use crate::walk::{Marks, StreamId};
+use crate::walk::{Marks, StreamId, M};
 
 /// Keys that are dropped from every dictionary: optional content, the boxes that make a viewer
 /// draw less than the media box, transparency groups.
@@ -50,9 +61,8 @@ const DROPPED_KEYS: [&str; 6] = [
 ];
 
 /// Keys of a graphics state parameter dictionary that make a viewer draw less, or differently.
-const GRAPHICS_STATE_DROPPED: [&str; 9] = [
-    "SMask", "BM", "TR", "TR2", "OP", "op", "OPM", "TK", "AIS",
-];
+const GRAPHICS_STATE_DROPPED: [&str; 9] =
+    ["SMask", "BM", "TR", "TR2", "OP", "op", "OPM", "TK", "AIS"];
 
 /// The annotation flags Invisible (1), Hidden (2), NoView (32) and ToggleNoView (256).
 const HIDING_FLAGS: i64 = 1 | 2 | 32 | 256;
@@ -63,6 +73,9 @@ pub struct Plan<'a> {
     /// page. Pages that are not here are written with no content.
     pub pages: &'a BTreeMap<u32, Vec<u8>>,
     pub marks: &'a Marks,
+    /// The annotation appearances that the walk placed on each page that is rendered: the form,
+    /// the matrix that a viewer draws it with, and the resources it uses.
+    pub appearances: &'a BTreeMap<u32, Vec<(u32, M, Obj)>>,
 }
 
 /// Why the x-ray copy cannot be made, in words.
@@ -100,6 +113,17 @@ struct Builder<'a> {
     /// [`Builder::add_state_annotations`]), and the objects that they are.
     extra_annots: HashMap<u32, Vec<u32>>,
     extra_objects: Vec<(u32, Obj)>,
+    /// Objects that are dictionaries of XObjects (`/XObject` of resources, by reference).
+    xobject_maps: HashSet<u32>,
+    /// The appearance streams of the annotations: their `/BBox` places them, so it stays, and a
+    /// copy with a wide box is drawn from the page content instead (see [`Builder::run`]).
+    appearance_streams: HashSet<u32>,
+    /// The copy of each appearance stream that the walk placed, by the object number of the
+    /// stream.
+    copies: BTreeMap<u32, u32>,
+    /// For each page that is rendered and has appearances: the form that draws their copies, and
+    /// the name it has in the resources of the page.
+    page_forms: HashMap<u32, (u32, String)>,
 }
 
 impl<'a> Builder<'a> {
@@ -129,6 +153,10 @@ impl<'a> Builder<'a> {
             root,
             extra_annots: HashMap::new(),
             extra_objects: Vec::new(),
+            xobject_maps: HashSet::new(),
+            appearance_streams: HashSet::new(),
+            copies: BTreeMap::new(),
+            page_forms: HashMap::new(),
         }
     }
 
@@ -147,20 +175,47 @@ impl<'a> Builder<'a> {
         // What the pages and the graphics states are.
         for (page, _) in doc.pages() {
             self.pages.insert(page.num);
-            match doc.dget(&page.value, "Annots") {
-                Obj::Array(a) => {
-                    for x in a {
-                        if let Obj::Ref(n) = x {
-                            self.annots.insert(*n);
-                        }
+            if let Obj::Array(a) = doc.dget(&page.value, "Annots") {
+                for x in a {
+                    if let Obj::Ref(n) = x {
+                        self.annots.insert(*n);
                     }
                 }
-                _ => {}
             }
             collect_refs(&page.value, "Contents", doc, &mut self.page_streams);
+            // Every appearance stream of every annotation: its /BBox places it on the page.
+            if let Obj::Array(a) = doc.dget(&page.value, "Annots") {
+                for x in a {
+                    let ad = doc.resolve(x);
+                    let mut streams = Vec::new();
+                    crate::regions::all_appearance_streams(doc, ad, &mut streams);
+                    self.appearance_streams.extend(streams);
+                }
+            }
         }
         for e in doc.entries() {
             self.find_graphics_states(&e.value, 0);
+        }
+        // A copy of every appearance stream that the walk placed: the same content, with a box
+        // that holds the page wherever it is drawn.
+        let placed: Vec<u32> = self
+            .appearance_streams
+            .iter()
+            .copied()
+            .filter(|n| self.plan.marks.form_reach.contains_key(n))
+            .collect();
+        for n in placed {
+            self.copies.insert(n, self.next);
+            self.next += 1;
+        }
+        // The form that draws the copies of the appearances of a page, from its content.
+        for (&page, list) in self.plan.appearances {
+            if list.is_empty() || !self.plan.pages.contains_key(&page) {
+                continue;
+            }
+            let name = self.free_xobject_name(page);
+            self.page_forms.insert(page, (self.next, name));
+            self.next += 1;
         }
         self.out.extend_from_slice(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n");
         self.add_state_annotations();
@@ -184,6 +239,8 @@ impl<'a> Builder<'a> {
                     Kind::GraphicsState
                 } else if self.extg_maps.contains(&n) {
                     Kind::GraphicsStates
+                } else if self.xobject_maps.contains(&n) {
+                    Kind::XObjects
                 } else {
                     Kind::Plain
                 };
@@ -202,7 +259,9 @@ impl<'a> Builder<'a> {
                 _ => Vec::new(),
             };
             if self.content.contains(&n) && !self.page_streams.contains(&n) {
-                let Some(d) = doc.stream_data(e) else { continue };
+                let Some(d) = doc.stream_data(e) else {
+                    continue;
+                };
                 if let Some(p) = &d.problem {
                     self.problem(format!("the content stream {n} cannot be decoded: {p}"));
                     continue;
@@ -215,7 +274,36 @@ impl<'a> Builder<'a> {
                 }
                 match rewrite_content(&d.data, StreamId::Obj(n), self.plan.marks) {
                     Ok(data) => {
-                        dict.retain(|(k, _)| !matches!(k.as_str(), "Filter" | "DecodeParms" | "DP"));
+                        dict.retain(|(k, _)| {
+                            !matches!(k.as_str(), "Filter" | "DecodeParms" | "DP")
+                        });
+                        // The appearance stream itself keeps its box, which places it; its copy
+                        // gets the wide one. A form that is drawn with Do gets the wide box here.
+                        if let Some(copy) = self.copies.get(&n).copied() {
+                            let mut wide = dict.clone();
+                            self.widen_box(n, &mut wide);
+                            // The copy is drawn from a form of the page: an appearance with no
+                            // resources of its own gets the ones the walk gave it.
+                            if !wide.iter().any(|(k, _)| k == "Resources") {
+                                let res = self
+                                    .plan
+                                    .appearances
+                                    .values()
+                                    .flatten()
+                                    .find(|(s, _, _)| *s == n)
+                                    .map(|(_, _, r)| r.clone())
+                                    .unwrap_or(Obj::Null);
+                                let res = self.fix(&res, Kind::Plain);
+                                wide.push(("Resources".to_owned(), res));
+                            }
+                            // An appearance needs no subtype; a form drawn with Do does.
+                            wide.retain(|(k, _)| k != "Type" && k != "Subtype");
+                            wide.push(("Type".to_owned(), Obj::Name("XObject".to_owned())));
+                            wide.push(("Subtype".to_owned(), Obj::Name("Form".to_owned())));
+                            self.write_stream(copy, wide, &data);
+                        } else if !self.appearance_streams.contains(&n) {
+                            self.widen_box(n, &mut dict);
+                        }
                         self.write_stream(n, dict, &data);
                     }
                     Err(why) => self.problem(format!("the content stream {n}: {why}")),
@@ -228,14 +316,167 @@ impl<'a> Builder<'a> {
         for (n, v) in std::mem::take(&mut self.extra_objects) {
             self.write_object(n, &v);
         }
-        // The new content of the pages that are rendered.
+        // An appearance stream that was placed but is not a content stream by its role cannot
+        // be copied: what it draws is not known.
+        for (n, copy) in self.copies.clone() {
+            if !self.offsets.contains_key(&copy) {
+                self.problem(format!(
+                    "the appearance stream {n} could not be copied without the clip of its /BBox"
+                ));
+            }
+        }
+        // The forms that draw the copies of the appearances, with no clip but the page.
+        for (page, (form, _)) in self.page_forms.clone() {
+            self.write_page_form(page, form);
+        }
+        // The new content of the pages that are rendered: the copies of the appearances first,
+        // then the page.
         for (page, new) in page_content {
             let data = &self.plan.pages[&page];
             match rewrite_content(data, StreamId::Page(page), self.plan.marks) {
-                Ok(out) => self.write_stream(new, Vec::new(), &out),
+                Ok(out) => {
+                    let mut all = Vec::new();
+                    if let Some((_, name)) = self.page_forms.get(&page) {
+                        all.extend_from_slice(b"q ");
+                        write_name(&mut all, &latin1(name));
+                        all.extend_from_slice(b" Do Q\n");
+                    }
+                    all.extend_from_slice(&out);
+                    self.write_stream(new, Vec::new(), &all);
+                }
                 Err(why) => self.problem(format!("the content of the page object {page}: {why}")),
             }
         }
+    }
+
+    /// Sets the `/BBox` of a form to hold its own box and the page at every place where the walk
+    /// found it drawn, so that nothing that the box clips away stays hidden in the x-ray copy.
+    fn widen_box(&mut self, n: u32, dict: &mut Vec<(String, Obj)>) {
+        let Some(reach) = self.plan.marks.form_reach.get(&n).copied() else {
+            return;
+        };
+        let own = dict
+            .iter()
+            .find(|(k, _)| k == "BBox")
+            .and_then(|(_, b)| profile::exact_numbers(b, self.doc, 4));
+        let mut b = match own {
+            Some(v) => crate::walk::union(
+                &[
+                    v[0].min(v[2]),
+                    v[1].min(v[3]),
+                    v[0].max(v[2]),
+                    v[1].max(v[3]),
+                ],
+                &reach,
+            ),
+            None => reach,
+        };
+        // One unit more on every side, against rounding at the edge of the page.
+        let pad = 1.0 + 1e-6 * (b[2] - b[0]).abs().max((b[3] - b[1]).abs());
+        b = [b[0] - pad, b[1] - pad, b[2] + pad, b[3] + pad];
+        if b.iter().any(|v| !v.is_finite()) {
+            self.problem(format!(
+                "the form object {n} cannot be given a box that holds the page"
+            ));
+            return;
+        }
+        dict.retain(|(k, _)| k != "BBox");
+        dict.push((
+            "BBox".to_owned(),
+            Obj::Array(b.iter().map(|v| Obj::Real(*v)).collect()),
+        ));
+    }
+
+    /// A name for the form of the copies of the appearances that the resources of the page do not
+    /// use.
+    fn free_xobject_name(&self, page: u32) -> String {
+        let res = self.page_resources(page);
+        let xo = self.doc.resolve(self.doc.dget(&res, "XObject"));
+        let mut name = "XrayAppearances".to_owned();
+        let mut i = 0;
+        while xo.get(&name).is_some() {
+            i += 1;
+            name = format!("XrayAppearances{i}");
+        }
+        name
+    }
+
+    /// The resources of a page, inherited from the page tree when the page has none.
+    fn page_resources(&self, page: u32) -> Obj {
+        let doc = self.doc;
+        let Some(mut cur) = doc.latest(page).map(|e| &e.value) else {
+            return Obj::Null;
+        };
+        for _ in 0..40 {
+            if let Some(r) = cur.get("Resources") {
+                return doc.resolve(r).clone();
+            }
+            match cur.get("Parent") {
+                Some(p) => cur = doc.resolve(p),
+                None => break,
+            }
+        }
+        Obj::Null
+    }
+
+    /// The form that draws, for one page, the copy of every appearance that the walk placed there,
+    /// with the matrix that a viewer draws it with.
+    fn write_page_form(&mut self, page: u32, form: u32) {
+        let list = self
+            .plan
+            .appearances
+            .get(&page)
+            .cloned()
+            .unwrap_or_default();
+        let mut content = Vec::new();
+        let mut xobjects: Vec<(String, Obj)> = Vec::new();
+        for (i, (n, m, _)) in list.iter().enumerate() {
+            let Some(copy) = self.copies.get(n).copied() else {
+                self.problem(format!(
+                    "the appearance stream {n} was placed but has no copy without the clip of its /BBox"
+                ));
+                continue;
+            };
+            let name = format!("A{i}");
+            let _ = writeln!(
+                OutWriter(&mut content),
+                "q {} {} {} {} {} {} cm /{name} Do Q",
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                m[5]
+            );
+            xobjects.push((name, Obj::Ref(copy)));
+        }
+        let media = self
+            .doc
+            .latest(page)
+            .and_then(|_| {
+                let mut cur = &self.doc.latest(page)?.value;
+                for _ in 0..40 {
+                    if let Some(b) = cur.get("MediaBox") {
+                        return profile::exact_numbers(b, self.doc, 4);
+                    }
+                    cur = self.doc.resolve(cur.get("Parent")?);
+                }
+                None
+            })
+            .unwrap_or_else(|| vec![-1e5, -1e5, 1e5, 1e5]);
+        let dict = vec![
+            ("Type".to_owned(), Obj::Name("XObject".to_owned())),
+            ("Subtype".to_owned(), Obj::Name("Form".to_owned())),
+            (
+                "BBox".to_owned(),
+                Obj::Array(media.iter().map(|v| Obj::Real(*v)).collect()),
+            ),
+            (
+                "Resources".to_owned(),
+                Obj::Dict(vec![("XObject".to_owned(), Obj::Dict(xobjects))]),
+            ),
+        ];
+        self.write_stream(form, dict, &content);
     }
 
     /// A renderer draws one appearance of an annotation (the normal one, or the state that `/AS`
@@ -262,20 +503,7 @@ impl<'a> Builder<'a> {
                     continue;
                 };
                 let mut streams: Vec<u32> = Vec::new();
-                if let Some(ap) = ad.get("AP").map(|x| doc.resolve(x)) {
-                    for state in ["N", "R", "D"] {
-                        if let Some(s) = ap.get(state) {
-                            crate::regions::appearance_streams(doc, s, &mut streams, 0);
-                        }
-                    }
-                }
-                if let Some(mk) = ad.get("MK").map(|x| doc.resolve(x)) {
-                    for icon in ["I", "RI", "IX"] {
-                        if let Some(s) = mk.get(icon) {
-                            crate::regions::appearance_streams(doc, s, &mut streams, 0);
-                        }
-                    }
-                }
+                crate::regions::all_appearance_streams(doc, ad, &mut streams);
                 for s in streams {
                     let n = self.next;
                     self.next += 1;
@@ -318,6 +546,11 @@ impl<'a> Builder<'a> {
         match v {
             Obj::Dict(d) => {
                 for (k, x) in d {
+                    if k == "XObject" {
+                        if let Obj::Ref(n) = x {
+                            self.xobject_maps.insert(*n);
+                        }
+                    }
                     if k == "ExtGState" {
                         match x {
                             Obj::Ref(n) => {
@@ -376,9 +609,20 @@ impl<'a> Builder<'a> {
                     }
                     let child = match (kind, k.as_str()) {
                         (_, "ExtGState") => Kind::GraphicsStates,
+                        (_, "XObject") => Kind::XObjects,
                         (Kind::GraphicsStates, _) => Kind::GraphicsState,
                         _ => Kind::Plain,
                     };
+                    // A form that is also an appearance is drawn through its copy, which has the
+                    // wide box.
+                    if kind == Kind::XObjects {
+                        if let Obj::Ref(m) = x {
+                            if let Some(c) = self.copies.get(m) {
+                                out.push((k.clone(), Obj::Ref(*c)));
+                                continue;
+                            }
+                        }
+                    }
                     out.push((k.clone(), self.fix(x, child)));
                 }
                 if kind == Kind::GraphicsState {
@@ -415,6 +659,30 @@ impl<'a> Builder<'a> {
             d.retain(|(k, _)| k != "Contents");
             if let Some(new) = page_content.get(&n) {
                 d.push(("Contents".to_owned(), Obj::Ref(*new)));
+            }
+            // The resources of the page, with the form that draws the copies of the appearances.
+            if let Some((form, name)) = self.page_forms.get(&n).cloned() {
+                let res = self.page_resources(n);
+                let mut res = match self.fix(&res, Kind::Plain) {
+                    Obj::Dict(r) => r,
+                    _ => Vec::new(),
+                };
+                let mut xobjects = match res.iter().find(|(k, _)| k == "XObject").map(|(_, v)| v) {
+                    Some(Obj::Dict(x)) => x.clone(),
+                    Some(Obj::Ref(m)) => match self.doc.latest(*m).map(|e| e.value.clone()) {
+                        Some(v) => match self.fix(&v, Kind::XObjects) {
+                            Obj::Dict(x) => x,
+                            _ => Vec::new(),
+                        },
+                        None => Vec::new(),
+                    },
+                    _ => Vec::new(),
+                };
+                xobjects.push((name, Obj::Ref(form)));
+                res.retain(|(k, _)| k != "XObject");
+                res.push(("XObject".to_owned(), Obj::Dict(xobjects)));
+                d.retain(|(k, _)| k != "Resources");
+                d.push(("Resources".to_owned(), Obj::Dict(res)));
             }
             if let Some(more) = self.extra_annots.get(&n) {
                 let mut all: Vec<Obj> = match self
@@ -456,7 +724,7 @@ impl<'a> Builder<'a> {
 
     fn start_object(&mut self, n: u32) {
         self.offsets.insert(n, self.out.len());
-        let _ = write!(OutWriter(&mut self.out), "{n} 0 obj\n");
+        let _ = writeln!(OutWriter(&mut self.out), "{n} 0 obj");
     }
 
     fn write_object(&mut self, n: u32, v: &Obj) {
@@ -483,7 +751,7 @@ impl<'a> Builder<'a> {
         for n in 1..size {
             match self.offsets.get(&n) {
                 Some(o) => {
-                    let _ = write!(OutWriter(&mut self.out), "{o:010} 00000 n \n");
+                    let _ = writeln!(OutWriter(&mut self.out), "{o:010} 00000 n ");
                 }
                 None => self.out.extend_from_slice(b"0000000000 65535 f \n"),
             }
@@ -504,6 +772,8 @@ enum Kind {
     GraphicsStates,
     /// A graphics state parameter dictionary.
     GraphicsState,
+    /// A dictionary of XObjects.
+    XObjects,
 }
 
 /// The references under `key` of a dictionary (a reference, an array of them, a reference to an
@@ -690,9 +960,15 @@ fn rewrite_op(op: &Op, id: StreamId, marks: &Marks, out: &mut Vec<u8>) -> Result
                 6 => 2,
                 m => m,
             };
-            let _ = write!(OutWriter(out), "{mode} Tr\n");
+            let _ = writeln!(OutWriter(out), "{mode} Tr");
             Ok(())
         }
+        // The glyph box of a Type 3 glyph lets a renderer cache the glyph in a bitmap of that
+        // size, which clips what the procedure paints outside it. `d0` has no box.
+        b"d1" => match op.args.get(..2) {
+            Some([wx, wy]) => emit(out, &[wx.clone(), wy.clone()], b"d0"),
+            _ => Err("d1 without its widths".to_owned()),
+        },
         b"sh" => {
             if marks.sh.get(&(id, op.offset)).copied().unwrap_or(false) {
                 emit(out, &op.args, op.name)
@@ -725,7 +1001,10 @@ mod tests {
         let r = rewrite("BT 3 Tr (a) Tj 7 Tr (b) Tj 4 Tr 5 Tr 6 Tr 1 Tr ET");
         assert!(r.contains("0 Tr\n<61> Tj"), "{r}");
         assert!(r.contains("0 Tr\n<62> Tj"), "{r}");
-        assert!(!r.contains("3 Tr") && !r.contains("7 Tr") && !r.contains("4 Tr"), "{r}");
+        assert!(
+            !r.contains("3 Tr") && !r.contains("7 Tr") && !r.contains("4 Tr"),
+            "{r}"
+        );
         assert!(r.contains("1 Tr\n2 Tr\n1 Tr"), "{r}");
     }
 
@@ -735,8 +1014,14 @@ mod tests {
             "q 10 10 50 50 re W n /OC /MC0 BDC 1 1 1 rg 0.5 g /Cs1 cs 0.2 0.3 0.4 sc /P1 scn \
              0 0 0 1 K 10 10 20 20 re f EMC BI /W 1 /H 1 /BPC 8 /CS /G ID \x00 EI Q",
         );
-        assert!(!r.contains(" W") && !r.contains("BDC") && !r.contains("EMC"), "{r}");
-        assert!(!r.contains("rg") && !r.contains("sc") && !r.contains(" cs"), "{r}");
+        assert!(
+            !r.contains(" W") && !r.contains("BDC") && !r.contains("EMC"),
+            "{r}"
+        );
+        assert!(
+            !r.contains("rg") && !r.contains("sc") && !r.contains(" cs"),
+            "{r}"
+        );
         assert!(!r.contains("BI"), "{r}");
         assert!(r.contains("0 g\n") && r.contains("0 G\n"), "{r}");
         assert!(r.contains("10 10 20 20 re"), "{r}");
@@ -756,19 +1041,15 @@ mod tests {
     fn a_free_fill_becomes_nothing_and_a_shading_goes_unless_it_reaches() {
         let mut m = Marks::default();
         let src = "0 g 72 400 50 50 re f /Sh1 sh";
-        let r = String::from_utf8(
-            rewrite_content(src.as_bytes(), StreamId::Page(1), &m).unwrap(),
-        )
-        .unwrap();
-        assert!(r.contains(" f\n") && !r.contains("sh"), "{r}");
+        let r = String::from_utf8(rewrite_content(src.as_bytes(), StreamId::Page(1), &m).unwrap())
+            .unwrap();
+        assert!(r.contains("re\nf\n") && !r.contains("sh"), "{r}");
         let at_f = src.find(" f").unwrap() + 1;
         let at_sh = src.find("/Sh1").unwrap();
         m.paint.insert((StreamId::Page(1), at_f), (true, false));
         m.sh.insert((StreamId::Page(1), at_sh), true);
-        let r = String::from_utf8(
-            rewrite_content(src.as_bytes(), StreamId::Page(1), &m).unwrap(),
-        )
-        .unwrap();
+        let r = String::from_utf8(rewrite_content(src.as_bytes(), StreamId::Page(1), &m).unwrap())
+            .unwrap();
         assert!(r.contains("\nn\n") && r.contains("sh"), "{r}");
     }
 }

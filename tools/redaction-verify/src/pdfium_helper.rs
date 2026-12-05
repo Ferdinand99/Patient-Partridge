@@ -83,7 +83,7 @@ fn run() -> Result<(), String> {
         return Err("PDFium drew an empty bitmap".to_owned());
     }
     let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-    for px in rgba.chunks_exact(4).take(w * h) {
+    for px in rgba.as_chunks::<4>().0.iter().take(w * h) {
         ppm.extend_from_slice(&px[..3]);
     }
     let mut f = std::fs::File::create(&a.out).map_err(|e| e.to_string())?;

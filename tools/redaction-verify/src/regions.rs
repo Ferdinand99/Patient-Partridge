@@ -1,39 +1,40 @@
 //! The region check: given the rectangles that were redacted, find out whether anything can still
-//! be seen inside them, or be seen again. There are three checks, and a region must pass all.
+//! be seen inside them, or be seen again. The contract with the redaction engine: once the box is
+//! taken away, neither renderer draws anything inside the region, and the images under it are one
+//! value in every sample. There are four checks, and a region must pass all.
 //!
-//! 1. The render. The page is drawn by Poppler (`pdftoppm`, a renderer that is not the engine under
-//!    test) at [`RENDER_DPI`]. Every device pixel whose whole square lies inside the region, less
-//!    a margin of [`RENDER_MARGIN`] pixels at the edge (anti-aliasing), must have the fill colour
-//!    of the region, or, if the spec names none, the middle colour of the region. This sees what
-//!    a reader sees: masks, patterns, vector shapes and text that was turned into outlines.
+//! 1. The render. The page as it is is drawn by Poppler (`pdftoppm`) at [`RENDER_DPI`]. Every
+//!    device pixel whose whole square lies inside the region, less a margin of [`RENDER_MARGIN`]
+//!    pixels at the edge (anti-aliasing), must have the fill colour of the region, or, if the spec
+//!    names none, the middle colour of the region: the box is there.
 //! 2. The images. The images drawn over the region (page content, forms, every state of every
-//!    annotation appearance, the icons of widgets, soft mask groups), also when they are turned,
-//!    are decoded, with their soft mask and mask, and the samples whose whole square lies inside
-//!    the region must all be one value (within a tolerance for a lossy codec). This does not
-//!    depend on the codec: a sample is what the decoder gives, however the engine stored the
-//!    image again.
-//! 3. The geometry. One interpreter ([`crate::walk`]) walks the content of the page, with a
-//!    complete graphics state, and every painting event (a glyph of any font, a path that is
-//!    filled or stroked, a clip path, a shading) is placed on the page. Any that meets the region
-//!    is a leak whatever its colour, clip, transparency, blend mode, render mode or optional
-//!    content, except geometry that carries nothing about what was under the region (the box that
-//!    redacts, a fill of one colour that contains the region, a rule that crosses it). What a
-//!    viewer cannot show now can be shown later. A glyph counts when its cell overlaps the region
-//!    with positive area, in every spec. What the walk does not fully understand, what is outside
-//!    the strict profile ([`crate::profile`]), is a problem.
+//!    annotation appearance, the icons of widgets, soft mask groups, Type 3 glyphs), also when they
+//!    are turned, are decoded with their soft mask and stencil mask, and every sample whose square
+//!    overlaps the region less the edge that the x-ray render leaves out ([`XRAY_MARGIN`]) must be
+//!    one value (within a tolerance for a lossy codec). The x-ray copy draws no image, so a sample
+//!    under the region that cannot be compared is a problem: the image is not covered.
+//! 3. The walk ([`crate::walk`]): where the images are, which paint carries nothing about a region
+//!    (the x-ray copy leaves it out), which shadings can reach one, which annotations a viewer draws
+//!    from their own entries, which forms are drawn where, and what is outside the strict profile
+//!    ([`crate::profile`]).
+//! 4. The x-ray render: the x-ray copy ([`crate::xray`]) drawn by Poppler and by PDFium (a helper
+//!    program). A pixel inside the region, less [`XRAY_MARGIN`], that is not white in either is a
+//!    leak. Poppler is the judge and PDFium a veto: a render that fails, from either, is a problem,
+//!    and a clean PDFium render never stands in for a Poppler render that is missing.
 //!
 //! Where the check cannot be done (a codec that is not decoded, a mask that cannot be read, a
-//! region too small to leave a pixel after the margin, a render that fails, content whose bounds
-//! are not known, a walk that needs more steps or time than its budget) it is a problem.
+//! region too small to leave a pixel after the margin, a render that fails, content that the walk
+//! or the x-ray copy does not fully understand, a walk that needs more steps or time than its
+//! budget) it is a problem.
 //!
 //! A JPEG changes the pixels near the edge of what was blanked. A block of samples that the edge of
 //! the region cuts (8 x 8 samples, 16 x 16 with subsampled colour) has the ringing of the codec all
-//! over it, and the colour of its samples spreads into the samples next to it. Those samples are
-//! left out of both the image check and the render check; a sample is compared only when every
-//! block that its colour comes from lies wholly inside the region. The rest may differ from one
-//! value by what the quantisation of a flat block allows, from the tables that the components of the
-//! image use (see [`JPEG_TOLERANCE_CAP`]). The blocks are in the grid of the image, so a turned
-//! image is looked at the same way as one that is not.
+//! over it, and the colour of its samples spreads into the samples next to it. A sample is compared
+//! only when every block that its colour comes from lies wholly inside the region; the samples
+//! under the region in the other blocks are not covered, so such a region is "could not check". The
+//! compared samples may differ from one value by what the quantisation of a flat block allows, from
+//! the tables that the components of the image use (see [`JPEG_TOLERANCE_CAP`]). The blocks are in
+//! the grid of the image, so a turned image is looked at the same way as one that is not.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -46,7 +47,7 @@ use crate::pdfobj::{Doc, Entry, Obj};
 use crate::profile::exact_numbers;
 use crate::tools;
 use crate::walk::{
-    bounds, matrix_of, overlaps, Budget, Marks, Placement, Source, Target, Walker, M,
+    bounds, invert, matrix_of, overlaps, union, Budget, Marks, Placement, Source, Target, Walker, M,
 };
 use crate::xray;
 use crate::{Hit, Layer, Region, Report, Result, Subject, RENDER_DPI, RENDER_MARGIN, XRAY_MARGIN};
@@ -55,15 +56,6 @@ use crate::{Hit, Layer, Region, Report, Result, Subject, RENDER_DPI, RENDER_MARG
 const MAX_RENDER_PIXELS: usize = 80_000_000;
 /// The most samples of one image that the check keeps track of.
 const MAX_IMAGE_SAMPLES: usize = 40_000_000;
-
-fn invert(m: &M) -> Option<M> {
-    let det = m[0] * m[3] - m[1] * m[2];
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let (a, b, c, d) = (m[3] / det, -m[1] / det, -m[2] / det, m[0] / det);
-    Some([a, b, c, d, -(m[4] * a + m[5] * c), -(m[4] * b + m[5] * d)])
-}
 
 /// The decoded content of a page (its streams, one after the other), or why it cannot be read.
 pub(crate) fn contents(doc: &Doc, page: &Entry) -> std::result::Result<Vec<u8>, String> {
@@ -465,6 +457,11 @@ struct Zone {
 /// The result of looking at one set of samples under a region.
 struct Scan {
     covered: usize,
+    /// Samples under the region that could not be compared: the samples of a lossy image in a
+    /// block that the edge of the region cuts.
+    uncovered: usize,
+    /// The image is drawn with a matrix that collapses it, so where its samples are is not known.
+    degenerate: bool,
     differing: usize,
     /// The region is over more samples than the check keeps track of.
     too_large: bool,
@@ -483,19 +480,62 @@ fn median(samples: &[&[u8]], ncomp: usize) -> Vec<u8> {
         .collect()
 }
 
-/// The samples of `px` (drawn with `ctm`, which may turn it) whose whole square lies inside `rect`,
-/// and how many of them differ from the others by more than `tolerance`: from the middle value of
-/// all of them, or, for a JPEG whose region names its fill, from the fill. A JPEG is looked at
-/// only where a whole block, with the samples that take colour from it, lies inside the region.
+/// Whether the square of a sample, drawn on the page as the parallelogram `quad`, overlaps the
+/// rectangle `r` with positive area (separating axes: the two of the rectangle and the two of the
+/// parallelogram).
+fn quad_overlaps(quad: &[(f64, f64); 4], r: &[f64; 4]) -> bool {
+    let eps = 1e-6;
+    let b = bounds(quad);
+    if b[2] <= r[0] + eps || b[0] >= r[2] - eps || b[3] <= r[1] + eps || b[1] >= r[3] - eps {
+        return false;
+    }
+    let corners = [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])];
+    for i in 0..2 {
+        let (a, c) = (quad[0], quad[if i == 0 { 1 } else { 2 }]);
+        let (nx, ny) = (-(c.1 - a.1), c.0 - a.0);
+        let len = nx.hypot(ny);
+        if len < 1e-12 {
+            continue;
+        }
+        let proj = |p: &(f64, f64)| (p.0 * nx + p.1 * ny) / len;
+        let (qlo, qhi) = quad
+            .iter()
+            .map(proj)
+            .fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(v), h.max(v)));
+        let (rlo, rhi) = corners
+            .iter()
+            .map(proj)
+            .fold((f64::MAX, f64::MIN), |(l, h), v| (l.min(v), h.max(v)));
+        if qhi <= rlo + eps || qlo >= rhi - eps {
+            return false;
+        }
+    }
+    true
+}
+
+/// The samples of `px` (drawn with `ctm`, which may turn it) whose square overlaps `rect` less the
+/// edge that the x-ray render leaves out ([`XRAY_MARGIN`] device pixels at [`RENDER_DPI`], so a
+/// sample that the region covers only at its very edge is left out), and how many of them differ
+/// from the others by more than `tolerance`: from the middle value of all of them, or, for a JPEG
+/// whose region names its fill, from the fill. A JPEG is compared only where a whole block, with
+/// the samples that take colour from it, lies under the region; the samples under the region in a
+/// block that its edge cuts are counted as not covered.
 fn scan(px: &Pixels, ctm: &M, rect: [f64; 4], tolerance: u8, fill: Option<[u8; 3]>) -> Scan {
     let [rx0, ry0, rx1, ry1] = rect;
     let mut out = Scan {
         covered: 0,
+        uncovered: 0,
+        degenerate: false,
         differing: 0,
         too_large: false,
         checked: None,
     };
-    let Some(inv) = invert(ctm) else { return out };
+    let Some(inv) = invert(ctm) else {
+        out.degenerate = true;
+        return out;
+    };
+    let edge = XRAY_MARGIN as f64 * 72.0 / f64::from(RENDER_DPI);
+    let inner = [rx0 + edge, ry0 + edge, rx1 - edge, ry1 - edge];
     let uv: Vec<(f64, f64)> = [(rx0, ry0), (rx1, ry0), (rx0, ry1), (rx1, ry1)]
         .iter()
         .map(|(x, y)| apply(&inv, *x, *y))
@@ -514,16 +554,20 @@ fn scan(px: &Pixels, ctm: &M, rect: [f64; 4], tolerance: u8, fill: Option<[u8; 3
         out.too_large = true;
         return out;
     }
-    let eps = 1e-3;
     let inside = |col: usize, row: usize| -> bool {
+        if inner[2] <= inner[0] || inner[3] <= inner[1] {
+            return false;
+        }
         let (cx0, cx1) = (col as f64 / w, (col + 1) as f64 / w);
         let (cy0, cy1) = (1.0 - (row + 1) as f64 / h, 1.0 - row as f64 / h);
-        [(cx0, cy0), (cx1, cy0), (cx0, cy1), (cx1, cy1)]
-            .iter()
-            .all(|(u, v)| {
-                let (x, y) = apply(ctm, *u, *v);
-                x >= rx0 - eps && x <= rx1 + eps && y >= ry0 - eps && y <= ry1 + eps
-            })
+        // The corners in order round the square: (0, 1) and (0, 2) are its two sides.
+        let quad = [
+            apply(ctm, cx0, cy0),
+            apply(ctm, cx1, cy0),
+            apply(ctm, cx0, cy1),
+            apply(ctm, cx1, cy1),
+        ];
+        quad_overlaps(&quad, &inner)
     };
     let mut ins = vec![false; cols * rows];
     for r in 0..rows {
@@ -531,6 +575,7 @@ fn scan(px: &Pixels, ctm: &M, rect: [f64; 4], tolerance: u8, fill: Option<[u8; 3
             ins[r * cols + c] = inside(col0 + c, row0 + r);
         }
     }
+    let under = ins.iter().filter(|b| **b).count();
     let mut tol = i32::from(tolerance);
     // The fill as samples of this image (red, green, blue, or the gray of it).
     let expected: Option<Vec<u8>> =
@@ -627,6 +672,7 @@ fn scan(px: &Pixels, ctm: &M, rect: [f64; 4], tolerance: u8, fill: Option<[u8; 3
         }
     }
     out.covered = samples.len();
+    out.uncovered = under.saturating_sub(out.covered);
     if px.lossy.is_some() {
         out.checked = Some(Checked {
             none: false,
@@ -715,6 +761,15 @@ fn check_placement(
         Source::Inline(dict, data) => {
             let text = [b"<< ".as_slice(), dict, b" >>"].concat();
             match crate::pdfobj::parse(&text, 0) {
+                // A mask named in an inline image is not looked at here, so such an image is not
+                // covered.
+                Some((d, _))
+                    if ["Mask", "SMask", "SMaskInData", "SM"]
+                        .iter()
+                        .any(|k| d.get(k).is_some()) =>
+                {
+                    Err("an inline image with a mask".to_owned())
+                }
                 Some((d, _)) if d.get("F").is_none() && d.get("Filter").is_none() => {
                     let d = expand_inline(&d);
                     decode_image(
@@ -780,6 +835,20 @@ fn check_placement(
             None
         };
         let r = scan(&p, &pl.ctm, rect, own, fill);
+        if r.degenerate {
+            rep.problems.push(format!(
+                "images: {place}: {name} is drawn with a matrix that collapses it, so where its samples are is not known"
+            ));
+            continue;
+        }
+        if r.uncovered > 0 {
+            // The x-ray copy draws no image: a sample under the region that is not compared here
+            // is not checked at all.
+            rep.problems.push(format!(
+                "images: {place}: {} sample(s) of {name} under the region could not be compared one by one (a lossy codec changes the blocks that the edge of the region cuts), so the image is not covered; make the region cover whole blocks, or store the image without loss",
+                r.uncovered
+            ));
+        }
         if r.too_large {
             rep.problems.push(format!(
                 "images: {place}: the region is over more than {MAX_IMAGE_SAMPLES} samples of {name}, which is more than the check keeps track of"
@@ -1169,7 +1238,7 @@ fn check_render(
     }
 }
 
-//// Merges what one walk learned about the operators into what all walks learned.
+/// Merges what one walk learned about the operators into what all walks learned.
 fn merge(into: &mut Marks, from: Marks) {
     for (k, (free, kept)) in from.paint {
         let e = into.paint.entry(k).or_insert((false, false));
@@ -1178,6 +1247,10 @@ fn merge(into: &mut Marks, from: Marks) {
     }
     for (k, v) in from.sh {
         *into.sh.entry(k).or_insert(false) |= v;
+    }
+    for (k, b) in from.form_reach {
+        let e = into.form_reach.entry(k).or_insert(b);
+        *e = union(e, &b);
     }
 }
 
@@ -1215,6 +1288,7 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
     // What the x-ray copy needs: the content of the pages, and what the walks found about it.
     let mut marks = Marks::default();
     let mut contents_of: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
+    let mut appearances: BTreeMap<u32, Vec<(u32, M, Obj)>> = BTreeMap::new();
     let mut xray_ok = true;
     for (page_no, ris) in &by_page {
         let page_no = *page_no;
@@ -1307,6 +1381,7 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
             );
         }
         merge(&mut marks, std::mem::take(&mut w.marks));
+        appearances.insert(page.num, std::mem::take(&mut w.appearances));
     }
     if !xray_ok {
         rep.problem(
@@ -1315,7 +1390,12 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
         );
         return Ok(());
     }
-    xray_check(ctx, &doc, &by_page, &contents_of, &marks, rep);
+    let plan = xray::Plan {
+        pages: &contents_of,
+        marks: &marks,
+        appearances: &appearances,
+    };
+    xray_check(ctx, &doc, &by_page, &plan, rep);
     Ok(())
 }
 
@@ -1398,15 +1478,10 @@ fn xray_check(
     ctx: &Ctx,
     doc: &Doc,
     by_page: &BTreeMap<usize, Vec<usize>>,
-    contents_of: &BTreeMap<u32, Vec<u8>>,
-    marks: &Marks,
+    plan: &xray::Plan,
     rep: &mut Report,
 ) {
-    let plan = xray::Plan {
-        pages: contents_of,
-        marks,
-    };
-    let bytes = match xray::build(doc, &plan) {
+    let bytes = match xray::build(doc, plan) {
         Ok(b) => b,
         Err(problems) => {
             for p in problems {
@@ -1566,6 +1641,25 @@ pub(crate) fn appearance_streams(doc: &Doc, v: &Obj, out: &mut Vec<u32>, depth: 
     }
 }
 
+/// Every form that a viewer can draw for an annotation: all states of the normal, rollover and
+/// down appearances, and the icons of a widget (`/MK /I`, `/RI`, `/IX`).
+pub(crate) fn all_appearance_streams(doc: &Doc, ad: &Obj, out: &mut Vec<u32>) {
+    if let Some(ap) = ad.get("AP").map(|x| doc.resolve(x)) {
+        for state in ["N", "R", "D"] {
+            if let Some(s) = ap.get(state) {
+                appearance_streams(doc, s, out, 0);
+            }
+        }
+    }
+    if let Some(mk) = ad.get("MK").map(|x| doc.resolve(x)) {
+        for icon in ["I", "RI", "IX"] {
+            if let Some(s) = mk.get(icon) {
+                appearance_streams(doc, s, out, 0);
+            }
+        }
+    }
+}
+
 /// The annotations that draw something of their own, and that a viewer draws from their entries
 /// (`/InkList`, `/L`, `/Vertices`, `/QuadPoints`, `/Contents`, the value of a field) when they
 /// have no appearance stream.
@@ -1664,20 +1758,7 @@ fn annotations(w: &mut Walker, page: &Entry, container: [f64; 4], page_res: &Obj
     for a in annots {
         let ad = doc.resolve(a);
         let mut forms: Vec<u32> = Vec::new();
-        if let Some(ap) = ad.get("AP").map(|x| doc.resolve(x)) {
-            for state in ["N", "R", "D"] {
-                if let Some(s) = ap.get(state) {
-                    appearance_streams(doc, s, &mut forms, 0);
-                }
-            }
-        }
-        if let Some(mk) = ad.get("MK").map(|x| doc.resolve(x)) {
-            for icon in ["I", "RI", "IX"] {
-                if let Some(s) = mk.get(icon) {
-                    appearance_streams(doc, s, &mut forms, 0);
-                }
-            }
-        }
+        all_appearance_streams(doc, ad, &mut forms);
         let rect = match ad.get("Rect") {
             None => Vec::new(),
             Some(r) => {

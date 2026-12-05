@@ -160,6 +160,14 @@ pub fn run(ctx: &Ctx, rep: &mut Report) -> Result<()> {
         );
         return Ok(());
     }
+    // A region is judged by the images layer (the samples of the images and the x-ray render). A
+    // run without that layer has not checked the regions of the spec.
+    if !ctx.spec.regions.is_empty() && !ctx.on(Layer::Images) {
+        rep.problems.push(
+            "the spec names redaction regions and the images layer was not selected, so the regions were not checked"
+                .into(),
+        );
+    }
     let ran = |l: Layer| rep.layers_run.contains(&l);
     let (do_raw, do_qdf, do_text, do_structure, do_images) = (
         ran(Layer::Raw),

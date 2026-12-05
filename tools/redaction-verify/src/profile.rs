@@ -23,7 +23,20 @@
 //!    procedure that can be read and is walked: a Type 3 glyph paints what its procedure says,
 //!    where the pen puts it, and the pen follows the widths that the file gives.
 //! 4. **Annotations.** An annotation with the NoRotate flag on a page that is turned is refused
-//!    when it lies near a region (the walk cannot place its appearance).
+//!    when it lies near a region (the walk cannot place its appearance). An annotation that a
+//!    viewer draws from its own entries over a region is a leak when it has text, and refused when
+//!    it has none.
+//! 5. **Resources.** A font, form, image, graphics state, pattern or shading that a content stream
+//!    names and the resources do not have is refused.
+//! 6. **What the x-ray copy can neutralise.** A shading (`sh`) of a type other than 2 or 3 that
+//!    can reach a region, a form drawn with a matrix that collapses it (its box cannot be widened),
+//!    and an operator between `BX` and `EX` that is not in the table are refused.
+//! 7. **Images.** Every image under a region is compared sample by sample with its masks (the x-ray
+//!    copy draws no image). One that is not covered is refused: a codec or colour space that is not
+//!    decoded, a JPEG block that the edge of the region cuts, an inline image with a filter or a
+//!    mask, a collapsed matrix, an image in a tiling pattern (also through a nested pattern, a form,
+//!    a soft mask group or a Type 3 glyph in it), an image of a Type 3 glyph whose place is not
+//!    known.
 //!
 //! Not in the profile, because the render of the x-ray copy decides it: where the glyphs of a font
 //! are drawn. Fonts are not read for their metrics, their programs are not parsed, and no font

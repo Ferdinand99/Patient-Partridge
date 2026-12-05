@@ -22,44 +22,34 @@
 //! exit status 2), never "clean". A code that a font cannot map, a stream that may be content and
 //! cannot be read, a region too small to render, a mask that cannot be decoded: each is a problem.
 //!
-//! A redacted region is checked three ways, and it must pass all of them.
+//! A redacted region is checked four ways, and it must pass all of them (see `regions`
+//! and the README). The contract: once the box that redacts is taken away, neither renderer draws
+//! anything inside the region, and the images under it are one value in every sample.
 //!
-//! 1. The render. The page is rendered by Poppler (`pdftoppm`, an independent renderer) at
-//!    [`RENDER_DPI`], and every pixel whose whole square lies inside the region must have the fill
-//!    colour of the region (or, when the spec names none, the middle colour of the region), with a
-//!    margin of [`RENDER_MARGIN`] device pixels at the edge left out for anti-aliasing. This sees
-//!    what a reader sees: masks, patterns, vector shapes and text that was turned into outlines.
-//! 2. The images. Every image that lies over the region, also one that is turned, is decoded with
-//!    its soft mask and mask, and the samples whose whole square lies inside the region must be one
-//!    value. The pixels the region only partly covers are not looked at. A JPEG is looked at only
-//!    where a whole block, and the blocks that its colour spreads from, lie inside the region; the
-//!    rest of it is left out of the render check too, because the codec changed those pixels. A
-//!    JPEG with no such block under the region, or with quantisation tables so coarse that a flat
-//!    block may be off by more than 12 levels of 255, is "could not check".
-//! 3. The geometry. One interpreter walks the content of the page with a complete graphics state
-//!    (the stack of `q` and `Q`, the matrix, the clip, the colours, the dash pattern, the miter
-//!    limit, the text state, the text and line matrices), through forms, soft mask groups, every
-//!    state of every annotation appearance, the icons of a widget and the glyph procedures of
-//!    Type 3 fonts. Every painting event is placed on the page: a glyph of any font, a path that is
-//!    filled or stroked, a clip path, a shading. One that meets the region is a leak, whatever its
-//!    colour, clip, transparency, blend mode, render mode or optional content: it is in the file,
-//!    and shows when the box over it goes or the layer is turned on. A glyph is under a region when
-//!    its cell (its advance box across, the ascent and descent of its font up and down) overlaps
-//!    the region with positive area, in every spec; the redaction engine must remove every glyph
-//!    that does. Geometry that carries nothing about what was under the region is allowed: the box
-//!    that redacts, a fill of one rectangle in one device colour that holds the whole region, a
-//!    solid rule at most 2 points thick that crosses it, and a clip that is one rectangle that
-//!    holds it (see `walk`).
+//! 1. The render. The page as it is, drawn by Poppler (`pdftoppm`) at [`RENDER_DPI`], has the fill
+//!    colour of the region inside it (or one colour, when the spec names none), less an edge of
+//!    [`RENDER_MARGIN`] device pixels. This says that the box is there.
+//! 2. The images. Every image drawn over the region, also one that is turned, is decoded with its
+//!    soft mask and stencil mask, and every sample whose square overlaps the region (less the edge
+//!    of [`XRAY_MARGIN`] pixel) must be one value. A JPEG is compared in the blocks that lie wholly
+//!    under the region, with a tolerance from its quantisation tables, capped at 12 levels of 255.
+//!    A sample under the region that cannot be compared makes the image "not covered": could not
+//!    check.
+//! 3. The walk. One interpreter (`walk`) walks the content of the page with a complete graphics
+//!    state, through forms, soft mask groups, every state of every annotation appearance, the icons
+//!    of widgets and the glyph procedures of Type 3 fonts. It places the images (check 2), finds the
+//!    paint that carries nothing about a region (the box, a background that holds it, at most two
+//!    rules across it), the shadings that can reach a region and the annotations that a viewer
+//!    draws from their own entries, and reports what is outside the strict profile ([`profile`]).
+//! 4. The x-ray render. The tool's own code writes an x-ray copy of the file ([`xray`]) with nothing
+//!    left that could hide drawn content (no clips, no invisible text, every colour black, every
+//!    layer on, every annotation and state shown, the boxes of forms widened, the box itself taken
+//!    away, images empty), and Poppler and PDFium draw each region page of it. A pixel inside the
+//!    region that is not white in either render is a leak.
 //!
-//!    The geometry check gives exit status 0 only for content inside the strict profile (see
-//!    [`profile`] and the README): operators with exactly the operands of the specification,
-//!    matrices and boxes of exactly six or four numbers, the standard fonts with the standard
-//!    metrics and fonts whose program is in the file and agrees with their widths, Type 3 fonts
-//!    whose codes are named, horizontal writing only, no NoRotate annotation near a region, and
-//!    strokes with a miter limit of at most 10 and no dash on a path with joins. Whatever is
-//!    outside it, a token that a strict reader refuses, a name that cannot be found, bounds that
-//!    cannot be computed, a walk that needs more than its budget of steps or time, is "could not
-//!    check".
+//! Poppler and the tool's own code are the judge, PDFium a veto: exit status 0 needs both renders
+//! clean, and a PDFium helper or library that is missing or fails is "could not check", like a
+//! Poppler render that fails. No option gives exit status 0 with Poppler alone.
 //!
 //! Content streams are found from the structure of the file: the contents of a page, forms,
 //! appearances, patterns, Type 3 glyph procedures. A stream with such a role is always decoded as
@@ -78,7 +68,7 @@
 //! Known limits.
 //! - A font with no way to Unicode (a composite font without a `ToUnicode` map, an embedded
 //!   symbolic font without an encoding, the glyph numbers of a font program) makes the text shown
-//!   with it "could not check": the font program is not parsed.
+//!   with it "could not check" in the text layers: the font program is not parsed.
 //! - A code of a simple font or a `ToUnicode` map that has no character, or whose character is in
 //!   a private use area, is read as a gap of up to three characters, and a text that a gap could
 //!   turn into a phrase is "could not check". Another reading of the same font dictionary can
@@ -87,19 +77,17 @@
 //!   two annotation appearances, is not joined: each stream is read on its own. The same holds
 //!   for a word that is shown by one glyph of a Type 3 font that draws it (the glyph is a gap of
 //!   three characters at most).
-//! - Geometry in objects that no page draws (an orphan form, a pattern that is not used) is not
-//!   placed, because nothing says where it would be. The text of those objects is read.
-//! - Geometry is placed by its bounds, and bounds err on the side of a leak: a curve is bounded by
-//!   its control points, a stroke of straight segments by the segments and the widest line a viewer
-//!   draws, a glyph by its cell (see above), so text on the line next to a word can meet a region.
-//!   A line a few points from a region can be a leak. The ink of a glyph outside its cell is not
-//!   counted; the strict profile bounds how far it can be.
+//! - Text in glyphs that draw no ink is not seen by the x-ray render; the text layers read it when
+//!   the spec names it.
+//! - Content of objects that no region page draws (an orphan form, a pattern that is not used) is
+//!   read for text, not drawn.
 //! - A tool that starts a session of its own (`setsid` on Unix) is out of reach of the time limit;
 //!   the tool and the processes in its group (a job object on Windows) are stopped.
-//! - Images drawn through a tiling pattern are seen by the render only, and the check says so.
 //!
-//! It never calls PDFium and uses no PDF library of the app: the check stays independent of the
-//! code under test. Values to search for are never printed unless asked for; a hit names the
+//! The main program uses no PDF library. The x-ray copy is drawn with Poppler, and with PDFium as an
+//! extra signal in a helper program of its own (`redaction-verify-pdfium`) that gets only the x-ray
+//! copy. Exit status 0 needs Poppler. The tool runs in tests, CI and corpus runs only; it does not
+//! ship with the app. Values to search for are never printed unless asked for; a hit names the
 //! needle by kind, position and a short digest.
 
 use std::collections::BTreeSet;

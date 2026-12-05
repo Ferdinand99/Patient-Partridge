@@ -12,8 +12,9 @@
 //! leading, rise and render mode), the text and line matrices of `BT .. ET`, and the path that is
 //! being built. The interpreter follows forms (with `/Matrix` and `/BBox`), the groups of soft
 //! masks, annotation appearances and the glyph procedures of Type 3 fonts, and reads inline images.
-//! A tiling pattern is not followed: a fill with a pattern is the fill, and what the pattern draws
-//! is looked at only for images. It does not depend on what is visible: a render mode that draws
+//! A tiling pattern is not followed: a fill with a pattern is the fill (the x-ray copy paints it
+//! black), and what the pattern draws is looked at only for images, which make the check "could not
+//! check" (the sample check cannot place them). It does not depend on what is visible: a render mode that draws
 //! nothing, optional content that is off, a transparency of 0, a white colour and a clip that cuts
 //! everything away still count.
 //!
@@ -23,6 +24,9 @@
 //! - which fills and strokes carry nothing about a region ([`Marks`]), so that the x-ray copy can
 //!   leave them out and show what they cover;
 //! - which shadings can reach a region;
+//! - where each form is drawn, as the box in its own space that holds the page, so that the x-ray
+//!   copy can widen its `/BBox` to it ([`Marks::form_reach`]), and the annotation appearances with
+//!   the matrix that a viewer draws them with;
 //! - the annotations that a viewer draws from their own entries;
 //! - everything that is outside the strict profile.
 //!
@@ -82,6 +86,10 @@ pub struct Marks {
     pub paint: HashMap<(StreamId, usize), (bool, bool)>,
     /// An `sh` operator, by place: it can reach a region.
     pub sh: HashMap<(StreamId, usize), bool>,
+    /// For each form that is drawn, the box in its own space that holds the page (the media box)
+    /// at every place where it is drawn. The x-ray copy widens the `/BBox` of the form to it, so
+    /// that what the box clips away is drawn too.
+    pub form_reach: HashMap<u32, [f64; 4]>,
 }
 
 impl Marks {
@@ -116,6 +124,27 @@ impl Budget {
             time_max: time,
         }
     }
+}
+
+/// The inverse of a matrix, or `None` when it collapses the plane.
+pub fn invert(m: &M) -> Option<M> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let (a, b, c, d) = (m[3] / det, -m[1] / det, -m[2] / det, m[0] / det);
+    let r = [a, b, c, d, -(m[4] * a + m[5] * c), -(m[4] * b + m[5] * d)];
+    r.iter().all(|v| v.is_finite()).then_some(r)
+}
+
+/// The smallest box that holds both.
+pub fn union(a: &[f64; 4], b: &[f64; 4]) -> [f64; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
 }
 
 pub fn bounds(points: &[(f64, f64)]) -> [f64; 4] {
@@ -591,6 +620,12 @@ pub struct Walker<'a, 'd> {
     /// The bounds of the page, form, pattern or glyph that is being walked, in points: nothing
     /// that it paints is outside.
     container: [f64; 4],
+    /// The media box of the page: what a render of the page shows.
+    page_box: [f64; 4],
+    /// The annotation appearances that were walked: the form, the matrix that a viewer draws it
+    /// with, and the resources that it uses. The x-ray copy draws each of them again without the
+    /// clip of its box.
+    pub appearances: Vec<(u32, M, Obj)>,
     /// Where in the file the walk is, for the places in messages.
     trail: Vec<String>,
     fonts: HashMap<u32, Rc<Font>>,
@@ -644,6 +679,8 @@ impl<'a, 'd> Walker<'a, 'd> {
             out: Vec::new(),
             problems: Vec::new(),
             container,
+            page_box: container,
+            appearances: Vec::new(),
             trail: Vec::new(),
             fonts: HashMap::new(),
             procs: HashMap::new(),
@@ -1395,11 +1432,7 @@ impl<'a, 'd> Walker<'a, 'd> {
     fn show(&mut self, f: &mut Frame, items: &[ShownItem]) {
         // Text with no font, or a font that is not in the resources, draws nothing in a viewer; the
         // pen is not known after it.
-        let font = f
-            .gs
-            .font
-            .clone()
-            .unwrap_or_else(|| Rc::new(Font::plain()));
+        let font = f.gs.font.clone().unwrap_or_else(|| Rc::new(Font::plain()));
         let gs = f.gs.clone();
         let (size, h) = (gs.size, gs.scale);
         if (4..=7).contains(&gs.render) {
@@ -1587,6 +1620,10 @@ impl<'a, 'd> Walker<'a, 'd> {
         let name: String = name.iter().map(|b| char::from(*b)).collect();
         let fonts = self.doc.dget(res, "Font");
         let Some(entry) = fonts.get(&name) else {
+            self.problem(format!(
+                "the font /{name} set in {} cannot be found in the resources, so what its text draws is not known",
+                self.place()
+            ));
             return Some(Rc::new(Font::plain()));
         };
         Some(self.font_from(entry, &format!("/{name}"), res))
@@ -1665,9 +1702,11 @@ impl<'a, 'd> Walker<'a, 'd> {
         let base = doc.dget(font, "BaseFont").name().unwrap_or("");
         let widths = self.simple_widths(font).ok().flatten();
         let (first, last, list) = widths.clone().unwrap_or((0, -1, Vec::new()));
-        let embedded = doc.dget(font, "FontDescriptor").entries().iter().any(|(k, _)| {
-            matches!(k.as_str(), "FontFile" | "FontFile2" | "FontFile3")
-        });
+        let embedded = doc
+            .dget(font, "FontDescriptor")
+            .entries()
+            .iter()
+            .any(|(k, _)| matches!(k.as_str(), "FontFile" | "FontFile2" | "FontFile3"));
         let std = if embedded {
             None
         } else {
@@ -1874,6 +1913,28 @@ impl<'a, 'd> Walker<'a, 'd> {
                     .map(|r| self.doc.resolve(r).clone());
                 let res2 = own.unwrap_or_else(|| res.clone());
                 let full = mul(&m, &gs.ctm);
+                // The x-ray copy widens the box of the form to hold the whole page wherever the
+                // form is drawn, so that what the box clips away is drawn there too. A matrix that
+                // collapses the form leaves no such box.
+                match invert(&full) {
+                    Some(inv) if self.page_box.iter().all(|v| v.is_finite()) => {
+                        let p = self.page_box;
+                        let reach = bounds(&[
+                            apply(&inv, p[0], p[1]),
+                            apply(&inv, p[2], p[1]),
+                            apply(&inv, p[0], p[3]),
+                            apply(&inv, p[2], p[3]),
+                        ]);
+                        let e = self.marks.form_reach.entry(n).or_insert(reach);
+                        *e = union(e, &reach);
+                    }
+                    _ => {
+                        self.problem(format!(
+                            "the form object {n} drawn in {} has a matrix that collapses it (or a page without a media box), so the x-ray copy cannot draw what its /BBox clips away",
+                            self.place()
+                        ));
+                    }
+                }
                 // Nothing that the form paints is outside its box, and the box clips it.
                 let saved = self.container;
                 let mut inner = gs.clone();
@@ -1922,6 +1983,7 @@ impl<'a, 'd> Walker<'a, 'd> {
     /// A form that is drawn with the matrix `ctm` (an appearance stream).
     pub fn appearance(&mut self, n: u32, res: &Obj, ctm: M, container: [f64; 4]) {
         self.container = container;
+        self.appearances.push((n, ctm, res.clone()));
         let gs = Gs::new(ctm, UNBOUNDED);
         self.trail.push("an annotation appearance".to_owned());
         self.xobject(n, res, &gs, 0);
@@ -2029,23 +2091,72 @@ pub fn draws_image(doc: &Doc, e: &Entry, fallback: &Obj, depth: usize, work: &mu
                 )
             });
         }
+        // A stream that this one draws through: a form, a nested tiling pattern, the glyph
+        // procedures of a Type 3 font, a soft mask group. Past the depth limit the answer is
+        // "it may draw an image", never "it does not".
+        let inner = |e: &Entry, found: &mut bool, work: &mut Work| {
+            if depth >= 4 {
+                *found = true;
+            } else {
+                *found |= draws_image(doc, e, &res, depth + 1, work);
+            }
+        };
+        let named = |op: &Op| -> Option<String> {
+            op.name_arg()
+                .map(|n| n.iter().map(|b| char::from(*b)).collect())
+        };
         match op.name {
             b"BX" => compat += 1,
             b"EX" => compat = compat.saturating_sub(1),
             b"BI" => found = true,
             b"Do" => {
-                if let Some(name) = op.name_arg() {
-                    let name: String = name.iter().map(|b| char::from(*b)).collect();
+                if let Some(name) = named(op) {
                     let xo = doc.dget(&res, "XObject");
                     if let Some(Obj::Ref(n)) = doc.resolve(xo).get(&name) {
                         if let Some(x) = doc.latest(*n) {
                             match doc.dget(&x.value, "Subtype").name() {
                                 Some("Image") => found = true,
-                                Some("Form") if depth < 4 => {
-                                    found |= draws_image(doc, x, &res, depth + 1, work);
-                                }
+                                Some("Form") => inner(x, &mut found, work),
                                 _ => {}
                             }
+                        }
+                    }
+                }
+            }
+            // A pattern colour inside the pattern: a tiling pattern draws its own content.
+            b"scn" | b"SCN" => {
+                if let Some(name) = named(op) {
+                    if let Some(Obj::Ref(n)) = doc.resolve(doc.dget(&res, "Pattern")).get(&name) {
+                        if let Some(p) = doc.latest(*n).filter(|p| p.stream.is_some()) {
+                            inner(p, &mut found, work);
+                        }
+                    }
+                }
+            }
+            // A Type 3 font draws its glyphs from procedures, which can draw images.
+            b"Tf" => {
+                if let Some(name) = named(op) {
+                    let font = doc.resolve(doc.dget(&res, "Font")).get(&name).cloned();
+                    if let Some(f) = font {
+                        type3_draws_image(doc, &f, &res, depth, &mut found, work);
+                    }
+                }
+            }
+            b"gs" => {
+                if let Some(name) = named(op) {
+                    let state = doc.dget(doc.dget(&res, "ExtGState"), &name).clone();
+                    if let Some(Obj::Array(a)) = state.get("Font").map(|x| doc.resolve(x)) {
+                        if let Some(f) = a.first() {
+                            type3_draws_image(doc, f, &res, depth, &mut found, work);
+                        }
+                    }
+                    if let Some(Obj::Ref(g)) = state
+                        .get("SMask")
+                        .map(|m| doc.resolve(m))
+                        .and_then(|m| m.get("G"))
+                    {
+                        if let Some(g) = doc.latest(*g) {
+                            inner(g, &mut found, work);
                         }
                     }
                 }
@@ -2055,6 +2166,39 @@ pub fn draws_image(doc: &Doc, e: &Entry, fallback: &Obj, depth: usize, work: &mu
         !found
     });
     found
+}
+
+/// Whether a font is a Type 3 font with a glyph procedure that may draw an image. The procedures
+/// use the resources of the font, or `res` where it has none.
+fn type3_draws_image(
+    doc: &Doc,
+    font: &Obj,
+    res: &Obj,
+    depth: usize,
+    found: &mut bool,
+    work: &mut Work,
+) {
+    let f = doc.resolve(font);
+    if doc.dget(f, "Subtype").name() != Some("Type3") {
+        return;
+    }
+    let own = f
+        .get("Resources")
+        .map_or_else(|| res.clone(), |r| doc.resolve(r).clone());
+    for (_, p) in doc.dget(f, "CharProcs").entries() {
+        if *found {
+            return;
+        }
+        if let Obj::Ref(n) = p {
+            if let Some(e) = doc.latest(*n) {
+                if depth >= 4 {
+                    *found = true;
+                } else {
+                    *found |= draws_image(doc, e, &own, depth + 1, work);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

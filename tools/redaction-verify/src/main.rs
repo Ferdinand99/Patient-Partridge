@@ -11,8 +11,8 @@
 //!   --only L,L / --skip L,L   layers: raw, qdf, carve, decode, text, structure, images, fonts
 //!   --region P:X0,Y0,X1,Y1[:TOL[:RRGGBB]]   a redacted rectangle of page P, and the colour it was filled with
 //!   --show-values          print the values of hit needles (default: kind, position, digest)
-//!   --tool-timeout SECS    the longest one call of qpdf or Poppler may take (default 120, or the
-//!                          variable VERIFIER_TOOL_TIMEOUT); a call over the limit is killed, exit 2
+//!   --tool-timeout SECS    the longest one call of qpdf, Poppler or the PDFium helper may take
+//!                          (default 120, or the variable VERIFIER_TOOL_TIMEOUT); over it, exit 2
 //!   --walk-steps N         the most steps (operators and glyphs) the walk over the content of a
 //!                          region page may take (default 100000000); over it, exit 2
 //!   --walk-budget SECS     the longest that walk may take (default 120); over it, exit 2
