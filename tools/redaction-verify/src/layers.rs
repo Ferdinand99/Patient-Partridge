@@ -26,11 +26,16 @@ pub struct Ctx<'a> {
     pub password: Option<NamedTempFile>,
     /// The copy of the file that qpdf normalised, or why there is none.
     pub qdf: OnceCell<std::result::Result<Vec<u8>, String>>,
-    /// The same with the content streams left as they were written.
-    pub plain: OnceCell<std::result::Result<Vec<u8>, String>>,
+    /// The same with the content streams left as they were written, and the first warning of qpdf
+    /// when it had to repair something to write it (exit status 3).
+    pub plain: OnceCell<std::result::Result<PlainCopy, String>>,
     /// The revisions of an encrypted file, decrypted.
     pub revisions: OnceCell<Revisions>,
 }
+
+/// The copy that qpdf normalised with the content left as it was written, and the first warning
+/// of qpdf when it had to repair the file to write it (exit status 3).
+pub type PlainCopy = (Vec<u8>, Option<String>);
 
 /// The revisions of an encrypted file, each decrypted by qpdf as a whole (strings outside streams
 /// too). `copies` is `None` for a file that is not encrypted: the byte layers read it as it is.
@@ -70,7 +75,7 @@ impl Ctx<'_> {
     /// qpdf reads an inline image in its own way when it normalises content, and where it thinks
     /// the data ends can differ from where a viewer finds the end; the region check reads the
     /// content as it was written.
-    pub fn plain_copy(&self) -> &std::result::Result<Vec<u8>, String> {
+    pub fn plain_copy(&self) -> &std::result::Result<PlainCopy, String> {
         self.plain.get_or_init(|| {
             let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
             let out = dir.path().join("plain.pdf");
@@ -85,7 +90,8 @@ impl Ctx<'_> {
                 ])
                 .map_err(|e| e.0)?;
             match std::fs::read(&out) {
-                Ok(b) if r.status == 0 || r.status == 3 => Ok(b),
+                Ok(b) if r.status == 0 => Ok((b, None)),
+                Ok(b) if r.status == 3 => Ok((b, Some(first_line(&r.stderr).trim().to_owned()))),
                 _ => Err(format!(
                     "qpdf could not normalise the file (exit {}): {}",
                     r.status,
@@ -178,6 +184,18 @@ pub fn run(ctx: &Ctx, rep: &mut Report) -> Result<()> {
     );
     let do_pass =
         ran(Layer::Carve) || ran(Layer::Decode) || ran(Layer::Images) || ran(Layer::Fonts);
+    // Where a stream ends is the first thing that every reading of the file depends on. A stream
+    // whose /Length does not end at `endstream` is read by each reader in its own way.
+    let doubts: Vec<(usize, String)> = carve::find_streams(ctx.data)
+        .into_iter()
+        .filter_map(|s| s.doubt.map(|d| (s.body.start, d)))
+        .collect();
+    if let Some((at, why)) = doubts.first() {
+        rep.problem(format!(
+            "{} stream(s) of the file do not end where their /Length says (the first, at byte {at}: {why}), and readers search for the end in their own ways, so what the check read may not be what a reader reads",
+            doubts.len()
+        ));
+    }
     if do_raw {
         raw(ctx, rep);
     }
@@ -194,7 +212,17 @@ pub fn run(ctx: &Ctx, rep: &mut Report) -> Result<()> {
         pdfimages(ctx, rep)?;
         if !ctx.spec.regions.is_empty() {
             match ctx.plain_copy() {
-                Ok(bytes) => crate::regions::check(ctx, bytes, rep)?,
+                Ok((bytes, warning)) => {
+                    // qpdf repaired the file to read it: the pages, objects and streams it gives
+                    // are its repair, and a viewer may repair it in another way (a page tree
+                    // that Poppler reads otherwise, say).
+                    if let Some(w) = warning {
+                        rep.problem(format!(
+                            "images: qpdf had to repair the file to read it ({w}), and a viewer may read it in another way, so the pages that the regions were checked on may not be the pages that a viewer shows"
+                        ));
+                    }
+                    crate::regions::check(ctx, bytes, rep)?;
+                }
                 Err(why) => rep.problems.push(format!(
                     "images: the regions were not checked, because {why}"
                 )),
@@ -600,6 +628,26 @@ impl Visitor for Pass<'_, '_> {
             }
         }
         if ctx.on(Layer::Carve) {
+            if c.too_deep {
+                self.rep.problem(format!(
+                    "carve: {place} holds streams of its own and is nested {} files deep, and the check looks no deeper, so they were not searched",
+                    carve::MAX_DEPTH
+                ));
+            }
+            if c.embedded && c.decoded.problem.is_none() && c.decoded.stopped_at.is_none() {
+                if let Some(why) = unsearched_attachment(&c.decoded.data) {
+                    // A spec that forbids attachments reports this one in the structure layer.
+                    if !ctx
+                        .spec
+                        .forbidden_keys
+                        .iter()
+                        .any(|k| k.trim_start_matches('/') == "EmbeddedFiles")
+                    {
+                        self.rep
+                            .problem(format!("carve: {place} is an attached file that {why}"));
+                    }
+                }
+            }
             for h in ctx.set.search(&c.decoded.data, &[]) {
                 push(self.rep, Layer::Carve, &h, place.clone());
             }
@@ -765,6 +813,38 @@ impl Pass<'_, '_> {
             }
         }
     }
+}
+
+/// Why the bytes of an attached file are not searched in full by the byte layers: `None` for a PDF
+/// (its streams are carved in turn) and for plain text. Anything else (a zip archive such as a
+/// `.docx`, a compressed or binary format, text in UTF-16) may hold the text in a form that no
+/// layer undoes. An attached PDF that is encrypted cannot be opened either.
+pub fn unsearched_attachment(data: &[u8]) -> Option<String> {
+    let head = &data[..data.len().min(1024)];
+    if !find_all(head, b"%PDF-").is_empty() {
+        return (!find_all(data, b"/Encrypt").is_empty()).then(|| {
+            "is an encrypted PDF, whose streams cannot be decrypted without its key, so they were not searched".to_owned()
+        });
+    }
+    let text = std::str::from_utf8(data).is_ok_and(|t| {
+        !t.chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t' | '\x0c'))
+    });
+    if text {
+        return None;
+    }
+    let kind = if data.starts_with(b"PK\x03\x04") {
+        "a zip archive (such as an office document)"
+    } else if data.starts_with(b"\x1f\x8b") {
+        "gzip data"
+    } else if data.starts_with(b"7z\xbc\xaf") || data.starts_with(b"Rar!") {
+        "an archive"
+    } else {
+        "neither a PDF nor plain text"
+    };
+    Some(format!(
+        "is {kind}, which the check does not unpack, so the text in it was not searched"
+    ))
 }
 
 /// What a reader can copy from the pages, in three reading orders.

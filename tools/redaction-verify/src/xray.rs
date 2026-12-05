@@ -13,7 +13,11 @@
 //!     space, with a pattern or not) becomes black, so that white on white and a colour that is
 //!     the colour of the page cannot hide a mark;
 //!   - marked content (`BDC`, `BMC`, `EMC`, `MP`, `DP`) is dropped;
-//!   - inline images are dropped (images are looked at sample by sample, see `regions`);
+//!   - an image (`Do` of an image object, an inline image) is drawn as ink over all of its square,
+//!     unless every run of it near a region is like a page background (`Marks::images`: it holds
+//!     the whole region in the fill colour, with no clip or soft mask that cuts into it), and then
+//!     it is left out. So the shape that images make under a region (a mosaic, dots, an image
+//!     painted through a clip or a soft mask) is ink in the render, whatever their samples are;
 //!   - a fill or a stroke that the walk found to carry nothing about a region (the box itself, a
 //!     page background that holds the region, at most two rules that cross it) is taken away,
 //!     so that what it covered shows;
@@ -21,10 +25,12 @@
 //!     are made black;
 //!   - the glyph box of a Type 3 procedure (`d1`) becomes `d0`, so that no renderer caches the
 //!     glyph in a bitmap of that box and clips what the procedure paints outside it.
-//! - Every graphics state: constant alpha 1, no soft mask, no blend mode, no transfer function.
-//! - Every image object is replaced by an image mask that paints nothing. The x-ray render does not
-//!   see images; `regions` compares every sample of every image under a region instead, and an
-//!   image it cannot cover is "could not check".
+//! - Every graphics state: constant alpha 1, no soft mask, no blend mode, no transfer function. What
+//!   a soft mask would have shaped is drawn in full. The group of a soft mask is drawn as a form of
+//!   its own where the mask is set (like the appearances, below), so that what it paints and the
+//!   text in it are drawn and read.
+//! - Every image object is replaced by an image mask of one sample that paints: its square is ink.
+//!   `regions` compares the samples of every image under a region with the fill colour as well.
 //! - Optional content: the `/OCProperties` and every `/OC` entry go, so that every layer is on.
 //! - Pages: no `/CropBox` and no `/UserUnit` (the render is of the media box), no `/Group`.
 //! - Annotations: the Invisible, Hidden, NoView and ToggleNoView flags are cleared, the opacity is
@@ -193,6 +199,15 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        // The groups of the soft masks that the walk placed are drawn like the appearances.
+        let groups: Vec<u32> = self
+            .plan
+            .appearances
+            .values()
+            .flatten()
+            .map(|(n, _, _)| *n)
+            .collect();
+        self.appearance_streams.extend(groups);
         for e in doc.entries() {
             self.find_graphics_states(&e.value, 0);
         }
@@ -251,7 +266,7 @@ impl<'a> Builder<'a> {
             };
             let sub = doc.dget(&e.value, "Subtype").name().unwrap_or("");
             if sub == "Image" {
-                self.write_blank_image(n);
+                self.write_ink_image(n);
                 continue;
             }
             let mut dict = match self.fix(&e.value, Kind::Plain) {
@@ -709,8 +724,9 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// An image that paints nothing: a stencil mask of one sample that is not painted.
-    fn write_blank_image(&mut self, n: u32) {
+    /// An image that is ink over all of its square: a stencil mask of one sample that is painted
+    /// (with the colour of the moment, which is black in the x-ray copy).
+    fn write_ink_image(&mut self, n: u32) {
         let dict = vec![
             ("Type".to_owned(), Obj::Name("XObject".to_owned())),
             ("Subtype".to_owned(), Obj::Name("Image".to_owned())),
@@ -719,7 +735,7 @@ impl<'a> Builder<'a> {
             ("ImageMask".to_owned(), Obj::Bool(true)),
             ("BitsPerComponent".to_owned(), Obj::Int(1)),
         ];
-        self.write_stream(n, dict, &[0xFF]);
+        self.write_stream(n, dict, &[0x00]);
     }
 
     fn start_object(&mut self, n: u32) {
@@ -938,8 +954,16 @@ fn rewrite_op(op: &Op, id: StreamId, marks: &Marks, out: &mut Vec<u8>) -> Result
         return Err("an inline image has an end that is not certain".to_owned());
     }
     match op.name {
-        // Marked content, compatibility sections, the inline images, the clips.
-        b"BDC" | b"BMC" | b"EMC" | b"MP" | b"DP" | b"BX" | b"EX" | b"BI" | b"W" | b"W*" => Ok(()),
+        // Marked content, compatibility sections, the clips.
+        b"BDC" | b"BMC" | b"EMC" | b"MP" | b"DP" | b"BX" | b"EX" | b"W" | b"W*" => Ok(()),
+        // An image is ink over its square, unless it is like a page background.
+        b"BI" => {
+            if !marks.image_is_free(id, op.offset) {
+                out.extend_from_slice(b"0 0 1 1 re f\n");
+            }
+            Ok(())
+        }
+        b"Do" if marks.image_is_free(id, op.offset) => Ok(()),
         // Every colour is black.
         b"g" | b"rg" | b"k" | b"sc" | b"scn" | b"cs" => {
             out.extend_from_slice(b"0 g\n");
@@ -1009,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn clips_marked_content_and_inline_images_go_and_colours_are_black() {
+    fn clips_and_marked_content_go_inline_images_are_ink_and_colours_are_black() {
         let r = rewrite(
             "q 10 10 50 50 re W n /OC /MC0 BDC 1 1 1 rg 0.5 g /Cs1 cs 0.2 0.3 0.4 sc /P1 scn \
              0 0 0 1 K 10 10 20 20 re f EMC BI /W 1 /H 1 /BPC 8 /CS /G ID \x00 EI Q",
@@ -1022,7 +1046,8 @@ mod tests {
             !r.contains("rg") && !r.contains("sc") && !r.contains(" cs"),
             "{r}"
         );
-        assert!(!r.contains("BI"), "{r}");
+        // An inline image is ink over its square.
+        assert!(!r.contains("BI") && r.contains("0 0 1 1 re f"), "{r}");
         assert!(r.contains("0 g\n") && r.contains("0 G\n"), "{r}");
         assert!(r.contains("10 10 20 20 re"), "{r}");
     }

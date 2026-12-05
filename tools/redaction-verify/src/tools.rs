@@ -354,6 +354,11 @@ pub fn pdftotext(args: &[&OsStr]) -> Result<Output, Error> {
     run("PDFTOTEXT", "pdftotext", args)
 }
 
+/// Poppler's document information: the pages and their boxes, as Poppler reads the page tree.
+pub fn pdfinfo(args: &[&OsStr]) -> Result<Output, Error> {
+    run("PDFINFO", "pdfinfo", args)
+}
+
 pub fn pdfimages(args: &[&OsStr]) -> Result<Output, Error> {
     run("PDFIMAGES", "pdfimages", args)
 }

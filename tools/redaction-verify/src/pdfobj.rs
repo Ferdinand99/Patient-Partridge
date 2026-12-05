@@ -124,8 +124,14 @@ fn parse_name(buf: &[u8], i: usize) -> (String, usize) {
     (out, end)
 }
 
+/// The deepest nesting of arrays and dictionaries that is read. qpdf, Poppler and PDFium read
+/// deeper values than PDFium's limit of 64 in some places; an object nested deeper than this is not
+/// dropped in silence: [`Doc::unparsed`] lists it, and a caller that needs it says "could not
+/// check".
+pub const MAX_NESTING: usize = 256;
+
 fn parse_at(buf: &[u8], i: usize, depth: usize) -> Option<(Obj, usize)> {
-    if depth > 40 {
+    if depth > MAX_NESTING {
         return None;
     }
     let i = skip_ws(buf, i);
@@ -222,6 +228,12 @@ pub struct Doc<'a> {
     objs: BTreeMap<u32, Vec<Entry>>,
     by_body: HashMap<usize, (u32, usize)>,
     trailers: Vec<Obj>,
+    /// The objects whose header (`N G obj`) was found and whose value could not be read: what is
+    /// missing from this view of the file. Object number, and offset of the `obj` keyword (of the
+    /// object stream for an object in one).
+    pub unparsed: Vec<(u32, usize)>,
+    /// Why the page tree could not be read in full (see [`Doc::pages`]).
+    page_problem: std::cell::RefCell<Option<String>>,
 }
 
 fn inside(ranges: &[(usize, usize)], pos: usize) -> bool {
@@ -243,6 +255,8 @@ impl<'a> Doc<'a> {
             objs: BTreeMap::new(),
             by_body: HashMap::new(),
             trailers: Vec::new(),
+            unparsed: Vec::new(),
+            page_problem: std::cell::RefCell::new(None),
         };
         for p in find_all(buf, b"obj") {
             if inside(&bodies, p) {
@@ -277,6 +291,7 @@ impl<'a> Doc<'a> {
                 continue;
             };
             let Some((value, end)) = parse(buf, p + 3) else {
+                doc.unparsed.push((num, p));
                 continue;
             };
             let mut stream = None;
@@ -342,9 +357,11 @@ impl<'a> Doc<'a> {
             let mut pairs = Vec::new();
             for _ in 0..n.clamp(0, 1_000_000) {
                 let Some((Obj::Int(num), e1)) = parse(&data, pos) else {
+                    self.unparsed.push((c.num, c.pos));
                     break;
                 };
                 let Some((Obj::Int(off), e2)) = parse(&data, e1) else {
+                    self.unparsed.push((c.num, c.pos));
                     break;
                 };
                 pos = e2;
@@ -352,7 +369,12 @@ impl<'a> Doc<'a> {
             }
             for (num, off) in pairs {
                 let at = usize::try_from(first + off).unwrap_or(usize::MAX);
-                if let Some((value, _)) = data.get(at..).and_then(|s| parse(s, 0)) {
+                let Some((value, _)) = data.get(at..).and_then(|s| parse(s, 0)) else {
+                    self.unparsed
+                        .push((u32::try_from(num).unwrap_or(u32::MAX), c.pos));
+                    continue;
+                };
+                {
                     self.objs.entry(num as u32).or_default().push(Entry {
                         num: num as u32,
                         gen: 0,
@@ -435,7 +457,14 @@ impl<'a> Doc<'a> {
         Some(carve::decode_spec(&self.buf[body.clone()], &spec))
     }
 
-    /// The pages in order, each with the resources it inherits.
+    /// Why the page tree could not be read in full: a node nested too deep (or in a loop), a kid
+    /// that is not a reference to an object of the file. `None` when it was read in full.
+    pub fn page_problem(&self) -> Option<String> {
+        self.page_problem.borrow().clone()
+    }
+
+    /// The pages in order, each with the resources it inherits. Where the tree cannot be read in
+    /// full, [`Doc::page_problem`] says why.
     pub fn pages(&self) -> Vec<(&Entry, Obj)> {
         let mut out = Vec::new();
         let root = self
@@ -467,10 +496,22 @@ impl<'a> Doc<'a> {
         out: &mut Vec<(&'s Entry, Obj)>,
         depth: usize,
     ) {
+        let fail = |why: String| {
+            self.page_problem.borrow_mut().get_or_insert(why);
+        };
         if depth > 40 || out.len() > 100_000 {
+            fail(
+                "the page tree is nested more than 40 deep, loops, or has more than 100000 pages"
+                    .to_owned(),
+            );
             return;
         }
-        let Some(e) = self.latest(n) else { return };
+        let Some(e) = self.latest(n) else {
+            fail(format!(
+                "the page tree names object {n}, which is not in the file"
+            ));
+            return;
+        };
         let own = e
             .value
             .get("Resources")
@@ -481,6 +522,8 @@ impl<'a> Doc<'a> {
                 for k in kids {
                     if let Obj::Ref(kn) = k {
                         self.collect_pages(*kn, &own, out, depth + 1);
+                    } else {
+                        fail("a /Kids entry of the page tree is not a reference".to_owned());
                     }
                 }
             }
@@ -512,6 +555,20 @@ mod tests {
                 Obj::Str(b"A".to_vec())
             ]))
         );
+    }
+
+    #[test]
+    fn an_object_that_cannot_be_read_is_listed_not_dropped() {
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let f = format!(
+            "1 0 obj\n<< /A {} >>\nendobj\n2 0 obj\n<< /B {} >>\nendobj\n",
+            deep(45),
+            deep(MAX_NESTING + 5)
+        );
+        let d = Doc::scan(f.as_bytes());
+        assert!(d.latest(1).is_some());
+        assert!(d.latest(2).is_none());
+        assert_eq!(d.unparsed.iter().map(|u| u.0).collect::<Vec<_>>(), [2]);
     }
 
     #[test]

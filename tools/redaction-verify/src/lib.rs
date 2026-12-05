@@ -8,7 +8,8 @@
 //! |-------------|-----------------------------------------------------------------------------------|
 //! | `raw`       | the bytes of the file as written                                                  |
 //! | `qdf`       | a copy that qpdf has normalised: streams decompressed, object streams opened      |
-//! | `carve`     | every stream found by scanning the bytes (old revisions, orphans, object streams) |
+//! | `carve`     | every stream found by scanning the bytes (old revisions, orphans, object streams, |
+//! |             | attached files)                                                                   |
 //! | `decode`    | the text that every content stream shows, read through the fonts of the file      |
 //! | `text`      | what Poppler `pdftotext` reads from the pages                                     |
 //! | `structure` | the decoded strings, names and keys of the document, XMP, and forbidden keys      |
@@ -24,18 +25,23 @@
 //!
 //! A redacted region is checked five ways, and it must pass all of them (see `regions` and the
 //! README). The contract: once the box that redacts is taken away, neither renderer draws anything
-//! inside the region, no text that a reader can copy lies in it, and the images under it are one
-//! value in every sample.
+//! inside the region, no text that Poppler extracts lies in it, every sample of an image under it
+//! has the fill colour (an image may stay there only like a page background), and no annotation over
+//! it has text that a viewer shows. Before that, the tool's own reading of the file is held against
+//! qpdf's (every object it lists, every stream ending at its `/Length`) and Poppler's (the pages and
+//! their media boxes), qpdf must not have had to repair the file, and the file must have one
+//! revision; where they differ, it is "could not check".
 //!
 //! 1. The render. The page as it is, drawn by Poppler (`pdftoppm`) at [`RENDER_DPI`], has the fill
 //!    colour of the region inside it (or one colour, when the spec names none), less an edge of
 //!    [`RENDER_MARGIN`] device pixels. This says that the box is there.
 //! 2. The images. Every image drawn over the region, also one that is turned, is decoded with its
 //!    soft mask and stencil mask, and every sample whose square overlaps the region (less the edge
-//!    of [`XRAY_MARGIN`] pixel) must be one value. A JPEG is compared in the blocks that lie wholly
-//!    under the region, with a tolerance from its quantisation tables, capped at 12 levels of 255.
-//!    A sample under the region that cannot be compared makes the image "not covered": could not
-//!    check.
+//!    of [`XRAY_MARGIN`] pixel) must have the fill colour (the masks: one value). A JPEG is
+//!    compared in the blocks that lie wholly under the region, with a tolerance from its
+//!    quantisation tables, capped at 12 levels of 255. A sample under the region that cannot be
+//!    compared (no fill named, a colour space that is not a device one, a block that the edge
+//!    cuts) makes the image "not covered": could not check.
 //! 3. The walk. One interpreter (`walk`) walks the content of the page with a complete graphics
 //!    state, through forms, soft mask groups, every state of every annotation appearance, the icons
 //!    of widgets and the glyph procedures of Type 3 fonts. It places the images (check 2), finds the
@@ -44,12 +50,15 @@
 //!    draws from their own entries, and reports what is outside the strict profile ([`profile`]).
 //! 4. The x-ray render. The tool's own code writes an x-ray copy of the file ([`xray`]) with nothing
 //!    left that could hide drawn content (no clips, no invisible text, every colour black, every
-//!    layer on, every annotation and state shown, the boxes of forms widened, the box itself taken
-//!    away, images empty), and Poppler and PDFium draw each region page of it. A pixel inside the
-//!    region that is not white in either render is a leak.
-//! 5. The text positions. `pdftotext -bbox` reads the region pages of the x-ray copy, and a word
-//!    whose box overlaps a region is a leak, whether it draws ink or not (invisible, white, empty
-//!    outlines, hidden by a clip). Positions that cannot be read are "could not check".
+//!    layer on, every annotation and state shown, the groups of soft masks drawn, the boxes of forms
+//!    widened, the box itself taken away, every image ink over its square unless it is like a page
+//!    background), and Poppler and PDFium draw each region page of it. A pixel inside the region
+//!    that is not white in either render is a leak.
+//! 5. The text positions. `pdftotext -bbox` reads the region pages of the x-ray copy and of the file
+//!    as it is, and a word whose box overlaps a region is a leak, whether it draws ink or not
+//!    (invisible, white, empty outlines, hidden by a clip, in a soft mask). A word of the file that
+//!    the x-ray copy does not have at the same place, positions that cannot be read, and a page of
+//!    more than 50 000 glyphs (Poppler drops small characters after that) are "could not check".
 //!
 //! Poppler and the tool's own code are the judge, PDFium a veto: exit status 0 needs both renders
 //! clean, and a PDFium helper or library that is missing or fails is "could not check", like a
@@ -96,6 +105,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
+mod authority;
 pub mod carve;
 pub mod content;
 pub mod fonts;

@@ -90,6 +90,12 @@ pub struct Marks {
     /// at every place where it is drawn. The x-ray copy widens the `/BBox` of the form to it, so
     /// that what the box clips away is drawn too.
     pub form_reach: HashMap<u32, [f64; 4]>,
+    /// An image operator (`Do` of an image, an inline image), by place: whether some run of it
+    /// near a region was like a page background (it holds the whole region in the fill colour,
+    /// with no clip or soft mask that cuts into it; see `regions`), and whether some run was not.
+    /// The x-ray copy leaves out an image whose every run near a region is like that, and draws
+    /// every other image as ink over all of its square.
+    pub images: HashMap<(StreamId, usize), (bool, bool)>,
 }
 
 impl Marks {
@@ -97,6 +103,12 @@ impl Marks {
     /// nothing about it, and some run is.
     pub fn is_free(&self, id: StreamId, at: usize) -> bool {
         matches!(self.paint.get(&(id, at)), Some((true, false)))
+    }
+
+    /// The image operator is left out of the x-ray copy: every run of it near a region is like a
+    /// page background, and some run is.
+    pub fn image_is_free(&self, id: StreamId, at: usize) -> bool {
+        matches!(self.images.get(&(id, at)), Some((true, false)))
     }
 }
 
@@ -180,6 +192,12 @@ pub struct Placement {
     pub ctm: M,
     /// The image object, or the dictionary text and data of an inline image.
     pub image: Source,
+    /// The operator that draws it, when it is in a content stream.
+    pub at: Option<(StreamId, usize)>,
+    /// The bounds of the clip on the page, and whether the clip is exactly that rectangle.
+    pub clip: ([f64; 4], bool),
+    /// A soft mask of the graphics state is in force.
+    pub smask: bool,
 }
 
 pub enum Source {
@@ -643,6 +661,10 @@ pub struct Walker<'a, 'd> {
     pub budget: Budget,
     ticks: u64,
     aborted: bool,
+    /// The glyphs that the walk saw shown (each code of each string, wherever it is drawn: the
+    /// page, its forms, its appearances, Type 3 glyphs). Poppler's text extraction drops the small
+    /// glyphs of a page after the first 50 000, so above that the text positions are not known.
+    pub glyphs: u64,
 }
 
 /// The state of one stream that is being interpreted.
@@ -690,6 +712,7 @@ impl<'a, 'd> Walker<'a, 'd> {
             budget,
             ticks: 0,
             aborted: false,
+            glyphs: 0,
         }
     }
 
@@ -1234,6 +1257,9 @@ impl<'a, 'd> Walker<'a, 'd> {
                         self.out.push(Placement {
                             ctm,
                             image: Source::Inline(d.to_vec(), data.to_vec()),
+                            at: Some((f.stream, f.op_at)),
+                            clip: (f.gs.clip_box, f.gs.clip_exact),
+                            smask: f.gs.smask,
                         });
                     }
                 }
@@ -1256,7 +1282,7 @@ impl<'a, 'd> Walker<'a, 'd> {
                     return;
                 };
                 let n = *n;
-                self.xobject(n, f.res, &f.gs, f.depth);
+                self.xobject(n, f.res, &f.gs, f.depth, Some((f.stream, f.op_at)));
             }
             // The dash pattern: a line that is dashed puts ink only where the pattern says.
             b"d" => {
@@ -1416,7 +1442,12 @@ impl<'a, 'd> Walker<'a, 'd> {
                     let n = *n;
                     let mut inner = f.gs.clone();
                     inner.smask = false;
-                    self.xobject(n, f.res, &inner, f.depth);
+                    // The x-ray copy draws the group as a form of its own, where it is set, so
+                    // that what it paints and the text in it are drawn and read.
+                    self.appearances.push((n, f.gs.ctm, f.res.clone()));
+                    self.trail.push("a soft mask group".to_owned());
+                    self.xobject(n, f.res, &inner, f.depth, None);
+                    self.trail.pop();
                 }
                 f.gs.smask = true;
             }
@@ -1454,6 +1485,7 @@ impl<'a, 'd> Walker<'a, 'd> {
                         if !self.tick(1) {
                             return;
                         }
+                        self.glyphs += 1;
                         let w = match font.width(code, whole) {
                             Ok(w) => w,
                             Err(why) => {
@@ -1850,7 +1882,7 @@ impl<'a, 'd> Walker<'a, 'd> {
         })
     }
 
-    fn xobject(&mut self, n: u32, res: &Obj, gs: &Gs, depth: usize) {
+    fn xobject(&mut self, n: u32, res: &Obj, gs: &Gs, depth: usize, at: Option<(StreamId, usize)>) {
         let Some(e) = self.doc.latest(n) else {
             self.problem(format!(
                 "the XObject object {n} drawn in {} cannot be found, so what it draws is not known",
@@ -1865,6 +1897,9 @@ impl<'a, 'd> Walker<'a, 'd> {
                     self.out.push(Placement {
                         ctm: gs.ctm,
                         image: Source::Object(n),
+                        at,
+                        clip: (gs.clip_box, gs.clip_exact),
+                        smask: gs.smask,
                     });
                 }
             }
@@ -1986,7 +2021,7 @@ impl<'a, 'd> Walker<'a, 'd> {
         self.appearances.push((n, ctm, res.clone()));
         let gs = Gs::new(ctm, UNBOUNDED);
         self.trail.push("an annotation appearance".to_owned());
-        self.xobject(n, res, &gs, 0);
+        self.xobject(n, res, &gs, 0, None);
         self.trail.pop();
     }
 }

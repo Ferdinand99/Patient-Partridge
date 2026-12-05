@@ -7,6 +7,7 @@
 //! ASCIIHex, RunLength, and the PNG and TIFF (8 bit) predictors. Filters that make images
 //! (DCT, JPX, CCITT, JBIG2) and encryption stop the chain; the bytes are searched as they are.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::ops::Range;
 
@@ -21,8 +22,9 @@ use crate::strings::{is_delim, is_space};
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 /// How far back from `stream` the dictionary is looked for.
 const MAX_DICT: usize = 64 * 1024;
-/// How deep a stream inside a decoded stream (an attached PDF) is looked into.
-const MAX_DEPTH: usize = 3;
+/// How deep a stream inside a decoded stream (an attached PDF) is looked into. A file nested
+/// deeper is "could not check" (see [`Carved::too_deep`]), never left out in silence.
+pub const MAX_DEPTH: usize = 8;
 
 /// A stream found in a buffer.
 #[derive(Debug, Clone)]
@@ -33,6 +35,11 @@ pub struct Stream {
     pub body: Range<usize>,
     /// The bytes between `obj` and `stream`.
     pub dict: Vec<u8>,
+    /// Why where the body ends is in doubt: the stream has no `/Length` that can be read, or the
+    /// `/Length` does not end at an `endstream` keyword. Readers then search for the end in their
+    /// own ways, so what one reader takes as the stream another may not. `None` when the body is
+    /// `/Length` bytes long and `endstream` follows it.
+    pub doubt: Option<String>,
 }
 
 impl Stream {
@@ -58,8 +65,13 @@ fn find_from(hay: &[u8], pat: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// Finds all streams, in file order.
+/// Finds all streams, in file order. The body of a stream is `/Length` bytes long when `endstream`
+/// follows that many bytes (after an end of line), as every reader takes it, whatever the body
+/// holds (the bytes `endstream` in a comment, say). Without a `/Length` that can be read, or with
+/// one that does not end at `endstream`, the body ends at the first `endstream` and the stream is
+/// marked as in doubt ([`Stream::doubt`]).
 pub fn find_streams(buf: &[u8]) -> Vec<Stream> {
+    let lengths = integer_objects(buf);
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(kw) = find_from(buf, b"stream", from) {
@@ -73,26 +85,166 @@ pub fn find_streams(buf: &[u8]) -> Vec<Stream> {
             Some(b'\r') => kw + 7,
             _ => continue,
         };
-        let (end, next) = match find_from(buf, b"endstream", body_start) {
-            Some(e) => (e, e + 9),
-            None => (buf.len(), buf.len()),
-        };
-        let mut body_end = end;
-        if body_end > body_start && buf[body_end - 1] == b'\n' {
-            body_end -= 1;
-            if body_end > body_start && buf[body_end - 1] == b'\r' {
-                body_end -= 1;
-            }
-        } else if body_end > body_start && buf[body_end - 1] == b'\r' {
-            body_end -= 1;
-        }
         let (obj, dict) = dictionary_before(buf, kw);
+        let by_length = declared_length(&dict, &lengths).and_then(|len| {
+            body_start
+                .checked_add(len)
+                .filter(|end| *end <= buf.len() && ends_at_endstream(buf, *end))
+                .ok_or_else(|| format!("its /Length {len} does not end at an endstream keyword"))
+        });
+        let (body_end, next, doubt) = match by_length {
+            Ok(end) => {
+                let after = find_from(buf, b"endstream", end).map_or(buf.len(), |e| e + 9);
+                (end, after, None)
+            }
+            Err(why) => {
+                let (end, next) = match find_from(buf, b"endstream", body_start) {
+                    Some(e) => (e, e + 9),
+                    None => (buf.len(), buf.len()),
+                };
+                let mut body_end = end;
+                if body_end > body_start && buf[body_end - 1] == b'\n' {
+                    body_end -= 1;
+                    if body_end > body_start && buf[body_end - 1] == b'\r' {
+                        body_end -= 1;
+                    }
+                } else if body_end > body_start && buf[body_end - 1] == b'\r' {
+                    body_end -= 1;
+                }
+                (body_end, next, Some(why))
+            }
+        };
         out.push(Stream {
             obj,
             body: body_start..body_end,
             dict,
+            doubt,
         });
         from = next;
+    }
+    out
+}
+
+/// Whether the bytes at `at` are white space (an end of line) and then `endstream`.
+fn ends_at_endstream(buf: &[u8], at: usize) -> bool {
+    let mut j = at;
+    while j < buf.len() && j < at + 64 && is_space(buf[j]) {
+        j += 1;
+    }
+    buf.get(j..j + 9) == Some(b"endstream")
+}
+
+/// The digits from `from` on, as a range.
+fn digits(b: &[u8], from: usize) -> Range<usize> {
+    let mut j = from;
+    while j < b.len() && b[j].is_ascii_digit() {
+        j += 1;
+    }
+    from..j
+}
+
+/// The `/Length` of a stream dictionary: a number, or a reference to an object that holds one.
+fn declared_length(dict: &[u8], lengths: &HashMap<u32, Option<usize>>) -> Result<usize, String> {
+    let Some(p) = key_pos(dict, "/Length") else {
+        return Err("it has no /Length".to_owned());
+    };
+    let first = digits(dict, p);
+    let Some(value) = std::str::from_utf8(&dict[first.clone()])
+        .ok()
+        .and_then(|t| t.parse::<usize>().ok())
+    else {
+        return Err("its /Length is not a number".to_owned());
+    };
+    // `N G R`
+    let mut j = first.end;
+    while j < dict.len() && is_space(dict[j]) {
+        j += 1;
+    }
+    let second = digits(dict, j);
+    if !second.is_empty() {
+        let mut k = second.end;
+        while k < dict.len() && is_space(dict[k]) {
+            k += 1;
+        }
+        if dict.get(k) == Some(&b'R')
+            && dict.get(k + 1).is_none_or(|x| is_space(*x) || is_delim(*x))
+        {
+            let n = u32::try_from(value).map_err(|_| "its /Length is not a number".to_owned())?;
+            return match lengths.get(&n) {
+                Some(Some(v)) => Ok(*v),
+                Some(None) => Err(format!(
+                    "its /Length is object {n}, which the file holds more than once with other values"
+                )),
+                None => Err(format!(
+                    "its /Length is object {n}, which is not a number object of the file"
+                )),
+            };
+        }
+    }
+    Ok(value)
+}
+
+/// The objects of a buffer that are one non-negative integer (`N G obj 123 endobj`), as stream
+/// lengths are written. A number that the buffer defines twice with other values is `None`.
+fn integer_objects(buf: &[u8]) -> HashMap<u32, Option<usize>> {
+    let mut out: HashMap<u32, Option<usize>> = HashMap::new();
+    for p in find_all(buf, b"obj") {
+        if p == 0 || !is_space(buf[p - 1]) {
+            continue;
+        }
+        let mut j = p + 3;
+        while j < buf.len() && is_space(buf[j]) {
+            j += 1;
+        }
+        let v = digits(buf, j);
+        if v.is_empty() {
+            continue;
+        }
+        let Some(value) = std::str::from_utf8(&buf[v.clone()])
+            .ok()
+            .and_then(|t| t.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let mut k = v.end;
+        while k < buf.len() && is_space(buf[k]) {
+            k += 1;
+        }
+        if buf.get(k..k + 6) != Some(b"endobj") {
+            continue;
+        }
+        // `N G ` before the keyword.
+        let mut i = p;
+        while i > 0 && is_space(buf[i - 1]) {
+            i -= 1;
+        }
+        let gen_end = i;
+        while i > 0 && buf[i - 1].is_ascii_digit() {
+            i -= 1;
+        }
+        if i == gen_end {
+            continue;
+        }
+        while i > 0 && is_space(buf[i - 1]) {
+            i -= 1;
+        }
+        let num_end = i;
+        while i > 0 && buf[i - 1].is_ascii_digit() {
+            i -= 1;
+        }
+        let Some(num) = std::str::from_utf8(&buf[i..num_end])
+            .ok()
+            .and_then(|t| t.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        out.entry(num)
+            .and_modify(|x| {
+                if *x != Some(value) {
+                    *x = None;
+                }
+            })
+            .or_insert(Some(value));
     }
     out
 }
@@ -437,14 +589,20 @@ pub fn decode_spec(raw: &[u8], spec: &FilterSpec) -> Decoded {
     let mut applied = Vec::new();
     let mut stopped_at = None;
     let mut damaged = false;
+    let mut too_large = false;
     for (name, p) in names.iter().zip(params) {
         match name.as_str() {
             "FlateDecode" | "Fl" => {
-                let (d, ok) = inflate(&data);
-                damaged |= !ok;
+                let (d, end) = inflate(&data);
+                damaged |= end == End::Damaged;
+                too_large |= end == End::TooLarge;
                 data = predict(d, &p);
             }
-            "LZWDecode" | "LZW" => data = predict(lzw(&data, p.early_change), &p),
+            "LZWDecode" | "LZW" => {
+                let d = lzw(&data, p.early_change);
+                too_large |= d.len() > MAX_OUTPUT;
+                data = predict(d, &p);
+            }
             "ASCIIHexDecode" | "AHx" => data = ascii_hex(&data),
             "ASCII85Decode" | "A85" => data = ascii85(&data),
             "RunLengthDecode" | "RL" => data = run_length(&data),
@@ -459,6 +617,11 @@ pub fn decode_spec(raw: &[u8], spec: &FilterSpec) -> Decoded {
         Some("its /Filter entry cannot be read".to_owned())
     } else if let Some(s) = stopped_at.as_deref().filter(|s| !is_image_filter(s)) {
         Some(format!("filter {s} is not undone"))
+    } else if too_large {
+        Some(format!(
+            "it decodes to more than {} MB, which is more than the check reads, so the rest of it was not looked at",
+            MAX_OUTPUT / (1024 * 1024)
+        ))
     } else if damaged {
         Some("Flate data is damaged".to_owned())
     } else {
@@ -472,34 +635,45 @@ pub fn decode_spec(raw: &[u8], spec: &FilterSpec) -> Decoded {
     }
 }
 
-/// Reads all that the decoder gives. The flag is false when it stopped on an error.
-fn read_partial<R: Read>(mut r: R) -> (Vec<u8>, bool) {
+/// How the reading of a decoder ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// At the end of the data.
+    Done,
+    /// On an error in the data.
+    Damaged,
+    /// At [`MAX_OUTPUT`] bytes: the rest was not read.
+    TooLarge,
+}
+
+/// Reads all that the decoder gives, up to [`MAX_OUTPUT`] bytes.
+fn read_partial<R: Read>(mut r: R) -> (Vec<u8>, End) {
     let mut out = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
         match r.read(&mut chunk) {
-            Ok(0) => return (out, true),
-            Err(_) => return (out, false),
+            Ok(0) => return (out, End::Done),
+            Err(_) => return (out, End::Damaged),
             Ok(n) => {
                 out.extend_from_slice(&chunk[..n]);
                 if out.len() > MAX_OUTPUT {
-                    return (out, false);
+                    return (out, End::TooLarge);
                 }
             }
         }
     }
 }
 
-/// Inflates as far as the data goes: a damaged stream gives what could be read, and `false`.
-fn inflate(data: &[u8]) -> (Vec<u8>, bool) {
-    let (out, ok) = read_partial(ZlibDecoder::new(data));
-    if out.is_empty() && !ok {
-        let (raw, raw_ok) = read_partial(DeflateDecoder::new(data));
+/// Inflates as far as the data goes: a damaged stream gives what could be read.
+fn inflate(data: &[u8]) -> (Vec<u8>, End) {
+    let (out, end) = read_partial(ZlibDecoder::new(data));
+    if out.is_empty() && end == End::Damaged {
+        let (raw, raw_end) = read_partial(DeflateDecoder::new(data));
         if !raw.is_empty() {
-            return (raw, raw_ok);
+            return (raw, raw_end);
         }
     }
-    (out, ok)
+    (out, end)
 }
 
 fn ascii_hex(data: &[u8]) -> Vec<u8> {
@@ -733,6 +907,12 @@ pub struct Carved<'a> {
     pub raw: &'a [u8],
     pub decoded: &'a Decoded,
     pub is_image: bool,
+    /// The stream is an attached file (`/Type /EmbeddedFile`, or named by an `/EF` dictionary).
+    /// It is never taken for an image, whatever keys it has.
+    pub embedded: bool,
+    /// The decoded stream holds streams of its own, and it is nested [`MAX_DEPTH`] deep, so they
+    /// were not looked into.
+    pub too_deep: bool,
     /// The objects of the buffer the stream was found in.
     pub doc: &'a Doc<'a>,
     /// The object the stream belongs to, if its header was read.
@@ -776,6 +956,7 @@ pub fn carve(buf: &[u8], v: &mut dyn Visitor) {
 fn carve_in(buf: &[u8], depth: usize, within: &str, v: &mut dyn Visitor) {
     let doc = Doc::scan(buf);
     v.begin(&doc, within);
+    let attached = embedded_files(&doc);
     for s in find_streams(buf) {
         let raw = &buf[s.body.clone()];
         let entry = doc.at_body(s.body.start);
@@ -784,7 +965,12 @@ fn carve_in(buf: &[u8], depth: usize, within: &str, v: &mut dyn Visitor) {
             None => FilterSpec::from_text(&s.dict),
         };
         let decoded = decode_spec(raw, &spec);
-        let is_image = looks_like_image(&s.dict);
+        // What the structure says comes first: an attached file is carved whatever keys it has.
+        let embedded = name_value(&s.dict, "/Type").as_deref() == Some("EmbeddedFile")
+            || entry.is_some_and(|e| attached.contains(&e.num))
+            || s.obj.is_some_and(|(n, _)| attached.contains(&n));
+        let is_image = !embedded && looks_like_image(&s.dict);
+        let holds_streams = !is_image && find_from(&decoded.data, b"stream", 0).is_some();
         v.stream(&Carved {
             obj: s.obj,
             within: within.to_owned(),
@@ -793,10 +979,12 @@ fn carve_in(buf: &[u8], depth: usize, within: &str, v: &mut dyn Visitor) {
             raw,
             decoded: &decoded,
             is_image,
+            embedded,
+            too_deep: holds_streams && depth >= MAX_DEPTH,
             doc: &doc,
             entry,
         });
-        if depth < MAX_DEPTH && !is_image && find_from(&decoded.data, b"stream", 0).is_some() {
+        if depth < MAX_DEPTH && holds_streams {
             let label = s.obj.map_or_else(
                 || format!("{within}stream at {} > ", s.body.start),
                 |(n, g)| format!("{within}object {n} {g} > "),
@@ -805,6 +993,36 @@ fn carve_in(buf: &[u8], depth: usize, within: &str, v: &mut dyn Visitor) {
         }
     }
     v.end(&doc, within);
+}
+
+/// The object numbers of the streams that an `/EF` dictionary names: the attached files.
+fn embedded_files(doc: &Doc) -> HashSet<u32> {
+    fn walk(doc: &Doc, o: &Obj, depth: usize, out: &mut HashSet<u32>) {
+        if depth > 32 {
+            return;
+        }
+        match o {
+            Obj::Dict(d) => {
+                for (k, v) in d {
+                    if k == "EF" {
+                        for (_, f) in doc.resolve(v).entries() {
+                            if let Obj::Ref(n) = f {
+                                out.insert(*n);
+                            }
+                        }
+                    }
+                    walk(doc, v, depth + 1, out);
+                }
+            }
+            Obj::Array(a) => a.iter().for_each(|x| walk(doc, x, depth + 1, out)),
+            _ => {}
+        }
+    }
+    let mut out = HashSet::new();
+    for e in doc.entries() {
+        walk(doc, &e.value, 0, &mut out);
+    }
+    out
 }
 
 /// Whether the dictionary text is that of an image: an image XObject, or a stream that has the
@@ -853,6 +1071,50 @@ mod tests {
         let d = decode(&f[s[0].body.clone()], &s[0].dict);
         assert_eq!(d.data, b"hello");
         assert_eq!(d.applied, ["FlateDecode"]);
+    }
+
+    #[test]
+    fn a_stream_is_as_long_as_its_length_says_and_in_doubt_when_that_is_not_where_it_ends() {
+        // `endstream` in a comment: the body is /Length bytes, as readers take it.
+        let body = b"%endstream\nBT (secret) Tj ET";
+        let mut f = format!("4 0 obj\n<< /Length {} >>\nstream\n", body.len()).into_bytes();
+        f.extend_from_slice(body);
+        f.extend_from_slice(b"\nendstream\nendobj\n");
+        let s = find_streams(&f);
+        assert_eq!(s.len(), 1);
+        assert_eq!(&f[s[0].body.clone()], body);
+        assert!(s[0].doubt.is_none());
+        // An indirect length, as qpdf writes it in QDF mode.
+        let mut g = b"4 0 obj\n<< /Length 5 0 R >>\nstream\n".to_vec();
+        g.extend_from_slice(body);
+        g.extend_from_slice(
+            format!("\nendstream\nendobj\n5 0 obj\n{}\nendobj\n", body.len()).as_bytes(),
+        );
+        let s = find_streams(&g);
+        assert_eq!(&g[s[0].body.clone()], body);
+        assert!(s[0].doubt.is_none());
+        // A length that does not end at endstream, and none at all: in doubt.
+        let mut h = b"4 0 obj\n<< /Length 3 >>\nstream\n".to_vec();
+        h.extend_from_slice(body);
+        h.extend_from_slice(b"\nendstream\nendobj\n");
+        assert!(find_streams(&h)[0].doubt.is_some());
+        let mut k = b"4 0 obj\n<< >>\nstream\n".to_vec();
+        k.extend_from_slice(b"abc\nendstream\nendobj\n");
+        assert!(find_streams(&k)[0].doubt.is_some());
+    }
+
+    #[test]
+    fn a_stream_that_decodes_past_the_limit_says_so() {
+        let big = flate(&vec![b' '; MAX_OUTPUT + 1024]);
+        let d = decode(&big, b"<< /Filter /FlateDecode >>");
+        let p = d.problem.unwrap_or_default();
+        assert!(p.contains("more than 256 MB"), "{p}");
+        // Damaged data is damaged.
+        let d = decode(
+            &[0x78, 0x9c, 0xff, 0xff, 0xff],
+            b"<< /Filter /FlateDecode >>",
+        );
+        assert_eq!(d.problem.as_deref(), Some("Flate data is damaged"));
     }
 
     #[test]

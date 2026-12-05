@@ -1,8 +1,10 @@
 //! The region check: given the rectangles that were redacted, find out whether anything can still
 //! be seen inside them, or be seen again. The contract with the redaction engine: once the box is
-//! taken away, neither renderer draws anything inside the region, no text that a reader can copy
-//! lies in it, and the images under it are one value in every sample. There are five checks, and a
-//! region must pass all.
+//! taken away, neither renderer draws anything inside the region, no text that Poppler extracts lies
+//! in it, every sample of an image under it has the fill colour (and an image may stay under it only
+//! like a page background), and no annotation over it has text that a viewer shows. First the
+//! tool's own reading of the file is held against qpdf's and Poppler's ([`crate::authority`]). Then
+//! there are five checks, and a region must pass all.
 //!
 //! 1. The render. The page as it is is drawn by Poppler (`pdftoppm`) at [`RENDER_DPI`]. Every
 //!    device pixel whose whole square lies inside the region, less a margin of [`RENDER_MARGIN`]
@@ -11,9 +13,13 @@
 //! 2. The images. The images drawn over the region (page content, forms, every state of every
 //!    annotation appearance, the icons of widgets, soft mask groups, Type 3 glyphs), also when they
 //!    are turned, are decoded with their soft mask and stencil mask, and every sample whose square
-//!    overlaps the region less the edge that the x-ray render leaves out ([`XRAY_MARGIN`]) must be
-//!    one value (within a tolerance for a lossy codec). The x-ray copy draws no image, so a sample
-//!    under the region that cannot be compared is a problem: the image is not covered.
+//!    overlaps the region less the edge that the x-ray render leaves out ([`XRAY_MARGIN`]) must have
+//!    the fill colour of the region (within a tolerance for a lossy codec); the masks must be one
+//!    value. A sample under the region that cannot be compared (no fill named, a colour space that
+//!    is not `DeviceGray` or `DeviceRGB`, a block of a JPEG that the edge cuts) is a problem: the
+//!    image is not covered. A placement is like a page background when its square holds the region,
+//!    no clip cuts into the region, no soft mask is set and no sample differs; the x-ray copy leaves
+//!    out only such placements, and draws every other image as ink over its square.
 //! 3. The walk ([`crate::walk`]): where the images are, which paint carries nothing about a region
 //!    (the x-ray copy leaves it out), which shadings can reach one, which annotations a viewer draws
 //!    from their own entries, which forms are drawn where, and what is outside the strict profile
@@ -22,9 +28,15 @@
 //!    program). A pixel inside the region, less [`XRAY_MARGIN`], that is not white in either is a
 //!    leak. Poppler is the judge and PDFium a veto: a render that fails, from either, is a problem,
 //!    and a clean PDFium render never stands in for a Poppler render that is missing.
-//! 5. The text positions: Poppler (`pdftotext -bbox`) reads the region pages of the x-ray copy,
-//!    and a word whose box overlaps a region, less [`XRAY_MARGIN`], is a leak, ink or not. Where
-//!    the positions cannot be read, it is a problem.
+//! 5. The text positions: Poppler (`pdftotext -bbox`) reads the region pages of the x-ray copy and
+//!    of the file as it is, and a word whose box overlaps a region, less [`XRAY_MARGIN`], is a
+//!    leak, ink or not. A word of the file that the x-ray copy does not have at the same place,
+//!    positions that cannot be read, and a page that shows more than [`MAX_PAGE_GLYPHS`] glyphs
+//!    are problems.
+//!
+//! An annotation that is not a widget, lies over a region and has text that a viewer shows on a
+//! hover or a click (`/Contents`, `/RC`, `/T`, `/Subj`, a pop-up) is a leak, whatever its
+//! appearance draws.
 //!
 //! Where the check cannot be done (a codec that is not decoded, a mask that cannot be read, a
 //! region too small to leave a pixel after the margin, a render that fails, content that the walk
@@ -68,9 +80,9 @@ pub(crate) fn contents(doc: &Doc, page: &Entry) -> std::result::Result<Vec<u8>, 
     };
     let mut data = Vec::new();
     let mut why: Option<String> = None;
-    let mut add = |o: &Obj| {
-        if let Obj::Ref(n) = o {
-            if let Some(d) = doc.latest(*n).and_then(|e| doc.stream_data(e)) {
+    let mut add = |o: &Obj| match o {
+        Obj::Ref(n) => match doc.latest(*n).and_then(|e| doc.stream_data(e)) {
+            Some(d) => {
                 if let Some(p) = &d.problem {
                     why.get_or_insert(format!("content stream {n}: {p}"));
                 }
@@ -82,6 +94,15 @@ pub(crate) fn contents(doc: &Doc, page: &Entry) -> std::result::Result<Vec<u8>, 
                 data.extend_from_slice(&d.data);
                 data.push(b'\n');
             }
+            None => {
+                why.get_or_insert(format!(
+                    "the page names object {n} as its content, and the check cannot read that object as a stream"
+                ));
+            }
+        },
+        Obj::Null => {}
+        _ => {
+            why.get_or_insert("the page has a /Contents entry that is not a stream".to_owned());
         }
     };
     match c {
@@ -90,7 +111,7 @@ pub(crate) fn contents(doc: &Doc, page: &Entry) -> std::result::Result<Vec<u8>, 
             Some(Obj::Array(a)) => a.iter().for_each(&mut add),
             _ => add(c),
         },
-        _ => {}
+        other => add(other),
     }
     match why {
         Some(w) => Err(w),
@@ -520,11 +541,12 @@ fn quad_overlaps(quad: &[(f64, f64); 4], r: &[f64; 4]) -> bool {
 /// The samples of `px` (drawn with `ctm`, which may turn it) whose square overlaps `rect` less the
 /// edge that the x-ray render leaves out ([`XRAY_MARGIN`] device pixels at [`RENDER_DPI`], so a
 /// sample that the region covers only at its very edge is left out), and how many of them differ
-/// from the others by more than `tolerance`: from the middle value of all of them, or, for a JPEG
-/// whose region names its fill, from the fill. A JPEG is compared only where a whole block, with
+/// from the others by more than `tolerance`: from `expected` (the fill colour of the region, as
+/// samples of the image), or, for a mask, from the middle value of all of them. A JPEG is compared
+/// only where a whole block, with
 /// the samples that take colour from it, lies under the region; the samples under the region in a
 /// block that its edge cuts are counted as not covered.
-fn scan(px: &Pixels, ctm: &M, rect: [f64; 4], tolerance: u8, fill: Option<[u8; 3]>) -> Scan {
+fn scan(px: &Pixels, ctm: &M, rect: [f64; 4], tolerance: u8, expected: Option<&[u8]>) -> Scan {
     let [rx0, ry0, rx1, ry1] = rect;
     let mut out = Scan {
         covered: 0,
@@ -581,17 +603,6 @@ fn scan(px: &Pixels, ctm: &M, rect: [f64; 4], tolerance: u8, fill: Option<[u8; 3
     }
     let under = ins.iter().filter(|b| **b).count();
     let mut tol = i32::from(tolerance);
-    // The fill as samples of this image (red, green, blue, or the gray of it).
-    let expected: Option<Vec<u8>> =
-        fill.filter(|_| px.lossy.is_some())
-            .and_then(|f| match px.ncomp {
-                3 => Some(f.to_vec()),
-                1 => Some(vec![
-                    ((u32::from(f[0]) * 299 + u32::from(f[1]) * 587 + u32::from(f[2]) * 114) / 1000)
-                        as u8,
-                ]),
-                _ => None,
-            });
     let sel: Vec<bool> = match &px.lossy {
         None => ins,
         Some(l) => {
@@ -690,7 +701,7 @@ fn scan(px: &Pixels, ctm: &M, rect: [f64; 4], tolerance: u8, fill: Option<[u8; 3
     if samples.is_empty() {
         return out;
     }
-    let reference = expected.unwrap_or_else(|| median(&samples, px.ncomp));
+    let reference = expected.map_or_else(|| median(&samples, px.ncomp), <[u8]>::to_vec);
     out.differing = samples
         .iter()
         .filter(|s| {
@@ -722,15 +733,108 @@ fn jpeg_size(doc: &Doc, image: &Source, dict: Option<&Obj>) -> Option<(usize, us
     (w > 0 && h > 0).then_some((w, h))
 }
 
-/// Looks at the image of a placement and its masks. Returns the lossy images, for the render check
-/// to leave out the pixels that their codec changed near the edge.
+/// The fill colour of a region as samples of an image in a device colour space: `Ok(None)` when the
+/// image cannot have that colour (a gray image and a fill that is not gray), `Err` when the colour
+/// space of the image is not one whose samples can be compared with a colour (a calibrated or ICC
+/// colour space, an index, a separation, a `/Decode` array that maps the samples elsewhere).
+fn fill_as_samples(
+    doc: &Doc,
+    dict: &Obj,
+    px: &Pixels,
+    fill: [u8; 3],
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    let gray = |f: [u8; 3]| (f[0] == f[1] && f[1] == f[2]).then(|| vec![f[0]]);
+    if px.lossy.is_some() {
+        // A JPEG: the decoder gives gray or RGB samples.
+        return match px.ncomp {
+            1 => Ok(gray(fill)),
+            3 => Ok(Some(fill.to_vec())),
+            n => Err(format!("a JPEG of {n} colour components")),
+        };
+    }
+    if let Some(d) = dict.get("Decode").or_else(|| dict.get("D")) {
+        let plain = doc
+            .resolve(d)
+            .array()
+            .is_some_and(|a| {
+                a.chunks(2).all(|p| {
+                    matches!(p, [lo, hi] if doc.resolve(lo).num() == Some(0.0) && doc.resolve(hi).num() == Some(1.0))
+                })
+            });
+        if !plain {
+            return Err("a /Decode array that maps its samples to other colours".to_owned());
+        }
+    }
+    let cs = dict.get("ColorSpace").or_else(|| dict.get("CS"));
+    match cs.map(|c| doc.resolve(c)) {
+        Some(Obj::Name(n)) if matches!(n.as_str(), "DeviceGray" | "G") && px.ncomp == 1 => {
+            Ok(gray(fill))
+        }
+        Some(Obj::Name(n)) if matches!(n.as_str(), "DeviceRGB" | "RGB") && px.ncomp == 3 => {
+            Ok(Some(fill.to_vec()))
+        }
+        Some(Obj::Name(n)) => Err(format!("the colour space {n}")),
+        Some(Obj::Array(a)) => Err(format!(
+            "the colour space {}",
+            a.first()
+                .and_then(|x| doc.resolve(x).name())
+                .unwrap_or("that cannot be read")
+        )),
+        _ => Err("no colour space that can be read".to_owned()),
+    }
+}
+
+/// Whether the unit square of an image drawn with `ctm` holds the rectangle `r`, give or take
+/// [`crate::walk::BOX_TOLERANCE`].
+fn square_holds(ctm: &M, r: &[f64; 4]) -> bool {
+    let Some(inv) = invert(ctm) else {
+        return false;
+    };
+    let t = crate::walk::BOX_TOLERANCE;
+    let eps = 1e-9;
+    [
+        (r[0] + t, r[1] + t),
+        (r[2] - t, r[1] + t),
+        (r[0] + t, r[3] - t),
+        (r[2] - t, r[3] - t),
+    ]
+    .iter()
+    .all(|(x, y)| {
+        let (u, v) = apply(&inv, *x, *y);
+        (-eps..=1.0 + eps).contains(&u) && (-eps..=1.0 + eps).contains(&v)
+    })
+}
+
+/// What the check of one placement under one region found.
+struct PlacementCheck {
+    /// The lossy images, for the render check to leave out the pixels that their codec changed
+    /// near the edge.
+    zones: Vec<Zone>,
+    /// The square of the image meets the region (less the edge of the x-ray render).
+    meets: bool,
+    /// The placement is like a page background: its square holds the whole region, it is drawn
+    /// with no clip that cuts into the region and no soft mask, and no sample under the region
+    /// differs (from the fill colour; for a stencil mask and the masks of the image, from one
+    /// value). Only such a placement is left out of the x-ray copy; every other one is ink over its
+    /// square. A placement whose samples could not all be compared is left out too when its
+    /// geometry is like that: the problem that was reported makes the result "could not check",
+    /// and the x-ray ink would only turn that into a leak that was not seen.
+    background: bool,
+}
+
+/// Looks at the image of a placement and its masks under one region.
 fn check_placement(
     doc: &Doc,
     region: &Region,
     ri: usize,
     pl: &Placement,
     rep: &mut Report,
-) -> Vec<Zone> {
+) -> PlacementCheck {
+    let mut out = PlacementCheck {
+        zones: Vec::new(),
+        meets: false,
+        background: false,
+    };
     let [rx0, ry0, rx1, ry1] = region.rect;
     let rect = [rx0.min(rx1), ry0.min(ry1), rx0.max(rx1), ry0.max(ry1)];
     let corners = [
@@ -741,8 +845,23 @@ fn check_placement(
     ];
     let bbox = bounds(&corners);
     if bbox[2] <= rect[0] || bbox[0] >= rect[2] || bbox[3] <= rect[1] || bbox[1] >= rect[3] {
-        return Vec::new();
+        return out;
     }
+    let edge = XRAY_MARGIN as f64 * 72.0 / f64::from(RENDER_DPI);
+    let inner = [
+        rect[0] + edge,
+        rect[1] + edge,
+        rect[2] - edge,
+        rect[3] - edge,
+    ];
+    out.meets = inner[2] > inner[0]
+        && inner[3] > inner[1]
+        && quad_overlaps(&[corners[0], corners[1], corners[2], corners[3]], &inner);
+    // Nothing about where it is drawn gives it a shape in the region.
+    out.background = !pl.smask
+        && pl.clip.1
+        && crate::walk::holds(&pl.clip.0, &rect, crate::walk::BOX_TOLERANCE)
+        && square_holds(&pl.ctm, &rect);
     let who = match &pl.image {
         Source::Object(n) => format!("image object {n}"),
         Source::Inline(..) => "an inline image".to_owned(),
@@ -752,12 +871,15 @@ fn check_placement(
     let decoded = match &pl.image {
         Source::Object(n) => {
             let Some(e) = doc.latest(*n) else {
-                return Vec::new();
+                rep.problems.push(format!(
+                    "images: {place}: the image object is not in the file"
+                ));
+                return out;
             };
             let Some(d) = doc.stream_data(e) else {
                 rep.problems
                     .push(format!("images: {place}: the image has no data"));
-                return Vec::new();
+                return out;
             };
             image_dict = Some(e.value.clone());
             decode_image(doc, &e.value, &d)
@@ -776,6 +898,7 @@ fn check_placement(
                 }
                 Some((d, _)) if d.get("F").is_none() && d.get("Filter").is_none() => {
                     let d = expand_inline(&d);
+                    image_dict = Some(d.clone());
                     decode_image(
                         doc,
                         &d,
@@ -795,8 +918,8 @@ fn check_placement(
             // A JPEG that cannot be judged is reported once, as "could not check": the render
             // check leaves out its pixels, which the codec has changed by an amount that is not
             // known.
-            return match jpeg_size(doc, &pl.image, image_dict.as_ref()) {
-                Some((w, h)) => vec![Zone {
+            if let Some((w, h)) = jpeg_size(doc, &pl.image, image_dict.as_ref()) {
+                out.zones.push(Zone {
                     ctm: pl.ctm,
                     w,
                     h,
@@ -809,36 +932,68 @@ fn check_placement(
                         bits: Vec::new(),
                     },
                     tolerance: 0,
-                }],
-                None => Vec::new(),
-            };
+                });
+            }
+            return out;
+        }
+    };
+    let dict = image_dict.unwrap_or(Obj::Null);
+    let stencil = matches!(doc.dget(&dict, "ImageMask"), Obj::Bool(true))
+        || matches!(doc.dget(&dict, "IM"), Obj::Bool(true));
+    // The colour that every sample under the region must have: the fill of the region. A stencil
+    // mask has no colour of its own (it paints the colour of the moment): its samples must be of
+    // one value.
+    let expected: Option<Vec<u8>> = if stencil {
+        None
+    } else {
+        match region.fill {
+            None => {
+                rep.problem(format!(
+                    "images: {place}: the image lies under the region and the region names no fill colour, so its samples cannot be compared with the colour that a redaction leaves; name the fill colour of the region"
+                ));
+                None
+            }
+            Some(f) => match fill_as_samples(doc, &dict, &px, f) {
+                Ok(Some(v)) => Some(v),
+                Ok(None) => {
+                    rep.problem(format!(
+                        "images: {place} lies over a redaction region and is gray, and the fill colour of the region is not, so its samples cannot be compared with it"
+                    ));
+                    None
+                }
+                Err(why) => {
+                    rep.problem(format!(
+                        "images: {place} lies over a redaction region and its samples cannot be compared with the fill colour of the region: {why}"
+                    ));
+                    None
+                }
+            },
         }
     };
     let mut sets: Vec<(&str, Pixels)> = vec![("the image", px)];
-    if let Some(d) = &image_dict {
+    if let Obj::Dict(_) = dict {
         for (key, name) in [("SMask", "its soft mask"), ("Mask", "its mask")] {
-            match decode_mask(doc, d, key) {
+            match decode_mask(doc, &dict, key) {
                 None => {}
                 Some(Ok(m)) => sets.push((name, m)),
                 Some(Err(why)) => {
                     rep.problems.push(format!(
                         "images: {place} lies over a redaction region and could not be checked: {why}"
                     ));
-                    return Vec::new();
+                    return out;
                 }
             }
         }
     }
     let own = region.tolerance.unwrap_or(0);
-    let mut zones: Vec<Zone> = Vec::new();
     for (name, p) in sets {
-        // The fill is the colour of the image; a mask holds opacities.
-        let fill = if name == "the image" {
-            region.fill
+        // The image is compared with the fill; a mask holds opacities, which must be one value.
+        let reference = if name == "the image" {
+            expected.as_deref()
         } else {
             None
         };
-        let r = scan(&p, &pl.ctm, rect, own, fill);
+        let r = scan(&p, &pl.ctm, rect, own, reference);
         if r.degenerate {
             rep.problems.push(format!(
                 "images: {place}: {name} is drawn with a matrix that collapses it, so where its samples are is not known"
@@ -846,8 +1001,7 @@ fn check_placement(
             continue;
         }
         if r.uncovered > 0 {
-            // The x-ray copy draws no image: a sample under the region that is not compared here
-            // is not checked at all.
+            // A sample under the region that is not compared here is not checked at all.
             rep.problems.push(format!(
                 "images: {place}: {} sample(s) of {name} under the region could not be compared one by one (a lossy codec changes the blocks that the edge of the region cuts), so the image is not covered; make the region cover whole blocks, or store the image without loss",
                 r.uncovered
@@ -862,25 +1016,25 @@ fn check_placement(
         if let Some(l) = &p.lossy {
             // A JPEG is compared only where a whole block lies inside the region, and what
             // lies outside those blocks is left out of the render check: with no block inside,
-            // nothing of it is checked, whether or not the region names its fill.
+            // nothing of it is checked.
             if r.covered == 0 {
                 rep.problems.push(format!(
                     "images: {place}: {name} is a JPEG that lies over the region, and no whole block of it ({} x {} samples, with the neighbours that take colour from it) lies inside the region, so it cannot be told from the rounding of the codec; make the region cover whole blocks, or store the image without loss",
                     l.mcu.0, l.mcu.1
                 ));
             }
-        } else if r.covered < 2 && region.fill.is_none() {
-            // One sample is one value whether or not it was redacted.
-            rep.problem(format!(
-                "images: {place}: the region holds {} whole sample(s) of {name}, and one value cannot be told from an image that was not redacted; name the fill colour of the region, so that the render is compared with it",
-                r.covered
-            ));
         }
         if r.differing > 0 {
+            out.background = false;
+            let what = if reference.is_some() {
+                "do not have the fill colour of the region"
+            } else {
+                "differ from the others"
+            };
             rep.hits.push(Hit {
                 layer: Layer::Images,
                 subject: Subject::Rule(format!(
-                    "{name} inside a redaction region is not blank ({} of {} samples differ)",
+                    "{name} inside a redaction region is not blank ({} of {} samples {what})",
                     r.differing, r.covered
                 )),
                 offset: None,
@@ -889,7 +1043,7 @@ fn check_placement(
             });
         }
         if let (Some(l), Some(checked)) = (&p.lossy, r.checked) {
-            zones.push(Zone {
+            out.zones.push(Zone {
                 ctm: pl.ctm,
                 w: p.w,
                 h: p.h,
@@ -898,7 +1052,7 @@ fn check_placement(
             });
         }
     }
-    zones
+    out
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1256,7 +1410,16 @@ fn merge(into: &mut Marks, from: Marks) {
         let e = into.form_reach.entry(k).or_insert(b);
         *e = union(e, &b);
     }
+    for (k, (free, kept)) in from.images {
+        let e = into.images.entry(k).or_insert((false, false));
+        e.0 |= free;
+        e.1 |= kept;
+    }
 }
+
+/// The most glyphs on a page whose text positions Poppler gives in full: past 50 000 characters,
+/// its text extraction drops every character whose advance is small (`TextPage::addChar`).
+pub const MAX_PAGE_GLYPHS: u64 = 50_000;
 
 /// Checks the regions against the pages of the normalised copy of a file. `bytes` is that copy.
 pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
@@ -1267,6 +1430,7 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
             .push("images: no pages were found, so the regions were not checked".into());
         return Ok(());
     }
+    crate::authority::check(ctx, bytes, &doc, &pages, rep)?;
     let mut cache: Cache = HashMap::new();
     let mut budget = Budget::new(ctx.opts.walk_steps, ctx.opts.walk_budget);
     let acro = acroform(&doc);
@@ -1334,8 +1498,14 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
                 xray_ok = false;
             }
         }
-        annotations(&mut w, page, container, &doc.resolve(res).clone(), &acro);
+        let notes = annotations(&mut w, page, container, &doc.resolve(res).clone(), &acro);
         budget = w.budget;
+        if w.glyphs > MAX_PAGE_GLYPHS {
+            rep.problem(format!(
+                "images: page {page_no}: the page shows {} glyphs, and Poppler's text extraction drops the small ones after the first {MAX_PAGE_GLYPHS}, so the text positions in the regions are not known in full",
+                w.glyphs
+            ));
+        }
         if w.aborted() {
             xray_ok = false;
         }
@@ -1345,17 +1515,40 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
         for ri in ris {
             let region = &ctx.spec.regions[*ri];
             let rect = normalised(region.rect);
-            let zones: Vec<Zone> = w
-                .out
-                .iter()
-                .flat_map(|pl| check_placement(&doc, region, *ri, pl, rep))
-                .collect();
+            let mut zones: Vec<Zone> = Vec::new();
+            for pl in &w.out {
+                let c = check_placement(&doc, region, *ri, pl, rep);
+                zones.extend(c.zones);
+                // The x-ray copy leaves out an image only where every run of it that meets a
+                // region is like a page background.
+                if let (true, Some(at)) = (c.meets, pl.at) {
+                    let m = w.marks.images.entry(at).or_insert((false, false));
+                    if c.background {
+                        m.0 = true;
+                    } else {
+                        m.1 = true;
+                    }
+                }
+            }
             for (r, sub) in &w.bare_text {
                 if overlaps(r, &rect) {
                     rep.hits.push(Hit {
                         layer: Layer::Images,
                         subject: Subject::Rule(format!(
                             "painted geometry inside a redaction region: the text of a {sub} annotation with no appearance stream lies over the region; a viewer draws that text from the entries of the annotation (/Contents, /RC, /V)"
+                        )),
+                        offset: None,
+                        location: format!("page {}, region {}", region.page, ri + 1),
+                        form: None,
+                    });
+                }
+            }
+            for (r, sub) in &notes {
+                if overlaps(r, &rect) {
+                    rep.hits.push(Hit {
+                        layer: Layer::Images,
+                        subject: Subject::Rule(format!(
+                            "text of an annotation over a redaction region: a {sub} annotation with text (/Contents, /RC, /T, /Subj) or a pop-up lies over the region, and a viewer shows that text on a hover or a click, whatever its appearance draws"
                         )),
                         offset: None,
                         location: format!("page {}, region {}", region.page, ri + 1),
@@ -1522,8 +1715,14 @@ fn xray_check(
                 continue;
             }
         };
-        // The text that a reader can copy, wherever it is drawn and whether it draws ink or not.
-        text_in_regions(ctx, &path, page_no, &geo, ris, rep);
+        // The text that a reader can copy, wherever it is drawn and whether it draws ink or not:
+        // in the x-ray copy, and in the file as it is (Poppler's reading of it, which no parser
+        // of the check stands between).
+        let seen = text_in_regions(ctx, &path, page_no, &geo, ris, rep);
+        let original = text_in_regions(ctx, ctx.path, page_no, &geo, ris, rep);
+        if let (Some(seen), Some(original)) = (seen, original) {
+            same_page(&seen, &original, page_no, rep);
+        }
         let (pw, ph) = (geo.media[2] - geo.media[0], geo.media[3] - geo.media[1]);
         let s = f64::from(RENDER_DPI) / 72.0;
         if pw * s * ph * s > MAX_RENDER_PIXELS as f64 {
@@ -1665,11 +1864,35 @@ fn parse_words(html: &str) -> std::result::Result<Words, String> {
     })
 }
 
+/// Every word that Poppler reads on a page of the file lies inside a word that it reads at the same
+/// place on the page of the x-ray copy (which only adds: every layer on, every appearance state,
+/// the groups of soft masks, the forms without their boxes). A word of the file that the x-ray copy
+/// does not have means that the page the check looked at is not the page that Poppler shows (a page
+/// tree read in another way, an object or a stream the check did not read): "could not check".
+fn same_page(xray: &Words, file: &Words, page_no: usize, rep: &mut Report) {
+    let tol = 1.0;
+    let missing = file
+        .boxes
+        .iter()
+        .filter(|b| {
+            !xray.boxes.iter().any(|x| {
+                x[0] <= b[0] + tol && x[1] <= b[1] + tol && x[2] >= b[2] - tol && x[3] >= b[3] - tol
+            })
+        })
+        .count();
+    if missing > 0 {
+        rep.problem(format!(
+            "images: page {page_no}: Poppler reads {missing} word(s) on the page of the file that it does not read at the same place on the page of the x-ray copy, so the page that the check looked at may not be the page that a viewer shows"
+        ));
+    }
+}
+
 /// The text positions of the region check: `pdftotext -bbox` reads page `page_no` of the x-ray copy
-/// (the boxes of forms are wide there, every layer is on, every appearance state is there), and a
-/// word whose box overlaps a region, less the edge of [`XRAY_MARGIN`] pixel, is a leak. That holds
-/// for text that draws no ink: invisible text, white text, glyphs with empty outlines, text that a
-/// clip hides. Where Poppler cannot read the page, or gives no position, it is "could not check".
+/// (the boxes of forms are wide there, every layer is on, every appearance state is there), or of
+/// the file as it is, and a word whose box overlaps a region, less the edge of [`XRAY_MARGIN`]
+/// pixel, is a leak. That holds for text that draws no ink: invisible text, white text, glyphs with
+/// empty outlines, text that a clip hides, text in the group of a soft mask. Where Poppler cannot
+/// read the page, or gives no position, it is "could not check". Returns the words, in points.
 fn text_in_regions(
     ctx: &Ctx,
     path: &Path,
@@ -1677,18 +1900,25 @@ fn text_in_regions(
     geo: &Geometry,
     ris: &[usize],
     rep: &mut Report,
-) {
-    let place = format!("page {page_no}");
+) -> Option<Words> {
+    let of_file = path == ctx.path;
+    let source = if of_file {
+        "the file"
+    } else {
+        "the x-ray copy"
+    };
+    let place = format!("page {page_no} of {source}");
     let n = page_no.to_string();
-    let args: [&OsStr; 7] = [
-        OsStr::new("-bbox"),
-        OsStr::new("-f"),
-        OsStr::new(&n),
-        OsStr::new("-l"),
-        OsStr::new(&n),
-        path.as_os_str(),
-        OsStr::new("-"),
-    ];
+    let mut args: Vec<OsString> = ["-bbox", "-f", n.as_str(), "-l", n.as_str()]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    if of_file {
+        args.extend(ctx.poppler_password());
+    }
+    args.push(path.as_os_str().to_owned());
+    args.push(OsString::from("-"));
+    let args: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     let out = match tools::pdftotext(&args) {
         Ok(o) => o,
         Err(e) => {
@@ -1696,7 +1926,7 @@ fn text_in_regions(
                 "images: {place}: the text positions in the regions were not read: {}",
                 e.0
             ));
-            return;
+            return None;
         }
     };
     let first = out
@@ -1709,14 +1939,14 @@ fn text_in_regions(
             "images: {place}: the text positions in the regions were not read: pdftotext -bbox failed (exit {}): {first}",
             out.status
         ));
-        return;
+        return None;
     }
     if let Some(l) = out.stderr.lines().find(|l| l.contains("Error")) {
         rep.problem(format!(
             "images: {place}: the text positions in the regions were not read: pdftotext -bbox reported: {}",
             l.trim()
         ));
-        return;
+        return None;
     }
     let words = match parse_words(&String::from_utf8_lossy(&out.stdout)) {
         Ok(w) => w,
@@ -1724,7 +1954,7 @@ fn text_in_regions(
             rep.problem(format!(
                 "images: {place}: the text positions in the regions were not read: the output of pdftotext -bbox has {why}"
             ));
-            return;
+            return None;
         }
     };
     // The page in points, as a render of one pixel per point would have it.
@@ -1742,7 +1972,7 @@ fn text_in_regions(
             "images: {place}: the text positions in the regions were not read: pdftotext gives a page of {:.1} x {:.1} points, and the page is {pw:.1} x {ph:.1}",
             words.width, words.height
         ));
-        return;
+        return None;
     }
     let map = match geo.mapper((rw * s).round() as usize, (rh * s).round() as usize) {
         Ok(m) => m,
@@ -1750,7 +1980,7 @@ fn text_in_regions(
             rep.problem(format!(
                 "images: {place}: the text positions could not be placed: {why}"
             ));
-            return;
+            return None;
         }
     };
     let edge = XRAY_MARGIN as f64;
@@ -1775,14 +2005,15 @@ fn text_in_regions(
             rep.hits.push(Hit {
                 layer: Layer::Images,
                 subject: Subject::Rule(format!(
-                    "text inside a redaction region: {hit} word(s) that pdftotext reads lie in the region, whether or not they draw ink (invisible text, white text, glyphs with no outline, text that a clip hides)"
+                    "text inside a redaction region: {hit} word(s) that pdftotext reads lie in the region, whether or not they draw ink (invisible text, white text, glyphs with no outline, text that a clip or a soft mask hides)"
                 )),
                 offset: None,
-                location: format!("{place}, region {}, read from the x-ray copy", ri + 1),
+                location: format!("page {page_no}, region {}, read from {source}", ri + 1),
                 form: None,
             });
         }
     }
+    Some(words)
 }
 
 fn normalised(r: [f64; 4]) -> [f64; 4] {
@@ -1868,13 +2099,7 @@ const TEXT_KEYS: [&str; 3] = ["Contents", "RC", "V"];
 /// Whether an annotation has text in the entries that a viewer draws it from. A pop-up shows the
 /// text of the annotation that it belongs to.
 fn has_entry_text(doc: &Doc, ad: &Obj, depth: usize) -> bool {
-    let text = |o: &Obj| match doc.resolve(o) {
-        Obj::Str(s) => s.iter().any(|b| !crate::strings::is_space(*b)),
-        // A stream (rich text) or anything else that is not empty.
-        Obj::Null | Obj::Name(_) | Obj::Bool(_) | Obj::Int(_) | Obj::Real(_) => false,
-        Obj::Array(a) => !a.is_empty(),
-        Obj::Dict(_) | Obj::Ref(_) => true,
-    };
+    let text = |o: &Obj| has_text(doc, o);
     // The caption of a button is text too.
     let caption = ad
         .get("MK")
@@ -1887,6 +2112,35 @@ fn has_entry_text(doc: &Doc, ad: &Obj, depth: usize) -> bool {
         && ad
             .get("Parent")
             .is_some_and(|p| has_entry_text(doc, doc.resolve(p), depth + 1))
+}
+
+/// Whether a value holds text: a string that is not blank, or a stream (rich text) or anything
+/// else that is not empty.
+fn has_text(doc: &Doc, o: &Obj) -> bool {
+    match doc.resolve(o) {
+        Obj::Str(s) => s.iter().any(|b| !crate::strings::is_space(*b)),
+        Obj::Null | Obj::Name(_) | Obj::Bool(_) | Obj::Int(_) | Obj::Real(_) => false,
+        Obj::Array(a) => !a.is_empty(),
+        Obj::Dict(_) | Obj::Ref(_) => true,
+    }
+}
+
+/// The entries of an annotation that a viewer shows as text in a note, a tooltip or a pop-up,
+/// whatever its appearance draws: the contents, the rich text, the author and the subject.
+const NOTE_KEYS: [&str; 4] = ["Contents", "RC", "T", "Subj"];
+
+/// Whether an annotation that is not a widget has text that a viewer shows on a hover or a click
+/// (a note, a tooltip, a pop-up), or a pop-up of its own. A pop-up shows the text of its parent.
+fn shows_note(doc: &Doc, ad: &Obj) -> bool {
+    let own = |a: &Obj| {
+        NOTE_KEYS
+            .iter()
+            .any(|k| a.get(k).is_some_and(|v| has_text(doc, v)))
+    };
+    own(ad)
+        || ad.get("Popup").is_some()
+        || (doc.dget(ad, "Subtype").name() == Some("Popup")
+            && ad.get("Parent").is_some_and(|p| own(doc.resolve(p))))
 }
 
 /// The form of the document (`/AcroForm` of the catalog), or null.
@@ -1919,10 +2173,21 @@ fn blank_form(doc: &Doc, n: u32) -> bool {
 /// A widget that a viewer draws again from its value (the form says `/NeedAppearances true`, or the
 /// widget has no appearance, or an empty one) has the text of its value drawn in its rectangle: a
 /// leak when it has text and meets a region, "could not check" when it has none.
-fn annotations(w: &mut Walker, page: &Entry, container: [f64; 4], page_res: &Obj, acro: &Obj) {
+///
+/// Returns the annotations that are not widgets and have text that a viewer shows on a hover or a
+/// click (see [`shows_note`]), with their rectangles: such text over a region is a leak, whatever
+/// the appearance draws.
+fn annotations(
+    w: &mut Walker,
+    page: &Entry,
+    container: [f64; 4],
+    page_res: &Obj,
+    acro: &Obj,
+) -> Vec<([f64; 4], String)> {
     let doc = w.doc();
+    let mut notes = Vec::new();
     let Obj::Array(annots) = doc.dget(&page.value, "Annots") else {
-        return;
+        return notes;
     };
     let page_rotate = inherited(doc, page, "Rotate")
         .int()
@@ -1949,6 +2214,14 @@ fn annotations(w: &mut Walker, page: &Entry, container: [f64; 4], page_res: &Obj
             }
         };
         let sub = doc.dget(ad, "Subtype").name().unwrap_or("");
+        if sub != "Widget" && shows_note(doc, ad) {
+            match rect.as_slice() {
+                [a, b, c, d] => notes.push((normalised([*a, *b, *c, *d]), sub.to_owned())),
+                _ => w.problem(format!(
+                    "a {sub} annotation with text has no /Rect, so where a viewer shows its text is not known"
+                )),
+            }
+        }
         // An annotation with the NoRotate flag is drawn turned back against the page, about a
         // corner of its rectangle, and where that is, is not placed: it is "could not check" when
         // the rectangle widened by its longer side on every side meets a region (the appearance
@@ -2066,6 +2339,7 @@ fn annotations(w: &mut Walker, page: &Entry, container: [f64; 4], page_res: &Obj
             w.appearance(n, &res, a_m, container);
         }
     }
+    notes
 }
 
 /// The normal appearance that Poppler draws for an annotation: `/N` when it is a stream, else the
