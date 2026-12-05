@@ -297,3 +297,183 @@ pub fn embedded_simple(
         ),
     ]
 }
+
+/// A glyph of [`outline_truetype`]: its advance, the rectangle of its ink (`x0, y0, x1, y1` in
+/// thousandths of an em, from the glyph origin), and the box its glyph header gives, which is the
+/// ink unless a test makes it lie.
+#[derive(Clone, Copy)]
+pub struct Glyph {
+    pub advance: u16,
+    pub ink: Option<[i16; 4]>,
+    pub header: Option<[i16; 4]>,
+}
+
+impl Glyph {
+    /// A letter: ink from 0.05 to 0.55 em across and from the baseline to 0.7 em, 0.6 em wide.
+    pub const LETTER: Glyph = Glyph {
+        advance: 600,
+        ink: Some([50, 0, 550, 700]),
+        header: None,
+    };
+    /// A glyph that draws nothing.
+    pub const BLANK: Glyph = Glyph {
+        advance: 600,
+        ink: None,
+        header: None,
+    };
+}
+
+/// A TrueType program whose glyphs draw: each glyph with ink is one filled rectangle. It has the
+/// tables a renderer needs (`cmap` with a Macintosh byte table that maps a code to the glyph of the
+/// same number, `glyf`, `head`, `hhea`, `hmtx`, `loca`, `maxp`). `head_box` is the box of the font
+/// (the union of the glyph headers when `None`). Units per em 1000.
+pub fn outline_truetype(glyphs: &[Glyph], head_box: Option<[i16; 4]>) -> Bytes {
+    let ng = glyphs.len() as u16;
+    let mut glyf: Bytes = Vec::new();
+    let mut loca: Bytes = Vec::new();
+    let mut union: Option<[i16; 4]> = None;
+    let mut lsb: Vec<i16> = Vec::new();
+    for g in glyphs {
+        loca.extend(((glyf.len() / 2) as u16).to_be_bytes());
+        let Some([x0, y0, x1, y1]) = g.ink else {
+            lsb.push(0);
+            continue;
+        };
+        let h = g.header.unwrap_or([x0, y0, x1, y1]);
+        union = Some(match union {
+            None => h,
+            Some(u) => [
+                u[0].min(h[0]),
+                u[1].min(h[1]),
+                u[2].max(h[2]),
+                u[3].max(h[3]),
+            ],
+        });
+        lsb.push(h[0]);
+        glyf.extend(1i16.to_be_bytes());
+        for v in h {
+            glyf.extend(v.to_be_bytes());
+        }
+        // One contour of four points, clockwise, no instructions, every point on the curve and
+        // every coordinate a 16-bit delta.
+        glyf.extend(3u16.to_be_bytes());
+        glyf.extend(0u16.to_be_bytes());
+        glyf.extend([1u8; 4]);
+        let pts = [(x0, y0), (x0, y1), (x1, y1), (x1, y0)];
+        let (mut px, mut py) = (0i16, 0i16);
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for (x, y) in pts {
+            xs.extend((x - px).to_be_bytes());
+            ys.extend((y - py).to_be_bytes());
+            (px, py) = (x, y);
+        }
+        glyf.extend(xs);
+        glyf.extend(ys);
+    }
+    loca.extend(((glyf.len() / 2) as u16).to_be_bytes());
+    let bbox = head_box.or(union).unwrap_or([0, 0, 1000, 1000]);
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    for (i, v) in bbox.iter().enumerate() {
+        head[36 + 2 * i..38 + 2 * i].copy_from_slice(&v.to_be_bytes());
+    }
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&900i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[34..36].copy_from_slice(&ng.to_be_bytes());
+    let mut maxp = vec![0u8; 32];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&ng.to_be_bytes());
+    maxp[6..8].copy_from_slice(&4u16.to_be_bytes());
+    maxp[8..10].copy_from_slice(&1u16.to_be_bytes());
+    maxp[14..16].copy_from_slice(&2u16.to_be_bytes());
+    let hmtx: Bytes = glyphs
+        .iter()
+        .zip(&lsb)
+        .flat_map(|(g, l)| [g.advance.to_be_bytes(), l.to_be_bytes()].concat())
+        .collect();
+    let mut cmap = Vec::new();
+    cmap.extend(0u16.to_be_bytes());
+    cmap.extend(1u16.to_be_bytes());
+    cmap.extend(1u16.to_be_bytes());
+    cmap.extend(0u16.to_be_bytes());
+    cmap.extend(12u32.to_be_bytes());
+    cmap.extend(0u16.to_be_bytes());
+    cmap.extend(262u16.to_be_bytes());
+    cmap.extend(0u16.to_be_bytes());
+    cmap.extend((0..256u16).map(|c| if c < ng { c as u8 } else { 0 }));
+    let tables: [(&[u8; 4], &Bytes); 7] = [
+        (b"cmap", &cmap),
+        (b"glyf", &glyf),
+        (b"head", &head),
+        (b"hhea", &hhea),
+        (b"hmtx", &hmtx),
+        (b"loca", &loca),
+        (b"maxp", &maxp),
+    ];
+    let mut out = vec![0, 1, 0, 0];
+    out.extend((tables.len() as u16).to_be_bytes());
+    out.extend([0u8; 6]);
+    let mut off = 12 + 16 * tables.len();
+    for (tag, t) in &tables {
+        out.extend(tag.iter());
+        out.extend(0u32.to_be_bytes());
+        out.extend((off as u32).to_be_bytes());
+        out.extend((t.len() as u32).to_be_bytes());
+        off += t.len().div_ceil(4) * 4;
+    }
+    for (_, t) in &tables {
+        out.extend(t.iter());
+        out.extend(std::iter::repeat_n(0u8, t.len().div_ceil(4) * 4 - t.len()));
+    }
+    out
+}
+
+/// A simple TrueType font whose program draws (see [`outline_truetype`]): the font at `base`, its
+/// descriptor at `base + 1`, the program at `base + 2`, a `ToUnicode` map (a code is its ASCII
+/// character) at `base + 3`. The font is symbolic with no `/Encoding`, so a code is the glyph of
+/// the same number. `widths` are for the codes from `first`.
+pub fn outline_simple(base: u32, first: u8, widths: &[u16], program: &[u8]) -> Vec<(u32, Bytes)> {
+    let list: String = widths.iter().map(|w| format!("{w} ")).collect();
+    vec![
+        (
+            base,
+            format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+Ink /FirstChar {first} \
+                 /LastChar {} /Widths [{list}] /FontDescriptor {} 0 R /ToUnicode {} 0 R >>",
+                usize::from(first) + widths.len() - 1,
+                base + 1,
+                base + 3
+            )
+            .into_bytes(),
+        ),
+        (
+            base + 1,
+            format!(
+                "<< /Type /FontDescriptor /FontName /ABCDEF+Ink /Flags 4 /FontBBox [0 -200 1000 900] \
+                 /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 /FontFile2 {} 0 R >>",
+                base + 2
+            )
+            .into_bytes(),
+        ),
+        (
+            base + 2,
+            super::hard_cases::stream_obj(&format!("/Length1 {}", program.len()), program, true),
+        ),
+        (
+            base + 3,
+            super::hard_cases::stream_obj(
+                "",
+                &cmap_one_byte("1 beginbfrange
+<20> <7E> <0020>
+endbfrange
+"),
+                true,
+            ),
+        ),
+    ]
+}

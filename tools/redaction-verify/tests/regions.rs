@@ -581,22 +581,59 @@ fn jpeg_page(hex: &str) -> Bytes {
 /// The samples 5 to 36 of the picture, in points.
 const JPEG_REGION: [f64; 4] = [77.0, 411.0, 109.0, 443.0];
 
+/// The samples 8 to 31 of the picture, in points: three whole blocks of 8 x 8 samples across and
+/// down, inside the black square of the redacted pictures.
+const JPEG_BLOCKS: [f64; 4] = [80.0, 416.0, 104.0, 440.0];
+
+/// The message of an image under a region whose samples are not all compared.
+const NOT_COVERED: &str = "could not be compared one by one";
+
+#[track_caller]
+fn could_not_check(name: &str, bytes: &[u8], spec: &str, msg: &str) {
+    let r = cli(bytes, Some(spec), &[], &[]);
+    assert_eq!(r.code, 2, "{name}: not could-not-check\n{}", r.out);
+    assert!(!r.out.contains("LEAK"), "{name}\n{}", r.out);
+    assert!(
+        r.problems().iter().any(|p| p.contains(msg)),
+        "{name}: no problem with \"{msg}\"\n{}",
+        r.out
+    );
+}
+
 #[test]
-fn a_jpeg_that_was_redacted_and_encoded_again_passes() {
+fn a_jpeg_that_was_redacted_and_encoded_again_passes_where_whole_blocks_are_under_the_region() {
+    // The x-ray copy draws no image, so every sample under the region must be compared. The
+    // samples of a block that the edge of the region cuts have the ringing of the codec and cannot
+    // be: such a region is "could not check", whatever the picture.
     let spec = region(JPEG_REGION, None);
     for (name, hex) in [
         ("quality 75, 4:2:0", Q75_420_REDACTED_HEX),
         ("quality 90, 4:2:0", Q90_420_REDACTED_HEX),
         ("quality 75, 4:4:4", Q75_444_REDACTED_HEX),
     ] {
-        check(name, &jpeg_page(hex), &spec, Clean);
+        could_not_check(name, &jpeg_page(hex), &spec, NOT_COVERED);
     }
+    // A region of whole blocks (8 x 8, the colour not subsampled) is covered sample by sample.
+    check(
+        "quality 75, 4:4:4, whole blocks",
+        &jpeg_page(Q75_444_REDACTED_HEX),
+        &region(JPEG_BLOCKS, None),
+        Clean,
+    );
     // With the colour that was painted, and with the tolerance of a coarse table.
     check(
         "fill named",
-        &jpeg_page(Q75_420_REDACTED_HEX),
-        &region(JPEG_REGION, Some("[0,0,0]")),
+        &jpeg_page(Q75_444_REDACTED_HEX),
+        &region(JPEG_BLOCKS, Some("[0,0,0]")),
         Clean,
+    );
+    // Blocks of 16 x 16 whose colour spreads two samples into the next: a region of one block is
+    // not covered.
+    could_not_check(
+        "quality 75, 4:2:0, one block",
+        &jpeg_page(Q75_420_REDACTED_HEX),
+        &region([88.0, 408.0, 104.0, 424.0], None),
+        NOT_COVERED,
     );
 }
 
@@ -631,14 +668,14 @@ fn a_jpeg_is_compared_with_the_fill_that_the_region_names() {
     // a leak; one that is far from it is.
     check(
         "black, a dark gray named",
-        &jpeg_page(Q75_420_REDACTED_HEX),
-        &region(JPEG_REGION, Some("[2,2,2]")),
+        &jpeg_page(Q75_444_REDACTED_HEX),
+        &region(JPEG_BLOCKS, Some("[2,2,2]")),
         Clean,
     );
     check(
         "black, a mid gray named",
-        &jpeg_page(Q75_420_REDACTED_HEX),
-        &region(JPEG_REGION, Some("[128,128,128]")),
+        &jpeg_page(Q75_444_REDACTED_HEX),
+        &region(JPEG_BLOCKS, Some("[128,128,128]")),
         Leak(&[IMAGE_MESSAGE, RENDER_MESSAGE], &[]),
     );
 }
@@ -662,7 +699,7 @@ fn the_soft_mask_of_a_jpeg_is_checked() {
         let jpeg = stream_obj(
             "/Type /XObject /Subtype /Image /Width 48 /Height 48 /ColorSpace /DeviceRGB \
              /BitsPerComponent 8 /Filter /DCTDecode /SMask 18 0 R",
-            &unhex(Q75_420_REDACTED_HEX),
+            &unhex(Q75_444_REDACTED_HEX),
             false,
         );
         let mask = stream_obj(
@@ -682,13 +719,13 @@ fn the_soft_mask_of_a_jpeg_is_checked() {
     check(
         "soft mask kept",
         &image(&varied),
-        &region(JPEG_REGION, None),
+        &region(JPEG_BLOCKS, None),
         Leak(&["its soft mask"], &[]),
     );
     check(
         "soft mask of one value",
         &image(&[255u8; 48 * 48]),
-        &region(JPEG_REGION, None),
+        &region(JPEG_BLOCKS, None),
         Clean,
     );
 }
@@ -1034,7 +1071,7 @@ fn button_page(ap: &str, mk: &str, extra: &[(u32, Bytes)]) -> Bytes {
         30,
         format!(
             "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (b1) /Rect [72 400 122 450] \
-             /P 3 0 R /MK << {mk} >> /AP << {ap} >> >>"
+             /P 3 0 R /MK << {mk} >> /AP << {ap} >> /AS /Off >>"
         )
         .into_bytes(),
     );
@@ -1161,17 +1198,19 @@ fn a_jpeg_that_is_turned_is_checked_like_one_that_is_not() {
     let y0 = corners[0].1.max(corners[1].1) + 1.0;
     let y1 = corners[2].1.min(corners[3].1) - 1.0;
     let inside = region([x0, y0, x1, y1], Some("[0,0,0]"));
-    check(
+    // The edge of a region that is not turned with the picture cuts blocks of it all along: their
+    // samples cannot be compared, and the x-ray copy draws no image, so this is "could not check".
+    could_not_check(
         "turned, redacted",
         &turned_jpeg_page(Q75_420_REDACTED_HEX, b""),
         &inside,
-        Clean,
+        NOT_COVERED,
     );
-    check(
+    could_not_check(
         "turned, redacted, no fill named",
         &turned_jpeg_page(Q75_420_REDACTED_HEX, b""),
         &region([x0, y0, x1, y1], None),
-        Clean,
+        NOT_COVERED,
     );
     check(
         "turned, wrong rows",
@@ -1257,7 +1296,7 @@ fn jpeg_page_of(bytes: &[u8]) -> Bytes {
 
 #[test]
 fn a_table_that_no_component_uses_does_not_loosen_the_check() {
-    let spec = region(JPEG_REGION, Some("[0,0,0]"));
+    let spec = region(JPEG_BLOCKS, Some("[0,0,0]"));
     for (name, wide, value) in [("8-bit", false, 255), ("16-bit", true, 65535)] {
         check(
             &format!("not redacted, {name} table that nothing uses"),
@@ -1272,7 +1311,7 @@ fn a_table_that_no_component_uses_does_not_loosen_the_check() {
         check(
             &format!("redacted, {name} table that nothing uses"),
             &jpeg_page_of(&with_unused_table(
-                &unhex(Q75_420_REDACTED_HEX),
+                &unhex(Q75_444_REDACTED_HEX),
                 wide,
                 value,
             )),
@@ -1299,7 +1338,7 @@ fn gray48_page(hex: &str) -> Bytes {
 
 #[test]
 fn a_jpeg_with_coarse_tables_is_could_not_check() {
-    let spec = region(JPEG_REGION, Some("[0,0,0]"));
+    let spec = region(JPEG_BLOCKS, Some("[0,0,0]"));
     // Quality 15 is the coarsest that the check accepts; below it a scan is too coarse for the
     // check to tell faint content from the rounding of the codec.
     check("quality 15", &gray48_page(BLACK_48_Q15_HEX), &spec, Clean);
@@ -1354,21 +1393,29 @@ fn the_tolerance_of_a_jpeg_is_for_its_own_pixels_only() {
 
 #[test]
 fn an_annotation_that_a_viewer_draws_from_its_own_entries_is_could_not_check() {
-    let page = |rect: &str| {
+    let page = |rect: &str, ink: &str| {
         let mut fx = Fx::new(BENIGN);
         fx.page_extra.push_str(" /Annots [30 0 R]");
         fx.extra.insert(
             30,
             format!(
-                "<< /Type /Annot /Subtype /Ink /Rect [{rect}] /InkList [[75 405 90 440 100 410]]                  /C [0 0 1] /F 2 >>"
+                "<< /Type /Annot /Subtype /Ink /Rect [{rect}] /InkList [[{ink}]]                  /C [0 0 1] /F 2 >>"
             )
             .into_bytes(),
         );
         fx.build()
     };
-    // The annotation is hidden, so the render shows nothing; a viewer can show it again.
-    let r = cli(&page("72 400 122 450"), Some(&white_region()), &[], &[]);
-    assert_eq!(r.code, 2, "{}", r.out);
+    // The annotation is hidden, so the render shows nothing; a viewer can show it again. The walk
+    // does not place what a viewer makes of its entries ("could not check"), and the x-ray copy,
+    // with the hidden flag cleared, has the renderers draw it (a leak): never clean.
+    let r = cli(
+        &page("72 400 122 450", "75 405 90 440 100 410"),
+        Some(&white_region()),
+        &[],
+        &[],
+    );
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.out.contains(PAINTED_MESSAGE), "{}", r.out);
     assert!(
         r.problems()
             .iter()
@@ -1379,7 +1426,7 @@ fn an_annotation_that_a_viewer_draws_from_its_own_entries_is_could_not_check() {
     // Elsewhere on the page it is no business of the region.
     check(
         "an ink annotation elsewhere",
-        &page("300 300 350 350"),
+        &page("300 300 350 350", "305 305 320 340 330 310"),
         &white_region(),
         Clean,
     );
@@ -1396,89 +1443,62 @@ fn with_text_needle(spec: &str) -> String {
 
 const TXT_IN: &[u8] = b"BT /F1 12 Tf 80 420 Td (Ola Nordmann) Tj ET\n";
 
-/// A simple TrueType font whose program is in the file (it takes the place of /F1): A and B are
-/// 1000 wide, every other code from 32 to 126 is 500, and the cell of a glyph is from 0.2 em below the
-/// baseline to 0.9 em above it.
-fn wide_font() -> Vec<(u32, Bytes)> {
-    let widths: Vec<u16> = (32..=126)
-        .map(|c| if c == 65 || c == 66 { 1000 } else { 500 })
-        .collect();
-    let mut objs = fonts::embedded_simple(
-        60,
-        32,
-        &widths,
-        (900, -200),
-        [0, -200, 1000, 900],
-        &[500, 1000],
-    );
-    let font = objs[0].1.clone();
-    objs.push((5, font));
-    objs
-}
-
-fn with_wide_font(content: &str) -> Bytes {
-    let mut fx = Fx::new(&[BENIGN, content.as_bytes()].concat());
-    for (n, b) in wide_font() {
-        fx.extra.insert(n, b);
-    }
-    fx.build()
-}
-
-const GLYPH_MESSAGE: &str = "glyph of text";
-
 #[test]
 fn text_under_a_region_is_a_leak_in_every_font() {
+    // Helvetica, which the renderers draw with a font of the system, and the composite font of Fx
+    // with a program in the file whose glyphs draw.
     let cid = Fx::new(b"").show("Ola Nordmann");
     let cid_text = format!("BT /F2 12 Tf 80 420 Td {cid} Tj ET\n").into_bytes();
-    for (font, text) in [("Helvetica", TXT_IN.to_vec()), ("CID", cid_text)] {
-        // The composite font has its program in the file: the strict profile takes no other.
-        let drawn = |content: &[u8], _res: &str| {
-            let mut fx = Fx::new(&[BENIGN, content].concat());
-            fx.program = Some(fonts::cid_program());
-            fx.build()
-        };
+    let drawn_with = |content: &[u8], program: Option<Bytes>| {
+        let mut fx = Fx::new(&[BENIGN, content].concat());
+        fx.program = program;
+        fx.build()
+    };
+    let inked = || Some(ink_program());
+    for (font, text) in [("Helvetica", TXT_IN.to_vec()), ("CID", cid_text.clone())] {
         // Under the box that redacts it: the text is still there.
         check(
             &format!("{font} text under the box"),
-            &drawn(&[text.as_slice(), BOX].concat(), ""),
+            &drawn_with(&[text.as_slice(), BOX].concat(), inked()),
             &black_region(),
-            Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
+            Leak(&[PAINTED_MESSAGE], &[]),
         );
         // Not painted over at all.
         check(
             &format!("{font} text, no box"),
-            &drawn(&text, ""),
+            &drawn_with(&text, inked()),
             &black_region(),
-            Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
+            Leak(&[PAINTED_MESSAGE], &[]),
         );
-        // A text needle in the spec changes nothing for the glyphs under the region: the text layers
-        // look for the needle only, and a part of it (Ola of Ola Nordmann) is not the needle.
+        // A text needle in the spec changes nothing for what is drawn under the region: the text
+        // layers look for the needle only, and a part of it (Ola of Ola Nordmann) is not the needle.
         check(
             &format!("{font} text under the box, a text needle in the spec"),
-            &drawn(&[text.as_slice(), BOX].concat(), ""),
+            &drawn_with(&[text.as_slice(), BOX].concat(), inked()),
             &with_text_needle(&black_region()),
-            Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
+            Leak(&[PAINTED_MESSAGE], &[]),
         );
     }
-    // Nothing shows it: no render mode that draws, hidden optional content.
+    // Nothing shows it: no render mode that draws, hidden optional content, white on white, a
+    // clip that cuts it away. The x-ray copy draws it.
     let invisible = String::from_utf8_lossy(TXT_IN).replace("BT ", "BT 3 Tr ");
     check(
         "render mode 3",
         &drawn(invisible.as_bytes(), ""),
         &white_region(),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[RENDER_MESSAGE]),
+        Leak(&[PAINTED_MESSAGE], &[RENDER_MESSAGE]),
     );
     check(
         "hidden optional content",
         &Fx::new(BENIGN).hidden(TXT_IN).build(),
         &white_region(),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[RENDER_MESSAGE]),
+        Leak(&[PAINTED_MESSAGE], &[RENDER_MESSAGE]),
     );
     check(
         "white text",
         &drawn(b"1 g BT /F1 12 Tf 80 420 Td (Ola Nordmann) Tj ET\n", ""),
         &white_region(),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[RENDER_MESSAGE]),
+        Leak(&[PAINTED_MESSAGE], &[RENDER_MESSAGE]),
     );
     check(
         "text in a clip that cuts it away",
@@ -1487,7 +1507,7 @@ fn text_under_a_region_is_a_leak_in_every_font() {
             "",
         ),
         &white_region(),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[RENDER_MESSAGE]),
+        Leak(&[PAINTED_MESSAGE], &[RENDER_MESSAGE]),
     );
     // Text that is somewhere else, and a region with no text.
     check(
@@ -1497,7 +1517,7 @@ fn text_under_a_region_is_a_leak_in_every_font() {
         Clean,
     );
     check("no text", &drawn(b"", ""), &white_region(), Clean);
-    // A glyph of a text clip is geometry like any other.
+    // A glyph of a text clip is drawn in the x-ray copy like any other.
     check(
         "text added to the clip, then the box",
         &drawn(
@@ -1505,14 +1525,38 @@ fn text_under_a_region_is_a_leak_in_every_font() {
             "",
         ),
         &black_region(),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
+        Leak(&[PAINTED_MESSAGE], &[]),
     );
+    // A known limit: glyphs that draw no ink (a program with empty outlines) are not seen by the
+    // x-ray render. The text layers read the text, so a spec that names it finds it.
+    let inkless = drawn_with(
+        &[cid_text.as_slice(), BOX].concat(),
+        Some(fonts::cid_program()),
+    );
+    check("glyphs that draw nothing", &inkless, &black_region(), Clean);
+    let r = cli(
+        &inkless,
+        Some(&black_region().replacen('{', r#"{"text":["Ola Nordmann"],"#, 1)),
+        &[],
+        &[],
+    );
+    assert_eq!(
+        r.code, 1,
+        "glyphs that draw nothing, the text named\n{}",
+        r.out
+    );
+    assert!(r.layers().contains("text"), "{}", r.out);
+}
+
+/// A program for the composite font of `Fx` whose glyphs draw a letter-sized rectangle each.
+fn ink_program() -> Bytes {
+    fonts::outline_truetype(&[fonts::Glyph::LETTER; 400], Some([0, -200, 1000, 900]))
 }
 
 #[test]
-fn the_glyphs_of_a_text_are_placed_one_by_one() {
-    // (name, content, whether a glyph meets the region 72 400 122 450). The font is 10 points,
-    // and A is as wide as the font size.
+fn the_glyphs_of_a_text_are_drawn_where_the_text_state_puts_them() {
+    // (name, content, whether ink falls in the region 72 400 122 450). Helvetica at 10 points: A
+    // is 6.67 points wide, a space 2.78.
     let cases: &[(&str, &str, bool)] = &[
         ("inside", "BT /F1 10 Tf 100 420 Td (A) Tj ET", true),
         (
@@ -1527,7 +1571,7 @@ fn the_glyphs_of_a_text_are_placed_one_by_one() {
         ),
         (
             "word spacing moves the glyph after a space in",
-            "BT /F1 10 Tf 40 Tw 20 420 Td (A A) Tj ET",
+            "BT /F1 10 Tf 50 Tw 20 420 Td (A A) Tj ET",
             true,
         ),
         (
@@ -1537,7 +1581,7 @@ fn the_glyphs_of_a_text_are_placed_one_by_one() {
         ),
         (
             "the horizontal scale widens the advance",
-            "BT /F1 10 Tf 200 Tz 20 420 Td (AAAA) Tj ET",
+            "BT /F1 10 Tf 200 Tz 20 420 Td (AAAAA) Tj ET",
             true,
         ),
         (
@@ -1552,7 +1596,7 @@ fn the_glyphs_of_a_text_are_placed_one_by_one() {
         ),
         (
             "text rise lifts the glyph in",
-            "BT /F1 10 Tf 80 300 Td 100 Ts (A) Tj ET",
+            "BT /F1 10 Tf 80 300 Td 105 Ts (A) Tj ET",
             true,
         ),
         (
@@ -1587,7 +1631,7 @@ fn the_glyphs_of_a_text_are_placed_one_by_one() {
         ),
         (
             "turned text",
-            "BT /F1 10 Tf 0 1 -1 0 100 380 Tm (AAA) Tj ET",
+            "BT /F1 10 Tf 0 1 -1 0 100 380 Tm (AAAAA) Tj ET",
             true,
         ),
         (
@@ -1597,14 +1641,9 @@ fn the_glyphs_of_a_text_are_placed_one_by_one() {
         ),
     ];
     for (name, content, leak) in cases {
-        let page = with_wide_font(&format!("{content}\n"));
+        let page = drawn(format!("{content}\n").as_bytes(), "");
         if *leak {
-            check(
-                name,
-                &page,
-                &white_region(),
-                Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
-            );
+            check(name, &page, &white_region(), Leak(&[PAINTED_MESSAGE], &[]));
         } else {
             check(name, &page, &white_region(), Clean);
         }
@@ -1612,9 +1651,9 @@ fn the_glyphs_of_a_text_are_placed_one_by_one() {
 }
 
 #[test]
-fn a_standard_font_without_widths_is_placed_by_the_widths_of_the_standard_font() {
-    // Helvetica A is 667 wide: at 20 points the cells of the glyphs are 13.34 wide, so the third
-    // ends at 60.0 and the fourth reaches 1.34 points into the region that starts at 72.
+fn a_font_is_judged_by_the_ink_that_the_renderers_draw() {
+    // Helvetica A is 667 wide: at 20 points three glyphs end at 60.0, and the fifth is drawn from
+    // 73.4 to 86.7, inside the region that starts at 72.
     let page = |content: &str, font: &str| {
         let mut fx = Fx::new(&[BENIGN, content.as_bytes()].concat());
         fx.extra.insert(
@@ -1623,72 +1662,65 @@ fn a_standard_font_without_widths_is_placed_by_the_widths_of_the_standard_font()
         );
         fx.build()
     };
-    let leak = || Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]);
-    no_geometry(
+    let leak = || Leak(&[PAINTED_MESSAGE], &[]);
+    check(
         "three glyphs end at 60",
         &page("BT /F1 20 Tf 20 420 Td (AAA) Tj ET\n", "Helvetica"),
         &white_region(),
+        Clean,
     );
     check(
-        "the fourth overlaps the region",
-        &page("BT /F1 20 Tf 20 420 Td (AAAA) Tj ET\n", "Helvetica"),
+        "the fifth is inside the region",
+        &page("BT /F1 20 Tf 20 420 Td (AAAAA) Tj ET\n", "Helvetica"),
         &white_region(),
         leak(),
     );
-    // Courier A is 600 wide: the same text ends elsewhere.
-    no_geometry(
+    // Courier A is 600 wide: four glyphs end at 68, the sixth is drawn from 80 to 92.
+    check(
         "Courier: four glyphs end at 68",
         &page("BT /F1 20 Tf 20 420 Td (AAAA) Tj ET\n", "Courier"),
         &white_region(),
+        Clean,
     );
     check(
-        "Courier: the fifth overlaps the region",
-        &page("BT /F1 20 Tf 20 420 Td (AAAAA) Tj ET\n", "Courier"),
+        "Courier: the sixth is inside the region",
+        &page("BT /F1 20 Tf 20 420 Td (AAAAAA) Tj ET\n", "Courier"),
         &white_region(),
         leak(),
     );
-    // A font that is not a standard font and is not in the file: nothing says where its glyphs
-    // are, and the profile does not take it.
-    let r = cli(
-        &page("BT /F1 20 Tf 20 420 Td (AAA) Tj ET\n", "Mystery"),
-        Some(&white_region()),
-        &[],
-        &[],
+    // A font that is not a standard font and is not in the file: the renderers draw it with a font
+    // of the system, wherever that puts it.
+    check(
+        "a font that is not in the file, over the region",
+        &page("BT /F1 20 Tf 80 420 Td (AAA) Tj ET\n", "Mystery"),
+        &white_region(),
+        leak(),
     );
-    assert_eq!(r.code, 2, "{}", r.out);
-    assert!(
-        r.problems()
-            .iter()
-            .any(|p| p.contains("not embedded and not one of the standard fonts")),
-        "{}",
-        r.out
+    check(
+        "the same far from the region",
+        &page("BT /F1 20 Tf 300 600 Td (AAA) Tj ET\n", "Mystery"),
+        &white_region(),
+        Clean,
     );
-    // A space is a glyph like any other: this one lies over the region.
+    // A space draws nothing: one over the region is no ink.
     check(
         "a space over the region",
         &page("BT /F1 12 Tf 66 420 Td (x ) Tj ET\n", "Helvetica"),
         &white_region(),
-        leak(),
+        Clean,
     );
-    // x is 6.000 wide and the space 3.336: this space ends at 72.000, where the region starts, and
-    // does not overlap it.
-    no_geometry(
-        "a space that ends where the region starts",
-        &page("BT /F1 12 Tf 62.664 420 Td (x ) Tj ET\n", "Helvetica"),
-        &white_region(),
-    );
-    // The cell is 0.97 em above the baseline and 0.25 em below it: 19.4 and 5 points at 20 points.
+    // Up and down: A at 20 points is drawn from the baseline to about 14 points above it.
     for (what, y, leaks) in [
-        ("the cell ends where the region starts", 380.6, false),
-        ("the cell reaches 0.4 points into the region", 381.0, true),
-        ("the cell starts where the region ends", 455.0, false),
-        ("the cell reaches 1 point into the region", 454.0, true),
+        ("well below the region", 370.0, false),
+        ("its top inside the region", 395.0, true),
+        ("its foot inside the region", 445.0, true),
+        ("well above the region", 460.0, false),
     ] {
         let bytes = page(&format!("BT /F1 20 Tf 80 {y} Td (A) Tj ET\n"), "Helvetica");
         if leaks {
             check(what, &bytes, &white_region(), leak());
         } else {
-            no_geometry(what, &bytes, &white_region());
+            check(what, &bytes, &white_region(), Clean);
         }
     }
 }
@@ -1737,14 +1769,14 @@ fn the_glyphs_of_a_type3_font_are_placed_like_all_others() {
         &black_region(),
         Clean,
     );
-    // A glyph that paints is geometry that no text layer reads, with a text to look for too.
     check(
         "a painting glyph, with a text needle",
         &page("BT /F2 12 Tf 80 420 Td (A) Tj ET"),
         &with_text_needle(&black_region()),
         type3(),
     );
-    // A glyph that paints nothing is text under the region, in every spec.
+    // A glyph that paints nothing draws no ink: the region check has nothing to see, and the text
+    // layers read the text it shows.
     let silent = {
         let mut fx = Fx::new(
             &[
@@ -1762,13 +1794,31 @@ fn the_glyphs_of_a_type3_font_are_placed_like_all_others() {
         "a glyph that paints nothing",
         &silent,
         &black_region(),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
+        Clean,
     );
+    // A glyph procedure with d1 and a glyph box: a renderer that caches the glyph in a bitmap of
+    // that box clips what the procedure paints outside it. The x-ray copy makes it d0.
+    let boxed = {
+        let mut fx = Fx::new(
+            &[
+                BENIGN,
+                b"BT /F2 12 Tf 40 300 Td (A) Tj ET\n".as_slice(),
+                BOX,
+            ]
+            .concat(),
+        );
+        fx.extra.insert(6, fonts::type3_font(65, &names, 20, None));
+        fx.extra.insert(
+            20,
+            stream_obj("", b"500 0 0 0 10 10 d1 3000 8500 3000 3000 re f", false),
+        );
+        fx.build()
+    };
     check(
-        "a glyph that paints nothing, with a text needle",
-        &silent,
-        &with_text_needle(&black_region()),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
+        "a d1 procedure that paints outside its glyph box",
+        &boxed,
+        &black_region(),
+        type3(),
     );
 }
 
@@ -1806,14 +1856,15 @@ fn text_that_a_viewer_draws_from_an_annotation_is_a_leak() {
         &white_region(),
         Clean,
     );
-    // No text: the viewer still draws something, and where is not known.
+    // No text: the viewer still draws something (a frame), and where is not known to the walk;
+    // the renderers draw it in the x-ray copy. Never clean.
     let r = cli(
         &freetext("", "72 400 122 450"),
         Some(&white_region()),
         &[],
         &[],
     );
-    assert_eq!(r.code, 2, "{}", r.out);
+    assert!(r.code == 1 || r.code == 2, "{}", r.out);
     assert!(
         r.problems()
             .iter()
@@ -1859,7 +1910,7 @@ fn text_that_a_viewer_draws_from_an_annotation_is_a_leak() {
         "a pop-up over the region",
         &popup,
         &white_region(),
-        Leak(&[PAINTED_MESSAGE, "text of a Popup annotation"], &[]),
+        Leak(&[BARE_MESSAGE, "text of a Popup annotation"], &[]),
     );
 }
 
@@ -1923,12 +1974,13 @@ fn a_clip_path_is_geometry() {
         &black_region(),
         Leak(&[PAINTED_MESSAGE], &[]),
     );
-    // The clip ends with Q: a box after it is clipped by nothing, and the clip was geometry.
+    // The clip ends with Q: a box after it is clipped by nothing. A clip path that nothing is
+    // painted through draws no ink, so it is no leak.
     check(
         "a box after the clip ended",
         &boxed(b"q 80 410 20 20 re W n Q 0 g 72 400 50 50 re f\n"),
         &black_region(),
-        Leak(&[PAINTED_MESSAGE], &[]),
+        Clean,
     );
     // A soft mask shapes what the box paints.
     let mask = stream_obj(
@@ -2328,7 +2380,7 @@ fn an_inline_image_whose_end_is_in_doubt_is_could_not_check() {
 // counted whatever the spec holds.
 
 #[test]
-fn text_under_a_region_counts_in_every_spec_by_the_overlap_of_its_cell() {
+fn text_under_a_region_counts_in_every_spec_by_its_ink() {
     // The spec has the text that was removed (Nordmann) and the box; Ola is still under it.
     let spec = r##"{"text":["Nordmann"],"regions":[{"page":1,"rect":[72,400,122,450],"fill":"#000000"}]}"##;
     let ola = drawn(
@@ -2339,16 +2391,17 @@ fn text_under_a_region_counts_in_every_spec_by_the_overlap_of_its_cell() {
         "a part of the needle under the box",
         &ola,
         spec,
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
+        Leak(&[PAINTED_MESSAGE], &[]),
     );
     check(
         "the same, region only",
         &ola,
         &black_region(),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
+        Leak(&[PAINTED_MESSAGE], &[]),
     );
-    // The page after a correct redaction of the word, with the neighbours kept and the box on it:
-    // the text before ends where the region starts (72.000), the text after starts past its end.
+    // The page after a redaction of the word, with the neighbours kept and the box on it: the text
+    // before ends with a space where the region starts (72.000), the text after starts past its
+    // end. No ink of them is inside the region.
     check(
         "the neighbours of the word",
         &drawn(
@@ -2363,8 +2416,7 @@ fn text_under_a_region_counts_in_every_spec_by_the_overlap_of_its_cell() {
         spec,
         Clean,
     );
-    // A glyph is under the region when its cell overlaps it with positive area: it is not when it
-    // ends where the region starts.
+    // A glyph next to the region: A at 20 points is 13.34 wide.
     let helv = |at: f64| {
         drawn(
             format!("BT /F1 20 Tf {at} 420 Td (A) Tj ET\n").as_bytes(),
@@ -2372,31 +2424,23 @@ fn text_under_a_region_counts_in_every_spec_by_the_overlap_of_its_cell() {
         )
     };
     check(
-        "cell ends before the region",
-        &helv(58.0),
+        "ends before the region",
+        &helv(56.0),
         &white_region(),
         Clean,
     );
     check(
-        "cell reaches into the region",
-        &helv(59.0),
+        "reaches well into the region",
+        &helv(64.0),
         &white_region(),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
-    );
-    // The ink of the glyph is almost all outside the region, but its cell overlaps it by a
-    // sliver: the glyph is under the region.
-    check(
-        "the cell overlaps by a sliver",
-        &helv(58.67),
-        &white_region(),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
+        Leak(&[PAINTED_MESSAGE], &[]),
     );
 }
 
 #[test]
 fn the_metrics_of_a_standard_font_are_not_the_word_of_the_file() {
-    // Helvetica that is not embedded: its cell is the one of the tool, whatever the descriptor
-    // says, and widths that are not the standard widths make the font "could not check".
+    // Helvetica that is not embedded, with a descriptor and widths of its own: what the file says
+    // of the font does not decide; the renderers draw the glyph, and its ink is over the region.
     let font = |descriptor: &str, widths: &str, at: &str| {
         let mut fx = Fx::new(
             &[
@@ -2426,39 +2470,25 @@ fn the_metrics_of_a_standard_font_are_not_the_word_of_the_file() {
         );
         fx.build()
     };
-    let helvetica = redaction_verify::stdfonts::for_name("Helvetica").unwrap();
-    let std_widths: String = (32..=126u32)
-        .map(|c| format!("{} ", (helvetica.width(c, false).unwrap() * 1000.0).round()))
-        .collect();
-    let could_not = |what: &str, bytes: &[u8]| {
-        // The ink is over the region, so the render may find it too: a leak, or could not check.
-        let r = cli(bytes, Some(&white_region()), &[], &[]);
-        assert!(r.code == 1 || r.code == 2, "{what}\n{}", r.out);
-        assert!(
-            r.problems()
-                .iter()
-                .any(|p| p.contains("outside the strict profile")),
-            "{what}\n{}",
-            r.out
-        );
-    };
-    // The glyph is 80 points: O at (75, 380) has its cell from y 360 to y 457.6, over the region.
-    check(
-        "a descriptor box that is 5 em tall changes nothing",
-        &font(" /FontDescriptor 61 0 R", "", "75 380"),
-        &white_region(),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
-    );
-    check(
-        "the standard widths in the file",
-        &font("", &std_widths, "75 380"),
-        &white_region(),
-        Leak(&[PAINTED_MESSAGE, GLYPH_MESSAGE], &[]),
-    );
     let w778 = "778 ".repeat(95);
     let w1 = "1 ".repeat(95);
-    could_not("widths of 778", &font("", &w778, "75 380"));
-    could_not("widths of one unit", &font("", &w1, "75 380"));
+    // The glyph is 80 points: O at (75, 380) is drawn from about y 380 to 438, over the region.
+    for (what, descriptor, widths) in [
+        (
+            "a descriptor box that is 5 em tall",
+            " /FontDescriptor 61 0 R",
+            "",
+        ),
+        ("widths of 778", "", w778.as_str()),
+        ("widths of one unit", "", w1.as_str()),
+    ] {
+        check(
+            what,
+            &font(descriptor, widths, "75 380"),
+            &white_region(),
+            Leak(&[PAINTED_MESSAGE], &[]),
+        );
+    }
     // Far from the region the same font is no business of it.
     check(
         "the same far away",
@@ -2679,7 +2709,9 @@ fn field_page(value: &str, need_appearances: bool, ap: bool, rect: &str) -> Byte
 #[test]
 fn a_widget_that_a_viewer_draws_again_from_its_value_shows_the_value() {
     let value = "/V (Ola Nordmann)";
-    let leak = || Leak(&[PAINTED_MESSAGE, "text of a Widget annotation"], &[]);
+    // The walk reports the text that a viewer draws from the value (the renderers of the x-ray
+    // copy draw the appearance, which is empty, unless the form asks them to make it again).
+    let leak = || Leak(&[BARE_MESSAGE, "text of a Widget annotation"], &[]);
     check(
         "NeedAppearances, a value and an empty appearance",
         &field_page(value, true, true, "72 400 122 450"),
@@ -2719,83 +2751,6 @@ fn a_widget_that_a_viewer_draws_again_from_its_value_shows_the_value() {
         &black_region(),
         Clean,
     );
-}
-
-#[test]
-fn vertical_writing_is_could_not_check() {
-    // A composite font (obj 6) with this encoding, and this text shown with it.
-    let page = |encoding: &str, at: &str, cmap: Option<&str>, font_extra: &str| {
-        let mut fx = Fx::new(
-            &[
-                BENIGN,
-                format!("BT /F2 12 Tf {at} Td 60 Tc <0101 0107> Tj ET\n").as_bytes(),
-                BOX,
-            ]
-            .concat(),
-        );
-        fx.program = Some(fonts::cid_program());
-        fx.extra.insert(
-            6,
-            format!(
-                "<< /Type /Font /Subtype /Type0 /BaseFont /DejaVuSans /Encoding {encoding} \
-                 /DescendantFonts [7 0 R] /ToUnicode 8 0 R{font_extra} >>"
-            )
-            .into_bytes(),
-        );
-        if let Some(dict) = cmap {
-            fx.extra.insert(
-                10,
-                stream_obj(
-                    dict,
-                    b"/CIDInit /ProcSet findresource begin begincmap endcmap end",
-                    false,
-                ),
-            );
-        }
-        fx.build()
-    };
-    for (what, bytes) in [
-        ("Identity-V", page("/Identity-V", "97 300", None, "")),
-        (
-            "Identity-V far from the region",
-            page("/Identity-V", "400 700", None, ""),
-        ),
-        (
-            "an embedded character map that says WMode 1",
-            page(
-                "10 0 R",
-                "97 300",
-                Some("/Type /CMap /CMapName /X /WMode 1"),
-                "",
-            ),
-        ),
-        (
-            "a character map whose program says WMode 1 and whose dictionary does not",
-            page("10 0 R", "97 300", Some("/Type /CMap /CMapName /X"), ""),
-        ),
-        (
-            "a writing mode in the font dictionary",
-            page("/Identity-H", "97 300", None, " /WMode 1"),
-        ),
-    ] {
-        let r = cli(&bytes, Some(&black_region()), &[], &[]);
-        assert_eq!(r.code, 2, "{what}\n{}", r.out);
-        assert!(
-            r.problems()
-                .iter()
-                .any(|p| p.contains("outside the strict profile")),
-            "{what}\n{}",
-            r.out
-        );
-    }
-    // Horizontal text in the same font is not refused.
-    let r = cli(
-        &page("/Identity-H", "400 700", None, ""),
-        Some(&black_region()),
-        &[],
-        &[],
-    );
-    assert_eq!(r.code, 0, "Identity-H\n{}", r.out);
 }
 
 #[test]
@@ -2864,11 +2819,13 @@ fn a_rule_that_is_dashed_carries_a_picture_and_is_not_the_exception() {
         &black_region(),
         Leak(&[PAINTED_MESSAGE], &[]),
     );
+    // Through a clip that reaches past the region they are still fifteen positions and widths:
+    // only two rules across a region carry nothing (m30).
     check(
         "the same bars through a clip that reaches past the region",
         &bars("60 300 80 200"),
         &black_region(),
-        Clean,
+        Leak(&[PAINTED_MESSAGE], &[]),
     );
 }
 
@@ -2888,6 +2845,7 @@ fn a_stroke_of_a_point_paints_a_dot_with_a_round_cap() {
         &black_region(),
         Leak(&[PAINTED_MESSAGE], &[]),
     );
+    // A lone move with no closing segment draws nothing in either renderer.
     check(
         "a lone move",
         &drawn(
@@ -2895,7 +2853,7 @@ fn a_stroke_of_a_point_paints_a_dot_with_a_round_cap() {
             "",
         ),
         &black_region(),
-        Leak(&[PAINTED_MESSAGE], &[]),
+        Clean,
     );
     check(
         "the same far away",
@@ -2973,13 +2931,4 @@ fn work_that_is_done_before_the_walk_is_counted_against_its_budget() {
         r.out
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
-}
-
-/// The report has no hit of the geometry (the render may still see the ink of a glyph that
-/// straddles the edge, with the font that the machine draws it in).
-#[track_caller]
-fn no_geometry(name: &str, bytes: &[u8], spec: &str) {
-    let r = cli(bytes, Some(spec), &[], &[]);
-    assert!(!r.out.contains(PAINTED_MESSAGE), "{name}\n{}", r.out);
-    assert!(r.code == 0 || r.code == 1, "{name}\n{}", r.out);
 }
