@@ -122,6 +122,7 @@ const TAG_REQ_REMOVE_ANNOT: u8 = 21;
 const TAG_REQ_RESTORE_ANNOT: u8 = 22;
 const TAG_REQ_ADD_SIGNATURE: u8 = 23;
 const TAG_REQ_PLACE_SIGNATURE: u8 = 24;
+const TAG_REQ_PIN_STATE: u8 = 25;
 
 const TAG_RES_HELLO: u8 = 129;
 const TAG_RES_OPENED: u8 = 130;
@@ -144,6 +145,7 @@ const TAG_RES_FORM_FIELDS: u8 = 171;
 const TAG_RES_ANNOTS: u8 = 144;
 const TAG_RES_ANNOT: u8 = 145;
 const TAG_RES_ANNOT_REMOVED: u8 = 146;
+const TAG_RES_PIN_STATE: u8 = 147;
 const TAG_RES_ERROR: u8 = 255;
 
 /// What went wrong while reading or decoding a frame.
@@ -426,6 +428,10 @@ pub enum RequestBody {
     /// What the app needs to know before it saves: the page count, whether the document is
     /// encrypted, and how many signatures it holds.
     DocInfo { doc: u32 },
+    /// Whether the engine holds the whole file of the document in memory (see `DocInfo`). Cheap:
+    /// it reads nothing. The window asks after the first change, to tell the reader when the file
+    /// could not be kept (it is too big, or memory is short).
+    PinState { doc: u32 },
     /// Serialise the document (with everything changed in it) into a buffer in the engine and
     /// say how big it is. The engine writes nothing to disk: the app fetches the bytes with
     /// `SaveChunk` and writes the file itself. A second `SaveBegin` replaces the buffer.
@@ -687,6 +693,10 @@ pub enum ResponseBody {
         data: Vec<u8>,
     },
     SaveEnded,
+    /// Answer to `PinState`.
+    PinState {
+        pinned: bool,
+    },
     /// The answer to `FontReport`, in the fixed order of [`FontScript::ALL`].
     FontReport {
         missed: Vec<FontScript>,
@@ -831,6 +841,11 @@ impl Request {
                 put_u32(&mut out, *doc);
                 put_u32(&mut out, *page);
                 put_str_max(&mut out, query, MAX_QUERY_LEN);
+            }
+            RequestBody::PinState { doc } => {
+                out.push(TAG_REQ_PIN_STATE);
+                put_u32(&mut out, self.id);
+                put_u32(&mut out, *doc);
             }
             RequestBody::DocInfo { doc } => {
                 out.push(TAG_REQ_DOC_INFO);
@@ -1068,6 +1083,7 @@ impl Request {
                 query: r.string_max(MAX_QUERY_LEN)?,
             },
             TAG_REQ_DOC_INFO => RequestBody::DocInfo { doc: r.u32()? },
+            TAG_REQ_PIN_STATE => RequestBody::PinState { doc: r.u32()? },
             TAG_REQ_SAVE_BEGIN => RequestBody::SaveBegin { doc: r.u32()? },
             TAG_REQ_SAVE_CHUNK => {
                 let doc = r.u32()?;
@@ -1382,6 +1398,11 @@ impl Response {
                 put_u32(&mut out, data.len() as u32);
                 out.extend_from_slice(data);
             }
+            ResponseBody::PinState { pinned } => {
+                out.push(TAG_RES_PIN_STATE);
+                put_u32(&mut out, self.id);
+                out.push(u8::from(*pinned));
+            }
             ResponseBody::SaveEnded => {
                 out.push(TAG_RES_SAVE_ENDED);
                 put_u32(&mut out, self.id);
@@ -1642,6 +1663,9 @@ impl Response {
                 report: SignatureReport::decode(&mut r)?,
             },
             TAG_RES_SAVE_ENDED => ResponseBody::SaveEnded,
+            TAG_RES_PIN_STATE => ResponseBody::PinState {
+                pinned: flag(r.u8()?)?,
+            },
             TAG_RES_FORM_INFO => ResponseBody::FormInfo {
                 kind: FormKind::from_u8(r.u8()?)?,
                 has_actions: match r.u8()? {
@@ -2157,6 +2181,10 @@ mod tests {
                 body: ResponseBody::SaveEnded,
             },
             Response {
+                id: 16,
+                body: ResponseBody::PinState { pinned: true },
+            },
+            Response {
                 id: 17,
                 body: ResponseBody::Error {
                     code: ErrorCode::SaveTooLarge,
@@ -2170,6 +2198,7 @@ mod tests {
     fn save_requests_round_trip_and_have_one_encoding() {
         for body in [
             RequestBody::DocInfo { doc: 7 },
+            RequestBody::PinState { doc: 7 },
             RequestBody::SaveBegin { doc: 7 },
             RequestBody::SaveChunk {
                 doc: 7,
@@ -3262,6 +3291,7 @@ mod tags {
             TAG_REQ_SEARCH,
             TAG_REQ_FONT_REPORT,
             TAG_REQ_DOC_INFO,
+            TAG_REQ_PIN_STATE,
             TAG_REQ_SAVE_BEGIN,
             TAG_REQ_SAVE_CHUNK,
             TAG_REQ_SAVE_END,
@@ -3295,6 +3325,7 @@ mod tags {
             TAG_RES_SAVE_READY,
             TAG_RES_SAVE_DATA,
             TAG_RES_SAVE_ENDED,
+            TAG_RES_PIN_STATE,
             TAG_RES_PROGRESS,
             TAG_RES_FINGERPRINT,
             TAG_RES_SIGNATURES,
