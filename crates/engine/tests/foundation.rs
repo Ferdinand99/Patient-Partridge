@@ -883,3 +883,162 @@ fn the_pin_state_says_whether_the_file_is_in_memory_and_reads_nothing() {
         ErrorCode::UnknownDocument
     );
 }
+
+// ---- the stale description and its redo (re-review N1) ------------------------------------
+
+/// Page 0 of a form: annotation 0 is `keep` ("kept"), 1 is `plain`, 2 is `target`, whose focus
+/// fires `action`.
+fn keep_plain_target(action: &str) -> Vec<u8> {
+    assemble(&[
+        "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R] \
+         /DR << /Font << /Helv 7 0 R >> >> /DA (/Helv 12 Tf 0 g) >> >>"
+            .to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [4 0 R 5 0 R 6 0 R] >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (keep) /V (kept) \
+         /Rect [100 740 300 760] /F 4 /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
+            .to_string(),
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (plain) /V () \
+         /Rect [100 700 300 720] /F 4 /P 3 0 R /DA (/Helv 12 Tf 0 g) >>"
+            .to_string(),
+        format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T (target) /V () \
+             /Rect [100 660 300 680] /F 4 /P 3 0 R /DA (/Helv 12 Tf 0 g) /AA << /Fo {action} >> >>"
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_string(),
+    ])
+}
+
+fn open_blind(e: &mut partridge_engine::Engine, bytes: &[u8], copy: bool) -> u32 {
+    let doc = open(e, bytes, None).unwrap();
+    let _ = ask(e, RequestBody::FormInfo { doc });
+    assert!(e.blind_form_scan_for_tests(doc, copy));
+    doc
+}
+
+fn at(list: &[FormField], index: u32) -> FormField {
+    list.iter().find(|f| f.index == index).unwrap().clone()
+}
+
+fn fill_at(e: &mut partridge_engine::Engine, doc: u32, index: u32, text: &str) -> ResponseBody {
+    let f = at(&fields(e, doc), index);
+    fill(e, doc, &f, text)
+}
+
+/// The normal appearance of annotation `index` of page 0, as text (`None` when it has none).
+fn get_ap(e: &mut partridge_engine::Engine, doc: u32, index: i32) -> Option<String> {
+    #[allow(unused_unsafe)]
+    e.edit_for_tests(doc, |d| unsafe {
+        let b = d.bindings();
+        let raw = partridge_engine::annots::raw_document(d).unwrap();
+        let page = b.FPDF_LoadPage(raw, 0);
+        let annot = b.FPDFPage_GetAnnot(page, index);
+        let len = b.FPDFAnnot_GetAP(annot, 0, std::ptr::null_mut(), 0) as usize;
+        let out = if len <= 2 {
+            None
+        } else {
+            let mut buf = vec![0u16; len / 2];
+            b.FPDFAnnot_GetAP(annot, 0, buf.as_mut_ptr(), len as _);
+            buf.pop();
+            Some(String::from_utf16_lossy(&buf))
+        };
+        b.FPDFPage_CloseAnnot(annot);
+        b.FPDF_ClosePage(page);
+        out
+    })
+    .unwrap()
+}
+
+/// Writes a normal appearance into annotation `index` of page 0 behind the engine's back, as a
+/// read that writes an appearance anew would.
+fn set_ap(e: &mut partridge_engine::Engine, doc: u32, index: i32, content: &str) {
+    #[allow(unused_unsafe)]
+    e.edit_for_tests(doc, |d| unsafe {
+        let b = d.bindings();
+        let raw = partridge_engine::annots::raw_document(d).unwrap();
+        let page = b.FPDF_LoadPage(raw, 0);
+        let annot = b.FPDFPage_GetAnnot(page, index);
+        let mut w: Vec<u16> = content.encode_utf16().collect();
+        w.push(0);
+        assert!(b.FPDFAnnot_SetAP(annot, 0, w.as_ptr()) != 0);
+        b.FPDFPage_CloseAnnot(annot);
+        b.FPDF_ClosePage(page);
+    })
+    .unwrap();
+}
+
+/// An appearance that no fill of the form writes.
+const OTHER_LOOK: &str = "q 1 0 0 rg 0 0 200 20 re f Q BT /Helv 12 Tf 2 4 Td (OTHER) Tj ET";
+
+#[test]
+fn a_spoiled_rollback_after_a_reused_description_is_kept_and_marked() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open_blind(e, &keep_plain_target(RESET), true);
+    let start = e.fill_reuses_for_tests();
+    assert!(matches!(fill_at(e, doc, 1, "fine"), ResponseBody::FormFields { .. }));
+    e.spoil_next_rollback_for_tests();
+    // The copy put back lost an annotation: that is more than an appearance, so it is not taken
+    // for a stale description.
+    assert_eq!(
+        error_code(fill_at(e, doc, 2, "typed")),
+        ErrorCode::EditUnexpectedKept
+    );
+    assert_eq!(e.fill_reuses_for_tests(), start + 1);
+    assert!(marks(e, doc).1);
+    ask(e, RequestBody::Close { doc });
+}
+
+#[test]
+fn a_stale_description_and_a_fill_that_does_too_much_is_still_taken_back() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open_blind(e, &keep_plain_target(RESET), true);
+    assert!(matches!(fill_at(e, doc, 1, "fine"), ResponseBody::FormFields { .. }));
+    // An appearance changes behind the engine's back after the description was kept.
+    set_ap(e, doc, 0, OTHER_LOOK);
+    assert_eq!(
+        error_code(fill_at(e, doc, 2, "typed")),
+        ErrorCode::EditUnexpected
+    );
+    let now = fields(e, doc);
+    assert_eq!(at(&now, 0).value, "kept");
+    assert_eq!(at(&now, 1).value, "fine");
+    assert!(!marks(e, doc).1);
+    ask(e, RequestBody::Close { doc });
+}
+
+#[test]
+fn a_stale_description_and_a_harmless_fill_is_made_again_once() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open_blind(e, &keep_plain_target(RESET), true);
+    let start = e.fill_reuses_for_tests();
+    assert!(matches!(fill_at(e, doc, 1, "one"), ResponseBody::FormFields { .. }));
+    set_ap(e, doc, 0, OTHER_LOOK);
+    let answer = fill_at(e, doc, 1, "two");
+    assert!(matches!(answer, ResponseBody::FormFields { .. }), "{answer:?}");
+    // The first try reused the description; the second took a new one.
+    assert_eq!(e.fill_reuses_for_tests(), start + 1);
+    assert_eq!(at(&fields(e, doc), 1).value, "two");
+    assert!(!marks(e, doc).1);
+    // The appearance written behind the engine's back is what the document had before the fill.
+    assert!(get_ap(e, doc, 0).is_some_and(|ap| ap.contains("OTHER")));
+    ask(e, RequestBody::Close { doc });
+}
+
+#[test]
+fn a_form_without_a_copy_never_reuses_a_description() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open_blind(e, &keep_plain_target(RESET), false);
+    let start = e.fill_reuses_for_tests();
+    assert!(matches!(fill_at(e, doc, 1, "one"), ResponseBody::FormFields { .. }));
+    let _ = fields(e, doc);
+    assert!(matches!(fill_at(e, doc, 1, "two"), ResponseBody::FormFields { .. }));
+    assert!(matches!(fill_at(e, doc, 1, "three"), ResponseBody::FormFields { .. }));
+    assert_eq!(e.fill_reuses_for_tests(), start);
+    ask(e, RequestBody::Close { doc });
+}

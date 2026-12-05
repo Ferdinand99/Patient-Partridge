@@ -1379,6 +1379,42 @@ mod tests {
     }
 
     #[test]
+    fn only_a_difference_in_appearances_is_only_a_difference_in_looks() {
+        let before = base();
+        assert!(differ_only_in_looks(&before, &before.clone()));
+        let mut looks = base();
+        looks.pages[0].annots[0].look[0] ^= 1;
+        looks.pages[1].annots[0].look[3] ^= 1;
+        assert!(differ_only_in_looks(&before, &looks));
+        // Anything else is more than an appearance, alone or next to one.
+        let changes: Vec<fn(&mut Snapshot)> = vec![
+            |s| s.pages[0].annots[1].rect[0] += 1,
+            |s| s.pages[0].annots[1].flags |= 2,
+            |s| s.pages[0].annots[1].contents[0] ^= 1,
+            |s| s.pages[0].annots[1].subtype = 3,
+            |s| s.pages[0].annots[1].field.as_mut().unwrap().value[0] ^= 1,
+            |s| s.pages[0].annots[1].field.as_mut().unwrap().name.push(0),
+            |s| s.pages[0].annots[1].field = None,
+            |s| {
+                s.pages[0].annots.pop();
+            },
+            |s| s.pages[0].objects.as_mut().unwrap()[0].bounds[0] += 1,
+            |s| s.pages[1].size[0] += 1,
+            |s| s.pages[1].rotation = 1,
+            |s| s.pages[1].index = 1,
+            |s| {
+                s.pages.pop();
+            },
+            |s| s.page_count += 1,
+        ];
+        for (n, change) in changes.into_iter().enumerate() {
+            let mut after = looks.clone();
+            change(&mut after);
+            assert!(!differ_only_in_looks(&before, &after), "change {n}");
+        }
+    }
+
+    #[test]
     fn parts_of_a_digest_cannot_be_shifted_into_each_other() {
         let mut one = Sum::new(b"t");
         one.put(b"ab");
