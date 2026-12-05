@@ -963,7 +963,7 @@ fn rewrite_op(op: &Op, id: StreamId, marks: &Marks, out: &mut Vec<u8>) -> Result
             }
             Ok(())
         }
-        b"Do" if marks.image_is_free(id, op.offset) => Ok(()),
+        b"Do" if marks.do_is_free(id, op.offset) => Ok(()),
         // Every colour is black.
         b"g" | b"rg" | b"k" | b"sc" | b"scn" | b"cs" => {
             out.extend_from_slice(b"0 g\n");

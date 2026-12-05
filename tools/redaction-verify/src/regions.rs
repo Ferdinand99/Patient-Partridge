@@ -321,7 +321,16 @@ fn unpack(
         for i in 0..w * ncomp {
             let v = match bits {
                 8 => line[i],
-                16 => line[i * 2],
+                // A sample of 16 bits is compared at its full depth: it is a value of 8 bits only
+                // when its low byte repeats its high byte (v * 257). Any other sample has no value
+                // of 8 bits that it equals, so the image cannot be compared with a colour.
+                16 if line[i * 2] == line[i * 2 + 1] => line[i * 2],
+                16 => {
+                    return Err(
+                        "samples of 16 bits that are not a value of 8 bits (the low byte is not the high byte), which cannot be compared at their full depth"
+                            .to_owned(),
+                    )
+                }
                 b => {
                     let per = 8 / b;
                     let byte = line[i / per];
@@ -364,14 +373,16 @@ fn decode_image(
                 if usize::from(info.width) != w || usize::from(info.height) != h {
                     return Err("the JPEG size differs from the image size".to_owned());
                 }
-                let (ncomp, data) = match info.pixel_format {
-                    jpeg_decoder::PixelFormat::L8 => (1, px),
-                    jpeg_decoder::PixelFormat::L16 => {
-                        (1, px.chunks(2).map(|p| p[0]).collect::<Vec<u8>>())
-                    }
-                    jpeg_decoder::PixelFormat::RGB24 => (3, px),
-                    jpeg_decoder::PixelFormat::CMYK32 => (4, px),
-                };
+                let (ncomp, data) =
+                    match info.pixel_format {
+                        jpeg_decoder::PixelFormat::L8 => (1, px),
+                        jpeg_decoder::PixelFormat::L16 => return Err(
+                            "a JPEG of 16 bits per sample, which is not compared at its full depth"
+                                .to_owned(),
+                        ),
+                        jpeg_decoder::PixelFormat::RGB24 => (3, px),
+                        jpeg_decoder::PixelFormat::CMYK32 => (4, px),
+                    };
                 if data.len() < w * h * ncomp {
                     return Err("the JPEG data is shorter than the image".to_owned());
                 }
@@ -770,6 +781,9 @@ fn fill_as_samples(
         Some(Obj::Name(n)) if matches!(n.as_str(), "DeviceGray" | "G") && px.ncomp == 1 => {
             Ok(gray(fill))
         }
+        // PDFium writes a gray image that the engine blanks as an index into a ramp of grays
+        // (`[/Indexed /DeviceRGB 255 <00 00 00 01 01 01 ...>]`): the index is the gray value.
+        Some(a @ Obj::Array(_)) if px.ncomp == 1 && is_gray_ramp(doc, a) => Ok(gray(fill)),
         Some(Obj::Name(n)) if matches!(n.as_str(), "DeviceRGB" | "RGB") && px.ncomp == 3 => {
             Ok(Some(fill.to_vec()))
         }
@@ -782,6 +796,43 @@ fn fill_as_samples(
         )),
         _ => Err("no colour space that can be read".to_owned()),
     }
+}
+
+/// Whether a colour space is `[/Indexed /DeviceRGB 255 lookup]` whose entry `i` is the gray
+/// `(i, i, i)`: the samples are then gray values, as in `DeviceGray`.
+pub(crate) fn is_gray_ramp(doc: &Doc, cs: &Obj) -> bool {
+    let Some(a) = cs.array() else {
+        return false;
+    };
+    let [kind, base, hival, lookup] = a else {
+        return false;
+    };
+    if !matches!(doc.resolve(kind).name(), Some("Indexed" | "I"))
+        || !matches!(doc.resolve(base).name(), Some("DeviceRGB" | "RGB"))
+        || doc.resolve(hival).int() != Some(255)
+    {
+        return false;
+    }
+    let table: Vec<u8> = match lookup {
+        Obj::Str(s) => s.clone(),
+        Obj::Ref(n) => match doc.latest(*n) {
+            Some(e) if e.stream.is_some() => match doc.stream_data(e) {
+                Some(d) if d.problem.is_none() && d.stopped_at.is_none() => d.data,
+                _ => return false,
+            },
+            Some(e) => match &e.value {
+                Obj::Str(s) => s.clone(),
+                _ => return false,
+            },
+            None => return false,
+        },
+        _ => return false,
+    };
+    table.len() == 768
+        && table
+            .chunks(3)
+            .enumerate()
+            .all(|(i, c)| c.iter().all(|v| usize::from(*v) == i))
 }
 
 /// Whether the unit square of an image drawn with `ctm` holds the rectangle `r`, give or take
@@ -940,6 +991,18 @@ fn check_placement(
     let dict = image_dict.unwrap_or(Obj::Null);
     let stencil = matches!(doc.dget(&dict, "ImageMask"), Obj::Bool(true))
         || matches!(doc.dget(&dict, "IM"), Obj::Bool(true));
+    // A stencil mask paints the colour of the moment through its shape, and that colour can be a
+    // pattern or a shading that draws a picture. It is never like a page background: it is ink in
+    // the x-ray copy, and one that meets a region is "could not check" (the engine leaves no
+    // stencil mask under a region).
+    if stencil {
+        out.background = false;
+        if out.meets {
+            rep.problem(format!(
+                "images: {place}: a stencil mask (/ImageMask) meets the region; it paints the colour of the moment (a pattern or a shading can draw a picture through it), so what it draws there is not known"
+            ));
+        }
+    }
     // The colour that every sample under the region must have: the fill of the region. A stencil
     // mask has no colour of its own (it paints the colour of the moment): its samples must be of
     // one value.
@@ -1415,6 +1478,9 @@ fn merge(into: &mut Marks, from: Marks) {
         e.0 |= free;
         e.1 |= kept;
     }
+    for (k, objects) in from.drawn {
+        into.drawn.entry(k).or_default().extend(objects);
+    }
 }
 
 /// The most small glyphs on a page whose text positions Poppler gives in full: past 50 000
@@ -1499,7 +1565,7 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
                 xray_ok = false;
             }
         }
-        let notes = annotations(&mut w, page, container, &doc.resolve(res).clone(), &acro);
+        let (notes, over) = annotations(&mut w, page, container, &doc.resolve(res).clone(), &acro);
         budget = w.budget;
         if w.small_glyphs > MAX_PAGE_GLYPHS {
             rep.problem(format!(
@@ -1555,6 +1621,27 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
                         location: format!("page {}, region {}", region.page, ri + 1),
                         form: None,
                     });
+                }
+            }
+            for (r, verdict) in &over {
+                if !overlaps(r, &rect) {
+                    continue;
+                }
+                match verdict {
+                    Over::Leak(why) => rep.hits.push(Hit {
+                        layer: Layer::Images,
+                        subject: Subject::Rule(format!(
+                            "an annotation over a redaction region shows text: {why}"
+                        )),
+                        offset: None,
+                        location: format!("page {}, region {}", region.page, ri + 1),
+                        form: None,
+                    }),
+                    Over::Unsure(why) => rep.problem(format!(
+                        "images: page {}, region {}: {why}",
+                        region.page,
+                        ri + 1
+                    )),
                 }
             }
             for (r, sub) in &w.bare {
@@ -2178,17 +2265,19 @@ fn blank_form(doc: &Doc, n: u32) -> bool {
 /// Returns the annotations that are not widgets and have text that a viewer shows on a hover or a
 /// click (see [`shows_note`]), with their rectangles: such text over a region is a leak, whatever
 /// the appearance draws.
+#[allow(clippy::type_complexity)]
 fn annotations(
     w: &mut Walker,
     page: &Entry,
     container: [f64; 4],
     page_res: &Obj,
     acro: &Obj,
-) -> Vec<([f64; 4], String)> {
+) -> (Vec<([f64; 4], String)>, Vec<([f64; 4], Over)>) {
     let doc = w.doc();
     let mut notes = Vec::new();
+    let mut over = Vec::new();
     let Obj::Array(annots) = doc.dget(&page.value, "Annots") else {
-        return notes;
+        return (notes, over);
     };
     let page_rotate = inherited(doc, page, "Rotate")
         .int()
@@ -2215,13 +2304,17 @@ fn annotations(
             }
         };
         let sub = doc.dget(ad, "Subtype").name().unwrap_or("");
-        if sub != "Widget" && shows_note(doc, ad) {
+        let note = sub != "Widget" && shows_note(doc, ad);
+        if note {
             match rect.as_slice() {
                 [a, b, c, d] => notes.push((normalised([*a, *b, *c, *d]), sub.to_owned())),
                 _ => w.problem(format!(
                     "a {sub} annotation with text has no /Rect, so where a viewer shows its text is not known"
                 )),
             }
+        }
+        if let ([a, b, c, d], Some(v)) = (rect.as_slice(), over_region(doc, ad, sub, note)) {
+            over.push((normalised([*a, *b, *c, *d]), v));
         }
         // An annotation with the NoRotate flag is drawn turned back against the page, about a
         // corner of its rectangle, and where that is, is not placed: it is "could not check" when
@@ -2340,7 +2433,91 @@ fn annotations(
             w.appearance(n, &res, a_m, container);
         }
     }
-    notes
+    (notes, over)
+}
+
+/// What an annotation that lies over a region is, beyond what it draws.
+enum Over {
+    /// It shows text on a hover or a click (a URI, a tooltip, a value, a script).
+    Leak(String),
+    /// It is not an empty widget: the engine removes every annotation that meets a region, and
+    /// the check does not judge what else it holds.
+    Unsure(String),
+}
+
+/// The entries of a widget, own or inherited from its field, that a viewer shows or hands on as
+/// text: the value, the default value, the tooltip, the export name, the field name, the
+/// contents and the rich text.
+const WIDGET_TEXT: [&str; 7] = ["V", "DV", "TU", "TM", "T", "Contents", "RC"];
+
+/// The verdict on an annotation over a region: only a widget whose entries that carry text are
+/// all empty, and that has no action, may lie over a region. `note` says that the annotation
+/// already counts as a leak for its note text (see [`shows_note`]).
+fn over_region(doc: &Doc, ad: &Obj, sub: &str, note: bool) -> Option<Over> {
+    // An action that carries text a viewer shows or acts on: a URI, a script, a file or a URL.
+    let telling = |a: &Obj| -> Option<&'static str> {
+        let a = doc.resolve(a);
+        match doc.dget(a, "S").name() {
+            Some("URI") if has_text(doc, doc.dget(a, "URI")) => Some("a URI that a viewer shows"),
+            Some("JavaScript") => Some("a script"),
+            Some("Launch" | "GoToR" | "GoToE" | "SubmitForm" | "ImportData") => {
+                Some("an action that names a file or a URL")
+            }
+            _ => None,
+        }
+    };
+    let mut actions: Vec<&Obj> = ad.get("A").into_iter().collect();
+    if let Some(aa) = ad.get("AA") {
+        actions.extend(doc.resolve(aa).entries().iter().map(|(_, a)| a));
+    }
+    let acts = actions.iter().find_map(|a| telling(a));
+    let any_action = !actions.is_empty();
+    if sub == "Widget" {
+        let mut cur = ad;
+        for _ in 0..8 {
+            if let Some(k) = WIDGET_TEXT
+                .iter()
+                .find(|k| cur.get(k).is_some_and(|v| has_text(doc, v)))
+            {
+                return Some(Over::Leak(format!(
+                    "a Widget annotation has text in /{k} (its value, tooltip, name or contents), which a viewer shows on a hover or hands on with the form"
+                )));
+            }
+            match cur.get("Parent") {
+                Some(p) => cur = doc.resolve(p),
+                None => break,
+            }
+        }
+        let caption = ad.get("MK").map(|m| doc.resolve(m)).is_some_and(|m| {
+            ["CA", "RC", "AC"]
+                .iter()
+                .any(|k| m.get(k).is_some_and(|v| has_text(doc, v)))
+        });
+        if caption {
+            return Some(Over::Leak(
+                "a Widget annotation has a caption (/MK), which a viewer shows".to_owned(),
+            ));
+        }
+        if let Some(a) = acts {
+            return Some(Over::Leak(format!("a Widget annotation has {a}")));
+        }
+        return any_action.then(|| {
+            Over::Unsure(
+                "a Widget annotation over the region has an action, which the check does not judge"
+                    .to_owned(),
+            )
+        });
+    }
+    if let Some(a) = acts {
+        return Some(Over::Leak(format!("a {sub} annotation has {a}")));
+    }
+    if note {
+        return None;
+    }
+    Some(Over::Unsure(format!(
+        "a {} annotation lies over the region; only a widget with no text and no action may lie over a region (the engine removes every annotation that meets one), so it was not judged",
+        if sub.is_empty() { "untyped" } else { sub }
+    )))
 }
 
 /// The normal appearance that Poppler draws for an annotation: `/N` when it is a stream, else the
@@ -2436,8 +2613,16 @@ mod tests {
             unpack(&[0b1010_0000], 4, 1, 1, 1).unwrap(),
             [255, 0, 255, 0]
         );
-        assert_eq!(unpack(&[1, 2, 3, 4], 2, 1, 1, 16).unwrap(), [1, 3]);
         assert!(unpack(&[1], 4, 4, 1, 8).is_err());
+    }
+
+    #[test]
+    fn samples_of_sixteen_bits_are_compared_at_their_full_depth() {
+        // 0x0101 and 0x0303 are the 8-bit values 1 and 3; 0x00FF is between two of them, so the
+        // image cannot be compared with a colour of 8 bits (re-review 8, I49: a picture in the low
+        // bytes under high bytes of the fill).
+        assert_eq!(unpack(&[1, 1, 3, 3], 2, 1, 1, 16).unwrap(), [1, 3]);
+        assert!(unpack(&[0, 0xFF, 0, 0], 2, 1, 1, 16).is_err());
     }
 
     /// The marker segments of a JPEG with one quantisation table (first value `q0`) and three

@@ -144,44 +144,32 @@ fn digits(b: &[u8], from: usize) -> Range<usize> {
 }
 
 /// The `/Length` of a stream dictionary: a number, or a reference to an object that holds one.
+/// It is the `/Length` key of the dictionary itself, read with the parser of objects: a `/Length`
+/// inside a string or inside a dictionary nested in it is no key of the stream, and a dictionary
+/// that cannot be parsed has no `/Length` that can be read.
 fn declared_length(dict: &[u8], lengths: &HashMap<u32, Option<usize>>) -> Result<usize, String> {
-    let Some(p) = key_pos(dict, "/Length") else {
-        return Err("it has no /Length".to_owned());
+    let Some(start) = dict.windows(2).position(|w| w == b"<<") else {
+        return Err("it has no dictionary that can be read".to_owned());
     };
-    let first = digits(dict, p);
-    let Some(value) = std::str::from_utf8(&dict[first.clone()])
-        .ok()
-        .and_then(|t| t.parse::<usize>().ok())
-    else {
-        return Err("its /Length is not a number".to_owned());
+    let parsed = match crate::pdfobj::parse(dict, start) {
+        // Only white space may follow the dictionary before `stream`.
+        Some((d, end)) if d.is_dict() && dict[end..].iter().all(|b| is_space(*b)) => d,
+        _ => return Err("its dictionary cannot be read".to_owned()),
     };
-    // `N G R`
-    let mut j = first.end;
-    while j < dict.len() && is_space(dict[j]) {
-        j += 1;
+    match parsed.get("Length") {
+        None => Err("it has no /Length".to_owned()),
+        Some(Obj::Int(v)) => usize::try_from(*v).map_err(|_| "its /Length is negative".to_owned()),
+        Some(Obj::Ref(n)) => match lengths.get(n) {
+            Some(Some(v)) => Ok(*v),
+            Some(None) => Err(format!(
+                "its /Length is object {n}, which the file holds more than once with other values"
+            )),
+            None => Err(format!(
+                "its /Length is object {n}, which is not a number object of the file"
+            )),
+        },
+        Some(_) => Err("its /Length is not a number".to_owned()),
     }
-    let second = digits(dict, j);
-    if !second.is_empty() {
-        let mut k = second.end;
-        while k < dict.len() && is_space(dict[k]) {
-            k += 1;
-        }
-        if dict.get(k) == Some(&b'R')
-            && dict.get(k + 1).is_none_or(|x| is_space(*x) || is_delim(*x))
-        {
-            let n = u32::try_from(value).map_err(|_| "its /Length is not a number".to_owned())?;
-            return match lengths.get(&n) {
-                Some(Some(v)) => Ok(*v),
-                Some(None) => Err(format!(
-                    "its /Length is object {n}, which the file holds more than once with other values"
-                )),
-                None => Err(format!(
-                    "its /Length is object {n}, which is not a number object of the file"
-                )),
-            };
-        }
-    }
-    Ok(value)
 }
 
 /// The objects of a buffer that are one non-negative integer (`N G obj 123 endobj`), as stream
@@ -834,7 +822,7 @@ fn lzw(data: &[u8], early_change: bool) -> Vec<u8> {
     out
 }
 
-fn predict(data: Vec<u8>, p: &Params) -> Vec<u8> {
+pub(crate) fn predict(data: Vec<u8>, p: &Params) -> Vec<u8> {
     match p.predictor {
         2 if p.bits == 8 => {
             let row = p.colors * p.columns;

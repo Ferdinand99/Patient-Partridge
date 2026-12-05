@@ -96,6 +96,11 @@ pub struct Marks {
     /// The x-ray copy leaves out an image whose every run near a region is like that, and draws
     /// every other image as ink over all of its square.
     pub images: HashMap<(StreamId, usize), (bool, bool)>,
+    /// A `Do` operator, by place: every object that some run of it drew. A form without resources
+    /// of its own takes the resources of whoever draws it, so one operator can draw an image in one
+    /// run and a form in another; the x-ray copy leaves out a `Do` only when every run of it drew
+    /// the same image object.
+    pub drawn: HashMap<(StreamId, usize), std::collections::BTreeSet<u32>>,
 }
 
 impl Marks {
@@ -109,6 +114,13 @@ impl Marks {
     /// page background, and some run is.
     pub fn image_is_free(&self, id: StreamId, at: usize) -> bool {
         matches!(self.images.get(&(id, at)), Some((true, false)))
+    }
+
+    /// The `Do` operator is left out of the x-ray copy: it is an image operator that is free (see
+    /// [`Marks::image_is_free`]), and every run of it drew one and the same object. The exemption
+    /// follows the image object that was drawn, not only the place of the operator.
+    pub fn do_is_free(&self, id: StreamId, at: usize) -> bool {
+        self.image_is_free(id, at) && self.drawn.get(&(id, at)).is_some_and(|s| s.len() == 1)
     }
 }
 
@@ -367,6 +379,25 @@ struct PathState {
     /// The subpath that is open has a segment (a subpath of one point still paints a dot with
     /// round or square caps).
     sub_segs: bool,
+    /// The subpaths, in order, for what a fill paints.
+    subs: Vec<Sub>,
+}
+
+/// One subpath: its points, and what made them.
+#[derive(Default)]
+struct Sub {
+    pts: Vec<(f64, f64)>,
+    lines: usize,
+    curved: bool,
+    rect: bool,
+}
+
+impl Sub {
+    /// A subpath whose points are all one point encloses nothing, so a fill paints nothing for
+    /// it (`72 400 m h`, as PDFium writes before and after a rectangle).
+    fn is_point(&self) -> bool {
+        !self.rect && !self.curved && self.pts.iter().all(|p| *p == self.pts[0])
+    }
 }
 
 impl PathState {
@@ -374,6 +405,8 @@ impl PathState {
         if let Some(c) = self.cur {
             self.segs.push([c.0, c.1, p.0, p.1]);
         }
+        self.open_sub().pts.push(p);
+        self.open_sub().lines += 1;
         self.cur = Some(p);
         self.sub_segs = true;
     }
@@ -381,9 +414,43 @@ impl PathState {
     /// `m`: a new subpath. The one before it, if it had no segment, is a point.
     fn move_to(&mut self, p: (f64, f64)) {
         self.finish_subpath();
+        self.subs.push(Sub {
+            pts: vec![p],
+            ..Sub::default()
+        });
         self.cur = Some(p);
         self.start = Some(p);
         self.sub_segs = false;
+    }
+
+    /// The subpath that a segment adds to: the open one, or a new one from the current point
+    /// (after a rectangle, or with no `m` before it).
+    fn open_sub(&mut self) -> &mut Sub {
+        if self.subs.last().is_none_or(|s| s.rect) {
+            self.subs.push(Sub {
+                pts: self.cur.into_iter().collect(),
+                ..Sub::default()
+            });
+        }
+        self.subs.last_mut().expect("a subpath was just added")
+    }
+
+    /// Control points of a curve.
+    fn curve_to(&mut self, pts: &[(f64, f64)]) {
+        let s = self.open_sub();
+        s.pts.extend_from_slice(pts);
+        s.curved = true;
+    }
+
+    /// The rectangle that a fill of the path paints, if it is one: the subpaths that are a single
+    /// point enclose nothing, and of the others there is one, a rectangle (one `re`, or three or
+    /// four straight lines that go round one).
+    fn fill_rect(&self) -> Option<[f64; 4]> {
+        let live: Vec<&Sub> = self.subs.iter().filter(|s| !s.is_point()).collect();
+        match live[..] {
+            [s] if !s.curved && (s.rect || s.lines == 3 || s.lines == 4) => rect_of(&s.pts),
+            _ => None,
+        }
     }
 
     /// The open subpath ends: a subpath with no segment is a zero-length segment, because a
@@ -392,23 +459,6 @@ impl PathState {
         if let (Some(s), false) = (self.start, self.sub_segs) {
             self.segs.push([s.0, s.1, s.0, s.1]);
             self.sub_segs = true;
-        }
-    }
-}
-
-impl PathState {
-    /// The rectangle that the path is, if it is one: one `re`, or one `m` with three or four `l`
-    /// that go round a rectangle, and no curve.
-    fn as_rect(&self) -> Option<[f64; 4]> {
-        if self.curves != 0 {
-            return None;
-        }
-        let one_re = self.rects == 1 && self.moves == 0 && self.lines == 0;
-        let polyline = self.rects == 0 && self.moves == 1 && (self.lines == 3 || self.lines == 4);
-        if one_re || polyline {
-            rect_of(&self.pts)
-        } else {
-            None
         }
     }
 }
@@ -907,8 +957,16 @@ impl<'a, 'd> Walker<'a, 'd> {
             ];
         }
         let plain = path.curves == 0;
-        let shape = if class == Class::Fill && path.as_rect().is_some() {
-            Shape::Rect(bounds(&path.pts))
+        let fill_rect = if class == Class::Fill {
+            path.fill_rect()
+        } else {
+            None
+        };
+        let shape = if let Some(r) = fill_rect {
+            // What a fill of the path paints is the rectangle: points that enclose nothing (PDFium
+            // writes `m h` before and after the rectangle of a path object) are not painted.
+            bbox = r;
+            Shape::Rect(r)
         } else if class == Class::Stroke
             && path.rects == 0
             && path.moves == 1
@@ -952,8 +1010,9 @@ impl<'a, 'd> Walker<'a, 'd> {
         if f.path.pts.is_empty() {
             return;
         }
-        let bbox = bounds(&f.path.pts);
-        let one_rect = f.path.as_rect().is_some();
+        let one_rect = f.path.fill_rect();
+        let bbox = one_rect.unwrap_or_else(|| bounds(&f.path.pts));
+        let one_rect = one_rect.is_some();
         let g = &mut f.gs;
         g.clip_box = [
             g.clip_box[0].max(bbox[0]),
@@ -1181,9 +1240,11 @@ impl<'a, 'd> Walker<'a, 'd> {
             }
             b"c" => {
                 if n.len() == 6 {
-                    for i in 0..3 {
-                        f.path.pts.push(apply(&f.gs.ctm, n[2 * i], n[2 * i + 1]));
-                    }
+                    let c: Vec<(f64, f64)> = (0..3)
+                        .map(|i| apply(&f.gs.ctm, n[2 * i], n[2 * i + 1]))
+                        .collect();
+                    f.path.pts.extend_from_slice(&c);
+                    f.path.curve_to(&c);
                     f.path.curves += 1;
                     f.path.cur = f.path.pts.last().copied();
                     f.path.sub_segs = true;
@@ -1193,9 +1254,11 @@ impl<'a, 'd> Walker<'a, 'd> {
             }
             b"v" | b"y" => {
                 if n.len() == 4 {
-                    for i in 0..2 {
-                        f.path.pts.push(apply(&f.gs.ctm, n[2 * i], n[2 * i + 1]));
-                    }
+                    let c: Vec<(f64, f64)> = (0..2)
+                        .map(|i| apply(&f.gs.ctm, n[2 * i], n[2 * i + 1]))
+                        .collect();
+                    f.path.pts.extend_from_slice(&c);
+                    f.path.curve_to(&c);
                     f.path.curves += 1;
                     f.path.cur = f.path.pts.last().copied();
                     f.path.sub_segs = true;
@@ -1215,6 +1278,11 @@ impl<'a, 'd> Walker<'a, 'd> {
                     ];
                     f.path.finish_subpath();
                     f.path.pts.extend_from_slice(&c);
+                    f.path.subs.push(Sub {
+                        pts: c.to_vec(),
+                        rect: true,
+                        ..Sub::default()
+                    });
                     for i in 0..4 {
                         let (a, b) = (c[i], c[(i + 1) % 4]);
                         f.path.segs.push([a.0, a.1, b.0, b.1]);
@@ -1284,6 +1352,11 @@ impl<'a, 'd> Walker<'a, 'd> {
                     return;
                 };
                 let n = *n;
+                self.marks
+                    .drawn
+                    .entry((f.stream, f.op_at))
+                    .or_default()
+                    .insert(n);
                 self.xobject(n, f.res, &f.gs, f.depth, Some((f.stream, f.op_at)));
             }
             // The dash pattern: a line that is dashed puts ink only where the pattern says.

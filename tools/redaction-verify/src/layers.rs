@@ -196,6 +196,9 @@ pub fn run(ctx: &Ctx, rep: &mut Report) -> Result<()> {
             doubts.len()
         ));
     }
+    // Exit status 0 is only for a file in the shape that the redaction engine writes: what the
+    // check does not understand in full is "could not check" (see `canon`).
+    crate::canon::check(ctx.data, rep);
     if do_raw {
         raw(ctx, rep);
     }

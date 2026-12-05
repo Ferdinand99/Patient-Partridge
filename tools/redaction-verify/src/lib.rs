@@ -23,11 +23,18 @@
 //! exit status 2), never "clean". A code that a font cannot map, a stream that may be content and
 //! cannot be read, a region too small to render, a mask that cannot be decoded: each is a problem.
 //!
+//! Exit status 0 is only for a file inside the canonical profile ([`canon`]): the shape of a file
+//! that the redaction engine writes, a full rewrite by PDFium. It is an allowlist: one revision, a
+//! classic cross-reference table, every object once and used, direct stream lengths, filters,
+//! operators, images, annotations and keys of the kinds that such a file has, no attachment, script
+//! or other file inside the data. The tool judges the engine's output in tests, CI and corpus runs,
+//! so a file outside the profile is "could not check", never clean.
+//!
 //! A redacted region is checked five ways, and it must pass all of them (see `regions` and the
 //! README). The contract: once the box that redacts is taken away, neither renderer draws anything
 //! inside the region, no text that Poppler extracts lies in it, every sample of an image under it
-//! has the fill colour (an image may stay there only like a page background), and no annotation over
-//! it has text that a viewer shows. Before that, the tool's own reading of the file is held against
+//! has the fill colour (an image may stay there only like a page background), and no annotation but
+//! a widget with no text and no action lies over it. Before that, the tool's own reading of the file is held against
 //! qpdf's (every object it lists, every stream ending at its `/Length`) and Poppler's (the pages and
 //! their media boxes), qpdf must not have had to repair the file, and the file must have one
 //! revision; where they differ, it is "could not check".
@@ -107,6 +114,7 @@ use std::fmt;
 use std::path::Path;
 
 mod authority;
+pub mod canon;
 pub mod carve;
 pub mod content;
 pub mod fonts;

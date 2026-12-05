@@ -72,11 +72,19 @@ fn revisions(ctx: &Ctx, rep: &mut Report) {
         }
     }
     let raw = Doc::scan(ctx.data);
-    let xrefs = raw.trailers().len()
-        + raw
-            .entries()
-            .filter(|e| e.value.get("Type").and_then(Obj::name) == Some("XRef"))
-            .count();
+    let xref_streams = raw
+        .entries()
+        .filter(|e| e.value.get("Type").and_then(Obj::name) == Some("XRef"))
+        .count();
+    // A file with a classic trailer that one `startxref` points at has its cross-reference there:
+    // a cross-reference stream beside it is an object left from the file that was read (PDFium
+    // keeps it when it writes a file again), not a revision. The canonical profile reads it to
+    // the end (see `canon`).
+    let xrefs = if raw.trailers().is_empty() {
+        xref_streams
+    } else {
+        raw.trailers().len()
+    };
     if xrefs > 1 {
         why.push(format!("{xrefs} trailers or cross-reference streams"));
     }
