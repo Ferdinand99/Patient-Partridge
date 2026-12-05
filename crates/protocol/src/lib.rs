@@ -40,7 +40,7 @@ pub use signatures::*;
 mod signatures_tests;
 
 /// Version of this protocol. Both sides check it in the `Hello` exchange.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// Largest frame (payload) either side accepts: 128 MiB, enough for the biggest allowed bitmap.
 pub const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
@@ -290,6 +290,13 @@ pub enum ErrorCode {
     /// The document is protected and has an XMP metadata stream, which PDFium cannot write encrypted
     /// and which must not be written in the clear. Nothing is serialised.
     SaveMetadataNotEncrypted = 21,
+    /// A change did more than it was asked to (filling in a field also cleared, hid or changed
+    /// another one), so it was taken back. The document is as it was before the request.
+    EditUnexpected = 26,
+    /// A change did more than it was asked to and could not be taken back. The document keeps it;
+    /// the engine refuses more changes of that kind, and the document may be written to a new file
+    /// but not over the original (`DocInfo` says `unexpected`).
+    EditUnexpectedKept = 27,
 }
 
 impl ErrorCode {
@@ -332,6 +339,8 @@ impl ErrorCode {
             93 => ErrorCode::SignStructure,
             94 => ErrorCode::SignRefused,
             21 => ErrorCode::SaveMetadataNotEncrypted,
+            26 => ErrorCode::EditUnexpected,
+            27 => ErrorCode::EditUnexpectedKept,
             _ => return None,
         })
     }
@@ -376,6 +385,8 @@ impl ErrorCode {
             ErrorCode::SignStructure => "sign_structure",
             ErrorCode::SignRefused => "sign_refused",
             ErrorCode::SaveMetadataNotEncrypted => "save_metadata_not_encrypted",
+            ErrorCode::EditUnexpected => "edit_unexpected",
+            ErrorCode::EditUnexpectedKept => "edit_unexpected_kept",
         }
     }
 }
@@ -625,12 +636,19 @@ pub enum ResponseBody {
     /// change of the file moved while parts of it had never been read: nothing seen so far differs,
     /// but a part that was not read cannot be compared with what it was, so the engine's copy of
     /// the document may not be the file's. It may be written to a new file, not over the original.
+    /// `pinned` is true when the engine holds the whole file in memory (it does from the first
+    /// change on, for a file within [`MAX_SAVE_BYTES`]): a change of the file on the disk no longer
+    /// reaches the document. `unexpected` is true when a change made more of a difference than it
+    /// should have and could not be taken back (see [`ErrorCode::EditUnexpectedKept`]): the
+    /// document may be written to a new file, not over the original.
     DocInfo {
         pages: u32,
         security: u8,
         signatures: u32,
         maybe_signed: bool,
         touched: bool,
+        pinned: bool,
+        unexpected: bool,
     },
     /// Sent while a request takes long (`SaveBegin`, `DocInfo`, `Fingerprint`) to show the engine
     /// is working: `done` counts bytes written or pages looked at. Only the request in flight can
@@ -704,6 +722,15 @@ pub struct Response {
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// A byte that holds a yes or a no, and nothing else.
+fn flag(byte: u8) -> Result<bool, ProtocolError> {
+    match byte {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(ProtocolError::UnknownValue(other)),
+    }
 }
 
 fn put_f32(out: &mut Vec<u8>, v: f32) {
@@ -1306,6 +1333,8 @@ impl Response {
                 signatures,
                 maybe_signed,
                 touched,
+                pinned,
+                unexpected,
             } => {
                 out.push(TAG_RES_DOC_INFO);
                 put_u32(&mut out, self.id);
@@ -1314,6 +1343,8 @@ impl Response {
                 put_u32(&mut out, *signatures);
                 out.push(u8::from(*maybe_signed));
                 out.push(u8::from(*touched));
+                out.push(u8::from(*pinned));
+                out.push(u8::from(*unexpected));
             }
             ResponseBody::Signatures { report } => {
                 out.push(TAG_RES_SIGNATURES);
@@ -1562,16 +1593,10 @@ impl Response {
                 pages: r.u32()?,
                 security: r.u8()?,
                 signatures: r.u32()?,
-                maybe_signed: match r.u8()? {
-                    0 => false,
-                    1 => true,
-                    other => return Err(ProtocolError::UnknownValue(other)),
-                },
-                touched: match r.u8()? {
-                    0 => false,
-                    1 => true,
-                    other => return Err(ProtocolError::UnknownValue(other)),
-                },
+                maybe_signed: flag(r.u8()?)?,
+                touched: flag(r.u8()?)?,
+                pinned: flag(r.u8()?)?,
+                unexpected: flag(r.u8()?)?,
             },
             TAG_RES_PROGRESS => ResponseBody::Progress { done: r.u32()? },
             TAG_RES_FINGERPRINT => {
@@ -2093,6 +2118,8 @@ mod tests {
                     signatures: 2,
                     maybe_signed: true,
                     touched: true,
+                    pinned: false,
+                    unexpected: true,
                 },
             },
             Response {
@@ -2233,7 +2260,7 @@ mod tests {
 
     #[test]
     fn the_flag_of_a_possibly_signed_document_is_a_flag() {
-        let mut bytes = Response {
+        let bytes = Response {
             id: 1,
             body: ResponseBody::DocInfo {
                 pages: 1,
@@ -2241,22 +2268,45 @@ mod tests {
                 signatures: 0,
                 maybe_signed: true,
                 touched: true,
+                pinned: true,
+                unexpected: true,
             },
         }
         .encode();
         let end = bytes.len();
-        assert_eq!(bytes[end - 2..], [1, 1]);
-        bytes[end - 2] = 2;
-        assert!(matches!(
-            Response::decode(bytes.clone()),
-            Err(ProtocolError::UnknownValue(2))
-        ));
-        bytes[end - 2] = 1;
-        bytes[end - 1] = 2;
-        assert!(matches!(
-            Response::decode(bytes),
-            Err(ProtocolError::UnknownValue(2))
-        ));
+        assert_eq!(bytes[end - 4..], [1, 1, 1, 1]);
+        // Each of the four flags is a flag: any other value is refused.
+        for at in end - 4..end {
+            let mut bad = bytes.clone();
+            bad[at] = 2;
+            assert!(matches!(
+                Response::decode(bad),
+                Err(ProtocolError::UnknownValue(2))
+            ));
+        }
+        // Each is read from its own place.
+        for (at, which) in (end - 4..end).zip(0..) {
+            let mut one = bytes.clone();
+            one[at] = 0;
+            let Ok(Response {
+                body:
+                    ResponseBody::DocInfo {
+                        maybe_signed,
+                        touched,
+                        pinned,
+                        unexpected,
+                        ..
+                    },
+                ..
+            }) = Response::decode(one)
+            else {
+                panic!("not read back");
+            };
+            assert_eq!(
+                [maybe_signed, touched, pinned, unexpected],
+                std::array::from_fn::<bool, 4, _>(|i| i != which)
+            );
+        }
     }
 
     #[test]
@@ -2894,7 +2944,7 @@ mod tests {
 
     #[test]
     fn error_codes_round_trip_and_have_names() {
-        for v in (1..=21u8).chain([24, 25]) {
+        for v in (1..=21u8).chain([24, 25, 26, 27]) {
             let code = ErrorCode::from_u8(v).unwrap();
             assert_eq!(code as u8, v);
             assert!(!code.name().is_empty());
@@ -3333,13 +3383,14 @@ mod tags {
         }
         // The codes of the annotations and forms, and those of the page tools, are all there.
         for raw in [
-            18u8, 19, 20, 21, 24, 25, 50, 51, 52, 53, 54, 55, 56, 70, 71, 90, 91, 92, 93, 94,
+            18u8, 19, 20, 21, 24, 25, 26, 27, 50, 51, 52, 53, 54, 55, 56, 70, 71, 90, 91, 92, 93,
+            94,
         ] {
             assert!(
                 ErrorCode::from_u8(raw).is_some(),
                 "error code {raw} is missing"
             );
         }
-        assert_eq!(PROTOCOL_VERSION, 12);
+        assert_eq!(PROTOCOL_VERSION, 13);
     }
 }

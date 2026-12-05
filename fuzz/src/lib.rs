@@ -514,6 +514,8 @@ pub fn arb_response(u: &mut Unstructured) -> Result<GeneratedResponse> {
                 signatures: u.arbitrary()?,
                 maybe_signed: u.arbitrary()?,
                 touched: u.arbitrary()?,
+                pinned: u.arbitrary()?,
+                unexpected: u.arbitrary()?,
             };
             (b.clone(), b)
         }
