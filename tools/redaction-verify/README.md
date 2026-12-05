@@ -20,6 +20,67 @@ does not fully understand: each is a problem, and a report with a problem is nev
 that is found as well gives exit status 1. Needle values are never printed (a hit names the kind,
 the position and the start of a digest) unless `--show-values` is given.
 
+Exit status 0 is only for a file inside the **canonical profile**: the shape of a file that the
+redaction engine writes (a full rewrite by PDFium). Every other file is "could not check" at best,
+whatever the layers find; see "The canonical profile" below.
+
+## The canonical profile
+
+The tool judges the output of the redaction engine in tests, CI and corpus runs, not any PDF. The
+engine saves with PDFium's full rewrite (`FPDF_SaveAsCopy`, no flags), so its files have one shape,
+and the profile is an allowlist of that shape (`src/canon.rs`). Every structure of the file must be
+on it; anything else is a problem (exit status 2, or 1 when a leak is found as well), also when it
+is harmless. The tests make files with PDFium itself, with the calls of the engine's save path, and
+hold them to the profile (`tests/canon.rs`).
+
+- **The file.** The header, then the objects one after the other with only white space between
+  them (no comment, no stray byte, no control byte outside a string), one classic cross-reference
+  table that gives each object at the offset where it is, one trailer with `/Size`, `/Root`, `/Info`
+  and `/ID` only (PDFium always writes `/ID`), one `startxref` that points at the table, one
+  `%%EOF`, and only white space after it. Every object number once. No object that nothing refers
+  to, except the cross-reference stream of the file that PDFium read, which it keeps as an object of
+  its own; that stream must hold entries of the widths it names and nothing else. Object streams, a
+  cross-reference stream as the table, an incremental update, encryption: outside.
+- **Streams.** `/Length` is a direct integer of the stream's own dictionary, read with the parser of
+  objects, and `endstream` follows that many bytes. The scans of the other layers, which find
+  streams and objects by their keywords, must find exactly these, with the same filters. Filters:
+  none, Flate (with a PNG or TIFF predictor of 8 bits or none), and DCT for an image. Flate data ends
+  where the stream ends.
+- **Structure.** The walk from the trailer gives each dictionary a role (the catalog, the page tree,
+  pages, resources, content, forms, images, fonts and their descriptors, programs and maps,
+  graphics states and soft masks, patterns, shadings of types 1 to 3, functions of types 2 and 3,
+  colour spaces and ICC profiles, annotations of the common subtypes, appearances, form fields,
+  actions that go to a page, a URI, a named action or a form action, XMP metadata), and each role
+  has a list of keys. Every stream must have such a role. Attachments, related files, associated
+  files, 3D and rich media, collections, JavaScript (a name tree, an action, `/JS`), XFA, page
+  thumbnails, private data of applications (`/PieceInfo`), alternate images, a document security
+  store: outside, wherever they are.
+- **Content.** Every content stream (pages, forms, appearances, tiling patterns, Type 3 glyphs) holds
+  operators of the specification with the operands that it gives, no compatibility section
+  (`BX`/`EX`) and no comment. Every resource that it names is in the resources that it is drawn
+  with, and a form, pattern, appearance or Type 3 font that names a resource has `/Resources` of its
+  own: one that has none takes the resources of whoever draws it, so one operator could draw another
+  object in each place.
+- **Images.** 8 bits per component in `DeviceGray`, `DeviceRGB`, an ICC profile of 1 or 3
+  components, or the ramp of grays that PDFium writes for a gray image whose samples were set
+  (`[/Indexed /DeviceRGB 255 ...]` whose entry `i` is the gray `i`, compared as gray); or a stencil
+  mask of 1 bit. No `/Decode`, no colour key mask; a soft mask is an 8-bit gray image itself. The
+  data is exactly as long as the samples. A JPEG holds the segments of the picture only: no EXIF,
+  ICC or other application segment (an EXIF segment can hold a thumbnail of the picture), no
+  comment, nothing after its end. An inline image is 8-bit gray or RGB (or a stencil), with no
+  filter or Flate, and its data is as long as the samples.
+- **Data.** No decoded stream, no string of an object and no string of a content stream holds
+  another file: a PDF, a zip archive, 7-Zip, RAR or xz by their signatures, or zlib or gzip data
+  (tried at every header that could start it, and counted only when it decodes to its end with a
+  correct checksum). None holds the syntax of a file (`N G obj`, `endobj`, `endstream`, a trailer,
+  `startxref`, `%%EOF`), which the scans of the other layers would take for a part of this one. XMP
+  holds no thumbnail.
+
+What PDFium's full rewrite leaves that is inside the profile, as the tests show: the cross-reference
+stream of an input that had one; resources that a page inherits from the page tree; a gray image
+that the engine blanked, written as the ramp of grays; a JPEG that the engine blanked, written again
+with Flate; the Info dictionary, XMP, an outline, links and forms of the input.
+
 ## What it looks at
 
 | layer       | what is searched                                                                  |
@@ -41,16 +102,20 @@ A spec with a region needs the `images` layer: a run that leaves it out (`--only
 checked the region, and is "could not check".
 
 A stream ends where its `/Length` says, when `endstream` follows there, as every reader takes it,
-whatever the stream holds (the bytes `endstream` in a comment, say). A stream without a `/Length`
-that can be read, or whose `/Length` does not end at `endstream`, is read by each reader in its own
-way: that is "could not check".
+whatever the stream holds (the bytes `endstream` in a comment, say). The `/Length` is the key of the
+stream's own dictionary, read with the parser of objects: a `/Length` inside a string or a nested
+dictionary is no key of the stream. A stream without a `/Length` that can be read, or whose
+`/Length` does not end at `endstream`, is read by each reader in its own way: that is "could not
+check". (Inside the canonical profile `/Length` is a direct number besides.)
 
 Attached files (`/Type /EmbeddedFile`, or a stream that an `/EF` dictionary names) are carved by
 what the structure says, whatever keys they have: a PDF is opened and its streams carved in turn
-(up to 8 files deep), and plain text is searched as it is. An attachment nested deeper, an
-encrypted PDF, and anything else (a zip archive such as an office document, other compressed or
-binary data, text in UTF-16) are "could not check", unless the spec forbids `/EmbeddedFiles` (as a
-scrub does), which makes the attachment a leak of the `structure` layer.
+(up to 8 files deep), and plain text is searched as it is, so that a needle in them is found (a
+leak). An attachment nested deeper, an encrypted PDF, and anything else (a zip archive such as an
+office document, other compressed or binary data, text in UTF-16) are "could not check" there,
+unless the spec forbids `/EmbeddedFiles` (as a scrub does), which makes the attachment a leak of the
+`structure` layer. A file with an attachment, a related file or any of the other containers is
+outside the canonical profile in any case: with nothing found it is "could not check", never clean.
 
 ## Time limits
 
@@ -82,10 +147,12 @@ in its default user space, that was redacted.
 the region: not with the colours, clips, masks, transparency, render modes, optional content and
 hidden annotations that the file has, and not with all of them taken away. No text that Poppler
 extracts lies inside the region, whether it draws ink or not. Every sample of an image under the
-region has the fill colour of the region, and its masks are one value there; an image may stay
-under the region only like a page background (it holds the whole region, with no clip or soft mask
-that cuts into it). No annotation over the region has text that a viewer shows. This is what the
-redaction engine must leave, and it is stricter than "the page looks black there".
+region has the fill colour of the region (compared at the full depth of the sample), and its masks
+are one value there; an image may stay under the region only like a page background (it holds the
+whole region, with no clip or soft mask that cuts into it, it is not a stencil mask, and every run
+of the operator that draws it draws that same image). No annotation lies over the region but a
+widget with no text and no action. This is what the redaction engine must leave, and it is
+stricter than "the page looks black there". And the file is inside the canonical profile.
 
 Before the region is checked, the tool's own reading of the file is held against qpdf's and
 Poppler's (see "The parser is not the judge" below). Then a region must pass five checks.
@@ -103,7 +170,12 @@ Poppler's (see "The parser is not the judge" below). Then a region must pass fiv
    `DeviceGray` or `DeviceRGB` (or a JPEG, which decodes to gray or RGB), with no `/Decode` array
    that maps them elsewhere, can be compared with a colour: an image in another colour space under
    a region, and any image under a region that names no fill, is "could not check". A stencil mask
-   (`/ImageMask`) paints the colour of the moment: its samples must be one value. An inline image
+   (`/ImageMask`) paints the colour of the moment, which can be a pattern or a shading that draws a
+   picture through it: a stencil mask that meets the region is "could not check", and it is ink in
+   the x-ray copy. Samples of 16 bits are compared at their full depth (the fill `v` is `v * 257`);
+   a sample of 16 bits that is no value of 8 bits cannot be compared, and that is "could not check"
+   (16-bit images are outside the canonical profile anyway). PDFium's ramp of grays
+   (`[/Indexed /DeviceRGB 255 ...]` whose entry `i` is the gray `i`) is compared as gray. An inline image
    is checked the same way when it has no filter and no mask. A JPEG is compared only in the blocks
    that lie wholly under the region (8 x 8 samples, 16 x 16 with subsampled colour, with the
    samples that take colour from a neighbour block), with a tolerance from the quantisation tables
@@ -135,8 +207,12 @@ Poppler's (see "The parser is not the judge" below). Then a region must pass fiv
 
 An annotation that is not a widget, lies over the region and has text that a viewer shows on a hover
 or a click (`/Contents`, `/RC`, `/T`, `/Subj`, or a pop-up) is a leak, whatever its appearance draws
-(FreeText, Text, Square and every other markup annotation). The engine deletes every annotation that
-meets a region.
+(FreeText, Text, Square and every other markup annotation). So is any annotation over the region
+with an action that carries text (a URI, a script, a file or a URL, in `/A` or `/AA`), and a widget
+over the region with text in its own or inherited `/V`, `/DV`, `/TU`, `/TM`, `/T`, `/Contents`, `/RC`
+or a caption of `/MK`. Any other annotation over the region (a square with no text, a link that
+goes to a page, a widget with an action) is "could not check": only a widget with no text and no
+action may lie over a region. The engine deletes every annotation that meets a region.
 
 ### The parser is not the judge
 
@@ -153,9 +229,10 @@ Poppler and PDFium draw a copy that this parser built. So before the regions are
 - qpdf must not have had to repair the file to write its copy (exit status 3: a page tree that
   Poppler reads another way, say);
 - the file must have one revision: the regions are checked on the pages of the last one, and an
-  earlier revision is a cut of the file away (more than one `%%EOF`, `startxref`, trailer or
-  cross-reference stream, or a `/Prev`). The engine's redaction writes the whole file again, so its
-  outputs have one.
+  earlier revision is a cut of the file away (more than one `%%EOF`, `startxref`, trailer, a
+  cross-reference stream where there is no trailer, or a `/Prev`). The engine's redaction writes the
+  whole file again, so its outputs have one. Old content kept inside one revision (an object
+  number that the file holds twice, an object that nothing uses) is outside the canonical profile.
 
 Any of these that fails is "could not check". The text positions of the file as it is (check 5)
 need no parser of the tool at all.
@@ -216,10 +293,13 @@ mask draws the shape of the clip or the mask). The tool closes both:
   soft masks are gone, so the shape that the placements make is drawn. A placement is left out of
   the x-ray copy only when it is like a page background, for every region it meets: its square
   holds the whole region (less the edge of the render), it is drawn with no clip that cuts into
-  the region and no soft mask, and no sample under the region differs from the fill colour (its
-  masks: from one value). That is the image the engine leaves when it blanks the pixels of a
-  picture that runs across the region. Such an image paints one colour over all of the region and
-  can carry no shape there.
+  the region and no soft mask, it is not a stencil mask, and no sample under the region differs
+  from the fill colour (its masks: from one value). The exemption follows the image object that is
+  drawn: a `Do` operator is left out only when every run of it drew one and the same image object
+  (a form without resources of its own takes the resources of whoever draws it, so one operator can
+  draw an image in one place and a form in another; such a form is outside the canonical profile
+  too). That is the image the engine leaves when it blanks the pixels of a picture that runs across
+  the region. Such an image paints one colour over all of the region and can carry no shape there.
 - An image under a region that is not fully compared is "could not check": one that cannot be
   decoded (a filter that the tool does not decode, JPX, JBIG2, CCITT), one in a colour space whose
   samples cannot be compared with a colour, any image under a region that names no fill colour, a
@@ -298,6 +378,9 @@ understands fully (`src/profile.rs`). What is outside it is "could not check", n
   whose `/Length` does not end at `endstream`, a page tree that qpdf repairs or that Poppler reads
   otherwise (page count, media boxes, or a word of the file that the x-ray copy does not have), a
   `/Contents` entry that is not a stream, a file with more than one revision;
+- a file outside the canonical profile (see above), whatever else the check finds;
+- a stencil mask that meets a region, and an annotation over a region that is not a widget with
+  no text and no action and has no text either;
 - a region page that shows more than 50 000 glyphs with an advance under 3 points (Poppler's text
   extraction keeps such characters only up to that);
 - a walk that needs more steps or time than its budget, a region too small to leave a pixel after
@@ -332,7 +415,11 @@ not redacted.
 - An image whose edge or corner lies inside a region is a leak even when its samples there are the
   fill colour (see "Images").
 - Attachments are searched when they are PDF (up to 8 files deep) or plain text; anything else is
-  "could not check", not unpacked.
+  "could not check", not unpacked. A file with an attachment is outside the canonical profile.
+- The search for another file inside data finds the signatures of PDF, zip, 7-Zip, RAR and xz and
+  tries zlib and gzip at every header; raw Deflate data with no header and data in a format of its
+  own are not recognised. Inside the profile such data can only sit in the samples of an image, a
+  font program, an ICC profile or a string, which the needle layers search as bytes.
 - Content of objects that no region page draws (an orphan form, a pattern that is not used) is read
   for text, not drawn.
 - The end of an inline image is taken from `/L` or `/Length`, from the size of the samples when the
