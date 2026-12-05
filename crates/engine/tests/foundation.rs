@@ -978,7 +978,10 @@ fn a_spoiled_rollback_after_a_reused_description_is_kept_and_marked() {
     let e = &mut guard.0;
     let doc = open_blind(e, &keep_plain_target(RESET), true);
     let start = e.fill_reuses_for_tests();
-    assert!(matches!(fill_at(e, doc, 1, "fine"), ResponseBody::FormFields { .. }));
+    assert!(matches!(
+        fill_at(e, doc, 1, "fine"),
+        ResponseBody::FormFields { .. }
+    ));
     e.spoil_next_rollback_for_tests();
     // The copy put back lost an annotation: that is more than an appearance, so it is not taken
     // for a stale description.
@@ -996,7 +999,10 @@ fn a_stale_description_and_a_fill_that_does_too_much_is_still_taken_back() {
     let mut guard = engine();
     let e = &mut guard.0;
     let doc = open_blind(e, &keep_plain_target(RESET), true);
-    assert!(matches!(fill_at(e, doc, 1, "fine"), ResponseBody::FormFields { .. }));
+    assert!(matches!(
+        fill_at(e, doc, 1, "fine"),
+        ResponseBody::FormFields { .. }
+    ));
     // An appearance changes behind the engine's back after the description was kept.
     set_ap(e, doc, 0, OTHER_LOOK);
     assert_eq!(
@@ -1016,10 +1022,16 @@ fn a_stale_description_and_a_harmless_fill_is_made_again_once() {
     let e = &mut guard.0;
     let doc = open_blind(e, &keep_plain_target(RESET), true);
     let start = e.fill_reuses_for_tests();
-    assert!(matches!(fill_at(e, doc, 1, "one"), ResponseBody::FormFields { .. }));
+    assert!(matches!(
+        fill_at(e, doc, 1, "one"),
+        ResponseBody::FormFields { .. }
+    ));
     set_ap(e, doc, 0, OTHER_LOOK);
     let answer = fill_at(e, doc, 1, "two");
-    assert!(matches!(answer, ResponseBody::FormFields { .. }), "{answer:?}");
+    assert!(
+        matches!(answer, ResponseBody::FormFields { .. }),
+        "{answer:?}"
+    );
     // The first try reused the description; the second took a new one.
     assert_eq!(e.fill_reuses_for_tests(), start + 1);
     assert_eq!(at(&fields(e, doc), 1).value, "two");
@@ -1035,10 +1047,19 @@ fn a_form_without_a_copy_never_reuses_a_description() {
     let e = &mut guard.0;
     let doc = open_blind(e, &keep_plain_target(RESET), false);
     let start = e.fill_reuses_for_tests();
-    assert!(matches!(fill_at(e, doc, 1, "one"), ResponseBody::FormFields { .. }));
+    assert!(matches!(
+        fill_at(e, doc, 1, "one"),
+        ResponseBody::FormFields { .. }
+    ));
     let _ = fields(e, doc);
-    assert!(matches!(fill_at(e, doc, 1, "two"), ResponseBody::FormFields { .. }));
-    assert!(matches!(fill_at(e, doc, 1, "three"), ResponseBody::FormFields { .. }));
+    assert!(matches!(
+        fill_at(e, doc, 1, "two"),
+        ResponseBody::FormFields { .. }
+    ));
+    assert!(matches!(
+        fill_at(e, doc, 1, "three"),
+        ResponseBody::FormFields { .. }
+    ));
     assert_eq!(e.fill_reuses_for_tests(), start);
     ask(e, RequestBody::Close { doc });
 }
