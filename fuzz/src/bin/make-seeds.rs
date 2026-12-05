@@ -15,13 +15,14 @@ use partridge_fuzz::{
     over_cap_request_case, over_cap_response_case, OVER_CAP_REQUESTS, OVER_CAP_RESPONSES,
 };
 use partridge_protocol::{
-    ability, field_flag, AuthorOp, AuthorRequest, AuthorResponse, DesignField, DesignKind,
-    DesignProps, DesignWidget, DesignedWidget, WidgetRef, AnnotInfo, AnnotKind, ErrorCode, FontScript, FormField, FormFieldKind,
-    FormKind, FormOption, FormValue, LinkTarget, OutlineItem, PageLink, PageSize, PagesRequest,
-    PagesResponse, Request, RequestBody, Response, ResponseBody, SignatureFont, SignatureMark,
-    StampKind, TextMatch, MAX_FRAME_LEN, MAX_LINKS_PER_PAGE, MAX_MATCHES_PER_PAGE,
-    MAX_OUTLINE_DEPTH, MAX_OUTLINE_ITEMS, MAX_OUTLINE_TITLE, MAX_QUERY_LEN, MAX_SAVE_BYTES,
-    MAX_SAVE_CHUNK, MAX_URI_LEN, PROTOCOL_VERSION,
+    ability, field_flag, AnnotInfo, AnnotKind, AuthorOp, AuthorRequest, AuthorResponse,
+    DesignField, DesignKind, DesignProps, DesignWidget, DesignedWidget, ErrorCode, FontScript,
+    FormField, FormFieldKind, FormKind, FormOption, FormValue, LinkTarget, OutlineItem, PageLink,
+    PageSize, PagesRequest, PagesResponse, Request, RequestBody, Response, ResponseBody,
+    SignatureFont, SignatureMark, StampKind, TextMatch, WidgetRef, MAX_FRAME_LEN,
+    MAX_LINKS_PER_PAGE, MAX_MATCHES_PER_PAGE, MAX_OUTLINE_DEPTH, MAX_OUTLINE_ITEMS,
+    MAX_OUTLINE_TITLE, MAX_QUERY_LEN, MAX_SAVE_BYTES, MAX_SAVE_CHUNK, MAX_URI_LEN,
+    PROTOCOL_VERSION,
 };
 use partridge_testkit as kit;
 
@@ -89,6 +90,7 @@ fn requests() -> Vec<(&'static str, Request)> {
             ),
         ),
         ("doc_info", b(10, RequestBody::DocInfo { doc: 1 })),
+        ("pin_state", b(10, RequestBody::PinState { doc: 1 })),
         ("save_begin", b(11, RequestBody::SaveBegin { doc: 1 })),
         (
             "save_chunk",
@@ -503,8 +505,17 @@ fn author_field() -> DesignField {
 fn author_requests() -> Vec<(&'static str, Request)> {
     let b = |id, body| Request { id, body };
     vec![
-        ("author_check", b(60, RequestBody::Author(AuthorRequest::Check { doc: 1 }))),
-        ("author_list", b(61, RequestBody::Author(AuthorRequest::List { doc: 1, page: 0 }))),
+        (
+            "author_check",
+            b(60, RequestBody::Author(AuthorRequest::Check { doc: 1 })),
+        ),
+        (
+            "author_list",
+            b(
+                61,
+                RequestBody::Author(AuthorRequest::List { doc: 1, page: 0 }),
+            ),
+        ),
         (
             "author_apply",
             b(
@@ -732,9 +743,12 @@ fn responses() -> Vec<(&'static str, Response)> {
                     signatures: 1,
                     maybe_signed: true,
                     touched: false,
+                    pinned: false,
+                    unexpected: false,
                 },
             ),
         ),
+        ("pin_state", b(10, ResponseBody::PinState { pinned: true })),
         (
             "save_ready",
             b(11, ResponseBody::SaveReady { size: 70_000 }),
@@ -1389,11 +1403,7 @@ fn main() {
         }
         let xref = out.len();
         out.extend_from_slice(
-            format!(
-                "xref\r\n0 {}\r\n0000000000 65535 f\r\n",
-                objects.len() + 1
-            )
-            .as_bytes(),
+            format!("xref\r\n0 {}\r\n0000000000 65535 f\r\n", objects.len() + 1).as_bytes(),
         );
         for offset in offsets {
             out.extend_from_slice(format!("{offset:010} 00000 n\r\n").as_bytes());
@@ -1434,7 +1444,10 @@ fn main() {
         ),
         (
             "hex_xmp",
-            shaped_data(&[stream_of(&kit::ascii_hex(packet.as_bytes()))], plain_trailer),
+            shaped_data(
+                &[stream_of(&kit::ascii_hex(packet.as_bytes()))],
+                plain_trailer,
+            ),
         ),
         (
             "base85_flate_xmp",
@@ -1549,7 +1562,10 @@ fn main() {
         // A protected file with an XMP stream: encrypted as the dictionary says (a save is refused),
         // and clear as `/EncryptMetadata false` says (a save keeps it).
         ("encrypted_xmp", kit::encrypted_xmp_pdf("secret", false)),
-        ("encrypted_xmp_clear", kit::encrypted_xmp_pdf("secret", true)),
+        (
+            "encrypted_xmp_clear",
+            kit::encrypted_xmp_pdf("secret", true),
+        ),
         // A compressed XMP stream on the catalog and on the page: the save mends it (see the mend).
         ("compressed_xmp", kit::xmp_pdf_with(true, true, true)),
         ("truncated", kit::truncated_pdf()),

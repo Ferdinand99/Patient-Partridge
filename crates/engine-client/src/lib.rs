@@ -485,6 +485,20 @@ impl EngineClient {
         )
     }
 
+    /// Whether the engine holds the whole file of the document in memory (it does from the first
+    /// change on, for a file within the save limit and when memory allows). Cheap: nothing is read.
+    pub fn pin_state(&self, doc: u64) -> Result<bool, ClientError> {
+        self.call(
+            doc,
+            "pin state",
+            |doc| RequestBody::PinState { doc },
+            |body| match body {
+                ResponseBody::PinState { pinned } => Ok(pinned),
+                other => Err(other),
+            },
+        )
+    }
+
     /// The text of one page with the box of every character.
     pub fn page_text(&self, doc: u64, page: u32) -> Result<PageText, ClientError> {
         self.call(
@@ -630,12 +644,16 @@ impl EngineClient {
                     signatures,
                     maybe_signed,
                     touched,
+                    pinned,
+                    unexpected,
                 } => Ok(DocInfo {
                     pages,
                     security,
                     signatures,
                     maybe_signed,
                     touched,
+                    pinned,
+                    unexpected,
                 }),
                 other => Err(other),
             },
@@ -1220,6 +1238,9 @@ impl EngineClient {
             | RequestBody::Sign(_)
             | RequestBody::Pages(_)
             | RequestBody::Author(_) => self.config.save_stall,
+            // The first change of a document reads the whole file into the engine's memory (it
+            // pins it), which takes as long as a save does on a slow drive, with signs of life.
+            ref edit if is_edit(edit) => self.config.save_stall,
             _ => self.config.timeout,
         };
         let result = self.wait_for_answer(running, id, body, patience);
@@ -1243,7 +1264,7 @@ impl EngineClient {
         let is_change = matches!(
             body,
             RequestBody::Pages(_) | RequestBody::Author(AuthorRequest::Apply { .. })
-        );
+        ) || is_edit(&body);
         write_request(&mut running.stdin, &Request { id, body }).map_err(|e| {
             format!(
                 "the request could not be sent ({e}); {}",
@@ -1576,6 +1597,25 @@ pub fn network_not_proved(report: &str) -> bool {
 /// True when the engine's greeting names a sandbox. An engine without one says `none` and why.
 pub fn sandbox_in_force(report: &str) -> bool {
     !report.is_empty() && !report.starts_with("none")
+}
+
+/// True for a change of a document that is not a page tool or the form designer: filling in a
+/// field and the changes of annotations. The first change of a document pins its file (the engine
+/// reads the whole file into memory), so it may take long and reports its progress.
+fn is_edit(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::SetFormField { .. }
+            | RequestBody::AddMarkup { .. }
+            | RequestBody::AddNote { .. }
+            | RequestBody::AddInk { .. }
+            | RequestBody::AddStamp { .. }
+            | RequestBody::AddSignature { .. }
+            | RequestBody::PlaceSignature { .. }
+            | RequestBody::UpdateAnnot { .. }
+            | RequestBody::RemoveAnnot { .. }
+            | RequestBody::RestoreAnnot { .. }
+    )
 }
 
 /// Says how the engine ended. The pipe closes a moment before the system reports the exit, so this

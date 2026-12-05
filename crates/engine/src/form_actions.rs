@@ -96,6 +96,9 @@ pub struct Scan {
     pub whole_form: bool,
     /// The dictionaries that have actions, when some of them reach a reset or a hide.
     own: Option<Records>,
+    /// The document holds the name of a reset or a hide somewhere (or could not be searched), so a
+    /// fill is made on a copy that can be put back (see `Engine::fill_field`).
+    state_actions: bool,
 }
 
 /// The dictionaries with an `/A` or an `/AA`, by which of the two they have and their box.
@@ -173,6 +176,7 @@ impl Scan {
         Scan {
             whole_form: false,
             own: None,
+            state_actions: false,
         }
     }
 
@@ -181,6 +185,25 @@ impl Scan {
         Scan {
             whole_form: true,
             own: None,
+            state_actions: true,
+        }
+    }
+
+    /// True when the document holds a reset or a hide somewhere, or its actions could not be
+    /// searched: a fill may set off more than it should, and is made so that it can be taken back.
+    pub fn holds_state_actions(&self) -> bool {
+        self.state_actions || self.whole_form || self.own.is_some()
+    }
+
+    /// Test builds only: a search that blocks no widget, as one that a file got round would.
+    /// `state_actions` says whether it found a reset or a hide anywhere.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn blind_for_tests(state_actions: bool) -> Scan {
+        Scan {
+            whole_form: false,
+            own: None,
+            state_actions,
         }
     }
 
@@ -610,10 +633,14 @@ pub fn scan(bytes: &[u8], progress: &mut dyn FnMut(u32)) -> Scan {
         memo: HashMap::new(),
         records: Records::default(),
     };
-    match scanner.run() {
+    let mut found = match scanner.run() {
         Ok(scan) => scan,
         Err(_) => Scan::everything(),
-    }
+    };
+    // A reset or a hide that no widget was found to reach is still in the document: a fill is
+    // made so that it can be taken back all the same.
+    found.state_actions |= needs_scan(bytes);
+    found
 }
 
 impl Scanner<'_, '_> {
@@ -656,6 +683,7 @@ impl Scanner<'_, '_> {
         Ok(Scan {
             whole_form: false,
             own: Some(std::mem::take(&mut self.records)),
+            state_actions: true,
         })
     }
 

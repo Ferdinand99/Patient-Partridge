@@ -558,6 +558,13 @@ impl EnginePool {
         client.outline(doc)
     }
 
+    /// Whether the engine of a document holds its whole file in memory (see
+    /// `EngineClient::pin_state`).
+    pub fn pin_state(&self, handle: u64) -> Result<bool, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.pin_state(doc)
+    }
+
     /// The scripts the engine of a document had no font for when PDFium asked.
     pub fn font_report(&self, handle: u64) -> Result<Vec<FontScript>, ClientError> {
         let (client, doc) = self.entry(handle)?;

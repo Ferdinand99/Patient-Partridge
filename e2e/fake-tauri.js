@@ -747,6 +747,8 @@
         return OUTLINE[docs.get(args.doc)?.path] ?? [];
       case "get_page_text":
         return pageData(docs.get(args.doc)?.path, args.page);
+      case "pin_state":
+        return true;
       case "missed_fonts":
         return state.fonts.slice();
       case "get_signatures": {

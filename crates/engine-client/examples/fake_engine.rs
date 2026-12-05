@@ -21,6 +21,8 @@
 //!   list with something that is not a list, or a list with a 10 MiB frame.
 //! - `save-touched`: like `save-good`, but the description says the file was touched while parts of
 //!   it were unread.
+//! - `save-unexpected`: like `save-good`, but the description says a change did more than it was
+//!   asked to and was kept.
 //! - `save-no-pages`: like `save-good`, but the document describes itself as one of no pages.
 //! - `sig-good`, `sig-trusted-no-list`, `sig-trusted-no-name`, `sig-no-list-with-list`,
 //!   `sig-wrong-order`, `sig-count`: answer `Signatures` with a report that is fine, or with one that
@@ -193,6 +195,9 @@ fn main() {
             RequestBody::PageLinks { .. } => {
                 reply(&mut output, id, ResponseBody::PageLinks { links: vec![] })
             }
+            RequestBody::PinState { .. } => {
+                reply(&mut output, id, ResponseBody::PinState { pinned: true })
+            }
             RequestBody::FontReport => {
                 reply(&mut output, id, ResponseBody::FontReport { missed: vec![] })
             }
@@ -213,6 +218,8 @@ fn main() {
                     signatures: if mode == "save-signed" { 2 } else { 0 },
                     maybe_signed: false,
                     touched: mode == "save-touched",
+                    pinned: true,
+                    unexpected: mode == "save-unexpected",
                 },
             ),
             RequestBody::SaveBegin { .. } => match mode.as_str() {

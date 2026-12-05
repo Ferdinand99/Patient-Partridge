@@ -131,6 +131,26 @@ describe("ThumbnailList", () => {
     expect(root.querySelector("canvas")?.width).toBeGreaterThan(0);
   });
 
+  it("draws every thumbnail that is shown again when all pages may have changed", async () => {
+    const { list, render } = make(6);
+    list.setEnabled(true);
+    await wait(30);
+    await flush();
+    const first = new Set(render.mock.calls.map((c) => c[1] as number));
+    expect(first.size).toBeGreaterThan(1);
+    render.mockClear();
+    const one = [...first][1];
+    list.invalidate(one);
+    await wait(30);
+    await flush();
+    expect(render.mock.calls.map((c) => c[1])).toEqual([one]);
+    render.mockClear();
+    list.invalidateAll();
+    await wait(30);
+    await flush();
+    expect(new Set(render.mock.calls.map((c) => c[1] as number))).toEqual(first);
+  });
+
   it("does not ask for the pages it scrolls past, only where it comes to rest", async () => {
     // A settle time well above the pause between scroll events, so a busy machine does not end the fling early.
     const { root, list, render } = make(3000, 60);

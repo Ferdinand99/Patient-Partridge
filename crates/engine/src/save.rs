@@ -354,10 +354,20 @@ fn signatures_held(listed: &PdfSignatures<'_>, widgets: u32) -> u32 {
     signed + widgets.saturating_sub(u32::from(total))
 }
 
+/// What the engine knows of a document beyond what PDFium says (see `DocInfo`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// The file is held in memory.
+    pub pinned: bool,
+    /// A change did more than it was asked to and was kept.
+    pub unexpected: bool,
+}
+
 /// What the app needs to know before it saves.
 pub fn doc_info(
     document: &PdfDocument<'_>,
     source: Option<&Mutex<SourceGuard>>,
+    marks: Marks,
     progress: &mut dyn FnMut(u32),
 ) -> ResponseBody {
     // PDFium reads the file through the guard while it looks at the pages, so the guard must not
@@ -378,6 +388,8 @@ pub fn doc_info(
         signatures: held,
         maybe_signed,
         touched,
+        pinned: marks.pinned,
+        unexpected: marks.unexpected,
     }
 }
 

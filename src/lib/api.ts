@@ -293,6 +293,11 @@ export const api = {
     await invoke<void>("clear_signature_marks");
   },
 
+  /** Whether the engine of a document holds its whole file in memory (see `pin_state`). */
+  pinState(doc: number): Promise<boolean> {
+    return invoke<boolean>("pin_state", { doc });
+  },
+
   /**
    * The scripts for which the engine of a document was asked for a font and had none to give
    * ("japanese", "korean", "chinese-simplified", ...): text in them that the PDF does not carry a

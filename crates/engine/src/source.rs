@@ -25,6 +25,22 @@
 //! saying so. A document in that state may be written to a new file, so that the user's edits can
 //! always leave the app, but not over the original: that is for the app to enforce. A change in a
 //! part that was never read is otherwise not seen (nothing of the document depends on it).
+//!
+//! # The pin
+//!
+//! A document that was changed holds work of the user's that only a save can keep, and a save
+//! reads what PDFium has not read yet. So at the first change the engine pins the file
+//! ([`SourceGuard::pin`]): the guard reads the rest of it through the same handle, checks every
+//! block it had read before against its digest, and from then on answers every read from the copy
+//! in memory. What another program does to the file after that (a rewrite in place, a cut, a
+//! share that drops) no longer reaches the document, and a save of it always has the bytes the
+//! document was made of. The pin opens nothing and asks the system for nothing the guard did not
+//! already do (reads of the handle and a look at its size and time), so the sandbox is the same.
+//!
+//! The pin is refused, and the change with it, when the file is already not what was read (a
+//! block with other bytes, another size, a failed read of PDFium's) or a read of the pin fails.
+//! A file bigger than the limit the engine gives (the most a save may write) is not pinned: it is
+//! watched as before, and a change of it on the disk still stops a save.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -87,6 +103,17 @@ pub enum Problem {
     TimedOut,
 }
 
+/// Why the file was not pinned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinRefusal {
+    /// The file is bigger than the limit, or there is no memory for a copy of it. It is watched as
+    /// before; nothing is wrong with it.
+    TooBig,
+    /// The file is not what was read ([`Problem::Changed`]), or a read failed
+    /// ([`Problem::Unreadable`]): the change that asked for the pin must not be made.
+    Problem(Problem),
+}
+
 /// The digest of a block of the file: SHA-256, so that a file which serves one version of a block
 /// to the reader and another to the check cannot be made to look the same by choosing both.
 pub type Digest = [u8; 32];
@@ -124,6 +151,9 @@ pub struct SourceGuard {
     /// A block was read for the first time after the time of change moved: it has no digest from
     /// before, so it proves nothing about the file as it was.
     late: bool,
+    /// The whole file, read at the first change (see the module comment). Every read is answered
+    /// from it once it is there.
+    pinned: Option<Vec<u8>>,
 }
 
 impl SourceGuard {
@@ -140,7 +170,104 @@ impl SourceGuard {
             changed: false,
             touched: false,
             late: false,
+            pinned: None,
         })
+    }
+
+    /// True once the whole file is in memory (see [`SourceGuard::pin`]).
+    pub fn pinned(&self) -> bool {
+        self.pinned.is_some()
+    }
+
+    /// The size of the file as the reader sees it: the copy's once it is pinned.
+    fn current_len(&mut self) -> io::Result<u64> {
+        match &self.pinned {
+            Some(bytes) => Ok(bytes.len() as u64),
+            None => Ok(self.file.state()?.0),
+        }
+    }
+
+    /// Reads the whole file into memory, so that what happens to it on the disk from now on does
+    /// not reach the document (see the module comment). Every block that was read before must still
+    /// have its digest, and the size must be the one the file had when it was opened. A file of more
+    /// than `limit` bytes is not pinned ([`PinRefusal::TooBig`]). When the time of change moved and
+    /// parts of the file had never been read, the bytes read now cannot be compared with anything:
+    /// the file is pinned and marked touched, as a look at it would mark it. A second pin does
+    /// nothing. `progress` is told how many blocks are read, about every MiB.
+    pub fn pin(&mut self, limit: u64, progress: &mut dyn FnMut(u32)) -> Result<(), PinRefusal> {
+        if self.pinned.is_some() {
+            return Ok(());
+        }
+        if self.failures > 0 {
+            return Err(PinRefusal::Problem(Problem::Unreadable));
+        }
+        if self.changed {
+            return Err(PinRefusal::Problem(Problem::Changed));
+        }
+        let start_time = self.state_as_opened()?;
+        if self.len > limit {
+            return Err(PinRefusal::TooBig);
+        }
+        let Ok(size) = usize::try_from(self.len) else {
+            return Err(PinRefusal::TooBig);
+        };
+        let mut copy: Vec<u8> = Vec::new();
+        if copy.try_reserve_exact(size).is_err() {
+            return Err(PinRefusal::TooBig);
+        }
+        // Blocks that have no digest yet prove nothing about the file as it was opened when the
+        // time of change has moved since.
+        let moved_before = start_time != self.modified;
+        let mut fresh = false;
+        let mut data = vec![0u8; BLOCK as usize];
+        for index in 0..self.len.div_ceil(BLOCK) {
+            let want = (self.len - index * BLOCK).min(BLOCK) as usize;
+            let got = match self.file.read_at(index * BLOCK, &mut data[..want]) {
+                Ok(n) => n,
+                Err(_) => return Err(PinRefusal::Problem(Problem::Unreadable)),
+            };
+            if got != want {
+                // The file ends before its size says: it was cut meanwhile.
+                self.changed = true;
+                return Err(PinRefusal::Problem(Problem::Changed));
+            }
+            let block = &data[..got];
+            match self.blocks.get(&index) {
+                Some(known) if *known != digest(block) => {
+                    self.changed = true;
+                    return Err(PinRefusal::Problem(Problem::Changed));
+                }
+                Some(_) => {}
+                None => fresh = true,
+            }
+            copy.extend_from_slice(block);
+            if index % REPORT_BLOCKS == REPORT_BLOCKS - 1 {
+                progress(index as u32 + 1);
+            }
+        }
+        let end_time = self.state_as_opened()?;
+        // The time moved while the pin read the file: the blocks read before and after may come
+        // from two versions of it. The copy is what was read, and it is marked as a touched file.
+        if (fresh && moved_before) || end_time != start_time || self.late {
+            self.touched = true;
+        }
+        self.late = false;
+        self.modified = end_time;
+        self.cache = None;
+        self.pinned = Some(copy);
+        Ok(())
+    }
+
+    /// The time of change of the file, when its size is still the one it was opened with.
+    fn state_as_opened(&mut self) -> Result<Option<SystemTime>, PinRefusal> {
+        match self.file.state() {
+            Ok((len, _)) if len != self.len => {
+                self.changed = true;
+                Err(PinRefusal::Problem(Problem::Changed))
+            }
+            Ok((_, modified)) => Ok(modified),
+            Err(_) => Err(PinRefusal::Problem(Problem::Unreadable)),
+        }
     }
 
     /// The size of the file when the guard started to watch it.
@@ -159,8 +286,9 @@ impl SourceGuard {
     /// the one it started with. Cheap: it reads no block. A change in a block nobody read is not
     /// seen (see the module comment), so this being false does not say that the file is unchanged.
     pub fn has_changed(&mut self) -> bool {
-        if self.changed {
-            return true;
+        // Once pinned, the file on the disk is no part of the document any more.
+        if self.changed || self.pinned.is_some() {
+            return self.changed;
         }
         if matches!(self.file.state(), Ok((len, _)) if len != self.len) {
             self.changed = true;
@@ -206,6 +334,12 @@ impl SourceGuard {
     /// repeated by the next look, so a failure there is only an error.
     fn load(&mut self, index: u64, for_pdfium: bool) -> io::Result<()> {
         if matches!(&self.cache, Some((i, _)) if *i == index) {
+            return Ok(());
+        }
+        if let Some(bytes) = &self.pinned {
+            let start = index.saturating_mul(BLOCK).min(bytes.len() as u64) as usize;
+            let end = (start + BLOCK as usize).min(bytes.len());
+            self.cache = Some((index, bytes[start..end].to_vec()));
             return Ok(());
         }
         let mut data = vec![0u8; BLOCK as usize];
@@ -270,6 +404,11 @@ impl SourceGuard {
     ) -> Result<(), Problem> {
         if self.failures > 0 {
             return Err(Problem::Unreadable);
+        }
+        // Pinned: the document is made of the copy in memory, which nothing changes. (A pin is
+        // refused while anything is wrong, so nothing is on record either.)
+        if self.pinned.is_some() {
+            return Ok(());
         }
         let time_moved = match self.file.state() {
             Ok((len, modified)) => {
@@ -458,7 +597,7 @@ impl Seek for GuardedReader {
             SeekFrom::Start(n) => Some(n),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d),
             SeekFrom::End(d) => {
-                let len = lock(&self.guard).file.state()?.0;
+                let len = lock(&self.guard).current_len()?;
                 len.checked_add_signed(d)
             }
         };
@@ -888,6 +1027,235 @@ mod tests {
         assert!(!found);
         assert!(seen.len() >= 5, "too few signs of life: {seen:?}");
         assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+    }
+
+    // ---- the pin: the whole file in memory from the first change on ----------------------------
+
+    const LIMIT: u64 = 1 << 30;
+
+    fn read_all(guard: &Arc<Mutex<SourceGuard>>) -> Vec<u8> {
+        let mut reader = GuardedReader::new(guard.clone());
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn after_a_pin_every_read_comes_from_memory_whatever_happens_to_the_file() {
+        let rig = rig(100_000);
+        let mut reader = GuardedReader::new(rig.guard.clone());
+        let mut buf = [0u8; 10];
+        reader.read_exact(&mut buf).unwrap();
+        let original = rig.data.lock().unwrap().clone();
+        assert_eq!(lock(&rig.guard).pin(LIMIT, &mut |_| {}), Ok(()));
+        assert!(lock(&rig.guard).pinned());
+
+        // Rewritten in place, with another size and another time ...
+        *rig.data.lock().unwrap() = vec![b'x'; 70_000];
+        *rig.modified.lock().unwrap() = later(7);
+        // ... and then gone: the share drops.
+        rig.broken.store(true, Ordering::SeqCst);
+        assert_eq!(read_all(&rig.guard), original);
+        reader.seek(SeekFrom::End(-5)).unwrap();
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, original[original.len() - 5..]);
+        // Nothing is wrong with what the document is made of, and nothing will be.
+        let mut guard = lock(&rig.guard);
+        assert!(!guard.has_changed());
+        assert_eq!(guard.known_problem(), None);
+        assert_eq!(guard.verify(&mut |_| {}), Ok(()));
+        assert!(!guard.touched());
+        assert!(!guard.damaged());
+        assert_eq!(
+            guard.contains_any(&[b"xxxx"], &mut |_| {}).ok(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_file_cut_off_after_the_pin_loses_nothing() {
+        let rig = rig(3 * BLOCK as usize + 17);
+        let original = rig.data.lock().unwrap().clone();
+        assert_eq!(lock(&rig.guard).pin(LIMIT, &mut |_| {}), Ok(()));
+        rig.data.lock().unwrap().truncate(10);
+        assert_eq!(read_all(&rig.guard), original);
+        assert_eq!(lock(&rig.guard).verify(&mut |_| {}), Ok(()));
+    }
+
+    #[test]
+    fn a_pin_is_refused_when_a_block_read_before_has_other_bytes_now() {
+        let rig = rig(100_000);
+        let mut reader = GuardedReader::new(rig.guard.clone());
+        let mut buf = [0u8; 10];
+        reader.read_exact(&mut buf).unwrap();
+        rig.data.lock().unwrap()[3] ^= 0xff;
+        assert_eq!(
+            lock(&rig.guard).pin(LIMIT, &mut |_| {}),
+            Err(PinRefusal::Problem(Problem::Changed))
+        );
+        assert!(!lock(&rig.guard).pinned());
+        // The change is on record, as a look at the file would have put it.
+        assert_eq!(lock(&rig.guard).known_problem(), Some(Problem::Changed));
+    }
+
+    #[test]
+    fn a_pin_is_refused_when_the_size_is_not_the_one_the_document_was_opened_with() {
+        let rig = rig(100_000);
+        rig.data.lock().unwrap().push(0);
+        assert_eq!(
+            lock(&rig.guard).pin(LIMIT, &mut |_| {}),
+            Err(PinRefusal::Problem(Problem::Changed))
+        );
+        assert!(!lock(&rig.guard).pinned());
+    }
+
+    #[test]
+    fn a_read_that_fails_during_the_pin_refuses_it_and_a_later_try_can_work() {
+        let rig = rig(100_000);
+        rig.broken.store(true, Ordering::SeqCst);
+        assert_eq!(
+            lock(&rig.guard).pin(LIMIT, &mut |_| {}),
+            Err(PinRefusal::Problem(Problem::Unreadable))
+        );
+        assert!(!lock(&rig.guard).pinned());
+        // The pin's own read failed, not one of PDFium's: nothing is missing from the document.
+        assert_eq!(lock(&rig.guard).known_problem(), None);
+        rig.broken.store(false, Ordering::SeqCst);
+        assert_eq!(lock(&rig.guard).pin(LIMIT, &mut |_| {}), Ok(()));
+    }
+
+    #[test]
+    fn a_pin_is_refused_after_a_read_of_pdfiums_failed() {
+        let rig = rig(100_000);
+        let mut reader = GuardedReader::new(rig.guard.clone());
+        rig.broken.store(true, Ordering::SeqCst);
+        let mut buf = [0u8; 10];
+        assert!(reader.read(&mut buf).is_err());
+        rig.broken.store(false, Ordering::SeqCst);
+        assert_eq!(
+            lock(&rig.guard).pin(LIMIT, &mut |_| {}),
+            Err(PinRefusal::Problem(Problem::Unreadable))
+        );
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_not_pinned_and_is_watched_as_before() {
+        let rig = rig(100_000);
+        assert_eq!(
+            lock(&rig.guard).pin(99_999, &mut |_| {}),
+            Err(PinRefusal::TooBig)
+        );
+        assert!(!lock(&rig.guard).pinned());
+        // A file of exactly the limit is pinned.
+        let at_limit = self::rig(100_000);
+        assert_eq!(lock(&at_limit.guard).pin(100_000, &mut |_| {}), Ok(()));
+        // The one that was not pinned still sees a change of the bytes it hands out.
+        let mut reader = GuardedReader::new(rig.guard.clone());
+        let mut buf = [0u8; 10];
+        reader.read_exact(&mut buf).unwrap();
+        rig.data.lock().unwrap()[3] ^= 0xff;
+        assert_eq!(lock(&rig.guard).verify(&mut |_| {}), Err(Problem::Changed));
+    }
+
+    #[test]
+    fn a_pin_after_a_touch_with_parts_unread_keeps_the_mark() {
+        let rig = rig(100_000);
+        let mut reader = GuardedReader::new(rig.guard.clone());
+        let mut buf = [0u8; 10];
+        reader.read_exact(&mut buf).unwrap();
+        *rig.modified.lock().unwrap() = later(5);
+        // The bytes read now have no digest from before the touch.
+        assert_eq!(lock(&rig.guard).pin(LIMIT, &mut |_| {}), Ok(()));
+        assert!(lock(&rig.guard).touched());
+        assert_eq!(lock(&rig.guard).verify(&mut |_| {}), Ok(()));
+        assert!(lock(&rig.guard).touched());
+    }
+
+    #[test]
+    fn a_pin_after_a_touch_of_a_file_read_whole_is_not_marked() {
+        let rig = read_through(4);
+        *rig.modified.lock().unwrap() = later(5);
+        assert_eq!(lock(&rig.guard).pin(LIMIT, &mut |_| {}), Ok(()));
+        assert!(!lock(&rig.guard).touched());
+    }
+
+    #[test]
+    fn a_file_that_changes_while_it_is_pinned_is_marked_touched() {
+        // A file that gets a new time of change while the pin reads it: the blocks read before the
+        // change and after it may come from two versions.
+        struct Moving {
+            data: Vec<u8>,
+            reads: u32,
+        }
+        impl SourceFile for Moving {
+            fn read_at(&mut self, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                let pos = (pos as usize).min(self.data.len());
+                let n = buf.len().min(self.data.len() - pos);
+                buf[..n].copy_from_slice(&self.data[pos..pos + n]);
+                Ok(n)
+            }
+            fn state(&mut self) -> io::Result<(u64, Option<SystemTime>)> {
+                let secs = if self.reads >= 2 { 9 } else { 0 };
+                Ok((self.data.len() as u64, later(secs)))
+            }
+            fn is_plain_file(&mut self) -> bool {
+                true
+            }
+        }
+        let mut guard = SourceGuard::new(Box::new(Moving {
+            data: vec![7u8; 4 * BLOCK as usize],
+            reads: 0,
+        }))
+        .unwrap();
+        assert_eq!(guard.pin(LIMIT, &mut |_| {}), Ok(()));
+        assert!(guard.touched());
+    }
+
+    #[test]
+    fn a_file_that_ends_early_during_the_pin_is_a_change() {
+        // The size says four blocks, the reads end after two: someone cut the file meanwhile.
+        struct Short;
+        impl SourceFile for Short {
+            fn read_at(&mut self, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
+                if pos >= 2 * BLOCK {
+                    return Ok(0);
+                }
+                buf.fill(1);
+                Ok(buf.len())
+            }
+            fn state(&mut self) -> io::Result<(u64, Option<SystemTime>)> {
+                Ok((4 * BLOCK, None))
+            }
+            fn is_plain_file(&mut self) -> bool {
+                true
+            }
+        }
+        let mut guard = SourceGuard::new(Box::new(Short)).unwrap();
+        assert_eq!(
+            guard.pin(LIMIT, &mut |_| {}),
+            Err(PinRefusal::Problem(Problem::Changed))
+        );
+        assert!(!guard.pinned());
+    }
+
+    #[test]
+    fn a_second_pin_reads_nothing_and_a_big_pin_reports_progress() {
+        let rig = rig(100 * BLOCK as usize);
+        let mut seen = Vec::new();
+        assert_eq!(lock(&rig.guard).pin(LIMIT, &mut |n| seen.push(n)), Ok(()));
+        assert!(seen.len() >= 3, "{seen:?}");
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+        rig.broken.store(true, Ordering::SeqCst);
+        assert_eq!(lock(&rig.guard).pin(LIMIT, &mut |_| {}), Ok(()));
+    }
+
+    #[test]
+    fn an_empty_file_is_pinned_as_empty() {
+        let rig = rig(0);
+        assert_eq!(lock(&rig.guard).pin(LIMIT, &mut |_| {}), Ok(()));
+        assert!(read_all(&rig.guard).is_empty());
     }
 
     #[test]

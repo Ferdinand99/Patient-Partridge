@@ -91,6 +91,8 @@ fn main() {
                     signatures: 0,
                     maybe_signed: false,
                     touched: false,
+                    pinned: false,
+                    unexpected: false,
                 },
             ),
             RequestBody::SaveChunk { offset, len, .. } => {

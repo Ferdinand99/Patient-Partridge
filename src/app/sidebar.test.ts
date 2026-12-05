@@ -120,6 +120,26 @@ describe("Sidebar", () => {
     expect(document.querySelectorAll(".thumb").length).toBeGreaterThan(0);
   });
 
+  it("draws every thumbnail of the document again when all its pages may have changed", async () => {
+    const { sidebar, api } = make();
+    sidebar.setDocument(doc(1, 5));
+    q("#sidebar-toggle").click();
+    await wait(30);
+    await flush();
+    const drawn = new Set(api.render.mock.calls.map((c) => c[1] as number));
+    expect(drawn.size).toBeGreaterThan(1);
+    // Another document's change draws nothing here.
+    api.render.mockClear();
+    sidebar.allPagesChanged(2);
+    await wait(30);
+    await flush();
+    expect(api.render).not.toHaveBeenCalled();
+    sidebar.allPagesChanged(1);
+    await wait(30);
+    await flush();
+    expect(new Set(api.render.mock.calls.map((c) => c[1] as number))).toEqual(drawn);
+  });
+
   it("opens at start when it was left open", () => {
     const { sidebar } = make('{"open":true,"panel":"contents"}');
     expect(sidebar.isOpen).toBe(true);

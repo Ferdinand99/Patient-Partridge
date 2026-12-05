@@ -299,6 +299,51 @@ impl FormEnv {
         self.scan.clone()
     }
 
+    /// True when the search found a reset or a hide anywhere in the document (or could not tell):
+    /// a fill is then made on a copy that can be put back (see `Engine::fill_field`).
+    pub fn holds_state_actions(&self) -> bool {
+        self.scan.holds_state_actions()
+    }
+
+    /// Describes the pages of the document as this environment sees them, with the values of the
+    /// fields as its form code reads them (see `changecheck`).
+    pub fn snapshot(
+        &self,
+        scope: &crate::changecheck::Scope,
+        progress: &mut dyn FnMut(u32),
+    ) -> Result<crate::changecheck::Snapshot, crate::changecheck::Unreadable> {
+        crate::changecheck::snapshot_raw(
+            self.bindings,
+            self.document,
+            Some(self.handle),
+            scope,
+            progress,
+        )
+    }
+
+    /// The full name of the field of a widget, as the UTF-16 code units PDFium hands out, without
+    /// its terminator and without any decoding (see `changecheck::FieldSummary::name`). `None`
+    /// when it is longer than `MAX_READ_BYTES` or changes while it is read.
+    fn raw_name(&self, annot: &Annot<'_>) -> Option<Vec<u16>> {
+        let read = |buffer: *mut FPDF_WCHAR, len: c_ulong| unsafe {
+            // SAFETY: the handles are valid; the buffer holds `len` bytes.
+            self.bindings
+                .FPDFAnnot_GetFormFieldName(self.handle, annot.handle, buffer, len)
+        };
+        let len = read(ptr::null_mut(), 0) as usize;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        if len > MAX_READ_BYTES {
+            return None;
+        }
+        let mut buffer = vec![0u16; len.div_ceil(2)];
+        if read(buffer.as_mut_ptr(), (buffer.len() * 2) as c_ulong) as usize != len {
+            return None;
+        }
+        Some(crate::changecheck::without_terminator(buffer))
+    }
+
     fn open_with(
         bindings: &'static dyn PdfiumLibraryBindings,
         handle: FPDF_DOCUMENT,
@@ -372,13 +417,16 @@ impl FormEnv {
     }
 
     /// Sets one field. `name` is the name the caller saw at `ordinal`; if the widget there is not
-    /// that field any more the request is refused.
+    /// that field any more the request is refused. `reached` is set to the full name of the field
+    /// before the widget gets the focus: from then on the form's actions may run, and the change
+    /// is to be checked against that field (see `changecheck`).
     pub fn set(
         &self,
         index: u32,
         ordinal: u32,
         name: &str,
         value: &FormValue,
+        reached: &mut Option<Vec<u16>>,
     ) -> Result<(), Failure> {
         let page = self.load(index)?;
         let mut found = None;
@@ -419,6 +467,14 @@ impl FormEnv {
         // left: PDFium draws a new appearance for the widgets it has a page for, and a widget on a
         // page that is not loaded would keep its old one.
         let _siblings = self.siblings(&page, index, &annot, &field.name);
+        // The full name as PDFium's code units, not the one cut and decoded for the window: two
+        // fields whose names decode alike (a zero at the end, two lone surrogates) are two. A name
+        // that cannot be read whole, or that is empty, is no name to check a change against.
+        let full = self.raw_name(&annot);
+        match full {
+            Some(full) if !full.is_empty() => *reached = Some(full),
+            _ => return Err(refused("the name of the field cannot be read")),
+        }
         let result = match (field.kind, value) {
             (FormFieldKind::Text, FormValue::Text(text)) => page.set_text(&annot, text),
             (FormFieldKind::Combo, FormValue::Text(text)) if field.has(field_flag::EDITABLE) => {

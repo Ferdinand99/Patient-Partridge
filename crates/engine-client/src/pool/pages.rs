@@ -421,6 +421,8 @@ impl EnginePool {
             signatures: 0,
             maybe_signed: false,
             touched: false,
+            pinned: false,
+            unexpected: false,
         };
         let placeholder_print = Fingerprint {
             pages: 0,
@@ -476,6 +478,8 @@ impl EnginePool {
                         signatures: ex.signatures,
                         maybe_signed: false,
                         touched: false,
+                        pinned: false,
+                        unexpected: false,
                     },
                     Some(&Fingerprint {
                         pages: ex.pages,

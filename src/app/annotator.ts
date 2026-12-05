@@ -105,6 +105,9 @@ export const CLEAN_REFUSALS = new Set([
   "no_such_annotation",
   "annotations_not_allowed",
   "form_field_refused",
+  "edit_unexpected",
+  "source_changed",
+  "source_unreadable",
 ]);
 
 /** What the person is told when a change of an annotation failed. */

@@ -136,7 +136,32 @@ export function describeError(error: AppErrorLike, fileName?: string): Described
     case "save_source_changed":
       return {
         title: "The file changed while it was open",
-        detail: `Another program changed ${file} in place while Patient Partridge had it open. The app reads a PDF as it needs it, so what it has now would be a mix of the old and the new file, and nothing was saved. The file on the disk was not touched. Close the tab and open the file again to keep working. Changes made here since it was opened cannot be saved.`,
+        detail: `Another program changed ${file} in place while Patient Partridge had it open. The app reads a PDF as it needs it, and keeps a whole copy in memory only from the first change on, for a file of up to 512 MB. This file had not been changed here yet, or it is bigger than that, so what the app has now would be a mix of the old and the new file, and nothing was saved. The file on the disk was not touched. Close the tab and open the file again to keep working. Changes made here since it was opened cannot be saved.`,
+        action: "none",
+      };
+    case "save_edit_unexpected":
+      return {
+        title: "A change did more than it should",
+        detail: `When a field was filled in, the form also changed other fields, and Patient Partridge could not take that back. It does not put this document in place of ${file}. Nothing was saved, and the file on the disk was not touched. Save a copy and check the form in it.`,
+        action: "none",
+      };
+    case "edit_unexpected":
+      return {
+        title: "The change was taken back",
+        detail: `The change would also have changed other parts of ${file} (a form can clear or hide fields when one is filled in), so Patient Partridge took it back. The document is as it was before.`,
+        action: "none",
+      };
+    case "edit_unexpected_kept":
+      return {
+        title: "A change did more than it should",
+        detail: `The change also changed other parts of ${file}, and Patient Partridge could not take that back. No more such changes can be made here, and the document cannot be saved over the file. Save a copy and check it, or close the tab without saving.`,
+        action: "none",
+      };
+    case "source_changed":
+    case "source_unreadable":
+      return {
+        title: "The file changed while it was open",
+        detail: `${file} was changed by another program, or a part of it could not be read, before anything was changed here, so the change was not made. Nothing was changed. Close the tab and open the file again.`,
         action: "none",
       };
     case "save_source_touched":

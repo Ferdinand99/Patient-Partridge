@@ -93,6 +93,8 @@ export interface AppDeps {
     clearSignatureMarks?(): Promise<void>;
     /** The scripts the engine of a document had no font for when PDFium asked. */
     missedFonts?(doc: number): Promise<string[]>;
+    /** Whether the engine of a document holds its whole file in memory (from the first change on). */
+    pinState?(doc: number): Promise<boolean>;
     measureMode(): Promise<boolean>;
     measureReport(openMs: number, firstPageMs: number, pages: number): Promise<void>;
     setDirty(doc: number, dirty: boolean): Promise<void>;
@@ -184,6 +186,8 @@ interface Tab {
   fontsAsking: boolean;
   /** True once the reader was told about text that cannot be drawn for lack of a font. */
   fontsTold: boolean;
+  /** True once the engine was asked, after the first change, whether it keeps the file in memory. */
+  pinAsked: boolean;
   /**
    * True for a file that was signed in this window: it is shown as it was written, and editing is off
    * until the file is opened again, because any change would break the signature.
@@ -215,6 +219,7 @@ const COPY_REMEDY = new Set([
   "save_owner_changes",
   "save_access_kept",
   "save_source_touched",
+  "save_edit_unexpected",
 ]);
 
 const ZOOM_CHOICES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
@@ -242,6 +247,12 @@ const SAVE_SHEET_DELAY_MS = 500;
 const CHANGE_GRACE_MS = 2000;
 const SAVE_SLOW_DETAIL =
   "A large file or a slow drive can take a while. You can wait, or give up the changes you made: the file on the disk stays as it is. Cancel keeps the program open and lets the save carry on.";
+
+/** Said once for a tab whose file the engine could not keep in memory at the first change. */
+export const PIN_MISSED_TITLE = "Changes on the disk are not caught for this file";
+export function pinMissedDetail(name: string): string {
+  return `Patient Partridge keeps a copy of a file in memory from the first change on, so that another program that changes the file on the disk cannot cost you your changes. "${name}" is bigger than 512 MB, or there is not enough memory for a copy, so it is read from the disk as before. If another program changes the file while it is open here, the changes made here cannot be saved. Save soon, and do not change the file elsewhere meanwhile.`;
+}
 
 /** Said when a form field holds text that the engine did not take (it is too long, for one). */
 const REFUSED_FIELD_DETAIL = "A form field holds text that the document did not accept, so that text is not in it.";
@@ -1071,6 +1082,7 @@ export class App {
       sawScripts: false,
       fontsAsking: false,
       fontsTold: false,
+      pinAsked: false,
       signedHere: false,
     };
     tab.view = new DocumentView(
@@ -1171,6 +1183,12 @@ export class App {
       api: forms,
       record: (edit) => this.recordFormEdit(tab, edit),
       pending: () => this.historyChanged(tab),
+      kept: () => {
+        tab.history.markUnsaved();
+        // The fill may have changed fields on any page: every thumbnail is drawn again, also
+        // those of pages the main view has not shown.
+        this.sidebar.allPagesChanged(tab.doc);
+      },
       redrawn: (page) => this.sidebar.pageChanged(tab.doc, page),
     };
   }
@@ -1729,6 +1747,31 @@ export class App {
     this.drawTabs();
     this.drawTitle();
     if (this.active === tab) this.syncAnnotBar();
+    if (dirty) void this.pinMissed(tab);
+  }
+
+  /**
+   * After the first change of a document the engine keeps a copy of its file in memory, so that a
+   * change of the file on the disk can no longer cost the changes made here. A file over 512 MB is
+   * not kept, nor one for which memory is short: the reader hears that once for the tab.
+   */
+  private async pinMissed(tab: Tab): Promise<void> {
+    if (tab.pinAsked || !this.deps.api.pinState) return;
+    tab.pinAsked = true;
+    let pinned: boolean;
+    try {
+      pinned = await this.deps.api.pinState(tab.doc);
+    } catch {
+      // Asked again after the next change.
+      tab.pinAsked = false;
+      return;
+    }
+    if (pinned || !this.tabs.includes(tab)) return;
+    await showNotice(this.noticeLayer, {
+      title: PIN_MISSED_TITLE,
+      detail: pinMissedDetail(tab.name),
+      buttons: [{ id: "ok", label: "OK", primary: true }],
+    });
   }
 
   /** Saves the document that is shown, if it has changes. Resolves with true when nothing is left unsaved. */

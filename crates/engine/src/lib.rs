@@ -8,7 +8,7 @@
 //! has no JavaScript engine (it is not the "V8" variant), the form environment is created without
 //! a JavaScript platform, and this crate never calls the document or page action functions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -18,13 +18,14 @@ use std::time::Instant;
 
 use partridge_protocol::{
     ErrorCode, FontScript, FormKind, PageSize, Request, RequestBody, Response, ResponseBody,
-    MAX_RENDER_PIXELS, MAX_RENDER_SIDE, MAX_SAVE_CHUNK, PROTOCOL_VERSION,
+    MAX_RENDER_PIXELS, MAX_RENDER_SIDE, MAX_SAVE_BYTES, MAX_SAVE_CHUNK, PROTOCOL_VERSION,
 };
 use pdfium_render::prelude::*;
-use source::{GuardedReader, SourceFile, SourceGuard};
+use source::{GuardedReader, PinRefusal, SourceFile, SourceGuard};
 
 pub mod annots;
 pub mod author;
+pub mod changecheck;
 pub mod fonts;
 pub mod form_actions;
 pub mod forms;
@@ -174,6 +175,7 @@ fn changes_the_document(body: &RequestBody) -> bool {
             | RequestBody::Search { .. }
             | RequestBody::FontReport
             | RequestBody::DocInfo { .. }
+            | RequestBody::PinState { .. }
             | RequestBody::Fingerprint { .. }
             | RequestBody::Signatures { .. }
             | RequestBody::SaveBegin { .. }
@@ -184,6 +186,75 @@ fn changes_the_document(body: &RequestBody) -> bool {
             | RequestBody::ListAnnots { .. }
             | RequestBody::Author(_)
     )
+}
+
+/// The answer of one fill (see `Engine::fill_once`).
+enum Filled {
+    Done(ResponseBody),
+    /// The description kept from the last fill was not the document any more; the fill was taken
+    /// back from its copy and is to be made again.
+    Stale,
+}
+
+/// True for a request after which the description of a document taken by its last fill still
+/// describes it: reads that do not write into the document's objects, and fills, which look after
+/// the description themselves. Anything else (an annotation, a page tool, the designer, a list of
+/// annotations, which may write an appearance) drops the descriptions. Drawing a page may write an
+/// appearance too; a description that went stale that way is caught (see `Engine::put_form_back`).
+fn keeps_fill_snapshots(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::Hello { .. }
+            | RequestBody::Render { .. }
+            | RequestBody::Outline { .. }
+            | RequestBody::PageText { .. }
+            | RequestBody::PageLinks { .. }
+            | RequestBody::Search { .. }
+            | RequestBody::FontReport
+            | RequestBody::DocInfo { .. }
+            | RequestBody::PinState { .. }
+            | RequestBody::Fingerprint { .. }
+            | RequestBody::SaveBegin { .. }
+            | RequestBody::SaveChunk { .. }
+            | RequestBody::SaveEnd { .. }
+            | RequestBody::FormInfo { .. }
+            | RequestBody::ListFormFields { .. }
+            | RequestBody::SetFormField { .. }
+    )
+}
+
+/// True for a request that changes the document itself (not one that hands out a copy of it):
+/// before the first of them the file is pinned in memory (see the `source` module), so that the
+/// work of the user can always be saved whatever happens to the file on the disk afterwards.
+/// Listed by name, so that a new kind of request is not taken for a read by mistake: the test
+/// `every_request_that_changes_a_document_pins_the_file` names them all.
+fn pins_the_file(body: &RequestBody) -> bool {
+    use partridge_protocol::{AuthorRequest, PagesRequest};
+    match body {
+        RequestBody::SetFormField { .. }
+        | RequestBody::AddMarkup { .. }
+        | RequestBody::AddNote { .. }
+        | RequestBody::AddInk { .. }
+        | RequestBody::AddStamp { .. }
+        | RequestBody::AddSignature { .. }
+        | RequestBody::PlaceSignature { .. }
+        | RequestBody::UpdateAnnot { .. }
+        | RequestBody::RemoveAnnot { .. }
+        | RequestBody::RestoreAnnot { .. }
+        | RequestBody::Author(AuthorRequest::Apply { .. }) => true,
+        RequestBody::Pages(request) => matches!(
+            request,
+            PagesRequest::Delete { .. }
+                | PagesRequest::Reorder { .. }
+                | PagesRequest::Rotate { .. }
+                | PagesRequest::Crop { .. }
+                | PagesRequest::SetBoxes { .. }
+                | PagesRequest::InsertBlank { .. }
+                | PagesRequest::Restore { .. }
+                | PagesRequest::ImportEnd { .. }
+        ),
+        _ => false,
+    }
 }
 
 /// The engine state: the loaded PDFium library and the documents that are open.
@@ -225,6 +296,21 @@ pub struct Engine {
     /// the file that finds other bytes than the ones that were checked is refused (see
     /// [`Engine::refuse_if_changed`]).
     verdict_given: bool,
+    /// The largest file the engine pins in memory at the first change (see the `source` module).
+    pin_limit: u64,
+    /// The documents in which a change did more than it was asked to and could not be taken back
+    /// (see `fill_field`): they take no more of those changes, and may be written to a new file but
+    /// not over the original (`DocInfo` says `unexpected`).
+    unexpected: HashSet<u32>,
+    /// The description of a document after its last fill (see `fill_once`): dropped by any request
+    /// that may change the document other than a fill (see `keeps_fill_snapshots`).
+    fill_snapshots: HashMap<u32, changecheck::Snapshot>,
+    /// Test builds only: the next rollback of a fill puts back a copy that lost an annotation.
+    #[cfg(debug_assertions)]
+    spoil_rollback: bool,
+    /// Test builds only: how many fills used the description kept from the fill before them.
+    #[cfg(debug_assertions)]
+    fill_reuses: u32,
 }
 
 impl Engine {
@@ -279,6 +365,68 @@ impl Engine {
             refusal: None,
             trust: sigcheck::TrustList::shipped(),
             verdict_given: false,
+            pin_limit: MAX_SAVE_BYTES as u64,
+            unexpected: HashSet::new(),
+            fill_snapshots: HashMap::new(),
+            #[cfg(debug_assertions)]
+            spoil_rollback: false,
+            #[cfg(debug_assertions)]
+            fill_reuses: 0,
+        }
+    }
+
+    /// Test builds only: sets the largest file that is pinned, so that a test can have a file over
+    /// the limit without a file of half a gigabyte.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_pin_limit_for_tests(&mut self, limit: u64) {
+        self.pin_limit = limit;
+    }
+
+    /// Test builds only: the largest file that is pinned now.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn pin_limit_for_tests(&self) -> u64 {
+        self.pin_limit
+    }
+
+    /// Test builds only: the next fill that is taken back puts back a copy that lost the first
+    /// annotation of its first page, as a copy that is not the document would.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn spoil_next_rollback_for_tests(&mut self) {
+        self.spoil_rollback = true;
+    }
+
+    /// Test builds only: how many fills used the description kept from the fill before them.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn fill_reuses_for_tests(&self) -> u32 {
+        self.fill_reuses
+    }
+
+    /// Test builds only: gives the form of a document a search of its actions that found nothing to
+    /// block, as a file made to get round the search would. `found_actions` says whether the search
+    /// is to have found a reset or a hide somewhere (then a copy is kept before each fill, and a
+    /// fill that does more than it should is taken back) or not (then such a fill is kept, and the
+    /// document is marked). The form environment is made anew with it.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn blind_form_scan_for_tests(&mut self, doc: u32, found_actions: bool) -> bool {
+        let Ok(pdfium) = self.pdfium else {
+            return false;
+        };
+        self.forms.remove(&doc);
+        let Some(document) = self.docs.get(&doc) else {
+            return false;
+        };
+        let scan = form_actions::Scan::blind_for_tests(found_actions);
+        match forms::FormEnv::create_with_scan(pdfium, document, scan) {
+            Ok(env) => {
+                self.forms.insert(doc, env);
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -348,6 +496,19 @@ impl Engine {
         if changes_the_document(&request.body) {
             self.author_bytes.clear();
         }
+        if !keeps_fill_snapshots(&request.body) {
+            self.fill_snapshots.clear();
+        }
+        // The first change pins the file. A file that is not what was read, or cannot be read,
+        // refuses the change: what PDFium has of it may be a mix of two versions, or have a hole.
+        if pins_the_file(&request.body) {
+            if let Err((code, message)) = self.pin_source(&mut rising) {
+                return Response {
+                    id: request.id,
+                    body: ResponseBody::Error { code, message },
+                };
+            }
+        }
         let body = match self.dispatch(request.body, &mut rising) {
             Ok(body) => body,
             Err(failure) => {
@@ -412,10 +573,30 @@ impl Engine {
                 self.passwords.remove(&doc);
                 self.annots.remove(&doc);
                 self.author_bytes.remove(&doc);
+                self.unexpected.remove(&doc);
+                self.fill_snapshots.remove(&doc);
                 Ok(ResponseBody::Closed)
             }
             RequestBody::Pages(request) => pages::handle(self, pdfium, request, progress),
-            RequestBody::Sign(request) => signing::handle(self, pdfium, request, progress),
+            RequestBody::Sign(request) => {
+                // A document that holds a change nobody asked for (see `fill_field`) is not signed:
+                // the signature would vouch for it.
+                if let partridge_protocol::SignRequest::Begin(spec) = &request {
+                    if self.unexpected.contains(&spec.doc) {
+                        return fail(
+                            ErrorCode::SignRefused,
+                            "a change of this document did more than it was asked to and could not be taken back, so it is not signed; save a copy and check it first",
+                        );
+                    }
+                }
+                signing::handle(self, pdfium, request, progress)
+            }
+            RequestBody::PinState { doc } => {
+                self.document(doc)?;
+                Ok(ResponseBody::PinState {
+                    pinned: self.pinned(),
+                })
+            }
             RequestBody::Author(request) => author::glue::handle(self, pdfium, request, progress),
             RequestBody::Outline { doc } => {
                 let document = self.document(doc)?;
@@ -463,7 +644,16 @@ impl Engine {
                 // Before anything else: a file that changed under the document is the first thing
                 // the user has to hear, not a question about replacing it.
                 self.check_source(progress)?;
-                Ok(save::doc_info(document, self.source.as_deref(), progress))
+                let marks = save::Marks {
+                    pinned: self.pinned(),
+                    unexpected: self.unexpected.contains(&doc),
+                };
+                Ok(save::doc_info(
+                    document,
+                    self.source.as_deref(),
+                    marks,
+                    progress,
+                ))
             }
             RequestBody::Fingerprint { doc } => {
                 let document = self.document(doc)?;
@@ -579,12 +769,7 @@ impl Engine {
                 index,
                 name,
                 value,
-            } => self.with_form(pdfium, doc, |env| {
-                env.set(page, index, &name, &value)?;
-                Ok(ResponseBody::FormFields {
-                    fields: env.list(page)?,
-                })
-            }),
+            } => self.fill_field(pdfium, doc, page, index, &name, &value, progress),
             RequestBody::SaveEnd { doc } => {
                 self.saves.remove(&doc);
                 Ok(ResponseBody::SaveEnded)
@@ -749,6 +934,264 @@ impl Engine {
             .get_mut(&doc)
             .ok_or((ErrorCode::UnknownDocument, "no such document".to_string()))?;
         Ok((document, self.annots.entry(doc).or_default()))
+    }
+
+    /// Pins the file the document is read from (see the `source` module). A file over the limit is
+    /// left as it is: it is watched as before, and the change goes on.
+    fn pin_source(&mut self, progress: &mut dyn FnMut(u32)) -> Result<(), Failure> {
+        let Some(source) = &self.source else {
+            return Ok(());
+        };
+        match source::lock(source).pin(self.pin_limit, progress) {
+            Ok(()) | Err(PinRefusal::TooBig) => Ok(()),
+            Err(PinRefusal::Problem(problem)) => Err(save::source_failure(problem)),
+        }
+    }
+
+    /// True when the file the document is read from is held in memory.
+    fn pinned(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_some_and(|source| source::lock(source).pinned())
+    }
+
+    /// Fills in a field and checks that nothing but that field changed (see `changecheck`). When
+    /// the search of the form's actions found a reset or a hide anywhere, the document is copied
+    /// in memory first, and a fill that changed anything else is taken back from the copy
+    /// (`EditUnexpected`). Without such an action a fill that changes anything else cannot
+    /// happen; if it does all the same, it is kept, the document is marked, and it takes no more
+    /// fills and is not written over its file (`EditUnexpectedKept`). A form that cannot be
+    /// described before the fill is not filled in.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_field(
+        &mut self,
+        pdfium: &'static Pdfium,
+        doc: u32,
+        page: u32,
+        index: u32,
+        name: &str,
+        value: &partridge_protocol::FormValue,
+        progress: &mut dyn FnMut(u32),
+    ) -> Result<ResponseBody, Failure> {
+        if self.unexpected.contains(&doc) {
+            return fail(
+                ErrorCode::FormFieldRefused,
+                "an earlier change of this form changed other fields as well, so no more fields are filled in; save a copy to keep the work",
+            );
+        }
+        match self.fill_once(pdfium, doc, page, index, name, value, true, progress)? {
+            Filled::Done(answer) => Ok(answer),
+            // The description kept from the last fill was not the document any more: the fill was
+            // taken back, and is made once more with a description taken now.
+            Filled::Stale => {
+                match self.fill_once(pdfium, doc, page, index, name, value, false, progress)? {
+                    Filled::Done(answer) => Ok(answer),
+                    Filled::Stale => fail(
+                        ErrorCode::Internal,
+                        "the form could not be described twice the same way",
+                    ),
+                }
+            }
+        }
+    }
+
+    /// One fill (see `fill_field`). With `reuse`, the description of the document after the last
+    /// fill stands for the one before this fill, when nothing but reads happened since and a copy
+    /// to take the fill back from is made: a deviation is then first checked against a description
+    /// of the copy, and when the two differ the kept description was stale ([`Filled::Stale`]).
+    #[allow(clippy::too_many_arguments)]
+    fn fill_once(
+        &mut self,
+        pdfium: &'static Pdfium,
+        doc: u32,
+        page: u32,
+        index: u32,
+        name: &str,
+        value: &partridge_protocol::FormValue,
+        reuse: bool,
+        progress: &mut dyn FnMut(u32),
+    ) -> Result<Filled, Failure> {
+        // Made first, so that the description before the fill is of the form as it is filled.
+        self.with_form(pdfium, doc, |_| Ok(()))?;
+        let kept = self.fill_snapshots.remove(&doc);
+        let env = self
+            .forms
+            .get(&doc)
+            .ok_or((ErrorCode::UnknownDocument, "no such document".to_string()))?;
+        let scope = changecheck::Scope::annotations(changecheck::Pages::All);
+        let copy = if env.holds_state_actions() {
+            let document = self.document(doc)?;
+            let bytes =
+                save::serialise_up_to(document, MAX_SAVE_BYTES, progress).map_err(|_| {
+                    (
+                    ErrorCode::FormFieldRefused,
+                    "the form could not be copied before the change, so the field was not filled in"
+                        .to_string(),
+                )
+                })?;
+            Some((bytes, env.scan_to_keep()))
+        } else {
+            None
+        };
+        // A kept description is used only with a copy: a description that turns out stale can then
+        // be told from a fill that did too much (see `put_form_back`).
+        let (before, reused) = match kept.filter(|_| reuse && copy.is_some()) {
+            Some(kept) => (kept, true),
+            None => (
+                env.snapshot(&scope, progress).map_err(|why| {
+                    (
+                        ErrorCode::FormFieldRefused,
+                        format!("the form could not be read to check the change ({why}), so the field was not filled in"),
+                    )
+                })?,
+                false,
+            ),
+        };
+        #[cfg(debug_assertions)]
+        if reused {
+            self.fill_reuses += 1;
+        }
+        // The field the fill reached, by its full name (`None` when it was refused before the
+        // focus came to any widget, so nothing could have run).
+        let mut reached = None;
+        let filled = env.set(page, index, name, value, &mut reached);
+        let after = env.snapshot(&scope, progress);
+        let expect = match &reached {
+            Some(full) => changecheck::Expect::OnlyField(full.clone()),
+            None => changecheck::Expect::Nothing,
+        };
+        let verdict = match &after {
+            Ok(after) => changecheck::check(&before, after, &expect).map_err(|d| d.to_string()),
+            Err(why) => Err(format!(
+                "the form could not be read after the change ({why})"
+            )),
+        };
+        match verdict {
+            Ok(()) => {
+                let answer = filled.and_then(|()| {
+                    Ok(ResponseBody::FormFields {
+                        fields: env.list(page)?,
+                    })
+                });
+                if let (Ok(after), Ok(_)) = (after, &answer) {
+                    self.fill_snapshots.insert(doc, after);
+                }
+                answer.map(Filled::Done)
+            }
+            Err(what) => match copy {
+                Some((bytes, scan)) => {
+                    self.put_form_back(pdfium, doc, bytes, scan, &before, reused, &what, progress)
+                }
+                None => Ok(Filled::Done(self.keep_unexpected(
+                    doc,
+                    format!("filling in the field changed more than the field: {what}"),
+                )?)),
+            },
+        }
+    }
+
+    /// Marks a document that holds a change it was not asked for, and gives the failure that says
+    /// so (see `fill_field`).
+    fn keep_unexpected(&mut self, doc: u32, words: String) -> Result<ResponseBody, Failure> {
+        self.unexpected.insert(doc);
+        self.fill_snapshots.remove(&doc);
+        fail(ErrorCode::EditUnexpectedKept, words)
+    }
+
+    /// Takes a fill back from the copy made before it, and checks that the document is what it was
+    /// before the fill: the copy is described and compared with `before`. Only a document that
+    /// shows nothing else is answered as taken back. When the copy cannot be put in place, its form
+    /// cannot be made again, or it shows something else, the document is marked and the answer is
+    /// `EditUnexpectedKept` (the copy, when it loaded, stays: it is the better of the two). When
+    /// `before` was a description kept from the last fill (`reused`) and the copy differs from it,
+    /// the description was stale, not the fill: the answer is [`Filled::Stale`].
+    #[allow(clippy::too_many_arguments)]
+    fn put_form_back(
+        &mut self,
+        pdfium: &'static Pdfium,
+        doc: u32,
+        bytes: Vec<u8>,
+        scan: form_actions::Scan,
+        before: &changecheck::Snapshot,
+        reused: bool,
+        what: &str,
+        progress: &mut dyn FnMut(u32),
+    ) -> Result<Filled, Failure> {
+        self.fill_snapshots.remove(&doc);
+        let pages = self.document(doc)?.pages().len();
+        let password = self.passwords.get(&doc).map(|s| s.0.clone());
+        let loaded = pdfium
+            .load_pdf_from_byte_vec(bytes, password.as_deref())
+            .ok()
+            .filter(|copy| copy.pages().len() == pages);
+        let not_back = |why: &str| {
+            format!(
+                "filling in the field changed more than the field ({what}), and the change could not be taken back ({why})"
+            )
+        };
+        let Some(loaded) = loaded else {
+            return Ok(Filled::Done(
+                self.keep_unexpected(doc, not_back("the copy did not load"))?,
+            ));
+        };
+        // The environment belongs to the document it was made for: it goes first.
+        self.forms.remove(&doc);
+        self.docs.insert(doc, loaded);
+        #[cfg(debug_assertions)]
+        if self.spoil_rollback {
+            self.spoil_rollback = false;
+            self.edit_for_tests(doc, |document| {
+                if let Ok(mut page) = document.pages().get(0) {
+                    if let Ok(first) = page.annotations_mut().get(0) {
+                        let _ = page.annotations_mut().delete_annotation(first);
+                    }
+                }
+            });
+        }
+        let env = match self.docs.get(&doc) {
+            Some(document) => forms::FormEnv::create_with_scan(pdfium, document, scan).ok(),
+            None => None,
+        };
+        let Some(env) = env else {
+            return Ok(Filled::Done(self.keep_unexpected(
+                doc,
+                not_back("the form of the copy could not be opened"),
+            )?));
+        };
+        let scope = changecheck::Scope::annotations(changecheck::Pages::All);
+        let restored = env.snapshot(&scope, progress);
+        self.forms.insert(doc, env);
+        let exact = match &restored {
+            Ok(restored) => changecheck::check(before, restored, &changecheck::Expect::Nothing),
+            Err(_) => Err(changecheck::Deviation {
+                page: None,
+                kind: changecheck::DeviationKind::PagesCompared,
+            }),
+        };
+        match exact {
+            Ok(()) => fail(
+                ErrorCode::EditUnexpected,
+                format!(
+                    "filling in the field changed more than the field ({what}), so the change was taken back"
+                ),
+            ),
+            // The kept description differs from the copy only in appearances: a read since the last
+            // fill drew a widget anew (PDFium writes a missing or outdated appearance when it loads
+            // a page). The values, flags, boxes and texts of the copy are those of the document
+            // before the fill, so the fill is made again with a description taken now.
+            Err(_)
+                if reused
+                    && restored
+                        .as_ref()
+                        .is_ok_and(|r| changecheck::differ_only_in_looks(before, r)) =>
+            {
+                Ok(Filled::Stale)
+            }
+            Err(differs) => Ok(Filled::Done(self.keep_unexpected(
+                doc,
+                not_back(&format!("the copy is not the form as it was: {differs}")),
+            )?)),
+        }
     }
 
     /// Fails when the file the document is read from changed, or a read of it failed.
@@ -1065,6 +1508,156 @@ mod tests {
         );
         assert!(parse_args(os(&["--font", "latin=4"])).is_err());
         assert!(parse_args(os(&["--font", "japanese"])).is_err());
+    }
+
+    #[test]
+    fn every_request_that_changes_a_document_pins_the_file() {
+        use partridge_protocol::{
+            AnnotKind, AuthorRequest, FormValue, PagesRequest, SignatureMark, StampKind,
+        };
+        let doc = 1;
+        let changes = [
+            RequestBody::SetFormField {
+                doc,
+                page: 0,
+                index: 0,
+                name: "a".into(),
+                value: FormValue::Text("b".into()),
+            },
+            RequestBody::AddMarkup {
+                doc,
+                page: 0,
+                kind: AnnotKind::Highlight,
+                color: [0; 4],
+                start: 0,
+                end: 1,
+            },
+            RequestBody::AddNote {
+                doc,
+                page: 0,
+                x: 0.0,
+                y: 0.0,
+                color: [0; 4],
+                text: String::new(),
+            },
+            RequestBody::AddInk {
+                doc,
+                page: 0,
+                color: [0; 4],
+                width: 1.0,
+                strokes: Vec::new(),
+            },
+            RequestBody::AddStamp {
+                doc,
+                page: 0,
+                x: 0.0,
+                y: 0.0,
+                stamp: StampKind::Approved,
+            },
+            RequestBody::AddSignature {
+                doc,
+                page: 0,
+                rect: [0.0; 4],
+                color: [0; 4],
+                mark: SignatureMark::Strokes {
+                    width: 1.0,
+                    height: 1.0,
+                    line: 1.0,
+                    strokes: Vec::new(),
+                },
+            },
+            RequestBody::PlaceSignature {
+                doc,
+                page: 0,
+                id: 1,
+                rect: [0.0; 4],
+            },
+            RequestBody::UpdateAnnot {
+                doc,
+                page: 0,
+                id: 1,
+                text: None,
+                color: None,
+                dx: 0.0,
+                dy: 0.0,
+            },
+            RequestBody::RemoveAnnot {
+                doc,
+                page: 0,
+                id: 1,
+            },
+            RequestBody::RestoreAnnot {
+                doc,
+                page: 0,
+                id: 1,
+            },
+            RequestBody::Author(AuthorRequest::Apply {
+                doc,
+                ops: Vec::new(),
+            }),
+            RequestBody::Pages(PagesRequest::Delete {
+                doc,
+                pages: vec![0],
+            }),
+            RequestBody::Pages(PagesRequest::Reorder {
+                doc,
+                order: vec![0],
+            }),
+            RequestBody::Pages(PagesRequest::Rotate {
+                doc,
+                pages: vec![0],
+                turns: 1,
+            }),
+            RequestBody::Pages(PagesRequest::Crop {
+                doc,
+                pages: vec![0],
+                margins: [0.0; 4],
+            }),
+            RequestBody::Pages(PagesRequest::SetBoxes {
+                doc,
+                pages: vec![0],
+                boxes: vec![[0.0; 4]],
+            }),
+            RequestBody::Pages(PagesRequest::InsertBlank {
+                doc,
+                at: 0,
+                width: 1.0,
+                height: 1.0,
+            }),
+            RequestBody::Pages(PagesRequest::Restore { doc, snapshot: 1 }),
+            RequestBody::Pages(PagesRequest::ImportEnd { doc, at: 0 }),
+        ];
+        for body in &changes {
+            assert!(pins_the_file(body), "{body:?}");
+            // (The form designer looks after its own cache.)
+            if !matches!(body, RequestBody::Author(_)) {
+                assert!(changes_the_document(body), "{body:?}");
+            }
+        }
+        let reads = [
+            RequestBody::Render {
+                doc,
+                page: 0,
+                width: 1,
+                height: 1,
+            },
+            RequestBody::DocInfo { doc },
+            RequestBody::SaveBegin { doc },
+            RequestBody::Signatures { doc, now: 0 },
+            RequestBody::FormInfo { doc },
+            RequestBody::ListFormFields { doc, page: 0 },
+            RequestBody::ListAnnots { doc, page: 0 },
+            RequestBody::Author(AuthorRequest::Check { doc }),
+            RequestBody::Pages(PagesRequest::ExportBegin {
+                doc,
+                pages: vec![0],
+            }),
+            RequestBody::Pages(PagesRequest::ImportBegin { doc, size: 1 }),
+            RequestBody::Close { doc },
+        ];
+        for body in &reads {
+            assert!(!pins_the_file(body), "{body:?}");
+        }
     }
 
     #[test]
