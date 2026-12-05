@@ -343,13 +343,15 @@ jobs:
           grep -q "still has the text of deleted page 1" "$RUNNER_TEMP/negative.txt"
 
   # The redaction verifier (tools/redaction-verify): an independent check that redacted content is
-  # gone from a saved file. It runs qpdf and Poppler, never PDFium, and is a test tool only: it has
-  # its own workspace and lock file and is not part of the app. Its tests build files that leak in
-  # each layer and prove that the verifier finds every one, and that clean files report nothing.
+  # gone from a saved file. The main program uses no PDF library. The x-ray copy of the regions is
+  # drawn with Poppler, and with PDFium as an extra signal in a helper process; exit 0 needs Poppler.
+  # It is a test tool only: it has its own workspace and lock file and is not part of the app. Its
+  # tests build files that leak in each layer and prove that the verifier finds every one, and that
+  # clean files report nothing.
   redaction-verifier:
     name: Redaction verifier (qpdf, Poppler)
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: tools/redaction-verify
@@ -357,6 +359,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      # The PDFium helper of the x-ray render loads the PDFium build of the engine. The download is
+      # checked against the checksum pinned in pdfium.lock.json before it is unpacked; without the
+      # library every region check is "could not check".
+      - name: Fetch PDFium
+        working-directory: .
+        run: |
+          node scripts/fetch-pdfium.mjs
+          echo "VERIFIER_PDFIUM_DIR=$GITHUB_WORKSPACE/vendor/pdfium/linux-x64" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: rustfmt, clippy

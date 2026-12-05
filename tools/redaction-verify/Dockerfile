@@ -1,7 +1,9 @@
 # Build and test image for the redaction verifier: the pinned Rust toolchain plus the two
 # independent tools it drives (qpdf and Poppler). The base is the image of the CI runner
 # (ubuntu-24.04), so the tools are the ones that CI uses: qpdf 11.9.x and Poppler 24.02.x. The
-# verifier prints the versions it ran with, so a result can be tied to them.
+# verifier prints the versions it ran with, so a result can be tied to them. The PDFium library of
+# the x-ray render is not in the image: scripts/run-in-docker.sh fetches the pinned build with
+# scripts/fetch-pdfium.mjs of the repository and hands it in with the sources.
 # Build with no context:
 #   docker build -t redaction-verify:1 - < tools/redaction-verify/Dockerfile
 FROM ubuntu:24.04

@@ -8,7 +8,9 @@
 #   tools/redaction-verify/scripts/run-in-docker.sh lock                  updates Cargo.lock here
 #
 # The sources go in over a pipe and the build output lives in tmpfs. The image (the pinned Rust
-# toolchain plus qpdf and Poppler) is built once from ../Dockerfile.
+# toolchain plus qpdf and Poppler) is built once from ../Dockerfile. The tests also need the PDFium
+# library of the x-ray render: it is fetched on this machine (Node and scripts/fetch-pdfium.mjs of
+# the repository) and goes in with the sources.
 #
 # Environment:
 #   DOCKER_CONTEXT      the Docker context to use (default: the current context)
@@ -21,6 +23,7 @@
 # The script removes nothing but its own --rm containers.
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+root="$(cd "$here/../.." && pwd)"
 image="${VERIFIER_IMAGE:-redaction-verify:1}"
 prefix="${CONTAINER_PREFIX:-redaction-verify}"
 step="${STEP:-test}"
@@ -63,6 +66,17 @@ if [ "${args[0]}" = "fmt" ]; then
   exit 0
 fi
 
-tar -C "$here" --exclude=target -cf - . | MSYS_NO_PATHCONV=1 "${docker[@]}" run "${common[@]}" \
+# The PDFium library of the x-ray render, for the platform of the Docker host: fetched here by the
+# script of the repository (pinned and checked against pdfium.lock.json), and handed in next to the
+# sources.
+case "$("${docker[@]}" info --format '{{.Architecture}}')" in
+  aarch64 | arm64) pdfium=linux-arm64 ;;
+  *) pdfium=linux-x64 ;;
+esac
+node "$root/scripts/fetch-pdfium.mjs" "$pdfium" >&2
+common+=(-e "VERIFIER_PDFIUM_DIR=/work/src/$pdfium")
+
+tar -cf - -C "$here" --exclude=target . -C "$root/vendor/pdfium" "$pdfium" \
+  | MSYS_NO_PATHCONV=1 "${docker[@]}" run "${common[@]}" \
   --name "$prefix-$step-$$" --label "dev.title=redaction verifier $step" \
   "$image" sh -c 'mkdir -p /work/src && tar -xf - -C /work/src && cd /work/src && cargo "$@"' sh "${args[@]}"
