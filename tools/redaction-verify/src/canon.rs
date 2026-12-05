@@ -14,21 +14,25 @@
 //!   between them (no comment, no stray byte), then one classic cross-reference table, one
 //!   trailer (`/Size`, `/Root`, `/Info`, `/ID` and nothing else), one `startxref` that points at
 //!   the table, one `%%EOF`, and nothing after it but white space. Every object number once, at
-//!   the offset that the table gives; no object that nothing refers to, except the
-//!   cross-reference stream of the file that PDFium read (PDFium keeps it as an object of its
-//!   own), which must hold entries and nothing else. Outside strings, no comment and no control
-//!   byte inside an object.
+//!   the offset that the table gives, with generation 0, and every reference with generation 0;
+//!   no object that nothing refers to (also not the cross-reference stream of an input, which
+//!   PDFium keeps: the engine must not write it). Every dictionary names each key once (readers
+//!   differ on which of two they take). Outside strings, no comment and no control byte inside an
+//!   object.
 //! - **Streams.** `/Length` is a direct integer of the stream's own dictionary, read with the
 //!   parser of objects, and `endstream` follows that many bytes. The scans of the other layers
 //!   (which find streams and objects by their keywords) must find exactly these streams and
 //!   objects, with the same filters. Filters: none or Flate (with or without a PNG or TIFF
 //!   predictor), and DCT for images. Flate data must end where the stream ends.
-//! - **Structure.** Every dictionary has a role that the walk from the trailer gives it (the
-//!   catalog, the page tree, pages, resources, content, forms, images, fonts, graphics states,
+//! - **Structure.** Every stream has a role that the walk from the trailer gives it (content,
+//!   forms, images, fonts and their programs and maps, functions, metadata), and the dictionaries
+//!   that the walk enters (the catalog, the page tree, pages, resources, graphics states,
 //!   patterns, shadings of types 1 to 3, functions of types 2 and 3, colour spaces, annotations
-//!   of the common types, form fields, actions, metadata), and each role has a list of keys.
-//!   Document data (the outline, the structure tree, destinations, page labels, viewer
-//!   preferences, optional content, the Info dictionary) holds no stream. Attachments, related
+//!   of the common types, form fields, actions) are checked against the list of keys of their
+//!   role. Dictionaries that the walk does not enter (document data: the Info dictionary, the
+//!   outline, the structure tree, destinations, page labels, viewer preferences, optional
+//!   content, marked-content properties) are not checked against a list of keys; they may hold no
+//!   stream, and the needle layers read their strings and names. Attachments, related
 //!   files, 3D, rich media, collections, JavaScript, XFA, thumbnails, private data of
 //!   applications, encryption, alternate images: none.
 //! - **Content.** Every content stream (pages, forms, appearances, patterns, Type 3 glyphs) holds
@@ -46,7 +50,10 @@
 //!   the image only (no EXIF, ICC or other application segment, which can carry a thumbnail of the
 //!   picture, and nothing after its end).
 //! - **Data.** No decoded stream and no string holds another file: a PDF, a zip archive, gzip or
-//!   zlib data (tried, not guessed), 7-Zip, RAR or xz. XMP holds no thumbnail.
+//!   zlib data (tried, not guessed), 7-Zip, RAR or xz; and none holds the syntax of a file
+//!   (`N G obj`, `endobj`, `stream`, `endstream`, a cross-reference table, a trailer,
+//!   `startxref`, `%%EOF`; only one `%%EOF` at the very end of a character map). XMP holds no
+//!   thumbnail.
 //!
 //! The profile says nothing about what is drawn: the regions and the needles are checked as
 //! before. It only takes away the structures that those checks would have to understand in full
@@ -117,8 +124,10 @@ struct Object {
 /// Checks that `buf` is inside the canonical profile, and adds a problem for each way it is not.
 pub fn check(buf: &[u8], rep: &mut Report) {
     let mut problems: Vec<String> = Vec::new();
-    let mut notes: Vec<String> = Vec::new();
-    match read_file(buf) {
+    let mut lints: Vec<String> = Vec::new();
+    let read = read_file(buf, &mut lints);
+    problems.append(&mut lints);
+    match read {
         Err(why) => problems.push(why),
         Ok((objects, trailer, xref_at)) => {
             let doc = Doc::scan(buf);
@@ -129,15 +138,13 @@ pub fn check(buf: &[u8], rep: &mut Report) {
                 roles: BTreeMap::new(),
                 seen: HashSet::new(),
                 problems: Vec::new(),
-                notes: Vec::new(),
             };
             c.scans_agree(xref_at);
             c.trailer(&trailer);
             c.banned();
             c.orphans(&trailer);
             c.strings();
-            problems = c.problems;
-            notes = c.notes;
+            problems.extend(c.problems);
         }
     }
     let total = problems.len();
@@ -151,9 +158,6 @@ pub fn check(buf: &[u8], rep: &mut Report) {
             "canonical profile: {} more way(s) in which the file is outside the profile",
             total - MAX_LISTED
         ));
-    }
-    for n in notes {
-        rep.note(format!("canonical profile: {n}"));
     }
 }
 
@@ -218,9 +222,30 @@ fn plain_syntax(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// The problems of what the parser met in one object (see [`pdfobj::Lint`]).
+fn lint_problems(at: &str, lint: &pdfobj::Lint, out: &mut Vec<String>) {
+    if !lint.dup_keys.is_empty() {
+        let mut keys: Vec<&str> = lint.dup_keys.iter().map(String::as_str).collect();
+        keys.dedup();
+        out.push(format!(
+            "{at} has a dictionary that names the key /{} more than once (PDFium and qpdf read the last, Poppler the first in a large dictionary, so the readers would see other values; PDFium writes every key once)",
+            keys.join(", /")
+        ));
+    }
+    if let Some((n, g)) = lint.ref_gens.first() {
+        out.push(format!(
+            "{at} refers to object {n} with the generation {g}, and PDFium writes 0 for every reference (qpdf and Poppler take a reference whose generation is not the object's for null, PDFium ignores it)"
+        ));
+    }
+}
+
 /// Reads the file in the order it is written. Returns the objects, the trailer and the offset of
-/// the cross-reference table.
-fn read_file(buf: &[u8]) -> Result<(BTreeMap<u32, Object>, Obj, usize), String> {
+/// the cross-reference table. What the parser met that PDFium never writes (keys named twice,
+/// generations other than 0) goes to `lints`.
+fn read_file(
+    buf: &[u8],
+    lints: &mut Vec<String>,
+) -> Result<(BTreeMap<u32, Object>, Obj, usize), String> {
     // `%PDF-1.7` and an end of line, and a comment line of high bytes.
     let version_ok = buf.len() > 8
         && buf.starts_with(b"%PDF-")
@@ -262,9 +287,18 @@ fn read_file(buf: &[u8]) -> Result<(BTreeMap<u32, Object>, Obj, usize), String> 
         }
         let num = u32::try_from(num).map_err(|_| bad("an object number that is too large"))?;
         let gen = u32::try_from(gen).map_err(|_| bad("a generation that is too large"))?;
+        // PDFium's full rewrite numbers every object with generation 0, and refers to it so.
+        // qpdf and Poppler take a reference whose generation is not the object's for null, and
+        // PDFium ignores the generation: the readers would see other objects.
+        if gen != 0 {
+            lints.push(format!(
+                "object {num} has the generation {gen}, and PDFium writes 0 for every object (readers differ on a reference whose generation is not the object's)"
+            ));
+        }
         let vstart = j + 4;
-        let (value, vend) = pdfobj::parse(buf, vstart)
+        let (value, vend, lint) = pdfobj::parse_lint(buf, vstart)
             .ok_or_else(|| bad(&format!("object {num} cannot be read")))?;
+        lint_problems(&format!("object {num}"), &lint, lints);
         plain_syntax(&buf[vstart..vend]).map_err(|why| bad(&format!("object {num} has {why}")))?;
         let mut k = skip_ws(buf, vend);
         let mut body = None;
@@ -377,6 +411,12 @@ fn read_file(buf: &[u8]) -> Result<(BTreeMap<u32, Object>, Obj, usize), String> 
         }
         i = j;
     }
+    // Generation 0 for every object in use (an object whose header says otherwise is said above).
+    if let Some((num, (_, g, _))) = listed.iter().find(|(_, (_, g, used))| *used && *g != 0) {
+        lints.push(format!(
+            "the cross-reference table gives object {num} the generation {g}, and PDFium writes 0"
+        ));
+    }
     match listed.get(&0) {
         Some((0, 65535, false)) => {}
         _ => {
@@ -402,9 +442,10 @@ fn read_file(buf: &[u8]) -> Result<(BTreeMap<u32, Object>, Obj, usize), String> 
         ));
     }
     // The trailer.
-    let (trailer, end) = pdfobj::parse(buf, i + 7)
-        .filter(|(t, _)| t.is_dict())
+    let (trailer, end, lint) = pdfobj::parse_lint(buf, i + 7)
+        .filter(|(t, _, _)| t.is_dict())
         .ok_or("the trailer cannot be read")?;
+    lint_problems("the trailer", &lint, lints);
     plain_syntax(&buf[i + 7..end]).map_err(|why| format!("the trailer has {why}"))?;
     for (k, _) in trailer.entries() {
         if !matches!(k.as_str(), "Size" | "Root" | "Info" | "ID") {
@@ -714,7 +755,6 @@ struct Checker<'a> {
     /// Objects already checked in a role.
     seen: HashSet<(u32, &'static str)>,
     problems: Vec<String>,
-    notes: Vec<String>,
 }
 
 /// Keys of every stream dictionary.
@@ -942,10 +982,19 @@ impl Checker<'_> {
                     ));
                 }
                 // A character map is a PostScript resource, which ends with the comment `%%EOF`
-                // when it is the file of a CMap that a writer embedded as it was.
-                let ps_eof =
-                    |w: &&str| *w == "an end-of-file marker" && at.contains("(a character map)");
-                if let Some(what) = structure_keyword(&d.0).filter(|w| !ps_eof(w)) {
+                // when it is the file of a CMap that a writer embedded as it was. Only that one
+                // marker, at the very end, is let through; every other keyword is still looked
+                // for (all of them, not only the first that is found).
+                let eofs = crate::search::find_all(&d.0, b"%%EOF");
+                let ps_eof = at.contains("(a character map)")
+                    && eofs.len() == 1
+                    && d.0[eofs[0] + 5..]
+                        .iter()
+                        .all(|b| crate::strings::is_space(*b));
+                for what in structure_keywords(&d.0)
+                    .into_iter()
+                    .filter(|w| !(ps_eof && *w == "an end-of-file marker"))
+                {
                     self.problem(format!(
                         "{at} holds {what}, the syntax of a file, which the scans of the other layers could take for a part of this one"
                     ));
@@ -2564,6 +2613,9 @@ impl Checker<'_> {
                 _ => {}
             }
         });
+        if let Some(why) = content_dict_lint(data, &inline_data) {
+            issues.push(why);
+        }
         if has_comment(data, &inline_data) {
             issues.push(
                 "a comment, which a reader skips and a scan of the bytes may not (PDFium writes none)"
@@ -2693,81 +2745,22 @@ impl Checker<'_> {
             .filter(|n| !reached.contains(n))
             .collect();
         for n in unused {
-            match self.leftover_xref(n) {
-                Ok(true) => self.notes.push(format!(
-                    "object {n} is the cross-reference stream of the file that was read, which PDFium keeps as an object of its own; it holds entries and nothing else"
-                )),
-                Ok(false) => self.problem(format!(
+            // PDFium keeps the cross-reference stream of an input that had one as an object of
+            // its own. Its entries are bytes that no role explains (they can hold anything, and
+            // they give the sizes of the objects of the input), so it is no more allowed than any
+            // other orphan: the engine must not write it.
+            let xref = self.objects[&n].body.is_some()
+                && self.objects[&n].value.get("Type").and_then(Obj::name) == Some("XRef");
+            if xref {
+                self.problem(format!(
+                    "object {n} is used by nothing in the document; it is a cross-reference stream left from the file that was read (PDFium keeps it), whose entries no role explains and which gives the sizes of the objects of that file"
+                ));
+            } else {
+                self.problem(format!(
                     "object {n} is used by nothing in the document (an orphan): a reader does not show it, and what it holds is not what the regions and pages are checked on"
-                )),
-                Err(why) => self.problem(format!(
-                    "object {n} is used by nothing in the document; it is a cross-reference stream left from the file that was read, and {why}"
-                )),
+                ));
             }
         }
-    }
-
-    /// Whether an unused object is a cross-reference stream that holds entries and nothing else.
-    fn leftover_xref(&mut self, n: u32) -> Result<bool, String> {
-        let o = &self.objects[&n];
-        if o.value.get("Type").and_then(Obj::name) != Some("XRef") || o.body.is_none() {
-            return Ok(false);
-        }
-        let d = o.value.clone();
-        for (k, _) in d.entries() {
-            if !matches!(
-                k.as_str(),
-                "Type"
-                    | "Size"
-                    | "Index"
-                    | "W"
-                    | "Filter"
-                    | "DecodeParms"
-                    | "Length"
-                    | "Root"
-                    | "Info"
-                    | "ID"
-                    | "Prev"
-            ) {
-                return Err(format!("it has the key /{k}"));
-            }
-        }
-        let data = match coding(self.doc, &d, false)? {
-            Coding::Plain => self.buf[o.body.clone().unwrap_or(0..0)].to_vec(),
-            Coding::Flate(p) => {
-                let raw = inflate_exact(&self.buf[o.body.clone().unwrap_or(0..0)])?;
-                match p {
-                    Some(p) => carve::predict(raw, &p),
-                    None => raw,
-                }
-            }
-            Coding::Dct => return Err("it is a JPEG".to_owned()),
-        };
-        let w: Vec<usize> = match d.get("W") {
-            Some(Obj::Array(a)) if a.len() == 3 => a
-                .iter()
-                .map(|x| x.int().filter(|v| (0..=8).contains(v)).map(|v| v as usize))
-                .collect::<Option<Vec<_>>>()
-                .ok_or("its /W is not three widths")?,
-            _ => return Err("its /W is not three widths".to_owned()),
-        };
-        let count: i64 = match d.get("Index") {
-            Some(Obj::Array(a)) if a.len() % 2 == 0 => a
-                .chunks(2)
-                .map(|p| p[1].int())
-                .sum::<Option<i64>>()
-                .ok_or("its /Index is not pairs of numbers")?,
-            None => d.get("Size").and_then(Obj::int).ok_or("it has no /Size")?,
-            _ => return Err("its /Index is not pairs of numbers".to_owned()),
-        };
-        let row: usize = w.iter().sum();
-        if count < 0 || row == 0 || data.len() != row * count as usize {
-            return Err(format!(
-                "its data is {} bytes, not {count} entries of {row} bytes",
-                data.len()
-            ));
-        }
-        Ok(true)
     }
 
     /// Every string of every object: no other file inside it.
@@ -2809,6 +2802,50 @@ fn find(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
+/// A dictionary in content (the properties of marked content) that names a key twice, or a
+/// reference: what it is, or `None`. Strings and the data of inline images are skipped.
+fn content_dict_lint(data: &[u8], inline: &[Range<usize>]) -> Option<String> {
+    // The inline images are in the order of the stream.
+    let mut next = 0;
+    let mut i = 0;
+    while i < data.len() {
+        while next < inline.len() && inline[next].end <= i {
+            next += 1;
+        }
+        if let Some(r) = inline.get(next).filter(|r| r.start <= i) {
+            i = r.end;
+            continue;
+        }
+        match data[i] {
+            b'(' => match crate::strings::parse_literal(data, i) {
+                Some((_, end, _)) => i = end,
+                None => return None,
+            },
+            b'<' if data.get(i + 1) == Some(&b'<') => match pdfobj::parse_lint(data, i) {
+                Some((_, end, lint)) => {
+                    if !lint.dup_keys.is_empty() {
+                        return Some(format!(
+                            "a dictionary that names the key /{} more than once",
+                            lint.dup_keys[0]
+                        ));
+                    }
+                    if !lint.ref_gens.is_empty() {
+                        return Some("a dictionary with a reference".to_owned());
+                    }
+                    i = end.max(i + 2);
+                }
+                None => i += 2,
+            },
+            b'<' => match crate::strings::parse_hex(data, i) {
+                Some((_, end)) => i = end,
+                None => return None,
+            },
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Whether content has a comment: a `%` outside strings and the data of inline images.
 fn has_comment(data: &[u8], inline: &[Range<usize>]) -> bool {
     let mut i = 0;
@@ -2833,10 +2870,18 @@ fn has_comment(data: &[u8], inline: &[Range<usize>]) -> bool {
     false
 }
 
-/// The syntax of a file inside data (an object header `N G obj`, `endobj`, `endstream`, a
-/// trailer, `startxref`, `%%EOF`): what it is, or `None`. The layers that scan the bytes find
+/// The syntax of a file inside data (an object header `N G obj`, `endobj`, `stream` after a
+/// dictionary, `endstream`, a cross-reference table, a trailer, `startxref`, `%%EOF`): what each
+/// one that the data holds is, in this order, or `None`. The layers that scan the bytes find
 /// objects and streams by these keywords, also inside decoded data.
 fn structure_keyword(d: &[u8]) -> Option<&'static str> {
+    structure_keywords(d).into_iter().next()
+}
+
+/// Every kind of file syntax that `d` holds (see [`structure_keyword`]). All of them, so that a
+/// keyword that a place may hold (`%%EOF` at the end of a character map) does not hide another.
+fn structure_keywords(d: &[u8]) -> Vec<&'static str> {
+    let mut out = Vec::new();
     for (k, what) in [
         (b"endobj".as_slice(), "the keyword endobj"),
         (b"endstream", "the keyword endstream"),
@@ -2844,18 +2889,40 @@ fn structure_keyword(d: &[u8]) -> Option<&'static str> {
         (b"%%EOF", "an end-of-file marker"),
     ] {
         if find(d, k) {
-            return Some(what);
+            out.push(what);
         }
     }
     let ws = |c: u8| crate::strings::is_space(c);
-    for p in crate::search::find_all(d, b"trailer") {
-        let mut j = p + 7;
+    let after_ws = |mut j: usize| {
         while j < d.len() && ws(d[j]) {
             j += 1;
         }
-        if d[j..].starts_with(b"<<") {
-            return Some("a trailer");
+        j
+    };
+    if crate::search::find_all(d, b"trailer")
+        .into_iter()
+        .any(|p| d[after_ws(p + 7)..].starts_with(b"<<"))
+    {
+        out.push("a trailer");
+    }
+    // `>> stream` and an end of line: the start of a stream.
+    if crate::search::find_all(d, b">>").into_iter().any(|p| {
+        let j = after_ws(p + 2);
+        d[j..].starts_with(b"stream") && matches!(d.get(j + 6), Some(b'\r' | b'\n'))
+    }) {
+        out.push("the keyword stream after a dictionary");
+    }
+    // `xref`, an end of line and `first count`: a cross-reference table.
+    if crate::search::find_all(d, b"xref").into_iter().any(|p| {
+        let before_ok = p == 0 || !d[p - 1].is_ascii_alphanumeric();
+        let mut j = p + 4;
+        if !matches!(d.get(j), Some(b'\r' | b'\n')) {
+            return false;
         }
+        j = after_ws(j);
+        before_ok && d.get(j).is_some_and(u8::is_ascii_digit)
+    }) {
+        out.push("a cross-reference table");
     }
     for p in crate::search::find_all(d, b"obj") {
         if d.get(p + 3).is_some_and(|c| c.is_ascii_alphanumeric()) {
@@ -2879,19 +2946,42 @@ fn structure_keyword(d: &[u8]) -> Option<&'static str> {
             }
         }
         if ok && (j == 0 || !d[j - 1].is_ascii_alphanumeric()) {
-            return Some("an object header (N G obj)");
+            out.push("an object header (N G obj)");
+            break;
         }
     }
-    None
+    out
 }
 
 /// An inline image inside the profile: 8-bit gray or RGB (or a 1-bit stencil), no `/Decode`, no
 /// filter or Flate, data as long as the image.
 fn inline_image(dict: &[u8], data: &[u8]) -> Result<(), String> {
     let text = [b"<< ".as_slice(), dict, b" >>"].concat();
-    let Some((d, _)) = pdfobj::parse(&text, 0) else {
+    let Some((d, _, lint)) = pdfobj::parse_lint(&text, 0) else {
         return Err("an inline image whose dictionary cannot be read".to_owned());
     };
+    if !lint.is_empty() {
+        return Err("an inline image whose dictionary names a key twice or a reference".to_owned());
+    }
+    // A key and its abbreviation are one key named twice: readers take one or the other.
+    for (a, b) in [
+        ("W", "Width"),
+        ("H", "Height"),
+        ("BPC", "BitsPerComponent"),
+        ("CS", "ColorSpace"),
+        ("IM", "ImageMask"),
+        ("F", "Filter"),
+        ("I", "Interpolate"),
+        ("L", "Length"),
+        ("D", "Decode"),
+        ("DP", "DecodeParms"),
+    ] {
+        if d.get(a).is_some() && d.get(b).is_some() {
+            return Err(format!(
+                "an inline image whose dictionary has both /{a} and /{b}"
+            ));
+        }
+    }
     let get = |a: &str, b: &str| d.get(a).or_else(|| d.get(b)).cloned();
     for (k, _) in d.entries() {
         if !matches!(
@@ -3046,6 +3136,57 @@ mod tests {
                         .to_vec();
                 build(&o, "", b"")
             }),
+            ("a header of no version of PDF", {
+                let mut f = build(&base, "", b"");
+                f[5..8].copy_from_slice(b"1.9");
+                f
+            }),
+            ("a comment line after the header that is not high bytes", {
+                let f = build(&base, "", b"");
+                let text = String::from_utf8_lossy(&f).into_owned();
+                let at = text.find("1 0 obj").unwrap();
+                let mut g = b"%PDF-1.7\r\n%comment\r\n".to_vec();
+                g.extend_from_slice(&f[at..]);
+                g
+            }),
+            ("a key twice", {
+                let mut o = base.clone();
+                o[0].1 = b"<</PageMode/UseNone/Pages 2 0 R /PageMode/UseOutlines/Type/Catalog>>"
+                    .to_vec();
+                build(&o, "", b"")
+            }),
+            (
+                "a key twice in the trailer",
+                build(&base, " /Root 1 0 R", b""),
+            ),
+            ("a reference of generation 1", {
+                let mut o = base.clone();
+                o[0].1 = b"<</Pages 2 1 R /Type/Catalog>>".to_vec();
+                build(&o, "", b"")
+            }),
+            ("a key twice in marked-content properties", {
+                build(
+                    &page(b"/P <</MCID 0 /MCID 1>> BDC EMC 0 g 72 400 50 50 re f"),
+                    "",
+                    b"",
+                )
+            }),
+            ("an inline image with /W and /Width", {
+                build(
+                    &page(b"BI /W 1 /Width 1 /H 1 /BPC 8 /CS /G ID \x00 EI"),
+                    "",
+                    b"",
+                )
+            }),
+            ("a leftover cross-reference stream", {
+                let mut o = base.clone();
+                o.push((
+                    5,
+                    b"<</Type/XRef/W[1 1 1]/Size 1/Index[0 1]/Length 3>>stream\r\n\x00\x00\x00\r\nendstream"
+                        .to_vec(),
+                ));
+                build(&o, "", b"")
+            }),
         ];
         for (what, f) in cases {
             assert!(
@@ -3053,6 +3194,58 @@ mod tests {
                 "{what} must be outside the profile"
             );
         }
+        // An object of generation 1, and the table that says so.
+        let f = build(&page(b"0 g 72 400 50 50 re f"), "", b"");
+        let text = String::from_utf8_lossy(&f).into_owned();
+        let at = text.find("2 0 obj").unwrap();
+        let entry = format!("{at:010} 00000 n");
+        let gen1 = text
+            .replacen("2 0 obj", "2 1 obj", 1)
+            .replacen("/Pages 2 0 R", "/Pages 2 1 R", 1)
+            .replacen(&entry, &format!("{at:010} 00001 n"), 1);
+        let p = problems(gen1.as_bytes());
+        assert!(p.iter().any(|x| x.contains("generation 1")), "{p:?}");
+    }
+
+    #[test]
+    fn every_keyword_of_a_file_in_data_is_found_and_a_map_ends_with_one_eof_only() {
+        let all = structure_keywords(
+            b"x %%EOF 3 0 obj << /Type /Page >> trailer << /Root 1 0 R >> <</A 1>> stream\nxref\n0 1\n",
+        );
+        for want in [
+            "an end-of-file marker",
+            "a trailer",
+            "the keyword stream after a dictionary",
+            "a cross-reference table",
+            "an object header (N G obj)",
+        ] {
+            assert!(all.contains(&want), "{want}: {all:?}");
+        }
+        assert!(structure_keywords(b"0 g 1 0 0 1 0 0 cm (upstream) Tj").is_empty());
+        // A character map with %%EOF in the middle, and the syntax of objects after it.
+        let cmap = b"begincmap 1 beginbfchar <01> <0041> endbfchar endcmap\n%%EOF\n3 0 obj << >>\ntrailer << /Root 1 0 R >>\n";
+        let mut objs = page(b"BT /F2 12 Tf 300 500 Td <01> Tj ET");
+        objs[2].1 = b"<</Contents 4 0 R /MediaBox[ 0 0 612 792]/Parent 2 0 R /Resources<</Font<</F2 5 0 R>>>>/Type/Page>>".to_vec();
+        objs.push((
+            5,
+            b"<</BaseFont/Helvetica/Encoding/WinAnsiEncoding/Subtype/Type1/ToUnicode 6 0 R/Type/Font>>"
+                .to_vec(),
+        ));
+        let mut s = format!("<</Length {}>>stream\r\n", cmap.len()).into_bytes();
+        s.extend_from_slice(cmap);
+        s.extend_from_slice(b"\r\nendstream");
+        objs.push((6, s));
+        let p = problems(&build(&objs, "", b""));
+        assert!(p.iter().any(|x| x.contains("a trailer")), "{p:?}");
+        assert!(p.iter().any(|x| x.contains("object header")), "{p:?}");
+        // The same map with %%EOF at its end only is inside.
+        let good = b"begincmap 1 beginbfchar <01> <0041> endbfchar endcmap\n%%EOF\n";
+        let mut s = format!("<</Length {}>>stream\r\n", good.len()).into_bytes();
+        s.extend_from_slice(good);
+        s.extend_from_slice(b"\r\nendstream");
+        objs[5].1 = s;
+        let p = problems(&build(&objs, "", b""));
+        assert!(p.is_empty(), "{p:?}");
     }
 
     #[test]

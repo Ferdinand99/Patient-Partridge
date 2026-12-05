@@ -27,10 +27,12 @@ pub enum Obj {
 pub static NULL: Obj = Obj::Null;
 
 impl Obj {
-    /// The value of `key` (without the slash) of a dictionary.
+    /// The value of `key` (without the slash) of a dictionary. A dictionary that names a key twice
+    /// is read as PDFium and qpdf read it: the last one counts (the parser keeps only that one, and
+    /// the canonical profile refuses such a file).
     pub fn get(&self, key: &str) -> Option<&Obj> {
         match self {
-            Obj::Dict(d) => d.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Obj::Dict(d) => d.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
             _ => None,
         }
     }
@@ -101,7 +103,32 @@ fn token_end(buf: &[u8], mut i: usize) -> usize {
 
 /// Reads one object that starts at or after `pos`. Returns it and the offset after it.
 pub fn parse(buf: &[u8], pos: usize) -> Option<(Obj, usize)> {
-    parse_at(buf, pos, 0)
+    parse_at(buf, pos, 0, &mut Lint::default())
+}
+
+/// What the parser met that PDFium's full rewrite never writes, and on which readers differ.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Lint {
+    /// Keys that a dictionary names more than once. The parser keeps the last, as PDFium and qpdf
+    /// do; Poppler keeps the first in a large dictionary.
+    pub dup_keys: Vec<String>,
+    /// References `N G R` whose generation is not 0: the object number and the generation. PDFium
+    /// ignores the generation; qpdf and Poppler take a reference whose generation is not the
+    /// object's for null.
+    pub ref_gens: Vec<(u32, u64)>,
+}
+
+impl Lint {
+    pub fn is_empty(&self) -> bool {
+        self.dup_keys.is_empty() && self.ref_gens.is_empty()
+    }
+}
+
+/// [`parse`], and what the parser met on the way (see [`Lint`]).
+pub fn parse_lint(buf: &[u8], pos: usize) -> Option<(Obj, usize, Lint)> {
+    let mut lint = Lint::default();
+    let (o, e) = parse_at(buf, pos, 0, &mut lint)?;
+    Some((o, e, lint))
 }
 
 fn parse_name(buf: &[u8], i: usize) -> (String, usize) {
@@ -130,7 +157,7 @@ fn parse_name(buf: &[u8], i: usize) -> (String, usize) {
 /// check".
 pub const MAX_NESTING: usize = 256;
 
-fn parse_at(buf: &[u8], i: usize, depth: usize) -> Option<(Obj, usize)> {
+fn parse_at(buf: &[u8], i: usize, depth: usize, lint: &mut Lint) -> Option<(Obj, usize)> {
     if depth > MAX_NESTING {
         return None;
     }
@@ -149,7 +176,12 @@ fn parse_at(buf: &[u8], i: usize, depth: usize) -> Option<(Obj, usize)> {
                     return None;
                 }
                 let (key, after) = parse_name(buf, j);
-                let (val, end) = parse_at(buf, after, depth + 1)?;
+                let (val, end) = parse_at(buf, after, depth + 1, lint)?;
+                // A key named twice: the last one counts, as in PDFium and qpdf.
+                if let Some(p) = entries.iter().position(|(k, _): &(String, Obj)| *k == key) {
+                    entries.remove(p);
+                    lint.dup_keys.push(key.clone());
+                }
                 entries.push((key, val));
                 j = end;
             }
@@ -164,7 +196,7 @@ fn parse_at(buf: &[u8], i: usize, depth: usize) -> Option<(Obj, usize)> {
                 match buf.get(j)? {
                     b']' => return Some((Obj::Array(items), j + 1)),
                     _ => {
-                        let (v, e) = parse_at(buf, j, depth + 1)?;
+                        let (v, e) = parse_at(buf, j, depth + 1, lint)?;
                         items.push(v);
                         j = e;
                     }
@@ -188,7 +220,15 @@ fn parse_at(buf: &[u8], i: usize, depth: usize) -> Option<(Obj, usize)> {
                         if buf.get(k) == Some(&b'R')
                             && buf.get(k + 1).is_none_or(|c| is_space(*c) || is_delim(*c))
                         {
-                            return Some((Obj::Ref(u32::try_from(n).ok()?), k + 1));
+                            let num = u32::try_from(n).ok()?;
+                            let gen = std::str::from_utf8(&buf[j..e2])
+                                .ok()
+                                .and_then(|g| g.parse::<u64>().ok())
+                                .unwrap_or(u64::MAX);
+                            if gen != 0 {
+                                lint.ref_gens.push((num, gen));
+                            }
+                            return Some((Obj::Ref(num), k + 1));
                         }
                     }
                 }
@@ -555,6 +595,19 @@ mod tests {
                 Obj::Str(b"A".to_vec())
             ]))
         );
+    }
+
+    #[test]
+    fn a_key_named_twice_is_read_as_its_last_value_and_said() {
+        let src = b"<< /A 1 /B << /C 2 /C 3 >> /A 4 /R 5 1 R /S 6 0 R >>";
+        let (o, _, lint) = parse_lint(src, 0).unwrap();
+        assert_eq!(o.get("A"), Some(&Obj::Int(4)));
+        assert_eq!(o.entries().iter().filter(|(k, _)| k == "A").count(), 1);
+        assert_eq!(o.get("B").and_then(|b| b.get("C")), Some(&Obj::Int(3)));
+        assert_eq!(lint.dup_keys, ["C", "A"]);
+        assert_eq!(lint.ref_gens, [(5, 1)]);
+        let (_, _, clean) = parse_lint(b"<< /A 1 0 R /B [2 0 R] >>", 0).unwrap();
+        assert!(clean.is_empty());
     }
 
     #[test]
