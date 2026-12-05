@@ -2,7 +2,8 @@
 // Anything that touches the outside world (the engine, the file dialog, the window title, the
 // storage) comes in through `AppDeps`, so tests can run the whole flow with fakes.
 
-import type { OpenedDocument, OutlineEntry, SavedFile, SavedPosition } from "../lib/api";
+import type { CertSignApi, OpenedDocument, OutlineEntry, SavedFile, SavedPosition } from "../lib/api";
+import { CERT_WORDS, type SignedFile } from "../lib/certsign";
 import type { SignaturesInfo, StaleReason } from "../lib/signatures";
 import { PALETTE, PEN_WIDTHS, type Annotation, type Tool } from "../lib/annotations";
 import { describeError, fileNameOf, isEngineLost, toAppError, type AppErrorLike } from "../lib/errors";
@@ -27,10 +28,22 @@ import { zoomLabel, type ZoomMode } from "../viewer/zoom";
 import { FindBar } from "./find";
 import type { PageToolsApi } from "../lib/pagesapi";
 import { describePageError } from "../lib/pageerrors";
+import { PICTURE_WORDS, type SavedBody, type SavedPicture } from "../lib/signpicture";
 import { PageOps, REFUSED_FIELD_CODE, type PageHost } from "./pageops";
 import { PagePanel, type PagePanelHost } from "./pagepanel";
 import { Annotator, CLEAN_REFUSALS, annotationNotice, type AnnotatorApi } from "./annotator";
+import {
+  askSignaturePicture,
+  decodeImage,
+  encodePng,
+  measureTyped,
+  scaleImage,
+  type PictureTools,
+} from "./signpicture";
 import { AnnotBar } from "./annotbar";
+import { askCertificateSignature } from "./certsign";
+import { DesignBar } from "./designbar";
+import { FormDesigner } from "./formdesigner";
 import { EditHistory, type Edit } from "./history";
 import { MenuController } from "./menu";
 import {
@@ -72,6 +85,12 @@ export interface AppDeps {
       value: FormValueIn,
     ): Promise<FormFieldInfo[]>;
     openLink(doc: number, url: string): Promise<void>;
+    /** The signatures kept for later on this computer (the five go together). Without them nothing is kept. */
+    listSignatureMarks?(): Promise<SavedPicture[]>;
+    addSignatureMark?(name: string, mark: SavedBody): Promise<SavedPicture>;
+    renameSignatureMark?(id: string, name: string): Promise<SavedPicture>;
+    deleteSignatureMark?(id: string): Promise<void>;
+    clearSignatureMarks?(): Promise<void>;
     /** The scripts the engine of a document had no font for when PDFium asked. */
     missedFonts?(doc: number): Promise<string[]>;
     measureMode(): Promise<boolean>;
@@ -81,7 +100,8 @@ export interface AppDeps {
     saveAs(doc: number, allowSigned: boolean): Promise<SavedFile | null>;
     quitApp(): Promise<void>;
     stayOpen(): Promise<void>;
-  } & Partial<AnnotatorApi> & {
+  } & Partial<AnnotatorApi> &
+    Partial<CertSignApi> & {
       /** The annotations of a page. Without it, and without the other annotation calls, the annotation bar is off. */
       listAnnotations?(doc: number, page: number): Promise<Annotation[]>;
     };
@@ -113,6 +133,8 @@ export interface AppDeps {
   signaturesDelayMs?: number;
   /** Limits on the text kept for each document. For tests; the defaults are meant for the app. */
   viewLimits?: ViewerOptions["limits"];
+  /** How the box for a picture of a signature reads and writes images and measures a typed name. For tests. */
+  pictureTools?: Partial<Pick<PictureTools, "decode" | "encodePng" | "scale" | "measure">>;
   /** The page tools (delete, move, turn, crop, insert, copy out). Without it the page panel only shows the pages. */
   pages?: PageToolsApi;
   /** How long a page tool may work before the box with the bar shows, in milliseconds. For tests. */
@@ -162,6 +184,11 @@ interface Tab {
   fontsAsking: boolean;
   /** True once the reader was told about text that cannot be drawn for lack of a font. */
   fontsTold: boolean;
+  /**
+   * True for a file that was signed in this window: it is shown as it was written, and editing is off
+   * until the file is opened again, because any change would break the signature.
+   */
+  signedHere: boolean;
 }
 
 /**
@@ -354,6 +381,9 @@ export class App {
   private readonly api: AppDeps["api"];
   private readonly selectionProxy: HTMLElement;
   private readonly annotbar: AnnotBar;
+  private readonly designbar: DesignBar;
+  /** The form designer ("Edit form"), when the app process has it. */
+  private designer: FormDesigner | null = null;
   private readonly annotStatus: HTMLElement;
   private readonly popovers: HTMLElement;
   /** Whether the annotation bar is shown. */
@@ -409,11 +439,19 @@ export class App {
         this.active?.annotator?.setStamp(stamp);
         this.active?.view.element.focus({ preventScroll: true });
       },
+      openSignature: () => void this.openSignature(),
       editText: () => {
         const a = this.active?.annotator;
         if (a?.selected) void a.editText(a.selected.page, a.selected.id);
       },
       remove: () => void this.active?.annotator?.removeSelected(),
+      undo: () => void this.undoActive(),
+      redo: () => void this.redoActive(),
+    });
+    this.designbar = new DesignBar(root, {
+      toggle: (open) => void this.setDesigning(open),
+      setTool: (tool, viaKeyboard) => this.designer?.setTool(tool, { place: viaKeyboard }),
+      remove: () => this.designer?.removeSelectedWidget(),
       undo: () => void this.undoActive(),
       redo: () => void this.redoActive(),
     });
@@ -436,13 +474,18 @@ export class App {
           const t = this.active;
           return t ? { doc: t.doc, name: t.name, history: t.history, pages: t.sidebarDoc.pages } : null;
         },
+        // A change made for a document is made to that document, whichever tab is in front.
+        targetOf: (doc) => {
+          const t = this.tabs.find((x) => x.doc === doc);
+          return t ? { doc: t.doc, name: t.name, history: t.history, pages: t.sidebarDoc.pages } : null;
+        },
         applyPages: (doc, pages, show) => this.applyPages(doc, pages, show),
         notice: (options) => showNotice(this.noticeLayer, options),
         lost: async (doc, error) => {
           const tab = this.tabs.find((t) => t.doc === doc);
           if (tab) await this.documentLost(tab, error);
         },
-        settle: (doc) => this.settleBeforePages(doc),
+        settle: (doc, options) => this.settleBeforePages(doc, options?.copies === true),
         keepsRefusedText: (doc) => this.keepRefusedText(doc),
         pickFiles: () => deps.pickFiles(),
         announce: (text) => this.announcePages(text),
@@ -461,6 +504,24 @@ export class App {
       });
       this.pageOps = ops;
       this.pagePanel = new PagePanel(root, ops, host);
+      if (ops.canDesign) {
+        this.designer = new FormDesigner(root, {
+          target: () => {
+            const t = this.active;
+            return t ? { doc: t.doc, name: t.name, view: t.view, history: t.history, pages: t.sidebarDoc.pages } : null;
+          },
+          api: deps.pages,
+          ops,
+          pageText: (doc, page) => deps.api.getPageText(doc, page),
+          notice: (options) => showNotice(this.noticeLayer, options),
+          announce: (text) => this.announce(text),
+          changed: () => this.syncDesignBar(),
+          pendingChanged: (doc) => {
+            const tab = this.tabs.find((t) => t.doc === doc);
+            if (tab) this.historyChanged(tab);
+          },
+        });
+      }
     }
     this.sidebar = new Sidebar(root, {
       api: this.api,
@@ -480,6 +541,8 @@ export class App {
     const tab = this.tabs.find((t) => t.doc === doc);
     if (!tab) return;
     tab.sidebarDoc.pages = pages;
+    // The designer reads the fields again: it is told before the new layers ask for them.
+    this.designer?.pagesChanged(doc);
     tab.view.replacePages(pages, show);
     // What the annotations of the tab keep by page number and by id means other things now.
     tab.annotator?.pagesChanged();
@@ -499,12 +562,14 @@ export class App {
    * begun meanwhile would run after the pages changed, with page numbers that mean other pages.
    */
   private holdEdits(busy: boolean): void {
+    this.designer?.setBusy(busy);
     const doc = busy ? (this.pageOps?.busyDoc ?? null) : this.heldDoc;
     this.heldDoc = busy ? doc : null;
     const tab = doc === null ? undefined : this.tabs.find((t) => t.doc === doc);
     if (!tab) return;
-    tab.view.holdEdits(busy);
-    tab.annotator?.setHeld(busy);
+    // A file that was signed here stays held, whatever a page tool does.
+    tab.view.holdEdits(busy || tab.signedHere);
+    tab.annotator?.setHeld(busy || tab.signedHere);
     if (this.active === tab) this.syncAnnotBar();
   }
 
@@ -514,13 +579,28 @@ export class App {
    * field refused is not in the document and would be lost with the pages it was typed on: the tool
    * does not begin until the reader has dealt with it.
    */
-  private async settleBeforePages(doc: number): Promise<boolean> {
+  private async settleBeforePages(doc: number, copies = false): Promise<boolean> {
     const tab = this.tabs.find((t) => t.doc === doc);
     if (!tab) return true;
+    // The file that was just signed is not changed: a page tool would break the signature. Copying
+    // pages out writes a new file and leaves the signed one as it is.
+    if (tab.signedHere && !copies) {
+      await this.tellSigned("page changes");
+      return false;
+    }
     await tab.view.flushForms().catch(() => undefined);
     await tab.annotator?.flush();
     if (!this.tabs.includes(tab)) return false;
     return this.keepRefusedText(doc);
+  }
+
+  /** Says that what the person asked for is off in a file that was signed here. */
+  private async tellSigned(what: string): Promise<void> {
+    await showNotice(this.noticeLayer, {
+      title: CERT_WORDS.signedTitle,
+      detail: CERT_WORDS.signedOff(what),
+      buttons: [{ id: "ok", label: "OK", primary: true }],
+    });
   }
 
   /**
@@ -562,6 +642,10 @@ export class App {
       });
     }
     byId(this.root, "empty-open").addEventListener("click", () => void this.openDialog());
+    byId(this.root, "sign-button").addEventListener("click", () => {
+      this.menu.close();
+      void this.signWithCertificate();
+    });
     this.zoomIn.addEventListener("click", () => this.active?.view.stepZoom(1));
     this.zoomOut.addEventListener("click", () => this.active?.view.stepZoom(-1));
     this.zoomSelect.addEventListener("change", () => this.onZoomSelect());
@@ -573,6 +657,7 @@ export class App {
     this.initTheme();
     this.initReopenSetting();
     byId(this.root, "forget-positions").addEventListener("click", () => void this.forgetPositions());
+    byId(this.root, "forget-signatures").addEventListener("click", () => void this.forgetSignatures());
     // The reader's place is saved when they rest, and again when the window goes away.
     this.root.addEventListener("visibilitychange", () => {
       if (this.root.visibilityState === "hidden") this.saveAll();
@@ -986,6 +1071,7 @@ export class App {
       sawScripts: false,
       fontsAsking: false,
       fontsTold: false,
+      signedHere: false,
     };
     tab.view = new DocumentView(
       { doc: opened.doc, pages: opened.pages },
@@ -1029,6 +1115,7 @@ export class App {
           onPlace: (page, x, y, client) => tab.annotator?.onPlace(page, x, y, client),
           onStroke: (page, points) => tab.annotator?.onStroke(page, points),
           onMove: (page, id, dx, dy) => tab.annotator?.onMove(page, id, dx, dy),
+          onResize: (page, id, rect) => tab.annotator?.onResize(page, id, rect),
           onEdit: (page, id) => tab.annotator?.onEdit(page, id),
           onLoadFailed: (page, error) => tab.annotator?.onLoadFailed(page, error),
         },
@@ -1149,6 +1236,9 @@ export class App {
     if (!next) return;
     const previous = this.active;
     if (previous && previous !== next) {
+      // What the designer holds for the tab that is left is sent for that tab, before the tab in front
+      // changes (the batch names its document, so it reaches the right one either way).
+      void this.designer?.flush(previous.doc);
       this.saveNow(previous);
       previous.view.setActive(false);
     }
@@ -1161,6 +1251,7 @@ export class App {
       next.view.start();
     }
     this.syncChrome();
+    void this.designer?.followTab();
     next.view.element.focus({ preventScroll: true });
   }
 
@@ -1363,6 +1454,7 @@ export class App {
     }
     this.find.forget(tab.view);
     tab.annotator?.destroy();
+    this.designer?.forget(tab.doc);
     tab.view.destroy();
     this.sidebar.forget(tab.doc);
     this.signatures.forget(tab.doc);
@@ -1432,6 +1524,8 @@ export class App {
 
   /** Shows or hides the annotation bar. Hiding it puts the pointer back to picking. */
   private setAnnotating(open: boolean, focus = false): void {
+    // The annotation tools and the form designer both take the pointer: one at a time.
+    if (open && this.designer?.open) void this.setDesigning(false);
     this.annotOpen = open;
     if (!open) {
       for (const tab of this.tabs) tab.annotator?.setTool("select");
@@ -1441,10 +1535,86 @@ export class App {
     if (open && focus) this.annotbar.focusBar();
   }
 
+  /** The box for making or picking a picture of a signature is open. */
+  private pictureOpen = false;
+
+  /**
+   * Opens the box for a picture of a signature, and when a picture is made or picked, switches the
+   * tool on so that the next click on a page places it. It does nothing while the pages of the
+   * document are being changed, or while the box is already open.
+   */
+  private async openSignature(): Promise<void> {
+    const tab = this.active;
+    const annotator = tab?.annotator;
+    if (!tab || !annotator || this.pictureOpen) return;
+    if (!this.annotOpen) this.setAnnotating(true);
+    if (annotator.blockedReason !== null) {
+      this.announce(annotator.blockedReason);
+      return;
+    }
+    this.pictureOpen = true;
+    try {
+      const answer = await askSignaturePicture({ layer: this.noticeLayer, tools: this.pictureTools() });
+      if (!answer || !this.tabs.includes(tab)) return;
+      annotator.setSignature(answer.picture);
+      if (this.active === tab) tab.view.element.focus({ preventScroll: true });
+    } finally {
+      this.pictureOpen = false;
+    }
+  }
+
+  /** What the box for a picture of a signature uses: the kept signatures, and the image functions of the window. */
+  private pictureTools(): PictureTools {
+    const api = this.deps.api;
+    const store =
+      api.listSignatureMarks && api.addSignatureMark && api.renameSignatureMark && api.deleteSignatureMark
+        ? {
+            list: () => api.listSignatureMarks!(),
+            add: (name: string, body: SavedBody) => api.addSignatureMark!(name, body),
+            rename: (id: string, name: string) => api.renameSignatureMark!(id, name),
+            remove: (id: string) => api.deleteSignatureMark!(id),
+          }
+        : null;
+    return {
+      store,
+      decode: this.deps.pictureTools?.decode ?? decodeImage,
+      encodePng: this.deps.pictureTools?.encodePng ?? encodePng,
+      scale: this.deps.pictureTools?.scale ?? scaleImage,
+      measure: this.deps.pictureTools?.measure ?? measureTyped,
+    };
+  }
+
+  /** Asks, and then forgets every signature that was kept for later. Pictures already on pages stay. */
+  private async forgetSignatures(): Promise<void> {
+    this.menu.close();
+    const answer = await showNotice(this.noticeLayer, {
+      title: PICTURE_WORDS.forgetTitle,
+      detail: PICTURE_WORDS.forgetDetail,
+      buttons: [
+        { id: "cancel", label: "Keep them", safe: true },
+        { id: "forget", label: "Forget signatures", primary: true },
+      ],
+    });
+    if (answer.button !== "forget") return;
+    try {
+      await this.deps.api.clearSignatureMarks?.();
+    } catch {
+      await showNotice(this.noticeLayer, {
+        title: "The saved signatures were not forgotten",
+        detail: "They could not be removed from this computer. Nothing was changed.",
+        buttons: [{ id: "ok", label: "OK", primary: true }],
+      });
+    }
+  }
+
   /** Picks a tool from the keyboard: the bar opens if it was closed. */
   private chooseTool(tool: Tool): void {
     const annotator = this.active?.annotator;
     if (!annotator) return;
+    if (tool === "signature") {
+      void this.openSignature();
+      return;
+    }
     if (!this.annotOpen) this.setAnnotating(true);
     if (tool === "stamp" && annotator.tool === "stamp") {
       this.annotbar.openStampMenu();
@@ -1474,6 +1644,43 @@ export class App {
       canRedo: tab?.history.canRedo ?? false,
       undoLabel: tab?.history.undoLabel ?? null,
       redoLabel: tab?.history.redoLabel ?? null,
+    });
+    this.syncDesignBar();
+  }
+
+  /** Opens or closes the form designer ("Edit form"). Opening it closes the annotation bar. */
+  private async setDesigning(open: boolean): Promise<void> {
+    const designer = this.designer;
+    if (!designer) return;
+    if (open && this.active?.signedHere) {
+      await this.tellSigned("the form tools");
+      return;
+    }
+    if (open) {
+      if (this.annotOpen) this.setAnnotating(false);
+      await designer.openMode();
+    } else {
+      await designer.closeMode();
+    }
+    this.syncDesignBar();
+    if (open && designer.open) this.designbar.focusBar();
+  }
+
+  /** Brings the bar of the form designer in step with the document in front. */
+  private syncDesignBar(): void {
+    const designer = this.designer;
+    const tab = this.active;
+    this.designbar.render({
+      available: designer !== null,
+      open: designer?.open ?? false,
+      enabled: designer !== null && tab !== null,
+      tool: designer?.tool ?? "select",
+      canRemove: designer?.canRemove ?? false,
+      canUndo: tab?.history.canUndo ?? false,
+      canRedo: tab?.history.canRedo ?? false,
+      undoLabel: tab?.history.undoLabel ?? null,
+      redoLabel: tab?.history.redoLabel ?? null,
+      note: designer?.hint ? designer.hint : null,
     });
   }
 
@@ -1644,11 +1851,13 @@ export class App {
     const began = tab.history.revision;
     // The engine is not changed while the file is written; changes made meanwhile wait.
     const release = tab.annotator?.hold();
+    const releaseDesign = this.designer?.hold(tab.doc);
     let saved: SavedFile | null;
     try {
       saved = asCopy ? await this.runSaveAs(tab, false) : await this.runSave(tab);
     } finally {
       release?.();
+      releaseDesign?.();
     }
     if (!saved) return false;
     // The file that was written is not the one the signatures were checked on, whatever the tab
@@ -1660,6 +1869,13 @@ export class App {
     }
     tab.history.markSaved(began);
     if (saved.path !== tab.path || saved.name !== tab.name) {
+      // The tab follows the copy, which is not the signed file: it can be changed again.
+      if (tab.signedHere && saved.path !== tab.path) {
+        tab.signedHere = false;
+        tab.view.holdEdits(false);
+        tab.annotator?.setHeld(false);
+        if (this.active === tab) this.syncAnnotBar();
+      }
       tab.path = saved.path;
       tab.name = saved.name;
       this.syncChrome();
@@ -1749,6 +1965,18 @@ export class App {
   }
 
   private async askSigned(tab: Tab, copy = false): Promise<"copy" | "anyway" | "cancel"> {
+    // The file that was signed here is never saved over: only a copy is offered.
+    if (tab.signedHere && !copy) {
+      const only = await showNotice(this.noticeLayer, {
+        title: CERT_WORDS.signedTitle,
+        detail: CERT_WORDS.signedSaveOnlyCopy(tab.name),
+        buttons: [
+          { id: "cancel", label: "Cancel", safe: true },
+          { id: "copy", label: "Save a copy…", primary: true },
+        ],
+      });
+      return only.button === "copy" ? "copy" : "cancel";
+    }
     const answer = await showNotice(this.noticeLayer, {
       title: "This document is signed",
       detail: copy
@@ -1784,7 +2012,8 @@ export class App {
       buttons: [
         { id: "cancel", label: "Cancel", safe: true },
         { id: "copy", label: "Save a copy…", primary: true },
-        { id: "overwrite", label: "Replace the file" },
+        // Never over the file that was signed here: that file is the signature.
+        ...(tab.signedHere ? [] : [{ id: "overwrite", label: "Replace the file" }]),
       ],
     });
     return answer.button === "copy" || answer.button === "overwrite" ? answer.button : "cancel";
@@ -1896,7 +2125,8 @@ export class App {
 
   private async stepHistory(direction: "undo" | "redo"): Promise<void> {
     const tab = this.active;
-    if (!tab || tab.saving || this.pageOps?.busy) return;
+    // The file that was signed here has nothing to take back, and nothing to make again.
+    if (!tab || tab.saving || this.pageOps?.busy || tab.signedHere) return;
     const run = async (): Promise<void> => {
       // A form change that is on its way is part of the history first: Undo takes back that one,
       // not the one before it.
@@ -2105,6 +2335,92 @@ export class App {
     const active = this.active;
     byId<HTMLButtonElement>(this.root, "save-button").disabled = !active || !this.isDirty(active);
     byId<HTMLButtonElement>(this.root, "save-copy-button").disabled = !active || active.view.pageCount === 0;
+    // Signing with a certificate: only where the app process offers all of it.
+    const api = this.deps.api;
+    const signButton = byId<HTMLButtonElement>(this.root, "sign-button");
+    signButton.hidden = !(api.signPickCertificate && api.signLoadCertificate && api.signDocument);
+    signButton.disabled = !active || active.view.pageCount === 0 || this.signOpen;
+  }
+
+  private signOpen = false;
+
+  /**
+   * Signs the document in front with a certificate file. A document with changes that were not saved
+   * is saved first (what is signed is a file the person has). The signed copy is a new file, which is
+   * opened in a tab of its own; it is shown as it was written, with editing off.
+   */
+  async signWithCertificate(): Promise<void> {
+    const tab = this.active;
+    const api = this.deps.api;
+    if (!tab || tab.view.pageCount === 0 || this.signOpen) return;
+    if (!api.signPickCertificate || !api.signLoadCertificate || !api.signDocument || !api.signListFields) return;
+    if (!api.signForgetCertificate || !api.signSetImageMark) return;
+    this.signOpen = true;
+    this.syncSaveButtons();
+    try {
+      // A page tool that is still changing the document would be signed in a state of no one's
+      // making. A change that ends in a moment is waited for; for a long one the person is told.
+      if (this.pageOps?.busyOn(tab.doc) && !(await this.changeEnded(tab.doc))) {
+        if (this.pageOps.busyOn(tab.doc)) {
+          const copying = this.pageOps.copyingOn(tab.doc);
+          await showNotice(this.noticeLayer, {
+            title: copying ? `Pages are being copied out of "${tab.name}"` : `"${tab.name}" is being changed`,
+            detail: copying
+              ? "The document cannot be signed while its pages are being copied out. Sign again when the copy has finished."
+              : "A change to its pages is under way, and the signature would not be of the document as it will be. Sign again when the change has finished.",
+            buttons: [{ id: "ok", label: "OK", primary: true }],
+          });
+          return;
+        }
+      }
+      if (this.isDirty(tab)) {
+        const answer = await showNotice(this.noticeLayer, {
+          title: CERT_WORDS.unsavedTitle,
+          detail: CERT_WORDS.unsavedDetail(tab.name),
+          buttons: [
+            { id: "cancel", label: CERT_WORDS.cancel, safe: true },
+            { id: "save", label: CERT_WORDS.unsavedSave, primary: true },
+          ],
+        });
+        if (answer.button !== "save") return;
+        if (!(await this.saveTab(tab, false)) || this.isDirty(tab)) return;
+      }
+      const sizes = Array.from({ length: tab.view.pageCount }, (_, i) => tab.view.pageSizeOf(i));
+      const certApi = api as CertSignApi & { render(doc: number, page: number, width: number, height: number): Promise<ArrayBuffer> };
+      const signed = await askCertificateSignature({
+        layer: this.noticeLayer,
+        api: certApi,
+        doc: tab.doc,
+        fileName: tab.name,
+        pages: sizes,
+        page: tab.view.currentPageIndex,
+        pickPicture: async () => {
+          const answer = await askSignaturePicture({ layer: this.noticeLayer, tools: this.pictureTools() });
+          return answer?.picture ?? null;
+        },
+      });
+      if (signed) await this.openSigned(signed);
+    } finally {
+      this.signOpen = false;
+      this.syncSaveButtons();
+    }
+  }
+
+  /** Opens the signed copy as a tab of its own, with editing off, and says what was done. */
+  private async openSigned(signed: SignedFile): Promise<void> {
+    await this.openPath(signed.path);
+    const tab = this.tabs.find((t) => t.path === signed.path);
+    if (tab) {
+      tab.signedHere = true;
+      tab.view.holdEdits(true);
+      tab.annotator?.setHeld(true);
+      if (this.active === tab) this.syncAnnotBar();
+    }
+    await showNotice(this.noticeLayer, {
+      title: CERT_WORDS.doneTitle,
+      detail: `${CERT_WORDS.done(signed.name)} ${tab ? CERT_WORDS.doneOpened : ""} ${CERT_WORDS.readOnly}`.replace(/\s+/g, " ").trim(),
+      buttons: [{ id: "ok", label: "OK", primary: true }],
+    });
   }
 
   private setControlsEnabled(on: boolean): void {
@@ -2184,6 +2500,16 @@ export class App {
 
   private onKeyDown(e: KeyboardEvent): void {
     if (this.noticeLayer.childElementCount === 0 && this.annotationKey(e)) {
+      e.preventDefault();
+      return;
+    }
+    if (
+      e.key === "Escape" &&
+      this.noticeLayer.childElementCount === 0 &&
+      this.designer?.open &&
+      !(e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) &&
+      this.designer.handleEscape()
+    ) {
       e.preventDefault();
       return;
     }

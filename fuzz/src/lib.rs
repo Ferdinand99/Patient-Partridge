@@ -5,12 +5,20 @@
 //! message, and the round-trip targets compare what comes out with what went in. The messages
 //! that go past a limit on purpose are in `caps`.
 
+mod author;
 mod caps;
+mod marks;
 mod pages;
+mod sign;
+mod sign_seeds;
 mod signatures;
 
+pub use author::*;
 pub use caps::*;
+pub use marks::*;
 pub use pages::*;
+pub use sign::*;
+pub use sign_seeds::write_sign_seeds;
 pub use signatures::*;
 
 use std::io::{self, Read};
@@ -134,7 +142,7 @@ fn arb_strokes(u: &mut Unstructured) -> Result<Vec<Vec<[f32; 2]>>> {
 /// A request that the encoder writes without cutting anything.
 pub fn arb_request(u: &mut Unstructured) -> Result<Request> {
     let id: u32 = u.arbitrary()?;
-    let body = match u.int_in_range(0..=26u8)? {
+    let body = match u.int_in_range(0..=30u8)? {
         0 => RequestBody::Hello {
             protocol_version: u.arbitrary()?,
         },
@@ -290,7 +298,32 @@ pub fn arb_request(u: &mut Unstructured) -> Result<Request> {
                 u.int_in_range(0..=MAX_UNIX_TIME)?
             },
         },
-        _ => RequestBody::Pages(arb_pages_request(u)?),
+        26 => RequestBody::Pages(arb_pages_request(u)?),
+        27 => RequestBody::AddSignature {
+            doc: u.arbitrary()?,
+            page: u.arbitrary()?,
+            rect: [
+                coordinate(u)?,
+                coordinate(u)?,
+                coordinate(u)?,
+                coordinate(u)?,
+            ],
+            color: u.arbitrary()?,
+            mark: arb_mark(u)?,
+        },
+        28 => RequestBody::PlaceSignature {
+            doc: u.arbitrary()?,
+            page: u.arbitrary()?,
+            id: u.arbitrary()?,
+            rect: [
+                coordinate(u)?,
+                coordinate(u)?,
+                coordinate(u)?,
+                coordinate(u)?,
+            ],
+        },
+        29 => RequestBody::Sign(arb_sign_request(u)?),
+        _ => RequestBody::Author(arb_author_request(u)?),
     };
     Ok(Request { id, body })
 }
@@ -335,7 +368,7 @@ fn arb_annot(u: &mut Unstructured) -> Result<(AnnotInfo, AnnotInfo)> {
 
 pub fn arb_response(u: &mut Unstructured) -> Result<GeneratedResponse> {
     let id: u32 = u.arbitrary()?;
-    let (sent, expected) = match u.int_in_range(0..=22u8)? {
+    let (sent, expected) = match u.int_in_range(0..=24u8)? {
         0 => {
             let b = ResponseBody::Hello {
                 protocol_version: u.arbitrary()?,
@@ -463,14 +496,11 @@ pub fn arb_response(u: &mut Unstructured) -> Result<GeneratedResponse> {
             (b.clone(), b)
         }
         8 => {
-            // The codes of the reader, the save, the annotations and the forms (1 to 20, then 24 and
-            // 25), and now and then those of the page tools (50 to 56).
-            let code = if chance(u, 6)? {
-                ErrorCode::from_u8(u.int_in_range(50..=56u8)?).expect("50 to 56 are codes")
-            } else {
-                let n = u.int_in_range(1..=22u8)?;
-                ErrorCode::from_u8(if n > 20 { n + 3 } else { n }).expect("a known code")
-            };
+            // Every code the protocol knows (the reader and the save, the annotations and the
+            // forms, the page tools, the form designer and signing), found by asking the protocol
+            // rather than from a list kept here, so a code added later is generated too.
+            let known: Vec<ErrorCode> = (0..=u8::MAX).filter_map(ErrorCode::from_u8).collect();
+            let code = *u.choose(&known)?;
             let b = ResponseBody::Error {
                 code,
                 message: string_up_to(u, MAX_STRING_LEN)?,
@@ -542,7 +572,10 @@ pub fn arb_response(u: &mut Unstructured) -> Result<GeneratedResponse> {
         }
         16 => {
             let (s, e) = arb_annot(u)?;
-            (ResponseBody::Annot { item: s }, ResponseBody::Annot { item: e })
+            (
+                ResponseBody::Annot { item: s },
+                ResponseBody::Annot { item: e },
+            )
         }
         17 => (ResponseBody::AnnotRemoved, ResponseBody::AnnotRemoved),
         18 => {
@@ -591,8 +624,16 @@ pub fn arb_response(u: &mut Unstructured) -> Result<GeneratedResponse> {
             };
             (b.clone(), b)
         }
-        _ => {
+        22 => {
             let b = ResponseBody::Pages(arb_pages_response(u)?);
+            (b.clone(), b)
+        }
+        23 => {
+            let b = ResponseBody::Sign(arb_sign_response(u)?);
+            (b.clone(), b)
+        }
+        _ => {
+            let b = ResponseBody::Author(arb_author_response(u)?);
             (b.clone(), b)
         }
     };
@@ -704,7 +745,11 @@ fn arb_form_field(u: &mut Unstructured, index: u32, heavy: bool) -> Result<(Form
         Vec::new()
     };
     let rect = any_rect(u)?;
-    let font_size: f32 = if chance(u, 8)? { f32::NAN } else { finite(u)?.abs() };
+    let font_size: f32 = if chance(u, 8)? {
+        f32::NAN
+    } else {
+        finite(u)?.abs()
+    };
     let field = FormField {
         index,
         kind,
@@ -720,6 +765,10 @@ fn arb_form_field(u: &mut Unstructured, index: u32, heavy: bool) -> Result<(Form
     };
     let mut expected = field.clone();
     expected.rect = sanitized(rect);
-    expected.font_size = if font_size.is_finite() { font_size } else { 0.0 };
+    expected.font_size = if font_size.is_finite() {
+        font_size
+    } else {
+        0.0
+    };
     Ok((field, expected))
 }

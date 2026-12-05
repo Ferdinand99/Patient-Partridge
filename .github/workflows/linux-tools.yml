@@ -1,5 +1,5 @@
-# The tools that make the AppImage are pinned by SHA-256 (scripts/linux-tools.lock.json). One of
-# them comes from a rolling release that its authors replace from time to time. This compares the
+# The tools that make the AppImage are pinned by SHA-256 (scripts/linux-tools.lock.json). Each one
+# comes from a versioned release, but upstream can still replace a release asset. This compares the
 # files online with the pins once a week, so that a replaced tool is found while there is time,
 # and not in the Linux build of a release, which runs last, after the macOS app is notarised.
 # It reports only by failing.

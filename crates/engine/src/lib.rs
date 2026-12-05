@@ -24,23 +24,30 @@ use pdfium_render::prelude::*;
 use source::{GuardedReader, SourceFile, SourceGuard};
 
 pub mod annots;
-#[cfg(unix)]
-pub mod fds;
+pub mod author;
 pub mod fonts;
 pub mod form_actions;
 pub mod forms;
-pub mod limits;
+pub mod metadata;
 pub mod pages;
 pub mod pagetree;
-pub mod sandbox;
 pub mod save;
 pub mod sigcheck;
+pub mod sigmark;
 pub mod signatures;
+pub mod signing;
+pub mod signlook;
+pub mod signprep;
 pub mod source;
 pub mod startup;
-pub mod stdio;
 mod sysfontinfo;
 pub mod text;
+
+// The sandbox, the memory limit and the clean start-up live in a crate of their own, because the
+// signer uses them too.
+#[cfg(unix)]
+pub use partridge_sandbox::fds;
+pub use partridge_sandbox::{limits, sandbox, stdio};
 
 /// Command line of the engine.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -142,6 +149,43 @@ fn fail<T>(code: ErrorCode, message: impl Into<String>) -> Result<T, Failure> {
     Err((code, message.into()))
 }
 
+/// Overwrites a string with zeros, so that what it held does not stay in memory.
+fn wipe(text: &mut str) {
+    // SAFETY: the bytes are overwritten in place with zeros, which are valid text, and the writes
+    // are volatile so that they are not removed.
+    unsafe {
+        for byte in text.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+}
+
+/// True for a request that can change an open document (or hands out a copy of it), so that what the
+/// form designer kept of its written-out form is out of date after it. The designer's own requests
+/// look after their cache themselves.
+fn changes_the_document(body: &RequestBody) -> bool {
+    !matches!(
+        body,
+        RequestBody::Hello { .. }
+            | RequestBody::Render { .. }
+            | RequestBody::Outline { .. }
+            | RequestBody::PageText { .. }
+            | RequestBody::PageLinks { .. }
+            | RequestBody::Search { .. }
+            | RequestBody::FontReport
+            | RequestBody::DocInfo { .. }
+            | RequestBody::Fingerprint { .. }
+            | RequestBody::Signatures { .. }
+            | RequestBody::SaveBegin { .. }
+            | RequestBody::SaveChunk { .. }
+            | RequestBody::SaveEnd { .. }
+            | RequestBody::FormInfo { .. }
+            | RequestBody::ListFormFields { .. }
+            | RequestBody::ListAnnots { .. }
+            | RequestBody::Author(_)
+    )
+}
+
 /// The engine state: the loaded PDFium library and the documents that are open.
 pub struct Engine {
     pdfium: Result<&'static Pdfium, String>,
@@ -155,11 +199,15 @@ pub struct Engine {
     /// What the page tools keep for each document (copies for taking a change back, a document
     /// being handed over to be inserted).
     tools: HashMap<u32, pages::PageTools>,
-    /// The passwords the documents were opened with, to load copies of them.
+    /// The passwords the documents were opened with, to load copies of them (also when a document
+    /// is saved).
     passwords: HashMap<u32, pages::Secret>,
     /// What the engine knows of the annotations of each document (their ids, and how to put back
     /// what it removed).
     annots: HashMap<u32, annots::DocAnnots>,
+    /// The document as PDFium last wrote it out, for the form designer to read: writing out is the
+    /// slow part. Gone as soon as anything but the designer's reads could have changed the document.
+    author_bytes: HashMap<u32, Vec<u8>>,
     next_doc: u32,
     /// The one document the app handed over. `Open` takes it.
     document: Option<Box<dyn SourceFile>>,
@@ -223,6 +271,7 @@ impl Engine {
             tools: HashMap::new(),
             passwords: HashMap::new(),
             annots: HashMap::new(),
+            author_bytes: HashMap::new(),
             next_doc: 1,
             document: None,
             source: None,
@@ -296,6 +345,9 @@ impl Engine {
                 | RequestBody::PageLinks { .. }
                 | RequestBody::Search { .. }
         );
+        if changes_the_document(&request.body) {
+            self.author_bytes.clear();
+        }
         let body = match self.dispatch(request.body, &mut rising) {
             Ok(body) => body,
             Err(failure) => {
@@ -338,7 +390,13 @@ impl Engine {
                     sandbox: self.sandbox.clone(),
                 })
             }
-            RequestBody::Open { password } => self.open(pdfium, password.as_deref()),
+            RequestBody::Open { mut password } => {
+                let opened = self.open(pdfium, password.as_deref());
+                if let Some(password) = password.as_mut() {
+                    wipe(password);
+                }
+                opened
+            }
             RequestBody::Render {
                 doc,
                 page,
@@ -353,9 +411,12 @@ impl Engine {
                 self.tools.remove(&doc);
                 self.passwords.remove(&doc);
                 self.annots.remove(&doc);
+                self.author_bytes.remove(&doc);
                 Ok(ResponseBody::Closed)
             }
             RequestBody::Pages(request) => pages::handle(self, pdfium, request, progress),
+            RequestBody::Sign(request) => signing::handle(self, pdfium, request, progress),
+            RequestBody::Author(request) => author::glue::handle(self, pdfium, request, progress),
             RequestBody::Outline { doc } => {
                 let document = self.document(doc)?;
                 let items = text::outline(document);
@@ -455,8 +516,9 @@ impl Engine {
                 // The file must be what it was when the parts that are in memory were read: the
                 // parts that are not are read now, and a mix of two versions is not a document.
                 self.check_source(progress)?;
-                let bytes =
-                    save::serialise_up_to(document, partridge_protocol::MAX_SAVE_BYTES, progress)?;
+                // Written twice, so that what nothing refers to is not in the file (see there).
+                let password = self.passwords.get(&doc).map(|s| s.0.as_str());
+                let bytes = save::serialise_clean(pdfium, document, password, progress)?;
                 self.check_source(progress)?;
                 let size = bytes.len() as u32;
                 self.saves.insert(doc, bytes);
@@ -577,6 +639,27 @@ impl Engine {
             } => {
                 let (document, state) = self.annotating(doc)?;
                 let item = state.add_stamp(document, page, x, y, stamp)?;
+                Ok(ResponseBody::Annot { item })
+            }
+            RequestBody::AddSignature {
+                doc,
+                page,
+                rect,
+                color,
+                mark,
+            } => {
+                let (document, state) = self.annotating(doc)?;
+                let item = state.add_signature(document, page, rect, color, mark)?;
+                Ok(ResponseBody::Annot { item })
+            }
+            RequestBody::PlaceSignature {
+                doc,
+                page,
+                id,
+                rect,
+            } => {
+                let (document, state) = self.annotating(doc)?;
+                let item = state.place_signature(document, page, id, rect)?;
                 Ok(ResponseBody::Annot { item })
             }
             RequestBody::UpdateAnnot {

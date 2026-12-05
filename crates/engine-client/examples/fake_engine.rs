@@ -375,6 +375,34 @@ fn main() {
                     },
                 );
             }
+            RequestBody::AddSignature { .. } => {
+                let kind = if mode == "annot-wrong-kind" {
+                    AnnotKind::Note
+                } else {
+                    AnnotKind::Signature
+                };
+                reply(
+                    &mut output,
+                    id,
+                    ResponseBody::Annot {
+                        item: made_up(6, kind, ""),
+                    },
+                );
+            }
+            RequestBody::PlaceSignature { id: annot, .. } => {
+                let annot = if mode == "annot-wrong-id" {
+                    annot + 1
+                } else {
+                    annot
+                };
+                reply(
+                    &mut output,
+                    id,
+                    ResponseBody::Annot {
+                        item: made_up(annot, AnnotKind::Signature, ""),
+                    },
+                );
+            }
             RequestBody::UpdateAnnot {
                 id: annot, text, ..
             } => {
@@ -489,6 +517,22 @@ fn main() {
                 ResponseBody::Error {
                     code: ErrorCode::InvalidRequest,
                     message: "this stand-in has no page tools".into(),
+                },
+            ),
+            RequestBody::Author(_) => reply(
+                &mut output,
+                id,
+                ResponseBody::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: "this stand-in has no form designer".into(),
+                },
+            ),
+            RequestBody::Sign(_) => reply(
+                &mut output,
+                id,
+                ResponseBody::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: "this stand-in does not sign".into(),
                 },
             ),
         }

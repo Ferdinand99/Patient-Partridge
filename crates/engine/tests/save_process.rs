@@ -279,6 +279,30 @@ fn a_signed_document_asks_before_its_signature_is_broken() {
 }
 
 #[test]
+fn a_form_with_an_empty_signature_field_is_saved_without_the_signed_question() {
+    let dir = Dir::new("emptysig");
+    let original = kit::forms_empty_signature_pdf();
+    let path = dir.write("a.pdf", &original);
+    let pool = pool();
+    let (handle, _) = pool.open(&text(&path), None).unwrap();
+    pool.save(handle, SaveOptions::default()).unwrap();
+    assert_eq!(dir.names(), vec!["a.pdf".to_string()]);
+    assert_eq!(describe(&path, None).signatures, 0);
+}
+
+#[test]
+fn a_form_with_a_signature_and_an_empty_field_still_asks_and_counts_one() {
+    let dir = Dir::new("sigandempty");
+    let original = kit::forms_signed_and_empty_signature_pdf();
+    let path = dir.write("a.pdf", &original);
+    let pool = pool();
+    let (handle, _) = pool.open(&text(&path), None).unwrap();
+    let err = save_error(pool.save(handle, SaveOptions::default()));
+    assert_eq!(err, SaveError::Signed { signatures: 1 });
+    assert_eq!(fs::read(&path).unwrap(), original, "the file was touched");
+}
+
+#[test]
 fn a_file_that_someone_else_changed_is_asked_about_not_overwritten() {
     let dir = Dir::new("changed");
     let path = dir.write("a.pdf", &kit::simple_pdf(2));
@@ -655,4 +679,47 @@ fn the_check_sees_a_file_with_the_same_pages_but_other_content() {
     assert!(matches!(err, SaveError::Verify(_)), "{err:?}");
     // Without the fingerprint the old check cannot tell them apart.
     verify_written(&config(), &b, None, info, None).unwrap();
+}
+
+#[test]
+fn a_protected_file_with_metadata_is_refused_by_the_whole_save_path_and_leaves_nothing_behind() {
+    let dir = Dir::new("xmp");
+    let original = kit::encrypted_xmp_pdf("secret", false);
+    let path = dir.write("a.pdf", &original);
+    let pool = pool();
+    let (handle, _) = pool.open(&text(&path), Some("secret")).unwrap();
+
+    // The code reaches the app as the engine names it, for a save in place and for Save As, and
+    // neither the file nor the folder changes (no temporary file stays).
+    let refusal = |result: Result<_, ClientError>| match result {
+        Err(ClientError::Engine { code, message }) => {
+            assert_eq!(code.name(), "save_metadata_not_encrypted");
+            assert!(message.contains("XMP"), "{message}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    refusal(pool.save(handle, SaveOptions::default()).map(|_| ()));
+    refusal(
+        pool.save_as(handle, &dir.0.join("copy.pdf"), SaveOptions::default())
+            .map(|_| ()),
+    );
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(dir.names(), vec!["a.pdf".to_string()]);
+    assert_eq!(pool.source_path(handle), Some(path.clone()));
+    // The document is still open.
+    assert!(pool.render(handle, 0, 100, 130).is_ok());
+}
+
+#[test]
+fn a_protected_file_that_keeps_its_metadata_clear_is_saved_by_the_whole_save_path() {
+    let dir = Dir::new("xmp-clear");
+    let path = dir.write("a.pdf", &kit::encrypted_xmp_pdf("secret", true));
+    let pool = pool();
+    let (handle, _) = pool.open(&text(&path), Some("secret")).unwrap();
+    pool.save(handle, SaveOptions::default()).unwrap();
+    let saved = fs::read(&path).unwrap();
+    assert!(saved
+        .windows(kit::XMP_CATALOG_TITLE.len())
+        .any(|w| w == kit::XMP_CATALOG_TITLE.as_bytes()));
+    assert_eq!(describe(&path, Some("secret")).security, 2);
 }

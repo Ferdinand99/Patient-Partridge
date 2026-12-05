@@ -18,12 +18,16 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The test programs are many and each links the engine; the line tables are enough for a
+  # backtrace and keep the build folder small enough for the disk of a runner.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
   rust:
     name: Rust (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -50,6 +54,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      # The test builds fill the disk of a runner; software the job does not use is taken off while
+      # the job goes on with the rest (removing it takes minutes).
+      - name: Make room on the disk (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo nohup rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
+          df -h /
       - name: Install Tauri Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -65,6 +76,16 @@ jobs:
         run: |
           sudo apt-get install -y qpdf poppler-utils
           echo "PARTRIDGE_REQUIRE_READERS=1" >> "$GITHUB_ENV"
+      # A third reader for the files that signing with a certificate makes: pyHanko, a validator of
+      # signed PDFs written by someone else, pinned like everything else
+      # (crates/engine/tests/sign_readers.rs).
+      - name: Install the validator of signatures (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pyhanko"
+          "$RUNNER_TEMP/pyhanko/bin/pip" install --no-cache-dir pyhanko==0.38.0 pyhanko-certvalidator==0.33.0
+          echo "PARTRIDGE_PYHANKO_PYTHON=$RUNNER_TEMP/pyhanko/bin/python" >> "$GITHUB_ENV"
+          echo "PARTRIDGE_REQUIRE_PYHANKO=1" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: rustfmt, clippy
@@ -160,6 +181,15 @@ jobs:
           fi
           ls target/release/examples 2>/dev/null | grep -q selftest && { echo "The self-test program was built in release." >&2; exit 1; }
           echo "ok: no test switches in the release engine"
+      - name: The release signer has no test code
+        if: matrix.lint
+        run: |
+          cargo build --release --locked -p partridge-signer
+          if grep -aq 'PARTRIDGE_TEST_' target/release/partridge-signer; then
+            echo "The release signer contains test switches." >&2
+            exit 1
+          fi
+          echo "ok: no test switches in the release signer"
       - name: The engine has no network code, the app does not link PDFium
         if: matrix.lint
         run: scripts/check-engine-deps.sh
@@ -217,9 +247,9 @@ jobs:
       - name: THIRD-PARTY-NOTICES is up to date
         run: scripts/notices.sh --check
 
-  # A form that was filled in and saved by the engine is handed to tools that are not PDFium: qpdf
-  # checks the structure, pdftk reads the field values, poppler draws the page. See
-  # scripts/check-forms.sh.
+  # A form that was filled in and saved by the engine, and a form that the designer made, are handed
+  # to tools that are not PDFium: qpdf checks the structure, pdftk reads the field values, poppler
+  # draws the page. See scripts/check-forms.sh and crates/engine/tests/author_readers.rs.
   forms-tools:
     name: Filled forms read by other tools (qpdf, pdftk, poppler)
     runs-on: ubuntu-24.04
@@ -252,6 +282,15 @@ jobs:
         run: cargo test -p partridge-engine --locked --test forms --test forms_process --test forms_actions
       - name: Read them with other tools
         run: scripts/check-forms.sh "$RUNNER_TEMP/forms"
+      # Forms that the designer made (fields of every kind, on a plain page and on turned pages) are
+      # read by qpdf (the structure), Poppler (opens and draws every field and what was filled in)
+      # and pdftk (kinds, flags, tooltips, states and defaults; fills them in, and the engine reads
+      # what it wrote). Each of the tools must be there.
+      - name: Forms made by the designer, read with other tools
+        env:
+          PARTRIDGE_REQUIRE_READERS: "1"
+          PARTRIDGE_REQUIRE_PDFTK: "1"
+        run: cargo test -p partridge-engine --locked --test author_readers
 
   # Documents that the page tools changed and saved (a delete, a move, a turn, a crop, an insert and a
   # copy of some pages) are handed to tools that are not PDFium: qpdf checks the structure, poppler
@@ -370,12 +409,17 @@ jobs:
       # Fetches PDFium (checksum checked), builds the engine, and builds the installers with the
       # engine and the library inside. This is a build for testing: nothing is signed or released.
       # The tools that make the AppImage, checked against pinned hashes (the bundler would download
-      # them without a check).
+      # them without a check). This also sets LDAI_RUNTIME_FILE to the pinned AppImage runtime.
       - name: Fetch the AppImage tools (pinned)
         if: runner.os == 'Linux'
         run: node scripts/linux-tools.mjs
       - name: Build installers
         run: npm run bundle -- --bundles ${{ matrix.bundles }} -- --locked
+      # Without LDAI_RUNTIME_FILE, appimagetool downloads the runtime that starts every AppImage,
+      # unchecked. The AppImage must start with the pinned one.
+      - name: The AppImage has the pinned runtime
+        if: runner.os == 'Linux'
+        run: node scripts/linux-tools.mjs --check-appimage target/release/bundle/appimage/*.AppImage
 
       # The test switches and the self-test code exist in debug builds only; the engine in the
       # installers must have none of them, on every system.
@@ -385,6 +429,13 @@ jobs:
           [ "$RUNNER_OS" = "Windows" ] && bin=target/release/partridge-engine.exe
           if grep -aq 'PARTRIDGE_TEST_' "$bin"; then
             echo "The release engine contains test switches." >&2
+            exit 1
+          fi
+          echo "ok: no test switches in $bin"
+          bin=target/release/partridge-signer
+          [ "$RUNNER_OS" = "Windows" ] && bin=target/release/partridge-signer.exe
+          if grep -aq 'PARTRIDGE_TEST_' "$bin"; then
+            echo "The release signer contains test switches." >&2
             exit 1
           fi
           echo "ok: no test switches in $bin"
