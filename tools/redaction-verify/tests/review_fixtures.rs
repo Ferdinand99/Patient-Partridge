@@ -1,4 +1,4 @@
-//! The files of re-reviews 7 and 8 of the redaction verifier, kept byte for byte as the reviewer
+//! The files of re-reviews 7, 8 and 9 of the redaction verifier, kept byte for byte as the reviewer
 //! wrote them (`tests/fixtures/review`): hostile files that once passed (images that draw by where
 //! they are placed, clips, soft masks, a parser that read streams otherwise than the viewers, old
 //! revisions, annotation text, attachments, a shared form operator, stencils painted with a
@@ -10,6 +10,13 @@
 //! are correct redactions (`ok1`, `fo1`, `fo2`, `tt1`, `ur1_clean`) are 2 because they are not in the
 //! shape that the engine writes (the canonical profile): a file that the engine did not write is not
 //! one the check vouches for.
+//!
+//! Re-review 9 (`rr9`) wrote files in the shape that PDFium writes, each with one thing that may
+//! leak: text state tricks in the region, generations, keys named twice, needles in document data
+//! (escaped URIs, language codes and invisible characters in text strings, names, glyph names), a
+//! leftover cross-reference stream, choice fields and names in widgets, the syntax of a file in a
+//! character map. Each is exit 1 or 2 with and without `--scrubbed`, the files with a key named
+//! twice also with only the byte and text layers. `c0_clean` is their control (exit 0).
 
 mod common;
 
@@ -31,6 +38,9 @@ fn dir(set: &str) -> PathBuf {
 
 /// The argument lists that a fixture is run with.
 fn runs(name: &str) -> Vec<Vec<&'static str>> {
+    if let Some(v) = runs_rr9(name) {
+        return v;
+    }
     let region: &'static str = if name == "rb1" {
         "1:-20,400,30,450:0:000000"
     } else {
@@ -58,6 +68,46 @@ fn runs(name: &str) -> Vec<Vec<&'static str>> {
     v
 }
 
+/// The runs of a file of re-review 9, whose name starts with what it is (`n_` a needle in
+/// document data, `g` a generation or a key named twice, `t_` text state, `w_` a widget, `p_` a
+/// clean page outside the profile, `c` the controls): `None` for a file of an earlier review.
+fn runs_rr9(name: &str) -> Option<Vec<Vec<&'static str>>> {
+    let needle: [&'static str; 2] = ["--text", "Ola Nordmann"];
+    let region: [&'static str; 2] = ["--region", REGION];
+    let with_scrubbed = |a: &[&'static str]| -> Vec<Vec<&'static str>> {
+        let mut s = vec!["--scrubbed"];
+        s.extend_from_slice(a);
+        vec![a.to_vec(), s]
+    };
+    let both = [needle[0], needle[1], region[0], region[1]];
+    let mut v = match name.split('_').next()? {
+        "n" => with_scrubbed(&needle),
+        "g1" | "g1c" | "g2" | "g3" | "g4" | "g5" | "g6" => {
+            let mut v = with_scrubbed(&region);
+            v.extend(with_scrubbed(&both));
+            v
+        }
+        "c0" | "c1" | "t" | "w" | "p" => with_scrubbed(&region),
+        _ => return None,
+    };
+    // A key named twice: also with only the byte and text layers, and with the structure layer.
+    if name.starts_with("n_dup_") || name == "p_dupkey_clean" {
+        v.push(vec![
+            "--only",
+            "raw,qdf,carve,decode,text",
+            "--text",
+            "Ola Nordmann",
+        ]);
+        v.push(vec![
+            "--only",
+            "raw,qdf,carve,decode,text,structure",
+            "--text",
+            "Ola Nordmann",
+        ]);
+    }
+    Some(v)
+}
+
 /// Runs every fixture of a set; returns the exit status of each run, by name.
 fn run_set(set: &str) -> Vec<(String, Vec<&'static str>, Run)> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir(set))
@@ -81,8 +131,13 @@ fn run_set(set: &str) -> Vec<(String, Vec<&'static str>, Run)> {
 fn never_clean(set: &str) {
     let all = run_set(set);
     assert!(!all.is_empty());
+    // The control of re-review 9: a clean redaction in the same shape.
+    for (n, a, r) in all.iter().filter(|(n, _, _)| n == "c0_clean") {
+        assert_eq!(r.code, 0, "{n} {a:?}\n{}", r.out);
+    }
     let clean: Vec<String> = all
         .iter()
+        .filter(|(n, _, _)| n != "c0_clean")
         .filter(|(_, _, r)| r.code != 1 && r.code != 2)
         .map(|(n, a, r)| format!("{n} {a:?}: exit {}\n{}", r.code, r.out))
         .collect();
@@ -166,4 +221,102 @@ fn each_finding_of_re_review_8_is_closed_where_it_was_open() {
         assert_ne!(r.code, 0, "{name}\n{}", r.out);
         assert!(r.out.contains(what), "{name}\n{}", r.out);
     }
+}
+
+#[test]
+fn every_file_of_re_review_9_is_a_leak_or_could_not_check() {
+    never_clean("rr9");
+}
+
+fn nine(name: &str, args: &[&str]) -> Run {
+    cli_on(&dir("rr9").join(format!("{name}.pdf")), args, &[])
+}
+
+/// The findings of re-review 9, each by the check that closes it.
+#[test]
+fn each_finding_of_re_review_9_is_closed_where_it_was_open() {
+    let needle = ["--text", "Ola Nordmann"];
+    let region = ["--region", REGION];
+    // I53: the leftover cross-reference stream is an orphan like any other: whatever its entries
+    // hold, the file is outside the profile.
+    for name in ["n_xref_zlib", "n_xref_zlib_raw"] {
+        let r = nine(name, &needle);
+        assert_eq!(r.code, 2, "{name}\n{}", r.out);
+        assert!(
+            r.out
+                .contains("a cross-reference stream left from the file that was read"),
+            "{name}\n{}",
+            r.out
+        );
+    }
+    // I54: a phrase in a URI with percent escapes (also of every byte, and of an escape that
+    // takes out the space), with `+` for a space, in a `mailto:` address.
+    for name in [
+        "n_uri_pct",
+        "n_uri_pct2",
+        "n_uri_pctall",
+        "n_uri_plus",
+        "n_uri_mailto",
+    ] {
+        let r = nine(name, &needle);
+        assert_eq!(r.code, 1, "{name}\n{}", r.out);
+        assert!(r.out.contains("LEAK layer=structure"), "{name}\n{}", r.out);
+    }
+    // I55: a widget over the region with the phrase among its options, or as a name.
+    for name in [
+        "w_opt_combo",
+        "w_opt_list",
+        "w_opt_list_i",
+        "w_name_t",
+        "w_name_tu",
+        "w_name_v",
+    ] {
+        let r = nine(name, &region);
+        assert_eq!(r.code, 1, "{name}\n{}", r.out);
+        assert!(
+            r.out.contains("a Widget annotation has text in /"),
+            "{name}\n{}",
+            r.out
+        );
+    }
+    // I56: a language code, a soft hyphen or a zero-width space inside the phrase; a soft hyphen
+    // that WinAnsiEncoding draws as a hyphen.
+    for name in ["n_info_langesc", "n_info_shy", "n_info_zwsp", "n_text_shy"] {
+        let r = nine(name, &needle);
+        assert_eq!(r.code, 1, "{name}\n{}", r.out);
+    }
+    // Glyph names of /Differences that spell the phrase in a font that nothing draws with.
+    let r = nine("n_differences", &needle);
+    assert_eq!(r.code, 1, "{}", r.out);
+    // I57: a key named twice is outside the profile whatever layers run, and every layer reads
+    // the last one, as PDFium does.
+    for name in ["n_dup_enc", "n_dup_enc_big", "n_dup_res", "p_dupkey_clean"] {
+        let r = nine(
+            name,
+            &[
+                "--only",
+                "raw,qdf,carve,decode,text",
+                "--text",
+                "Ola Nordmann",
+            ],
+        );
+        assert_ne!(r.code, 0, "{name}\n{}", r.out);
+        assert!(r.out.contains("more than once"), "{name}\n{}", r.out);
+    }
+    for name in ["n_dup_enc_big", "n_dup_res"] {
+        let r = nine(name, &["--only", "decode", "--text", "Ola Nordmann"]);
+        assert_eq!(r.code, 1, "{name}\n{}", r.out);
+        assert!(r.out.contains("LEAK layer=decode"), "{name}\n{}", r.out);
+    }
+    // m37: generations other than 0.
+    for (name, args) in [("p_gen1_clean", &region), ("g1_annot_gen", &region)] {
+        let r = nine(name, args);
+        assert_eq!(r.code, 2, "{name}\n{}", r.out);
+        assert!(r.out.contains("with the generation 1"), "{name}\n{}", r.out);
+    }
+    // m38: %%EOF in a character map does not hide the keywords after it.
+    let r = nine("p_cmap_syntax", &region);
+    assert_eq!(r.code, 2, "{}", r.out);
+    assert!(r.out.contains("holds a trailer"), "{}", r.out);
+    assert!(r.out.contains("holds an object header"), "{}", r.out);
 }

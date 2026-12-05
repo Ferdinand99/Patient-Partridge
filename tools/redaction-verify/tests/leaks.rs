@@ -275,6 +275,7 @@ fn cases() -> Vec<Case> {
     d.structure = Some((lit(MARKS[13]), lit("A paragraph")));
     add("structure /Alt", with(&d), 13, &[Raw, Qdf, Structure]);
 
+    // The decode layer reads the strings of marked-content properties as text too.
     add(
         "marked-content /ActualText",
         with(
@@ -287,7 +288,7 @@ fn cases() -> Vec<Case> {
             )),
         ),
         14,
-        &[Raw, Qdf, Carve, Text],
+        &[Raw, Qdf, Carve, Decode, Text],
     );
 
     let mut d = benign();

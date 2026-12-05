@@ -264,10 +264,6 @@ fn what_the_engine_writes_is_inside_the_profile_and_clean() {
             "a JPEG blanked (PDFium writes it again with Flate)",
             &e.jpeg,
         ),
-        (
-            "an input with object streams (PDFium keeps its cross-reference stream)",
-            &e.object_streams,
-        ),
         ("resources inherited from the page tree", &e.inherited),
         (
             "Info, XMP, an outline, a link and a form elsewhere",
@@ -291,13 +287,32 @@ fn what_the_engine_writes_is_inside_the_profile_and_clean() {
         );
         assert_eq!(r.code, 0, "{}", r.out);
     }
-    // The leftover cross-reference stream is named, and it is no revision.
+    // An input with object streams: PDFium writes them as plain objects, and keeps the input's
+    // cross-reference stream as an object that nothing uses. Its entries are bytes that no role
+    // explains, so the file is outside the profile (exit 2, no leak): the engine must not write it
+    // (an engine requirement, like the scrub of compressed XMP).
     let r = checked(&e.object_streams);
+    assert_eq!(r.code, 2, "{}", r.out);
+    assert!(!r.out.contains("LEAK"), "{}", r.out);
+    let profile: Vec<&str> = r
+        .problems()
+        .into_iter()
+        .filter(|p| p.starts_with(PROFILE))
+        .collect();
     assert!(
-        r.out.contains("NOTE canonical profile: object"),
+        !profile.is_empty()
+            && profile
+                .iter()
+                .all(|p| p.contains("a cross-reference stream left from the file that was read")),
         "{}",
         r.out
     );
+    // Without that object it is inside and clean.
+    let mut p = parts(&e.object_streams);
+    p.objs
+        .retain(|_, (v, _)| v.get("Type").and_then(Obj::name) != Some("XRef"));
+    let r = checked(&write(&p));
+    assert_eq!(r.code, 0, "{}", r.out);
     // The same input saved with no redaction: the name is found.
     let r = checked(&e.saved);
     assert_eq!(r.code, 1, "{}", r.out);
@@ -1355,4 +1370,446 @@ fn a_reference_to_nothing_is_null() {
         "{}",
         r.out
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Re-review 9: XObjects, fonts and graphics states (rules R5 to R7), keys named twice,
+// generations, the leftover cross-reference stream, and the syntax of a file in a character map.
+
+/// A form XObject far from the region, drawn by the page: these entries, and data that draws.
+fn form_obj(p: &mut Parts, entries: &[(&str, Obj)]) -> u32 {
+    let mut e = vec![
+        ("Type", name("XObject")),
+        ("Subtype", name("Form")),
+        ("BBox", rect([0, 0, 50, 50])),
+        ("Resources", dict(&[])),
+        ("Filter", name("FlateDecode")),
+    ];
+    e.extend_from_slice(entries);
+    add(p, dict(&e), Some(flate(b"0 g 0 0 10 10 re f")))
+}
+
+#[test]
+fn xobjects_are_forms_or_images_only() {
+    // The control: a form far from the region.
+    let mut p = base();
+    let f = form_obj(&mut p, &[]);
+    add_content(
+        &mut p,
+        b"q 1 0 0 1 300 600 cm /Fm9 Do Q",
+        &[("XObject", "Fm9", Obj::Ref(f))],
+    );
+    let r = checked(&write(&p));
+    assert_eq!(r.code, 0, "{}", r.out);
+    // A PostScript XObject.
+    let mut p = base();
+    let ps = add(
+        &mut p,
+        dict(&[
+            ("Type", name("XObject")),
+            ("Subtype", name("PS")),
+            ("Filter", name("FlateDecode")),
+        ]),
+        Some(flate(b"%!PS (Ola Nordmann) show")),
+    );
+    add_content(&mut p, b"q /PS9 Do Q", &[("XObject", "PS9", Obj::Ref(ps))]);
+    outside("a PostScript XObject", &write(&p), "subtype PS");
+    // A reference XObject: a form that names a page of another file.
+    let mut p = base();
+    let f = form_obj(
+        &mut p,
+        &[(
+            "Ref",
+            dict(&[
+                ("F", Obj::Str(b"other.pdf".to_vec())),
+                ("Page", Obj::Int(0)),
+            ]),
+        )],
+    );
+    add_content(
+        &mut p,
+        b"q 1 0 0 1 300 600 cm /Fm9 Do Q",
+        &[("XObject", "Fm9", Obj::Ref(f))],
+    );
+    outside("a reference XObject", &write(&p), "/Ref");
+    // A form without a box.
+    let mut p = base();
+    let f = form_obj(&mut p, &[]);
+    if let Obj::Dict(d) = &mut p.objs.get_mut(&f).unwrap().0 {
+        d.retain(|(k, _)| k != "BBox");
+    }
+    add_content(
+        &mut p,
+        b"q 1 0 0 1 300 600 cm /Fm9 Do Q",
+        &[("XObject", "Fm9", Obj::Ref(f))],
+    );
+    outside("a form without /BBox", &write(&p), "/BBox");
+}
+
+/// The text redaction with a font `/F9` that shows one letter far from the region.
+fn with_font(font: Obj, extra: &[(Obj, Option<Vec<u8>>)]) -> Bytes {
+    let mut p = base();
+    // The extra objects are numbered from the next free number on, in order; the font names them
+    // as `Ref(1000 + i)`, which is mapped here.
+    let first = next(&p);
+    for (i, (v, d)) in extra.iter().enumerate() {
+        p.objs.insert(first + i as u32, (v.clone(), d.clone()));
+    }
+    fn renumber(o: &Obj, first: u32) -> Obj {
+        match o {
+            Obj::Ref(n) if *n >= 1000 => Obj::Ref(first + n - 1000),
+            Obj::Array(a) => Obj::Array(a.iter().map(|x| renumber(x, first)).collect()),
+            Obj::Dict(d) => Obj::Dict(
+                d.iter()
+                    .map(|(k, x)| (k.clone(), renumber(x, first)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+    for i in 0..extra.len() {
+        let n = first + i as u32;
+        let v = renumber(&p.objs[&n].0, first);
+        p.objs.get_mut(&n).unwrap().0 = v;
+    }
+    let f = add(&mut p, renumber(&font, first), None);
+    add_content(
+        &mut p,
+        b"BT /F9 12 Tf 300 600 Td (x) Tj ET",
+        &[("Font", "F9", Obj::Ref(f))],
+    );
+    write(&p)
+}
+
+#[test]
+fn fonts_are_of_the_known_kinds_with_programs_and_maps_of_their_kind() {
+    let helv = || {
+        vec![
+            ("Type", name("Font")),
+            ("Subtype", name("Type1")),
+            ("BaseFont", name("Helvetica")),
+            ("Encoding", name("WinAnsiEncoding")),
+        ]
+    };
+    // The control: Helvetica far from the region.
+    let r = checked(&with_font(dict(&helv()), &[]));
+    assert_eq!(r.code, 0, "{}", r.out);
+    // A font of a kind outside the profile.
+    let mut d = helv();
+    d[1] = ("Subtype", name("Type42"));
+    outside(
+        "a font of the kind Type42",
+        &with_font(dict(&d), &[]),
+        "Type42",
+    );
+    // A TrueType font whose program is not a TrueType program.
+    let descriptor = dict(&[
+        ("Type", name("FontDescriptor")),
+        ("FontName", name("Zork")),
+        ("Flags", Obj::Int(32)),
+        ("FontBBox", rect([0, 0, 1000, 1000])),
+        ("ItalicAngle", Obj::Int(0)),
+        ("Ascent", Obj::Int(800)),
+        ("Descent", Obj::Int(-200)),
+        ("CapHeight", Obj::Int(700)),
+        ("StemV", Obj::Int(80)),
+        ("FontFile2", Obj::Ref(1001)),
+    ]);
+    let mut d = helv();
+    d[1] = ("Subtype", name("TrueType"));
+    d[2] = ("BaseFont", name("Zork"));
+    d.push(("FontDescriptor", Obj::Ref(1000)));
+    outside(
+        "a font program that is no TrueType program",
+        &with_font(
+            dict(&d),
+            &[
+                (descriptor, None),
+                (
+                    dict(&[("Filter", name("FlateDecode"))]),
+                    Some(flate(b"PK\x03\x04 not a font at all")),
+                ),
+            ],
+        ),
+        "does not start like a font program",
+    );
+    // A ToUnicode map that is no character map.
+    let mut d = helv();
+    d.push(("ToUnicode", Obj::Ref(1000)));
+    outside(
+        "a ToUnicode that is no character map",
+        &with_font(
+            dict(&d),
+            &[(
+                dict(&[("Filter", name("FlateDecode"))]),
+                Some(flate(b"(Ola Nordmann) show")),
+            )],
+        ),
+        "is not a character map",
+    );
+}
+
+/// The text redaction with a graphics state `/GS9` that the content sets far from the region.
+fn with_gstate(gs: Obj, extra: Vec<(Obj, Option<Vec<u8>>)>) -> Bytes {
+    let mut p = base();
+    let mut refs = Vec::new();
+    for (v, d) in extra {
+        refs.push(add(&mut p, v, d));
+    }
+    // `Ref(i)` names the i-th extra object.
+    fn renumber(o: Obj, refs: &[u32]) -> Obj {
+        match o {
+            Obj::Ref(i) if (i as usize) < refs.len() => Obj::Ref(refs[i as usize]),
+            Obj::Array(a) => Obj::Array(a.into_iter().map(|x| renumber(x, refs)).collect()),
+            Obj::Dict(d) => Obj::Dict(d.into_iter().map(|(k, x)| (k, renumber(x, refs))).collect()),
+            other => other,
+        }
+    }
+    let gs = renumber(gs, &refs);
+    add_content(
+        &mut p,
+        b"q /GS9 gs 0 g 300 600 10 10 re f Q",
+        &[("ExtGState", "GS9", gs)],
+    );
+    write(&p)
+}
+
+#[test]
+fn graphics_states_have_no_transfer_function_halftone_or_other_soft_mask() {
+    // The control: an opacity.
+    let r = checked(&with_gstate(
+        dict(&[("Type", name("ExtGState")), ("CA", Obj::Real(0.5))]),
+        Vec::new(),
+    ));
+    assert_eq!(r.code, 0, "{}", r.out);
+    let function = || {
+        dict(&[
+            ("FunctionType", Obj::Int(2)),
+            ("Domain", Obj::Array(vec![Obj::Int(0), Obj::Int(1)])),
+            ("C0", Obj::Array(vec![Obj::Int(1)])),
+            ("C1", Obj::Array(vec![Obj::Int(0)])),
+            ("N", Obj::Int(1)),
+        ])
+    };
+    outside(
+        "a transfer function",
+        &with_gstate(
+            dict(&[("Type", name("ExtGState")), ("TR", function())]),
+            Vec::new(),
+        ),
+        "transfer function",
+    );
+    outside(
+        "a halftone",
+        &with_gstate(
+            dict(&[
+                ("Type", name("ExtGState")),
+                (
+                    "HT",
+                    dict(&[
+                        ("Type", name("Halftone")),
+                        ("HalftoneType", Obj::Int(1)),
+                        ("Frequency", Obj::Int(60)),
+                        ("Angle", Obj::Int(45)),
+                        ("SpotFunction", name("Round")),
+                    ]),
+                ),
+            ]),
+            Vec::new(),
+        ),
+        "halftone",
+    );
+    outside(
+        "a soft mask that is neither /None nor a mask",
+        &with_gstate(
+            dict(&[("Type", name("ExtGState")), ("SMask", Obj::Int(1))]),
+            Vec::new(),
+        ),
+        "/SMask",
+    );
+    outside(
+        "a soft mask without a group",
+        &with_gstate(
+            dict(&[
+                ("Type", name("ExtGState")),
+                (
+                    "SMask",
+                    dict(&[("Type", name("Mask")), ("S", name("Luminosity"))]),
+                ),
+            ]),
+            Vec::new(),
+        ),
+        "no group /G",
+    );
+    outside(
+        "a soft mask with a transfer function",
+        &with_gstate(
+            dict(&[
+                ("Type", name("ExtGState")),
+                (
+                    "SMask",
+                    dict(&[
+                        ("Type", name("Mask")),
+                        ("S", name("Luminosity")),
+                        ("G", Obj::Ref(0)),
+                        ("TR", function()),
+                    ]),
+                ),
+            ]),
+            vec![(
+                dict(&[
+                    ("Type", name("XObject")),
+                    ("Subtype", name("Form")),
+                    ("BBox", rect([0, 0, 612, 792])),
+                    ("Resources", dict(&[])),
+                    ("Group", dict(&[("S", name("Transparency"))])),
+                ]),
+                Some(b"1 g 0 0 612 792 re f".to_vec()),
+            )],
+        ),
+        "transfer function",
+    );
+}
+
+#[test]
+fn a_key_named_twice_is_outside_and_read_as_the_viewers_read_it() {
+    // A catalog with /PageMode twice: PDFium reads the last.
+    let mut p = base();
+    let root = match p.trailer.get("Root") {
+        Some(Obj::Ref(n)) => *n,
+        _ => unreachable!(),
+    };
+    if let Obj::Dict(d) = &mut p.objs.get_mut(&root).unwrap().0 {
+        d.push(("PageMode".to_owned(), name("UseNone")));
+        d.push(("PageMode".to_owned(), name("UseOutlines")));
+    }
+    let twice = write(&p);
+    outside("a key twice", &twice, "/PageMode more than once");
+    // Also when only the byte layers run: the profile is checked for every spec.
+    let r = run(
+        &twice,
+        &[
+            "--only",
+            "raw,qdf,carve,decode,text",
+            "--text",
+            "Ola Nordmann",
+        ],
+    );
+    assert_eq!(r.code, 2, "{}", r.out);
+    // A font whose /Encoding is named twice: the decode layer reads the last one, as PDFium
+    // does, and finds the name that it spells (a decoy first, the name last).
+    let diff = |names: &[&str]| {
+        let mut a = vec![Obj::Int(1)];
+        a.extend(names.iter().map(|n| name(n)));
+        dict(&[("Type", name("Encoding")), ("Differences", Obj::Array(a))])
+    };
+    let decoy = diff(&[
+        "X", "y", "z", "space", "Q", "u", "u", "x", "k", "k", "w", "w",
+    ]);
+    let real = diff(&[
+        "O", "l", "a", "space", "N", "o", "r", "d", "m", "a", "n", "n",
+    ]);
+    let font = Obj::Dict(vec![
+        ("Type".to_owned(), name("Font")),
+        ("Subtype".to_owned(), name("Type1")),
+        ("BaseFont".to_owned(), name("Helvetica")),
+        ("Encoding".to_owned(), decoy),
+        ("Encoding".to_owned(), real),
+    ]);
+    let mut p = base();
+    let f = add(&mut p, font, None);
+    add_content(
+        &mut p,
+        b"BT /F9 12 Tf 300 600 Td <0102030405060708090A0B0C> Tj ET",
+        &[("Font", "F9", Obj::Ref(f))],
+    );
+    let bytes = write(&p);
+    for only in ["raw,qdf,carve,decode,text", "decode"] {
+        let r = run(&bytes, &["--only", only, "--text", "Ola Nordmann"]);
+        assert_eq!(r.code, 1, "{only}\n{}", r.out);
+        assert!(r.out.contains("LEAK layer=decode"), "{only}\n{}", r.out);
+        assert!(r.out.contains("/Encoding more than once"), "{}", r.out);
+    }
+}
+
+#[test]
+fn every_object_and_reference_has_generation_zero() {
+    let good = write(&base());
+    let text = String::from_utf8_lossy(&good).into_owned();
+    // The font of the page as generation 1, its reference and its table entry too: a file
+    // that every reader reads alike, but not one that PDFium writes.
+    let p = base();
+    let font = *p
+        .objs
+        .iter()
+        .find(|(_, (v, _))| v.get("Type").and_then(Obj::name) == Some("Font"))
+        .unwrap()
+        .0;
+    let at = text.find(&format!("\r\n{font} 0 obj")).unwrap() + 2;
+    let gen1 = text
+        .replacen(&format!("{font} 0 obj"), &format!("{font} 1 obj"), 1)
+        .replace(&format!(" {font} 0 R"), &format!(" {font} 1 R"))
+        .replacen(
+            &format!("{at:010} 00000 n"),
+            &format!("{at:010} 00001 n"),
+            1,
+        );
+    assert_ne!(gen1, text);
+    outside("generation 1", gen1.as_bytes(), "generation 1");
+    // Only the references of generation 1 (to an object of generation 0).
+    let s = text.replace(&format!(" {font} 0 R"), &format!(" {font} 1 R"));
+    assert_ne!(s, text);
+    outside("a reference of generation 1", s.as_bytes(), "generation 1");
+}
+
+#[test]
+fn a_stream_that_nothing_uses_is_outside_also_a_cross_reference_stream() {
+    let mut p = base();
+    add(
+        &mut p,
+        dict(&[
+            ("Type", name("XRef")),
+            ("W", Obj::Array(vec![Obj::Int(1), Obj::Int(4), Obj::Int(4)])),
+            ("Size", Obj::Int(2)),
+            ("Index", Obj::Array(vec![Obj::Int(0), Obj::Int(2)])),
+            ("Filter", name("FlateDecode")),
+        ]),
+        Some(flate(&[0u8; 18])),
+    );
+    outside(
+        "a leftover cross-reference stream",
+        &write(&p),
+        "a cross-reference stream left from the file that was read",
+    );
+}
+
+#[test]
+fn a_character_map_holds_one_end_of_file_marker_at_its_end_and_no_other_file_syntax() {
+    let map = |tail: &str| {
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /X def 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <78> <0078> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end\n{tail}"
+        );
+        let d = vec![
+            ("Type", name("Font")),
+            ("Subtype", name("Type1")),
+            ("BaseFont", name("Helvetica")),
+            ("Encoding", name("WinAnsiEncoding")),
+            ("ToUnicode", Obj::Ref(1000)),
+        ];
+        with_font(
+            dict(&d),
+            &[(
+                dict(&[("Filter", name("FlateDecode"))]),
+                Some(flate(cmap.as_bytes())),
+            )],
+        )
+    };
+    // As an embedded CMap file ends: inside.
+    let r = checked(&map("%%EOF\n"));
+    assert_eq!(r.code, 0, "{}", r.out);
+    // %%EOF, then the syntax of objects and of a trailer: each one is found.
+    let bad = map("%%EOF\n3 0 obj << /Type /Page >>\ntrailer << /Root 1 0 R >>\n");
+    outside("an object header after %%EOF", &bad, "an object header");
+    outside("a trailer after %%EOF", &bad, "a trailer");
+    outside("%%EOF not at the end", &bad, "an end-of-file marker");
 }
