@@ -159,6 +159,11 @@ export class Sidebar {
     if (this.document?.doc === doc) this.thumbs?.invalidate(page);
   }
 
+  /** The pictures of any pages of a document may have changed: every thumbnail is drawn again. */
+  allPagesChanged(doc: number): void {
+    if (this.document?.doc === doc) this.thumbs?.invalidateAll();
+  }
+
   /** Forgets what is kept for a document that was closed. */
   forget(doc: number): void {
     this.outlines.delete(doc);

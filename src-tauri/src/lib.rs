@@ -725,9 +725,6 @@ struct LinkInfo {
     page: Option<u32>,
 }
 
-/// The scripts for which the engine of a document was asked for a font and had none to give
-/// (`partridge_engine_client::system_fonts` says which fonts it looks for). Text in those scripts,
-/// in a font the PDF does not carry, is drawn as blanks; the window tells the reader.
 /// Whether the engine of a document holds its whole file in memory. It does from the first change
 /// on, unless the file is over the save limit or memory is short; the window tells the reader when
 /// it does not, because then a change of the file on the disk can still cost the changes made here.
@@ -737,6 +734,9 @@ async fn pin_state(engine: State<'_, Engine>, doc: u64) -> Result<bool, CommandE
     blocking(move || pool.pin_state(doc)).await
 }
 
+/// The scripts for which the engine of a document was asked for a font and had none to give
+/// (`partridge_engine_client::system_fonts` says which fonts it looks for). Text in those scripts,
+/// in a font the PDF does not carry, is drawn as blanks; the window tells the reader.
 #[tauri::command]
 async fn missed_fonts(engine: State<'_, Engine>, doc: u64) -> Result<Vec<String>, CommandError> {
     let pool = engine.0.clone();

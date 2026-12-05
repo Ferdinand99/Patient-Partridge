@@ -1183,7 +1183,12 @@ export class App {
       api: forms,
       record: (edit) => this.recordFormEdit(tab, edit),
       pending: () => this.historyChanged(tab),
-      kept: () => tab.history.markUnsaved(),
+      kept: () => {
+        tab.history.markUnsaved();
+        // The fill may have changed fields on any page: every thumbnail is drawn again, also
+        // those of pages the main view has not shown.
+        this.sidebar.allPagesChanged(tab.doc);
+      },
       redrawn: (page) => this.sidebar.pageChanged(tab.doc, page),
     };
   }

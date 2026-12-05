@@ -234,6 +234,16 @@ export class ThumbnailList {
     if (this.enabled) this.scheduleRender();
   }
 
+  /**
+   * The pictures of any pages may have changed (a fill that changed other fields too): every
+   * thumbnail that is drawn is drawn again. Thumbnails that are not mounted have no picture yet.
+   */
+  invalidateAll(): void {
+    if (this.destroyed) return;
+    for (const m of this.mounted.values()) m.drawn = false;
+    if (this.enabled) this.scheduleRender();
+  }
+
   /** How many thumbnail elements exist right now. */
   get mountedCount(): number {
     return this.mounted.size;
