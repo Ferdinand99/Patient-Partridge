@@ -1067,7 +1067,10 @@ mod tests {
         assert_eq!(guard.verify(&mut |_| {}), Ok(()));
         assert!(!guard.touched());
         assert!(!guard.damaged());
-        assert_eq!(guard.contains_any(&[b"xxxx"], &mut |_| {}).ok(), Some(false));
+        assert_eq!(
+            guard.contains_any(&[b"xxxx"], &mut |_| {}).ok(),
+            Some(false)
+        );
     }
 
     #[test]

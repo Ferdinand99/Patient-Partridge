@@ -2055,7 +2055,9 @@ fn export_begin(
             "a page of the new document could not be read",
         );
     }
-    let ResponseBody::DocInfo { signatures, .. } = save::doc_info(&fresh, None, progress) else {
+    let ResponseBody::DocInfo { signatures, .. } =
+        save::doc_info(&fresh, None, save::Marks::default(), progress)
+    else {
         return Err(failed("the new document could not be looked at"));
     };
     let source_security = save::security_revision(document);

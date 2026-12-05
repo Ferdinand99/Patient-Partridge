@@ -2580,6 +2580,9 @@ fn a_document_that_forbids_changes_can_still_be_read_and_a_change_cannot_be_undo
 fn a_file_that_changed_in_place_stops_every_tool_that_reads_the_document_again() {
     let mut guard = engine();
     let e = &mut guard.0;
+    // A file that is not pinned (one over the limit, see `source`): its changes on the disk still
+    // reach the document. (A pinned file is in `tests/foundation.rs`.)
+    e.set_pin_limit_for_tests(0);
     for tool in [
         "delete",
         "move",
@@ -2673,6 +2676,7 @@ fn a_file_that_changed_in_place_stops_every_tool_that_reads_the_document_again()
         );
         ask(e, RequestBody::Close { doc });
     }
+    e.set_pin_limit_for_tests(partridge_protocol::MAX_SAVE_BYTES as u64);
 }
 
 #[test]
@@ -3234,6 +3238,9 @@ fn a_refusal_that_is_not_sure_does_not_call_the_document_damaged() {
 fn a_restore_that_cannot_start_leaves_the_copy_where_it_was_for_the_next_try() {
     let mut guard = engine();
     let e = &mut guard.0;
+    // A file that is not pinned (one over the limit, see `source`), so that a change of it on the
+    // disk still stops the engine from writing the document out.
+    e.set_pin_limit_for_tests(0);
     let original = kit::simple_pdf(3);
     let (doc, file) = open_doc(e, &original);
     let (_, token, _) = changed(page_op(
@@ -3275,6 +3282,7 @@ fn a_restore_that_cannot_start_leaves_the_copy_where_it_was_for_the_next_try() {
         .unwrap_err(),
         ErrorCode::SourceChanged
     );
+    e.set_pin_limit_for_tests(partridge_protocol::MAX_SAVE_BYTES as u64);
 }
 
 #[test]

@@ -299,6 +299,21 @@ impl FormEnv {
         self.scan.clone()
     }
 
+    /// True when the search found a reset or a hide anywhere in the document (or could not tell):
+    /// a fill is then made on a copy that can be put back (see `Engine::fill_field`).
+    pub fn holds_state_actions(&self) -> bool {
+        self.scan.holds_state_actions()
+    }
+
+    /// Describes the pages of the document as this environment sees them, with the values of the
+    /// fields as its form code reads them (see `changecheck`).
+    pub fn snapshot(
+        &self,
+        scope: &crate::changecheck::Scope,
+    ) -> Result<crate::changecheck::Snapshot, crate::changecheck::Unreadable> {
+        crate::changecheck::snapshot_raw(self.bindings, self.document, Some(self.handle), scope)
+    }
+
     fn open_with(
         bindings: &'static dyn PdfiumLibraryBindings,
         handle: FPDF_DOCUMENT,
@@ -372,13 +387,16 @@ impl FormEnv {
     }
 
     /// Sets one field. `name` is the name the caller saw at `ordinal`; if the widget there is not
-    /// that field any more the request is refused.
+    /// that field any more the request is refused. `reached` is set to the full name of the field
+    /// before the widget gets the focus: from then on the form's actions may run, and the change
+    /// is to be checked against that field (see `changecheck`).
     pub fn set(
         &self,
         index: u32,
         ordinal: u32,
         name: &str,
         value: &FormValue,
+        reached: &mut Option<String>,
     ) -> Result<(), Failure> {
         let page = self.load(index)?;
         let mut found = None;
@@ -419,6 +437,16 @@ impl FormEnv {
         // left: PDFium draws a new appearance for the widgets it has a page for, and a widget on a
         // page that is not loaded would keep its old one.
         let _siblings = self.siblings(&page, index, &annot, &field.name);
+        // The full name, not the one cut for the window: two fields that start alike are two.
+        // A name that cannot be read whole is no name to check a change against.
+        let full = page.string(|buffer, len| unsafe {
+            self.bindings
+                .FPDFAnnot_GetFormFieldName(self.handle, annot.handle, buffer, len)
+        });
+        let Some(full) = full else {
+            return Err(refused("the name of the field cannot be read"));
+        };
+        *reached = Some(full);
         let result = match (field.kind, value) {
             (FormFieldKind::Text, FormValue::Text(text)) => page.set_text(&annot, text),
             (FormFieldKind::Combo, FormValue::Text(text)) if field.has(field_flag::EDITABLE) => {
