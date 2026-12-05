@@ -2253,12 +2253,14 @@ fn has_entry_text(doc: &Doc, ad: &Obj, depth: usize) -> bool {
             .is_some_and(|p| has_entry_text(doc, doc.resolve(p), depth + 1))
 }
 
-/// Whether a value holds text: a string that is not blank, or a stream (rich text) or anything
-/// else that is not empty.
+/// Whether a value holds text: a string that is not blank, a name other than the off state (a
+/// name is text: PDFium reads a field name, a tooltip or a value that is a name as the text of the
+/// name, `#xx` escapes undone), or a stream (rich text) or anything else that is not empty.
 fn has_text(doc: &Doc, o: &Obj) -> bool {
     match doc.resolve(o) {
         Obj::Str(s) => s.iter().any(|b| !crate::strings::is_space(*b)),
-        Obj::Null | Obj::Name(_) | Obj::Bool(_) | Obj::Int(_) | Obj::Real(_) => false,
+        Obj::Name(n) => n != "Off" && n.chars().any(|c| !c.is_whitespace()),
+        Obj::Null | Obj::Bool(_) | Obj::Int(_) | Obj::Real(_) => false,
         Obj::Array(a) => !a.is_empty(),
         Obj::Dict(_) | Obj::Ref(_) => true,
     }
@@ -2498,8 +2500,10 @@ enum Over {
 
 /// The entries of a widget, own or inherited from its field, that a viewer shows or hands on as
 /// text: the value, the default value, the tooltip, the export name, the field name, the
-/// contents and the rich text.
-const WIDGET_TEXT: [&str; 7] = ["V", "DV", "TU", "TM", "T", "Contents", "RC"];
+/// contents, the rich text and rich value, and the options of a choice field (strings, or pairs
+/// of an export value and a shown text, which a viewer lists when the field is opened). A name is
+/// text in each of them (see [`has_text`]).
+const WIDGET_TEXT: [&str; 9] = ["V", "DV", "TU", "TM", "T", "Contents", "RC", "RV", "Opt"];
 
 /// The verdict on an annotation over a region: only a widget whose entries that carry text are
 /// all empty, and that has no action, may lie over a region. `note` says that the annotation
@@ -2531,7 +2535,7 @@ fn over_region(doc: &Doc, ad: &Obj, sub: &str, note: bool) -> Option<Over> {
                 .find(|k| cur.get(k).is_some_and(|v| has_text(doc, v)))
             {
                 return Some(Over::Leak(format!(
-                    "a Widget annotation has text in /{k} (its value, tooltip, name or contents), which a viewer shows on a hover or hands on with the form"
+                    "a Widget annotation has text in /{k} (its value, tooltip, name, contents or options), which a viewer shows on a hover or hands on with the form"
                 )));
             }
             match cur.get("Parent") {

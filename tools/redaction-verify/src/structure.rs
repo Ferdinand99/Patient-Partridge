@@ -129,6 +129,9 @@ impl Walk<'_> {
                     if RICH_KEYS.contains(&k.as_str()) {
                         self.rich_value(val, &here);
                     }
+                    if k == "/Differences" {
+                        self.differences(val, &here);
+                    }
                     // `/V` and `/DV` mean something else outside the form fields (the version of
                     // the encryption dictionary, for one).
                     let field_only = k == "/V" || k == "/DV";
@@ -237,6 +240,9 @@ impl Walk<'_> {
         }
     }
 
+    /// A string or name that is not text to qpdf: searched as bytes, and as text in each encoding
+    /// a reader may take it in (PDFDocEncoding or Latin-1, UTF-8, UTF-16), so that the
+    /// normalisation of [`crate::search::key`] applies to it too.
     fn binary(&mut self, value: &[u8], location: &str) {
         for h in self.ctx.set.search_value_bytes(value) {
             self.hits.push(Hit {
@@ -246,6 +252,24 @@ impl Walk<'_> {
                 location: location.to_owned(),
                 form: Some(h.form),
             });
+        }
+        for t in crate::search::text_forms(value) {
+            self.text(&t, location);
+        }
+    }
+
+    /// A `/Differences` array: the characters that its glyph names stand for, in order, are a
+    /// text that a font could show (a font that nothing draws with still names them).
+    fn differences(&mut self, val: &Value, here: &str) {
+        let Value::Array(a) = val else { return };
+        let text: String = a
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|s| s.strip_prefix('/').or_else(|| s.strip_prefix("n:/")))
+            .filter_map(crate::fonts::glyph_char)
+            .collect();
+        if !text.is_empty() {
+            self.text(&text, &format!("{here} (the glyph names, read as text)"));
         }
     }
 

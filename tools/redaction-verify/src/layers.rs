@@ -551,6 +551,31 @@ impl Pass<'_, '_> {
                 "decode: {place} has an operand that is not a clean PDF token (a number with a stray sign or letter, a name with a bad escape, a string that does not end), or an operator with other operands than the specification gives it (readers differ on those), and a viewer may read it differently, so the text may not have been read as it is drawn"
             ));
         }
+        if self.ctx.on(Layer::Decode) {
+            // The names of the content (marked-content tags and property names, resource names,
+            // `#xx` escapes undone) and the names, keys and strings of its dictionaries (the
+            // properties of marked content, such as /ActualText and /Alt), compared as text.
+            let mut found: BTreeSet<usize> = BTreeSet::new();
+            let mut values: std::collections::BTreeMap<Vec<u8>, &str> =
+                std::collections::BTreeMap::new();
+            for (what, value) in content_values(data) {
+                values.entry(value).or_insert(what);
+            }
+            for (value, what) in values {
+                for t in crate::search::text_forms(&value) {
+                    for h in self.ctx.set.search_value(&t) {
+                        if found.insert(h.needle) {
+                            push(
+                                self.rep,
+                                Layer::Decode,
+                                &h,
+                                format!("{place}, {what} in its content"),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let pieces = textdec::pieces(data);
         if !pieces
             .iter()
@@ -816,6 +841,79 @@ impl Pass<'_, '_> {
             }
         }
     }
+}
+
+/// The names of a content stream (operands, also in arrays) and the names, keys and strings of the
+/// dictionaries in it, each with what it is. Strings that operators show are read by the decode
+/// layer through the fonts and are not listed.
+fn content_values(data: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    use crate::content::Operand;
+    fn names(a: &Operand, out: &mut Vec<(&'static str, Vec<u8>)>) {
+        match a {
+            Operand::Name(n) => out.push(("a name", n.clone())),
+            Operand::Array(items) => items.iter().for_each(|x| names(x, out)),
+            _ => {}
+        }
+    }
+    fn walk(o: &Obj, out: &mut Vec<(&'static str, Vec<u8>)>) {
+        match o {
+            Obj::Name(n) => out.push(("a name in a dictionary", latin1(n))),
+            Obj::Str(s) => out.push(("a string in a dictionary", s.clone())),
+            Obj::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            Obj::Dict(d) => {
+                for (k, v) in d {
+                    out.push(("a key of a dictionary", latin1(k)));
+                    walk(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn latin1(s: &str) -> Vec<u8> {
+        s.chars().map(|c| c as u32 as u8).collect()
+    }
+    let mut out = Vec::new();
+    let mut inline: Vec<(usize, usize)> = Vec::new();
+    let base = data.as_ptr() as usize;
+    crate::content::for_each_op(data, &mut |op| {
+        op.args.iter().for_each(|a| names(a, &mut out));
+        if let Some((dict, image)) = op.inline {
+            let s = (image.as_ptr() as usize).saturating_sub(base);
+            inline.push((s, s + image.len()));
+            let text = [b"<< ".as_slice(), dict, b" >>"].concat();
+            if let Some((d, _)) = crate::pdfobj::parse(&text, 0) {
+                walk(&d, &mut out);
+            }
+        }
+    });
+    // Dictionaries outside strings and the data of inline images (in the order of the stream).
+    inline.sort_unstable();
+    let mut next = 0;
+    let mut i = 0;
+    while i < data.len() {
+        while next < inline.len() && inline[next].1 <= i {
+            next += 1;
+        }
+        if let Some(r) = inline.get(next).filter(|r| r.0 <= i) {
+            i = r.1;
+            continue;
+        }
+        match data[i] {
+            b'(' => {
+                i = crate::strings::parse_literal(data, i).map_or(i + 1, |(_, e, _)| e);
+            }
+            b'<' if data.get(i + 1) == Some(&b'<') => match crate::pdfobj::parse(data, i) {
+                Some((d, e)) => {
+                    walk(&d, &mut out);
+                    i = e.max(i + 2);
+                }
+                None => i += 2,
+            },
+            b'<' => i = crate::strings::parse_hex(data, i).map_or(i + 1, |(_, e)| e),
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 /// Why the bytes of an attached file are not searched in full by the byte layers: `None` for a PDF

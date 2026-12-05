@@ -127,7 +127,9 @@ struct Entry {
     patterns: Vec<Pattern>,
     /// The patterns of the text with all white space taken out (empty when that is the same).
     stripped: Vec<Pattern>,
-    /// The text normalised (NFKC) with white space folded, and with it taken out.
+    /// The key of the text (see [`key`]) with white space folded, and with it taken out.
+    key_folded: String,
+    key_stripped: String,
     folded_chars: Vec<char>,
     stripped_chars: Vec<char>,
 }
@@ -197,27 +199,268 @@ pub fn norm(text: &str) -> String {
     text.nfkc().collect()
 }
 
-/// White space, soft hyphens and zero-width characters: what a reader does not see between letters.
+/// White space: what separates words.
 fn is_blank(c: char) -> bool {
     c.is_whitespace()
-        || matches!(
-            c,
-            '\u{AD}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'
-        )
 }
 
-/// Normalised, with all white space folded to one space.
+/// Characters that a reader does not show, which can sit inside a word without changing what is
+/// seen: the format characters of Unicode (category Cf: the soft hyphen, zero-width space and
+/// joiners, bidirectional marks, the word joiner, the byte order mark, invisible operators, tags),
+/// variation selectors, the other default-ignorable code points, and the escape character that
+/// opens and closes a language code in a PDF text string. They are taken out of the needle and of
+/// every text before the two are compared.
+pub fn is_invisible(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1B | 0xAD
+            | 0x34F
+            | 0x600..=0x605
+            | 0x61C
+            | 0x6DD
+            | 0x70F
+            | 0x890..=0x891
+            | 0x8E2
+            | 0x115F..=0x1160
+            | 0x17B4..=0x17B5
+            | 0x180B..=0x180F
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x3164
+            | 0xFE00..=0xFE0F
+            | 0xFEFF
+            | 0xFFA0
+            | 0xFFF0..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0000..=0xE0FFF
+    )
+}
+
+/// Full case folding of one character, as far as it differs from lower case for text that has
+/// been through NFKC: `ß` is `ss`, a final sigma is a sigma.
+fn fold_case(c: char, out: &mut String) {
+    match c {
+        '\u{DF}' | '\u{1E9E}' => out.push_str("ss"),
+        '\u{3C2}' => out.push('\u{3C3}'),
+        _ => out.extend(c.to_lowercase()),
+    }
+}
+
+/// The form in which texts are compared: invisible characters taken out, NFKC, case folded, and
+/// then decomposed, so that a letter with a combining mark next to the phrase cannot hide it
+/// (two texts that are equal under NFKC and case folding have equal keys). The same function is
+/// applied to the needle and to every text that is searched.
+pub fn key(text: &str) -> String {
+    let visible: String = text.chars().filter(|c| !is_invisible(*c)).collect();
+    let mut folded = String::with_capacity(visible.len());
+    for c in visible.nfkc() {
+        fold_case(c, &mut folded);
+    }
+    folded.nfkd().filter(|c| !is_invisible(*c)).collect()
+}
+
+/// The key, with all white space folded to one space.
 pub fn fold_norm(text: &str) -> String {
-    let n: String = norm(text)
-        .chars()
-        .map(|c| if is_blank(c) { ' ' } else { c })
-        .collect();
-    fold_space(&n)
+    fold_space(&key(text))
 }
 
-/// Normalised, with all white space taken out.
+/// The key, with all white space taken out, and the hyphens that join two letters or digits (a
+/// word broken with a hyphen, a soft hyphen drawn as the hyphen glyph, as WinAnsiEncoding draws
+/// its code 255 octal).
 pub fn strip_norm(text: &str) -> String {
-    norm(text).chars().filter(|c| !is_blank(*c)).collect()
+    strip_key(&key(text))
+}
+
+/// [`strip_norm`] of a text that is a key already.
+fn strip_key(k: &str) -> String {
+    let chars: Vec<char> = k.chars().filter(|c| !is_blank(*c)).collect();
+    let mut out = String::with_capacity(chars.len());
+    for (i, c) in chars.iter().enumerate() {
+        let joins = matches!(c, '-' | '\u{2010}')
+            && i > 0
+            && chars[i - 1].is_alphanumeric()
+            && chars.get(i + 1).is_some_and(|n| n.is_alphanumeric());
+        if !joins {
+            out.push(*c);
+        }
+    }
+    out
+}
+
+/// A text string of PDF may carry a language code between two escape characters (ISO 32000-1,
+/// 7.9.2.2), which readers drop. The forms of `text` to search: as it is (the escape characters
+/// are invisible to [`key`]) and, when it has escapes, with each escaped span taken out.
+pub fn lang_variants(text: &str) -> Vec<String> {
+    let mut out = vec![text.to_owned()];
+    if text.contains('\u{1B}') {
+        let mut dropped = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(p) = rest.find('\u{1B}') {
+            dropped.push_str(&rest[..p]);
+            let after = &rest[p + 1..];
+            match after.find('\u{1B}') {
+                Some(q) => rest = &after[q + 1..],
+                None => rest = after,
+            }
+        }
+        dropped.push_str(rest);
+        out.push(dropped);
+    }
+    out
+}
+
+/// The bytes of `%xx` escapes undone (a `%` that is not followed by two hex digits stays).
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok();
+            if let Some(v) = hex
+                .filter(|h| h.bytes().all(|c| c.is_ascii_hexdigit()))
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The texts that bytes can be read as by a reader of PDF: Latin-1 (which PDFDocEncoding equals
+/// for letters), UTF-8 when they are valid, and UTF-16 (big endian with or without a byte order
+/// mark, little endian with one) when there is an even number of them.
+pub fn text_forms(b: &[u8]) -> Vec<String> {
+    let mut out: Vec<String> = vec![b.iter().map(|c| char::from(*c)).collect()];
+    if let Ok(s) = std::str::from_utf8(b) {
+        out.push(s.trim_start_matches('\u{FEFF}').to_owned());
+    }
+    let utf16 = |bytes: &[u8], be: bool| -> String {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| {
+                if be {
+                    u16::from_be_bytes(*p)
+                } else {
+                    u16::from_le_bytes(*p)
+                }
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(rest) = b.strip_prefix(&[0xFF, 0xFE]) {
+        out.push(utf16(rest, false));
+    } else if b.len() >= 2 && b.len().is_multiple_of(2) {
+        out.push(utf16(b.strip_prefix(&[0xFE, 0xFF]).unwrap_or(b), true));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Bytes as text: UTF-8 when they are, else Latin-1.
+fn bytes_text(b: &[u8]) -> String {
+    match std::str::from_utf8(b) {
+        Ok(s) => s.to_owned(),
+        Err(_) => b.iter().map(|c| char::from(*c)).collect(),
+    }
+}
+
+/// The decoded forms of a value that may be a URI (a link, a file specification, the target of an
+/// action, a resource of XMP): percent escapes undone, again until nothing changes (at most three
+/// times, for an escape of an escape), and `+` read as a space (as in the query of a URL and the
+/// headers of a `mailto:` address). Each form is a superset reading; the value as it is is not
+/// among them.
+pub fn uri_variants(value: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if !value.contains('%') && !value.contains('+') {
+        return out;
+    }
+    let mut stages = vec![value.to_owned()];
+    let mut cur = value.to_owned();
+    for _ in 0..3 {
+        let next = bytes_text(&percent_decode(&cur));
+        if next == cur {
+            break;
+        }
+        stages.push(next.clone());
+        cur = next;
+    }
+    for (i, s) in stages.iter().enumerate() {
+        if i > 0 {
+            out.push(s.clone());
+        }
+        if s.contains('+') {
+            let spaced = s.replace('+', " ");
+            out.push(spaced.clone());
+            // `+` as a space, then the escapes undone (form encoding: `%2B` stays a plus).
+            let decoded = bytes_text(&percent_decode(&spaced));
+            if decoded != spaced {
+                out.push(decoded);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out.retain(|s| s != value);
+    out
+}
+
+/// A text ready to be compared: its key with white space folded, and with it taken out.
+struct Keyed {
+    folded: String,
+    stripped: String,
+}
+
+impl Keyed {
+    fn new(text: &str) -> Self {
+        let k = key(text);
+        Keyed {
+            folded: fold_space(&k),
+            stripped: strip_key(&k),
+        }
+    }
+
+    /// The offset of the needle in this text (folded form first), if it is there.
+    fn find(&self, e: &Entry) -> Option<usize> {
+        let folded = if e.key_folded.is_empty() {
+            None
+        } else {
+            self.folded.find(e.key_folded.as_str())
+        };
+        folded.or_else(|| {
+            if e.key_stripped.is_empty() {
+                None
+            } else {
+                self.stripped.find(e.key_stripped.as_str())
+            }
+        })
+    }
+}
+
+/// The forms of a text to compare: each language-code reading, and (with `uri`) each decoded URI
+/// reading of it.
+fn keyed_forms(text: &str, uri: bool) -> Vec<Keyed> {
+    let mut raws = vec![text.to_owned()];
+    if uri {
+        raws.extend(uri_variants(text));
+    }
+    raws.iter()
+        .flat_map(|r| lang_variants(r))
+        .map(|r| Keyed::new(&r))
+        .collect()
 }
 
 /// The text with every hyphen that is followed by a space (a line break) taken out together with
@@ -363,6 +606,33 @@ pub fn strip_markup(s: &str, gap: &str) -> String {
     out
 }
 
+/// The values of the attributes in the tags of rich text or XML, with entities decoded.
+pub fn markup_attributes(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(lt) = rest.find('<') {
+        let tag = &rest[lt + 1..];
+        let end = tag.find('>').unwrap_or(tag.len());
+        let mut body = &tag[..end];
+        while let Some(eq) = body.find('=') {
+            let after = body[eq + 1..].trim_start();
+            let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+                body = &body[eq + 1..];
+                continue;
+            };
+            let inner = &after[1..];
+            let close = inner.find(q).unwrap_or(inner.len());
+            let v = strip_markup(&inner[..close], "");
+            if !v.is_empty() {
+                out.push(v);
+            }
+            body = inner.get(close + 1..).unwrap_or("");
+        }
+        rest = tag.get(end + 1..).unwrap_or("");
+    }
+    out
+}
+
 fn entity(name: &str) -> Option<char> {
     match name {
         "amp" => Some('&'),
@@ -401,6 +671,8 @@ impl NeedleSet {
                         } else {
                             patterns(&stripped_text, &features)
                         },
+                        key_folded: fold_norm(text),
+                        key_stripped: strip_norm(text),
                         folded_chars: fold_norm(text).chars().collect(),
                         stripped_chars: strip_norm(text).chars().collect(),
                     }
@@ -495,8 +767,9 @@ impl NeedleSet {
     pub fn search_text(&self, text: &str) -> Vec<BufHit> {
         let mut out = Vec::new();
         let folded = fold_space(text);
-        let nfolded = fold_norm(text);
-        let nstripped = strip_norm(text);
+        // The keys of the text (invisible characters out, NFKC, case folded), of each reading of
+        // its language codes and of the URIs in it.
+        let keyed = keyed_forms(text, true);
         for e in &self.entries {
             for off in find_all(text.as_bytes(), e.text.as_bytes()) {
                 out.push(BufHit {
@@ -509,23 +782,20 @@ impl NeedleSet {
                 });
             }
             let want = fold_space(&e.text);
-            for (hay, want) in [
-                (&folded, want),
-                (&nfolded, fold_norm(&e.text)),
-                (&nstripped, strip_norm(&e.text)),
-            ] {
-                if !want.is_empty() {
-                    for off in find_all(hay.as_bytes(), want.as_bytes()) {
-                        out.push(BufHit {
-                            needle: e.index,
-                            offset: off,
-                            form: Form {
-                                encoding: Encoding::Utf8,
-                                via: Via::Folded,
-                            },
-                        });
-                    }
-                }
+            let mut offsets: Vec<usize> = Vec::new();
+            if !want.is_empty() {
+                offsets.extend(find_all(folded.as_bytes(), want.as_bytes()));
+            }
+            offsets.extend(keyed.iter().filter_map(|k| k.find(e)));
+            for off in offsets {
+                out.push(BufHit {
+                    needle: e.index,
+                    offset: off,
+                    form: Form {
+                        encoding: Encoding::Utf8,
+                        via: Via::Folded,
+                    },
+                });
             }
         }
         // The folded form repeats the direct one, so only the most exact form of a needle is
@@ -638,20 +908,39 @@ impl NeedleSet {
                 });
             }
         }
+        // The values of attributes (`rdf:resource`, `href`, `alt`), which the text above leaves
+        // out with the tags: entities decoded, and read as URIs too.
+        for v in markup_attributes(text) {
+            for h in self.search_value(&v) {
+                out.push(BufHit {
+                    form: Form {
+                        encoding: Encoding::Utf8,
+                        via: Via::Markup,
+                    },
+                    ..h
+                });
+            }
+        }
         out.sort();
         out.dedup_by_key(|h| h.needle);
         out
     }
 
-    /// Searches a decoded value from the document structure. Text values are compared as text;
-    /// binary strings as bytes.
+    /// Searches a decoded value from the document structure (a string, a name or a key). Text
+    /// values are compared as text: as they are, and by their keys (see [`key`]) in each reading
+    /// of their language codes and, for a value that may be a URI (any value, since a link, a file
+    /// specification, the target of an action or a form are all strings), with its escapes undone
+    /// (see [`uri_variants`]); white space folded and taken out. Binary strings are compared as
+    /// bytes ([`NeedleSet::search_value_bytes`]).
     pub fn search_value(&self, value: &str) -> Vec<BufHit> {
         let mut out = Vec::new();
+        let mut keyed: Option<Vec<Keyed>> = None;
         for e in &self.entries {
             let at = value.find(e.text.as_str()).or_else(|| {
-                // Another Unicode form of the same text (NFC against NFD, ligatures).
-                let hay = fold_norm(value);
-                hay.find(fold_norm(&e.text).as_str())
+                keyed
+                    .get_or_insert_with(|| keyed_forms(value, true))
+                    .iter()
+                    .find_map(|k| k.find(e))
             });
             if let Some(off) = at {
                 out.push(BufHit {
@@ -837,5 +1126,90 @@ mod more_tests {
                 .len(),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod normal_form_tests {
+    use super::*;
+
+    fn found(value: &str) -> bool {
+        let set = NeedleSet::new(&[(0, "Ola Nordmann")], Features::default());
+        !set.search_value(value).is_empty()
+    }
+
+    #[test]
+    fn invisible_characters_language_codes_and_case_do_not_hide_a_phrase() {
+        for v in [
+            "Ola Nord\u{AD}mann",
+            "Ola Nord\u{200B}mann",
+            "Ola\u{200E} Nord\u{2060}mann\u{FE0F}",
+            "\u{FEFF}Ola Nordmann",
+            "Ola \u{1B}no\u{1B}Nordmann",
+            "Ola \u{1B}nb-NO\u{1B}Nord\u{1B}mann",
+            "OLA NORDMANN",
+            "ola nordmann",
+            "\u{FF2F}la Nordmann",
+            "Ola Nord-mann",
+            "OlaNordmann",
+            // A combining mark after the last letter: decomposed, it cannot take the letter.
+            "Ola Nordmann\u{301}",
+        ] {
+            assert!(found(v), "{v:?}");
+        }
+        // The escaped span of a language code is taken out, and also read as it is.
+        assert!(found("Ola \u{1B}Nordmann\u{1B}"));
+        // Other names stay other names.
+        for v in ["Ola Nordberg", "Kari Nordmann", "Ola Nord-berg mann"] {
+            assert!(!found(v), "{v:?}");
+        }
+        // The needle is normalised the same way.
+        let set = NeedleSet::new(&[(0, "STRASSE")], Features::default());
+        assert!(!set.search_value("Hauptstra\u{DF}e").is_empty());
+        let set = NeedleSet::new(&[(0, "Ola\u{AD} Nordmann")], Features::default());
+        assert!(!set.search_value("ola nordmann").is_empty());
+    }
+
+    #[test]
+    fn a_phrase_in_an_escaped_uri_is_found() {
+        for v in [
+            "https://example.invalid/?n=Ola%20Nordmann",
+            "https://example.invalid/%4F%6C%61%20%4E%6F%72%64%6D%61%6E%6E",
+            "https://example.invalid/Ola%4Eordmann",
+            "https://example.invalid/search?q=Ola+Nordmann",
+            "mailto:Ola%20Nordmann%20%3Cola@example.invalid%3E",
+            "mailto:ola@example.invalid?subject=Ola%2BNordmann",
+            "https://example.invalid/?n=Ola%2520Nordmann",
+            "https://example.invalid/?n=Ola%252520Nordmann",
+        ] {
+            assert!(found(v), "{v:?}");
+        }
+        assert!(!found("https://example.invalid/?n=Ola%20Nordberg"));
+        assert_eq!(uri_variants("plain"), Vec::<String>::new());
+        assert_eq!(
+            uri_variants("a%2541"),
+            vec!["a%41".to_owned(), "aA".to_owned()]
+        );
+    }
+
+    #[test]
+    fn attributes_of_markup_are_read() {
+        let set = NeedleSet::new(&[(0, "Ola Nordmann")], Features::default());
+        let xmp = "<rdf:li rdf:resource=\"https://example.invalid/Ola%20Nordmann\"/>";
+        assert!(!set.search_markup(xmp).is_empty());
+        let xmp = "<x a='Ola&#32;Nordmann'/>";
+        assert!(!set.search_markup(xmp).is_empty());
+        assert_eq!(
+            markup_attributes("<a href=\"x&amp;y\" b='z'>t</a>"),
+            ["x&y", "z"]
+        );
+    }
+
+    #[test]
+    fn bytes_are_read_in_each_encoding_of_text() {
+        let forms = text_forms(b"\xFE\xFF\x00O\x00l\x00a");
+        assert!(forms.iter().any(|f| f == "Ola"), "{forms:?}");
+        let forms = text_forms(b"Nord\xADmann");
+        assert!(forms.iter().any(|f| f == "Nord\u{AD}mann"), "{forms:?}");
     }
 }
