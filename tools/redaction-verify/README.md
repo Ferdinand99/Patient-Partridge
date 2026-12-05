@@ -1,0 +1,353 @@
+# redaction-verify
+
+An independent check that redacted content is gone from a saved PDF. It is a test and CI tool: it
+takes the saved file and a list of things that must not be in it, and looks for them everywhere a
+PDF can keep a copy. The main program uses no PDF library. The x-ray copy of the regions (below) is
+drawn with Poppler, and with PDFium as an extra signal in a helper process. Exit status 0 needs
+Poppler.
+
+The tool runs only in tests, in CI and on corpus runs. It is not part of the app and does not ship
+with it.
+
+```
+redaction-verify --spec spec.json file.pdf
+redaction-verify --text "secret phrase" --region 1:72,400,122,450:0:000000 file.pdf
+```
+
+Exit status: 0 clean, 1 a leak was found, 2 the check could not be done. A tool that is missing or
+fails, a file that qpdf cannot read, a stream or font that cannot be read, content that the check
+does not fully understand: each is a problem, and a report with a problem is never clean. A leak
+that is found as well gives exit status 1. Needle values are never printed (a hit names the kind,
+the position and the start of a digest) unless `--show-values` is given.
+
+## What it looks at
+
+| layer       | what is searched                                                                  |
+|-------------|-----------------------------------------------------------------------------------|
+| `raw`       | the bytes of the file as written                                                  |
+| `qdf`       | a copy that qpdf has normalised: streams decompressed, object streams opened      |
+| `carve`     | every stream found by scanning the bytes (old revisions, orphans, object streams, attached files) |
+| `decode`    | the text that every content stream shows, read through the fonts of the file      |
+| `text`      | what Poppler `pdftotext` reads from the pages                                     |
+| `structure` | the decoded strings, names and keys of the document, XMP, and forbidden keys      |
+| `images`    | hashes of every image, and the redacted regions (samples, renders, text positions)|
+| `fonts`     | traces of removed text that stay in a subset font (only with `--fonts`)           |
+
+`decode` reads each content stream in the order of the stream and in the order of the page (lines
+from the top, then from the left), so words that were drawn in another order than they are read are
+found. A word hyphenated at the end of a line is found too.
+
+A spec with a region needs the `images` layer: a run that leaves it out (`--only`, `--skip`) has not
+checked the region, and is "could not check".
+
+A stream ends where its `/Length` says, when `endstream` follows there, as every reader takes it,
+whatever the stream holds (the bytes `endstream` in a comment, say). A stream without a `/Length`
+that can be read, or whose `/Length` does not end at `endstream`, is read by each reader in its own
+way: that is "could not check".
+
+Attached files (`/Type /EmbeddedFile`, or a stream that an `/EF` dictionary names) are carved by
+what the structure says, whatever keys they have: a PDF is opened and its streams carved in turn
+(up to 8 files deep), and plain text is searched as it is. An attachment nested deeper, an
+encrypted PDF, and anything else (a zip archive such as an office document, other compressed or
+binary data, text in UTF-16) are "could not check", unless the spec forbids `/EmbeddedFiles` (as a
+scrub does), which makes the attachment a leak of the `structure` layer.
+
+## Time limits
+
+Every call of qpdf, Poppler and the PDFium helper has a time limit, and all the calls for one file
+share a budget.
+
+| setting | environment variable | flag | default |
+|---|---|---|---|
+| one call | `VERIFIER_TOOL_TIMEOUT` (seconds) | `--tool-timeout SECS` | 120 s |
+| all calls for the file | `VERIFIER_FILE_BUDGET` (seconds) | `--file-budget SECS` | 900 s |
+| the walk over the content of a region page | | `--walk-steps N`, `--walk-budget SECS` | 100 000 000 steps, 120 s |
+
+A flag wins over the variable. A call that runs over, or that is still running when the budget is
+used up, is killed together with everything it started, and the run ends with exit status 2 and a
+message that names the tool and the setting. On Unix the tool runs in a process group of its own,
+and the group is killed, also after a normal end. On Windows a job object holds the tool and all
+its descendants, and ends them on a timeout and after a normal end. A process that starts a session
+of its own on Unix (`setsid`) is out of reach. That holds even when another layer has found a leak:
+the file was not fully checked, so no report is given. A value must be a number above 0 (a fraction
+is allowed). In the library, `Options::tool_timeout` and `Options::file_budget` carry the same
+settings.
+
+## Regions
+
+A region (`{"page": 1, "rect": [x0, y0, x1, y1], "fill": "#000000"}`) is a rectangle of the page,
+in its default user space, that was redacted.
+
+**The contract.** Once the box that redacts is taken away, neither renderer draws anything inside
+the region: not with the colours, clips, masks, transparency, render modes, optional content and
+hidden annotations that the file has, and not with all of them taken away. No text that Poppler
+extracts lies inside the region, whether it draws ink or not. Every sample of an image under the
+region has the fill colour of the region, and its masks are one value there; an image may stay
+under the region only like a page background (it holds the whole region, with no clip or soft mask
+that cuts into it). No annotation over the region has text that a viewer shows. This is what the
+redaction engine must leave, and it is stricter than "the page looks black there".
+
+Before the region is checked, the tool's own reading of the file is held against qpdf's and
+Poppler's (see "The parser is not the judge" below). Then a region must pass five checks.
+
+1. **The render.** The page as it is, drawn by Poppler (`pdftoppm`) at 144 dpi, is the fill colour
+   inside the region (an edge of two device pixels is left out). With no fill named, it is one
+   colour. This says that the box is there.
+2. **The images.** Every image that is drawn over the region (in the page content, forms, every
+   state of every annotation appearance, the icons of widgets, soft mask groups and Type 3 glyph
+   procedures), also one that is turned, is decoded with its soft mask (`/SMask`) and its stencil
+   mask (`/Mask`), and every sample whose square overlaps the region (less half a point at the
+   edge, the edge that the x-ray render leaves out) must have the fill colour of the region (a
+   gray image: the fill must be a gray, and its value). The masks must be one value there. A
+   colour key mask is a function of the samples, which are checked anyway. Only samples in
+   `DeviceGray` or `DeviceRGB` (or a JPEG, which decodes to gray or RGB), with no `/Decode` array
+   that maps them elsewhere, can be compared with a colour: an image in another colour space under
+   a region, and any image under a region that names no fill, is "could not check". A stencil mask
+   (`/ImageMask`) paints the colour of the moment: its samples must be one value. An inline image
+   is checked the same way when it has no filter and no mask. A JPEG is compared only in the blocks
+   that lie wholly under the region (8 x 8 samples, 16 x 16 with subsampled colour, with the
+   samples that take colour from a neighbour block), with a tolerance from the quantisation tables
+   that its components use, capped at 12 levels of 255 (about libjpeg quality 15).
+3. **The walk.** One interpreter walks the content of the page with a complete graphics state, and
+   follows forms, soft mask groups, every state of every annotation appearance, the icons of
+   widgets and the glyph procedures of Type 3 fonts. It finds the images and where they are drawn
+   (check 2), the fills and strokes that carry nothing about a region (below), the shadings that
+   can reach a region, the annotations that a viewer draws from their own entries or whose text a
+   viewer shows, the glyphs shown on the page, and whatever is outside the strict profile (below).
+4. **The x-ray render.** The tool writes an x-ray copy of the file in which nothing is left that
+   could hide drawn content, and has Poppler and PDFium draw each region page of it at 144 dpi.
+   Every pixel inside the region (less an edge of one pixel, half a point) must be white in both.
+   A pixel that is not is a leak: something is drawn there.
+5. **The text positions.** Poppler (`pdftotext -bbox`) reads each region page of the x-ray copy,
+   and of the file as it is, and a word whose box overlaps the region (less the same half-point
+   edge) is a leak, whatever the spec names. That holds for text that draws no ink: invisible text
+   (render mode 3), white text, glyphs with empty outlines, text that a clip or the box of a form
+   hides, text in the group of a soft mask. A word box is the union of the boxes of its glyphs
+   (advance across, the ascent and descent of the font up and down); a turned or slanted word
+   counts by the bounds of its box. Every word that Poppler reads on the page of the file must lie
+   inside a word that it reads at the same place in the x-ray copy (which only adds to the page);
+   one that does not means that the page the check looked at is not the page Poppler shows, and is
+   "could not check". When pdftotext fails, reports an error, writes no page, or gives a word
+   without a box, or a page of another size, the check is "could not check". This check sees what
+   Poppler extracts: Poppler drops the small characters of a page (an advance under 3 points across
+   and down) after the first 50 000, so a region page that shows more than 50 000 glyphs that may
+   be that small (a glyph whose width is not known counts) is "could not check".
+
+An annotation that is not a widget, lies over the region and has text that a viewer shows on a hover
+or a click (`/Contents`, `/RC`, `/T`, `/Subj`, or a pop-up) is a leak, whatever its appearance draws
+(FreeText, Text, Square and every other markup annotation). The engine deletes every annotation that
+meets a region.
+
+### The parser is not the judge
+
+The region check reads a copy of the file that qpdf wrote, through the tool's own parser, and
+Poppler and PDFium draw a copy that this parser built. So before the regions are checked:
+
+- every object that qpdf lists in its copy (`qpdf --show-xref`) must be one that the parser read, at
+  the offset where qpdf put it, and the parser must read no object that qpdf does not list; an
+  object that the parser cannot read (nested deeper than it reads, say) is never dropped in
+  silence;
+- every stream of the copy must end where its `/Length` says;
+- the page tree must be read in full, and Poppler (`pdfinfo`) must count as many pages, with the same
+  media box on each, in the same order; a `/Contents` entry that names no stream is a problem;
+- qpdf must not have had to repair the file to write its copy (exit status 3: a page tree that
+  Poppler reads another way, say);
+- the file must have one revision: the regions are checked on the pages of the last one, and an
+  earlier revision is a cut of the file away (more than one `%%EOF`, `startxref`, trailer or
+  cross-reference stream, or a `/Prev`). The engine's redaction writes the whole file again, so its
+  outputs have one.
+
+Any of these that fails is "could not check". The text positions of the file as it is (check 5)
+need no parser of the tool at all.
+
+### The x-ray copy
+
+It is written by the tool's own code from the objects of the qpdf-normalised file, never by PDFium.
+Every content stream that a page, form, annotation appearance, pattern or Type 3 glyph can draw is
+rewritten operator by operator:
+
+- the text render modes 3 and 7 (invisible) become 0, and 4 to 6 lose their clip;
+- the clip operators `W` and `W*` are dropped;
+- every colour becomes black, in any colour space, a pattern colour too (so a pattern fill is a
+  solid black fill);
+- marked content is dropped;
+- an image (`Do` of an image, an inline image) that is like a page background is dropped (see
+  "Images"), and every other one is ink over its square;
+- a `d1` glyph box of a Type 3 procedure becomes `d0`, so that no renderer caches the glyph in a
+  bitmap that clips it;
+- the box that redacts, a page background that holds the region, and at most two rules across it
+  are taken away (`n`), so that what they cover shows;
+- a shading painted with `sh` is dropped when it cannot reach a region, and made black when it can.
+
+And in the rest of the file:
+
+- every graphics state has constant alpha 1, no soft mask, no blend mode, no transfer function, so
+  what a soft mask would shape is drawn in full; the group of every soft mask that the walk saw set
+  is drawn as a form of its own where it was set, so that what it paints and the text in it are
+  drawn and read;
+- every image object is replaced by an image mask of one sample that paints, and an inline image by
+  a fill of its square: an image is ink over all of its square (see "Images" below);
+- optional content is gone (`/OCProperties` and every `/OC`), so every layer is on;
+- pages have no `/CropBox`, `/UserUnit` or transparency `/Group`;
+- annotations have no Invisible, Hidden, NoView or ToggleNoView flag and no opacity, and every
+  state of every appearance (`/N`, `/R`, `/D`, every `/AS` state, the `/MK` icons) is added as an
+  annotation of its own, so that both renderers draw all of them;
+- the `/BBox` of every form that the walk saw drawn is widened to hold the whole page wherever it
+  is drawn, so that what the box clips away is drawn too (text that `pdftotext` reads but no viewer
+  shows, for example). An annotation appearance keeps its box, because its box places it on the
+  page; a copy of it with the wide box is drawn from the page content, where the walk placed it,
+  and a form of the page that is also an appearance is drawn through that copy.
+
+Whatever the rewrite cannot neutralise with certainty is "could not check": an operator that is not
+in the specification (also between `BX` and `EX`), an operand that is not clean, an inline image
+whose end is in doubt, a stream that cannot be decoded, a shading of a type other than 2 or 3 that
+can reach a region, a form drawn with a matrix that collapses it.
+
+### Images
+
+An image can hide a picture in two ways: in its samples, and in where it is drawn (many small
+images of one colour can spell a name; one image of one colour painted through a clip or a soft
+mask draws the shape of the clip or the mask). The tool closes both:
+
+- **The samples.** Every placement of an image that meets a region is compared sample by sample
+  with the fill colour of the region, with its soft mask and its stencil mask (check 2). A secret
+  that is only in the soft mask or the stencil mask of an otherwise blank image is a leak.
+- **The placements.** In the x-ray copy every image is ink over all of its square, and the clips and
+  soft masks are gone, so the shape that the placements make is drawn. A placement is left out of
+  the x-ray copy only when it is like a page background, for every region it meets: its square
+  holds the whole region (less the edge of the render), it is drawn with no clip that cuts into
+  the region and no soft mask, and no sample under the region differs from the fill colour (its
+  masks: from one value). That is the image the engine leaves when it blanks the pixels of a
+  picture that runs across the region. Such an image paints one colour over all of the region and
+  can carry no shape there.
+- An image under a region that is not fully compared is "could not check": one that cannot be
+  decoded (a filter that the tool does not decode, JPX, JBIG2, CCITT), one in a colour space whose
+  samples cannot be compared with a colour, any image under a region that names no fill colour, a
+  JPEG whose blocks the edge of the region cuts, an inline image with a filter or a mask, an image
+  drawn with a matrix that collapses it, an image drawn through a tiling pattern (also through a
+  pattern, a form or a Type 3 glyph inside the pattern), and an image of a Type 3 glyph whose place
+  is not known. When the placement of such an image is like a page background, it is left out of
+  the x-ray copy (the problem makes the result exit status 2); otherwise it is ink, and a leak.
+
+The cost: an image that lies partly or wholly inside a region and does not hold it (a picture whose
+edge or corner is inside the region, even when its samples there are the fill colour) is ink in the
+x-ray render, and a leak. The engine removes an image that a region meets in this way, or blanks a
+picture that runs across the whole region.
+
+### The two renderers
+
+Poppler and the tool's own code are the judge; PDFium is a veto.
+
+- Exit status 0 needs every layer clean, the Poppler render of the x-ray copy clean, the PDFium
+  render clean, and no problem.
+- PDFium can only add a leak (exit 1) or a problem (exit 2). A PDFium render that is clean never
+  counts when Poppler failed, is missing or could not draw the page: that is exit 2.
+- A PDFium helper or library that is missing or fails, a render of another size, a helper that runs
+  over its time limit: exit 2. No flag gives exit 0 with Poppler alone, in CI or anywhere else.
+- PDFium runs in a program of its own, `redaction-verify-pdfium`, which gets the x-ray copy only,
+  with the same time limits as the other tools. It uses the PDFium build of the app
+  (`pdfium.lock.json`, fetched and checked by `scripts/fetch-pdfium.mjs`). The library folder is
+  `--pdfium-dir`, the variable `VERIFIER_PDFIUM_DIR`, or `vendor/pdfium/<platform>` of the
+  repository; the helper is found next to the verifier, or named by `VERIFIER_PDFIUM_HELPER`.
+
+Why both: what can say "clean" must not share code with the engine. If the engine's PDFium misses an
+object, a PDFium render would often miss it too, and a leak would pass. Poppler and the tool's own
+interpreter are other code with other faults. PDFium is still there because it is what a user sees
+in the app and in Chrome, so a leak that only PDFium shows is the one most likely to be noticed.
+
+### Geometry that carries nothing
+
+The x-ray copy takes away paint that tells nothing about what was under a region, when it is
+painted with no clip that cuts into the region and no soft mask:
+
+- the box that redacts: one rectangle that is the region (within half a pixel of the render), in
+  the colour that the region names;
+- one rectangle in one device colour that holds the whole region (a page background, the shading
+  of a table cell);
+- at most two horizontal or vertical lines, or rectangles, at most 2 points thick, that cross the
+  whole region from one side to the other (a table rule and an underline), when they are solid,
+  have no constant alpha or blend mode, and are not clipped to the region on their own axis. A
+  third rule, and every one after it, stays: many rules are a picture (a bar code).
+
+Everything else that is painted stays in the x-ray copy and is drawn.
+
+### The strict profile and the causes of exit status 2
+
+The region check gives exit status 0 only for pages that lie inside a profile that the tool
+understands fully (`src/profile.rs`). What is outside it is "could not check", never a pass:
+
+- an operator that is not one of the specification (Table A.1), or with other operands than the
+  specification gives (Poppler reads extra operands from the last ones, others from the first), a
+  number that a strict reader does not accept (`1+19000`, `110.-0`, `1e5`), a name with a bad
+  escape, a string that does not end;
+- a `/Matrix`, `/BBox`, `/Rect`, `/MediaBox` or `/FontMatrix` that is not exactly six or four
+  finite numbers, and a form without a `/BBox`;
+- a resource that cannot be found: a font, a form or image, a graphics state, a pattern, a shading;
+- a Type 3 font whose `/FontMatrix` turns, skews or collapses its glyphs, whose `/Widths` do not fit
+  `/FirstChar`..`/LastChar`, or whose shown codes are not named by `/Differences` or have no
+  procedure, and Type 3 text whose place is not known;
+- an annotation with the NoRotate flag on a turned page, when its rectangle widened by its longer
+  side meets a region (a viewer turns it back about a corner); the engine deletes every annotation
+  whose widened rectangle meets a region, so the app's own files do not meet this rule;
+- a shading of a type other than 2 or 3 (`sh`) that can reach a region; the engine removes whole
+  shading objects that meet a region, so the app's own files do not meet it;
+- an annotation that a viewer draws from its own entries (no appearance, or one that the viewer
+  makes again), over a region, when it has no text (with text it is a leak);
+- every image that is not covered, as above, and an image under a region that names no fill;
+- everything in "The parser is not the judge": an object the tool's parser cannot read, a stream
+  whose `/Length` does not end at `endstream`, a page tree that qpdf repairs or that Poppler reads
+  otherwise (page count, media boxes, or a word of the file that the x-ray copy does not have), a
+  `/Contents` entry that is not a stream, a file with more than one revision;
+- a region page that shows more than 50 000 glyphs with an advance under 3 points (Poppler's text
+  extraction keeps such characters only up to that);
+- a walk that needs more steps or time than its budget, a region too small to leave a pixel after
+  the edge, a page too large to render, a render that fails or that Poppler reports an error for;
+- text positions that Poppler cannot give (check 5).
+
+Fonts are not in the profile: their widths, boxes, encodings and programs are not read for where
+the ink is, and no font is refused (except a Type 3 font, whose procedures the walk follows). The
+renderers draw the text of the x-ray copy, and its ink decides.
+
+Name the fill colour: without it the samples of an image under the region cannot be compared with
+anything (that is "could not check"), and a box of any colour cannot be told from a region that was
+not redacted.
+
+## Known limits
+
+- A space draws nothing and is no word, so a space inside a region is not a leak. A glyph that
+  maps to a space and draws a letter is ink in the x-ray render.
+- The text positions are word boxes: a word that only reaches into the region by the box of its
+  font (a line above or below set tight) counts, and the engine removes such glyphs too.
+- A clip path through which nothing is painted draws nothing, so it is not a leak.
+- A composite font without `ToUnicode`, an embedded symbolic font without an encoding or
+  `ToUnicode`, and a Type 3 font whose glyph names are not glyph names make the text shown with
+  them "could not check" in the text layers: the font program is not parsed for characters.
+- A `ToUnicode` map into a private use area (U+E000 to U+F8FF, planes 15 and 16) says nothing about
+  the glyph and is read as unmapped.
+- A phrase over the text of a page and the text of a form it draws, or over two annotation
+  appearances, is not joined. A word that one glyph of a Type 3 font draws is a gap of at most three
+  characters.
+- The text-position check sees what Poppler extracts. A glyph that Poppler maps to nothing it can
+  output (no word) is left to the x-ray ink and to the text layers of a needle.
+- An image whose edge or corner lies inside a region is a leak even when its samples there are the
+  fill colour (see "Images").
+- Attachments are searched when they are PDF (up to 8 files deep) or plain text; anything else is
+  "could not check", not unpacked.
+- Content of objects that no region page draws (an orphan form, a pattern that is not used) is read
+  for text, not drawn.
+- The end of an inline image is taken from `/L` or `/Length`, from the size of the samples when the
+  image has no filter, or else from the first `EI` that white space and content follow, as Poppler
+  finds it. Where none of these fits, the image is "could not check". The regions are read from a
+  copy of the file in which qpdf has not normalised the content, because qpdf reads the end of an
+  inline image in its own way.
+- Pages are drawn at 144 dpi; an edge of one pixel (half a point) of the region is left out of the
+  x-ray render, and an edge of two pixels out of the render of the page.
+
+## Running the tests
+
+`cargo test --locked` needs qpdf and Poppler (`pdftotext`, `pdftoppm`, `pdfimages`, `pdfinfo`) on the path, and
+the PDFium library: run `node scripts/fetch-pdfium.mjs` in the repository (it fills
+`vendor/pdfium/<platform>`, checked against `pdfium.lock.json`), or set `VERIFIER_PDFIUM_DIR`. The
+test image in `Dockerfile` has the tools that CI uses. `scripts/run-in-docker.sh` builds and runs
+the tests in a container, so that nothing heavy runs on the machine you work on; it fetches PDFium
+for the container and hands it in.
