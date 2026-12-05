@@ -438,7 +438,7 @@ BT /F2 12 Tf 72 600 Td {} Tj ET
     // Images that are only partly covered.
     let orig = [200u8, 10, 10, 201, 11, 11, 0, 0, 255, 0, 0, 254];
     let bad = [200u8, 10, 10, 201, 11, 11, 0, 0, 0, 0, 0, 0];
-    let top_row = r#"{"regions":[{"page":1,"rect":[72,450,172,500]}]}"#;
+    let top_row = r##"{"regions":[{"page":1,"rect":[72,450,172,500],"fill":"#FFFFFF"}]}"##;
     v.push(case(
         "the wrong rows of an image were blanked",
         with_image(Fx::image(2, 2, 3, &bad)).build(),
@@ -473,7 +473,7 @@ BT /F2 12 Tf 72 600 Td {} Tj ET
     v.push(case(
         "only the covered pixels of a partly covered image count",
         with_image(Fx::image(4, 4, 1, &half)).build(),
-        r#"{"regions":[{"page":1,"rect":[72,400,122,500]}]}"#.into(),
+        r##"{"regions":[{"page":1,"rect":[72,400,122,500],"fill":"#FFFFFF"}]}"##.into(),
         Clean,
     ));
     v.push(case(
@@ -554,7 +554,7 @@ BT /F2 12 Tf 72 600 Td {} Tj ET
         "a stream that is cut at the word endstream",
         endstream_in_data(),
         spec.clone(),
-        Leak(&["qdf"]),
+        Leak(&["qdf", "carve", "decode"]),
     ));
 
     // A string outside the streams, in a revision of an encrypted file that was replaced.

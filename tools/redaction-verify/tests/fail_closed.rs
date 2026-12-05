@@ -476,6 +476,9 @@ fn jpeg_image(hex: &str) -> Bytes {
 }
 
 const TOP_HALF: &str = r#"{"regions":[{"page":1,"rect":[72,450,172,500]}]}"#;
+/// The same with the fill colour of the blank top half of the JPEG fixtures (white).
+const TOP_HALF_WHITE: &str =
+    r##"{"regions":[{"page":1,"rect":[72,450,172,500],"fill":"#FFFFFF"}]}"##;
 
 #[test]
 fn an_image_codec_that_is_not_decoded_over_a_region_is_a_problem() {
@@ -531,7 +534,7 @@ fn jpeg_pixels_are_checked_whatever_the_codec_did() {
     assert_eq!(r.code, 1, "{}", r.out);
     assert_eq!(r.layers().len(), 1, "{}", r.out);
     let blank = with_image(jpeg_image(BLANK_TOP_HEX)).build();
-    let r = cli(&blank, Some(TOP_HALF), &[], &[]);
+    let r = cli(&blank, Some(TOP_HALF_WHITE), &[], &[]);
     assert_eq!(r.code, 0, "{}", r.out);
     // The whole picture is not blank.
     let whole = r#"{"regions":[{"page":1,"rect":[72,400,172,500]}]}"#;
@@ -543,9 +546,11 @@ fn jpeg_pixels_are_checked_whatever_the_codec_did() {
 fn a_region_can_name_how_far_pixels_may_differ() {
     // The lower half of the JPEG is a pattern of 0 and 255: no tolerance below 255 passes it.
     let bytes = with_image(jpeg_image(BLANK_TOP_HEX)).build();
-    let low = r#"{"regions":[{"page":1,"rect":[72,400,172,450],"tolerance":100}]}"#;
+    let low =
+        r##"{"regions":[{"page":1,"rect":[72,400,172,450],"tolerance":100,"fill":"#000000"}]}"##;
     assert_eq!(cli(&bytes, Some(low), &[], &[]).code, 1);
-    let high = r#"{"regions":[{"page":1,"rect":[72,400,172,450],"tolerance":255}]}"#;
+    let high =
+        r##"{"regions":[{"page":1,"rect":[72,400,172,450],"tolerance":255,"fill":"#000000"}]}"##;
     assert_eq!(cli(&bytes, Some(high), &[], &[]).code, 0);
 }
 
@@ -695,7 +700,8 @@ fn a_mask_that_cannot_be_read_over_a_region_is_a_problem() {
     let r = cli(&image("/SMask 77 0 R"), Some(TOP_HALF), &[], &[]);
     assert_eq!(r.code, 2, "{}", r.out);
     // A colour key is a function of the samples, and needs nothing more.
-    let r = cli(&image("/Mask [0 0 0 0 0 0]"), Some(TOP_HALF), &[], &[]);
+    let gray7 = r##"{"regions":[{"page":1,"rect":[72,450,172,500],"fill":"#070707"}]}"##;
+    let r = cli(&image("/Mask [0 0 0 0 0 0]"), Some(gray7), &[], &[]);
     assert_eq!(r.code, 0, "{}", r.out);
 }
 

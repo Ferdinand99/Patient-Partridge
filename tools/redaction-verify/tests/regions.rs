@@ -51,7 +51,10 @@ fn rgb8(px: &[u8]) -> Bytes {
 /// The image (object 16) drawn over 100 x 100 points at (72, 400): the lower left quarter of the
 /// region below is rows 4 to 7 and columns 0 to 3.
 const DRAW: &[u8] = b"q 100 0 0 100 72 400 cm /Im1 Do Q\n";
-const REGION: &str = r#"{"regions":[{"page":1,"rect":[72,400,122,450]}]}"#;
+/// The region of the lower left quarter, with the black that the tests blank images with.
+const REGION: &str = r##"{"regions":[{"page":1,"rect":[72,400,122,450],"fill":"#000000"}]}"##;
+/// The same region with no fill named: an image under it cannot be compared with a colour.
+const REGION_NO_FILL: &str = r#"{"regions":[{"page":1,"rect":[72,400,122,450]}]}"#;
 
 /// A page with this content, media box and turn, an image resource, and these objects.
 fn page(content: &[u8], media: &str, rotate: i32, extra: &[(u32, Bytes)]) -> Bytes {
@@ -141,6 +144,22 @@ fn an_image_that_is_not_redacted_is_a_leak() {
         REGION,
         Clean,
     );
+    // Samples under a region are compared with the fill colour of the region: with none named,
+    // a blanked image cannot be told from one of another colour.
+    let r = cli(
+        &image_page(&blanked(&orig, 4..8, 0..4)),
+        Some(REGION_NO_FILL),
+        &[],
+        &[],
+    );
+    assert_eq!(r.code, 2, "redacted, no fill named\n{}", r.out);
+    assert!(
+        r.problems()
+            .iter()
+            .any(|p| p.contains("names no fill colour")),
+        "{}",
+        r.out
+    );
     // With the colour the redaction was painted with.
     check(
         "redacted, fill named",
@@ -152,7 +171,14 @@ fn an_image_that_is_not_redacted_is_a_leak() {
         "redacted black, fill named white",
         &image_page(&blanked(&orig, 4..8, 0..4)),
         &region([72.0, 400.0, 122.0, 450.0], Some(r##""#FFFFFF""##)),
-        Leak(&[RENDER_MESSAGE, "not the fill colour"], &[IMAGE_MESSAGE]),
+        Leak(
+            &[
+                RENDER_MESSAGE,
+                "not the fill colour",
+                "do not have the fill colour",
+            ],
+            &[],
+        ),
     );
 }
 
@@ -178,7 +204,7 @@ fn the_page_geometry_is_followed() {
     // A media box that does not start at the origin: user space is not the render.
     let mb = "[100 100 712 892]";
     let draw = b"q 100 0 0 100 172 500 cm /Im1 Do Q\n";
-    let spec = region([172.0, 500.0, 222.0, 550.0], None);
+    let spec = region([172.0, 500.0, 222.0, 550.0], Some("[0,0,0]"));
     check(
         "media box, unredacted",
         &page(draw, mb, 0, &[(16, rgb8(&orig))]),
@@ -276,8 +302,14 @@ fn a_shape_that_is_only_in_the_soft_mask_is_a_leak() {
         REGION,
         Leak(&["its soft mask"], &[]),
     );
-    // A mask that is one value is nothing to see, whatever the value.
-    check("clear mask", &with_soft_mask(&[0u8; 64]), REGION, Clean);
+    // A mask that is one value is nothing to see, whatever the value. (A clear mask shows the
+    // page through the image, so the render is not the black fill: that is the render's leak.)
+    check(
+        "clear mask",
+        &with_soft_mask(&[0u8; 64]),
+        REGION,
+        Leak(&[RENDER_MESSAGE], &[IMAGE_MESSAGE, "its soft mask"]),
+    );
     check("opaque mask", &with_soft_mask(&[255u8; 64]), REGION, Clean);
 }
 
@@ -460,7 +492,12 @@ fn vector_shapes_are_seen_by_the_render() {
         &black,
         Leak(&["not the fill colour"], &[]),
     );
-    check("nothing painted", &plain_page(b"", &[]), REGION, Clean);
+    check(
+        "nothing painted",
+        &plain_page(b"", &[]),
+        REGION_NO_FILL,
+        Clean,
+    );
 }
 
 #[test]
@@ -543,7 +580,7 @@ fn a_region_with_no_pixel_left_to_check_is_could_not_check() {
         assert!(
             r.problems()
                 .iter()
-                .any(|p| p.contains("whole sample(s) of the image")),
+                .any(|p| p.contains("names no fill colour")),
             "{rect:?}\n{}",
             r.out
         );
@@ -616,11 +653,12 @@ fn a_jpeg_that_was_redacted_and_encoded_again_passes_where_whole_blocks_are_unde
         could_not_check(name, &jpeg_page(hex), &spec, NOT_COVERED);
     }
     // A region of whole blocks (8 x 8, the colour not subsampled) is covered sample by sample.
-    check(
-        "quality 75, 4:4:4, whole blocks",
+    // Without the fill colour the samples cannot be compared with it.
+    could_not_check(
+        "quality 75, 4:4:4, whole blocks, no fill named",
         &jpeg_page(Q75_444_REDACTED_HEX),
         &region(JPEG_BLOCKS, None),
-        Clean,
+        "names no fill colour",
     );
     // With the colour that was painted, and with the tolerance of a coarse table.
     check(
@@ -727,7 +765,7 @@ fn the_soft_mask_of_a_jpeg_is_checked() {
     check(
         "soft mask of one value",
         &image(&[255u8; 48 * 48]),
-        &region(JPEG_BLOCKS, None),
+        &region(JPEG_BLOCKS, Some("[0,0,0]")),
         Clean,
     );
 }
@@ -765,7 +803,7 @@ fn an_image_drawn_by_the_glyphs_of_a_type3_font_is_placed() {
     check(
         "an image of a glyph elsewhere",
         &page("300 100"),
-        REGION,
+        REGION_NO_FILL,
         Clean,
     );
 }
@@ -1384,7 +1422,14 @@ fn the_tolerance_of_a_jpeg_is_for_its_own_pixels_only() {
         r#"{"text":["Zyxwv"],"#,
         1,
     );
-    check("the white picture alone", &page(b""), &spec, Clean);
+    // The picture lies inside the region and does not hold it: its square is ink in the x-ray
+    // copy (where images are and what shape they make is drawing), whatever its samples are.
+    check(
+        "the white picture alone",
+        &page(b""),
+        &spec,
+        Leak(&[PAINTED_MESSAGE], &[]),
+    );
     check(
         "light gray text beside it",
         &page(b"0.9 g BT /F1 24 Tf 110 460 Td (X) Tj ET\n"),
@@ -2355,7 +2400,7 @@ fn an_inline_image_whose_end_is_in_doubt_is_could_not_check() {
     // Filtered, no length, and no EI at all: where the image ends is not known.
     let content =
         b"q 50 0 0 50 300 300 cm BI /W 4 /H 4 /BPC 8 /CS /G /F /AHx ID 0000000000000000>\n";
-    let r = cli(&plain_page(content, &[]), Some(REGION), &[], &[]);
+    let r = cli(&plain_page(content, &[]), Some(REGION_NO_FILL), &[], &[]);
     assert_eq!(r.code, 2, "{}", r.out);
     assert!(
         r.problems()

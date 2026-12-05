@@ -563,11 +563,23 @@ fn the_appearance_that_a_viewer_picks_decides_whether_it_draws_from_the_entries(
         SPEC,
         "text of a Widget annotation",
     );
-    // The control: /AS names the empty state that /N has.
-    clean(
+    // /AS names the empty state that /N has: nothing is drawn, and the text of /Contents is still
+    // shown by a viewer on a hover (re-review 7, I47).
+    leak(
         "a free text whose /AS names its empty state",
         &annotated(
             "<< /Type /Annot /Subtype /FreeText /Rect [72 400 122 450] /F 4 /Contents (Ola Nordmann) \
+             /DA (/Helv 9 Tf 0 g) /AP << /N << /Off 45 0 R >> >> /AS /Off >>",
+            false,
+        ),
+        SPEC,
+        "text of an annotation over a redaction region",
+    );
+    // The control: the same with no text in its entries.
+    clean(
+        "a free text with no text whose /AS names its empty state",
+        &annotated(
+            "<< /Type /Annot /Subtype /FreeText /Rect [72 400 122 450] /F 4 \
              /DA (/Helv 9 Tf 0 g) /AP << /N << /Off 45 0 R >> >> /AS /Off >>",
             false,
         ),
