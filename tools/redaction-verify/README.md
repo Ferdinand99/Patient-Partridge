@@ -50,8 +50,9 @@ hold them to the profile (`tests/canon.rs`).
   pages, resources, content, forms, images, fonts and their descriptors, programs and maps,
   graphics states and soft masks, patterns, shadings of types 1 to 3, functions of types 2 and 3,
   colour spaces and ICC profiles, annotations of the common subtypes, appearances, form fields,
-  actions that go to a page, a URI, a named action or a form action, XMP metadata), and each role
-  has a list of keys. Every stream must have such a role. Attachments, related files, associated
+  actions that go to a page, a URI, a named action or a form action, XMP metadata, the output
+  intents of PDF/A and PDF/X with their ICC profiles), and each role has a list of keys. Every
+  stream must have such a role. Attachments, related files, associated
   files, 3D and rich media, collections, JavaScript (a name tree, an action, `/JS`), XFA, page
   thumbnails, private data of applications (`/PieceInfo`), alternate images, a document security
   store: outside, wherever they are.

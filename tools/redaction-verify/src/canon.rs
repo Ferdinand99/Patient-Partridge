@@ -719,7 +719,7 @@ struct Checker<'a> {
 /// Keys of every stream dictionary.
 const STREAM_KEYS: [&str; 3] = ["Length", "Filter", "DecodeParms"];
 
-const ANNOT_KEYS: [&str; 58] = [
+const ANNOT_KEYS: [&str; 59] = [
     "Type",
     "Subtype",
     "Rect",
@@ -778,11 +778,14 @@ const ANNOT_KEYS: [&str; 58] = [
     "PA",
     "BM",
     "Lang",
+    "Rotate",
 ];
 
-const FIELD_KEYS: [&str; 19] = [
+/// The keys of a form field. `/DR` (default resources) belongs to the form by the specification,
+/// and writers put it on fields too; it is checked as resources wherever it is.
+const FIELD_KEYS: [&str; 20] = [
     "FT", "Parent", "Kids", "T", "TU", "TM", "Ff", "V", "DV", "AA", "DA", "Q", "DS", "RV", "Opt",
-    "TI", "I", "MaxLen", "Lock",
+    "TI", "I", "MaxLen", "Lock", "DR",
 ];
 
 impl Checker<'_> {
@@ -935,7 +938,11 @@ impl Checker<'_> {
                         "{at} holds {what}, which the check does not open and search"
                     ));
                 }
-                if let Some(what) = structure_keyword(&d.0) {
+                // A character map is a PostScript resource, which ends with the comment `%%EOF`
+                // when it is the file of a CMap that a writer embedded as it was.
+                let ps_eof =
+                    |w: &&str| *w == "an end-of-file marker" && at.contains("(a character map)");
+                if let Some(what) = structure_keyword(&d.0).filter(|w| !ps_eof(w)) {
                     self.problem(format!(
                         "{at} holds {what}, the syntax of a file, which the scans of the other layers could take for a part of this one"
                     ));
@@ -1003,8 +1010,37 @@ impl Checker<'_> {
                 "MarkInfo",
                 "Lang",
                 "OCProperties",
+                "OutputIntents",
             ],
         );
+        // The output intents of PDF/A and PDF/X: dictionaries with an ICC profile.
+        if let Some(oi) = d.get("OutputIntents") {
+            match self.doc.resolve(oi).clone() {
+                Obj::Array(list) => {
+                    for x in list {
+                        if let Some((oat, od, _)) = self.enter(&x, "an output intent", &at) {
+                            self.keys(
+                                &oat,
+                                &od,
+                                &[
+                                    "Type",
+                                    "S",
+                                    "OutputCondition",
+                                    "OutputConditionIdentifier",
+                                    "RegistryName",
+                                    "Info",
+                                    "DestOutputProfile",
+                                ],
+                            );
+                            if let Some(p) = od.get("DestOutputProfile") {
+                                self.icc(&p.clone(), &oat);
+                            }
+                        }
+                    }
+                }
+                _ => self.problem(format!("{at} has /OutputIntents that is not an array")),
+            }
+        }
         match d.get("Pages") {
             Some(p @ Obj::Ref(_)) => self.page_node(&p.clone(), &Obj::Null, 0),
             _ => self.problem(format!("{at} has no /Pages that names an object")),
@@ -1220,6 +1256,8 @@ impl Checker<'_> {
                 "Font",
                 "ProcSet",
                 "Properties",
+                // The encodings of the default resources of a form (older writers).
+                "Encoding",
             ],
         );
         for (key, role) in [
@@ -1898,6 +1936,7 @@ impl Checker<'_> {
                     &[
                         "Type",
                         "Subtype",
+                        "Name",
                         "BaseFont",
                         "Encoding",
                         "DescendantFonts",
@@ -1934,6 +1973,7 @@ impl Checker<'_> {
                         "Type",
                         "Subtype",
                         "Name",
+                        "BaseFont",
                         "FontBBox",
                         "FontMatrix",
                         "CharProcs",
@@ -2267,6 +2307,9 @@ impl Checker<'_> {
     }
 
     fn field_parts(&mut self, at: &str, d: &Obj) {
+        if let Some(r) = d.get("DR") {
+            self.resources(&r.clone(), at);
+        }
         if let Some(aa) = d.get("AA") {
             self.actions(&aa.clone(), at);
         }
@@ -2559,6 +2602,23 @@ impl Checker<'_> {
                     refs(&o.value, &mut todo);
                 }
             }
+        }
+        // An XMP stream that document data names (the usage of an optional-content group, say) is
+        // checked as XMP.
+        let xmp: Vec<u32> = self
+            .objects
+            .iter()
+            .filter(|(n, o)| {
+                o.body.is_some()
+                    && reached.contains(n)
+                    && !self.roles.contains_key(n)
+                    && o.value.get("Type").and_then(Obj::name) == Some("Metadata")
+                    && o.value.get("Subtype").and_then(Obj::name) == Some("XML")
+            })
+            .map(|(n, _)| *n)
+            .collect();
+        for n in xmp {
+            self.metadata(&Obj::Ref(n), "document data");
         }
         let streams: Vec<u32> = self
             .objects

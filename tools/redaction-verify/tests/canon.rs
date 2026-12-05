@@ -1107,3 +1107,35 @@ fn another_file_inside_a_string_or_data_is_outside() {
     p.objs.get_mut(&root).unwrap().0 = c;
     outside("XMP with a thumbnail", &write(&p), "thumbnail");
 }
+
+#[test]
+fn output_intents_with_an_icc_profile_and_xmp_anywhere_are_inside() {
+    // PDF/A files keep their output intent through PDFium's rewrite.
+    let mut p = base();
+    let mut icc = vec![0u8; 132];
+    icc[0..4].copy_from_slice(&132u32.to_be_bytes());
+    icc[36..40].copy_from_slice(b"acsp");
+    let profile = add(
+        &mut p,
+        dict(&[("N", Obj::Int(3)), ("Filter", name("FlateDecode"))]),
+        Some(flate(&icc)),
+    );
+    let intent = dict(&[
+        ("Type", name("OutputIntent")),
+        ("S", name("GTS_PDFA1")),
+        ("OutputConditionIdentifier", Obj::Str(b"sRGB".to_vec())),
+        ("DestOutputProfile", Obj::Ref(profile)),
+    ]);
+    let root = match p.trailer.get("Root") {
+        Some(Obj::Ref(n)) => *n,
+        _ => unreachable!(),
+    };
+    let mut c = p.objs[&root].0.clone();
+    set(&mut c, "OutputIntents", Obj::Array(vec![intent]));
+    p.objs.get_mut(&root).unwrap().0 = c;
+    let r = checked(&write(&p));
+    assert_eq!(r.code, 0, "{}", r.out);
+    // An ICC profile that is not one is outside.
+    p.objs.get_mut(&profile).unwrap().1 = Some(flate(&[0u8; 132]));
+    outside("not an ICC profile", &write(&p), "ICC profile");
+}
