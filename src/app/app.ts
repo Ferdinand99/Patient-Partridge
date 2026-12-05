@@ -215,6 +215,7 @@ const COPY_REMEDY = new Set([
   "save_owner_changes",
   "save_access_kept",
   "save_source_touched",
+  "save_edit_unexpected",
 ]);
 
 const ZOOM_CHOICES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];

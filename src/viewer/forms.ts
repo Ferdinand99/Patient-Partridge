@@ -129,6 +129,15 @@ export const PAGES_BUSY_NOTICE =
 const CANNOT_CLEAR = "A drop-down list cannot be cleared once a choice is made. Pick another choice.";
 const CANNOT_UNCHECK = "A radio button cannot be turned off once it is on. Pick another one.";
 const CANNOT_CHANGE = "That field could not be changed.";
+/** Filling in the field also cleared, hid or changed another field, and the engine took it back. */
+const DID_TOO_MUCH =
+  "Filling in that field would also have changed other fields of the form, so it was taken back. The form is as it was.";
+/** The same, when it could not be taken back: the document is marked in the engine. */
+const DID_TOO_MUCH_KEPT =
+  "Filling in that field also changed other fields of the form, and that could not be taken back. No more fields can be filled in here. Save a copy and check it, or close the tab without saving.";
+/** The file changed on the disk before the first change was made, so nothing was changed. */
+const FILE_CHANGED =
+  "The file was changed by another program, or a part of it could not be read, before anything was changed here, so the field was not filled in. Close the tab and open the file again.";
 const TEXT_REFUSED =
   "That text is too long for the document, so it is not saved. It stays in the box. Shorten it or clear it before you save.";
 /** What the box of a field says while its text is refused. */
@@ -1097,6 +1106,9 @@ export class FormLayer {
       if (field.kind === "combo") return CANNOT_CLEAR;
       if (field.kind === "radio") return CANNOT_UNCHECK;
     }
+    if (code === "edit_unexpected") return DID_TOO_MUCH;
+    if (code === "edit_unexpected_kept") return DID_TOO_MUCH_KEPT;
+    if (code === "source_changed" || code === "source_unreadable") return FILE_CHANGED;
     return CANNOT_CHANGE;
   }
 

@@ -66,6 +66,26 @@ describe("describeError: saving", () => {
     expect(protectedFile.detail).toContain("Nothing was saved");
   });
 
+  it("says what a change that did too much, or a file that changed before the first change, means", () => {
+    const over = describeError({ code: "save_edit_unexpected", message: "" }, "tax.pdf");
+    expect(over.detail).toContain('"tax.pdf"');
+    expect(over.detail).toContain("Save a copy");
+    expect(over.detail).toContain("Nothing was saved");
+    const back = describeError({ code: "edit_unexpected", message: "" }, "tax.pdf");
+    expect(back.title).toBe("The change was taken back");
+    expect(back.detail).toContain("as it was before");
+    const kept = describeError({ code: "edit_unexpected_kept", message: "" }, "tax.pdf");
+    expect(kept.detail).toContain("could not take that back");
+    expect(kept.detail).toContain("Save a copy");
+    for (const code of ["source_changed", "source_unreadable"]) {
+      const d = describeError({ code, message: "" }, "tax.pdf");
+      expect(d.title, code).toBe("The file changed while it was open");
+      expect(d.detail, code).toContain("the change was not made");
+    }
+    // A file over the limit is not kept in memory, and the words for a failed save say so.
+    expect(describeError({ code: "save_source_changed", message: "" }, "tax.pdf").detail).toContain("512 MB");
+  });
+
   it("tells a name that is open in another tab, or holds a signature, from other failures and writes nothing", () => {
     const open = describeError({ code: "save_target_open", message: "" }, "tax.pdf");
     expect(open.title).toBe("That file is open");

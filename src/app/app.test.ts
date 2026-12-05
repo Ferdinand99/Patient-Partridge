@@ -2886,6 +2886,20 @@ describe("App: a save that cannot replace the file", () => {
     expect(notice()).toBeNull();
   });
 
+  it("offers a copy when a change did more than it should and was kept", async () => {
+    const m = await openDirty();
+    m.api.save.mockRejectedValueOnce({ code: "save_edit_unexpected", message: "x" });
+    m.api.saveAs.mockResolvedValueOnce({ path: "/docs/copy.pdf", name: "copy.pdf", touched: false });
+    key("s", { ctrlKey: true });
+    await flush();
+    expect(notice()?.textContent).toContain("could not take that back");
+    expect(button("Save a copy…")).not.toBeNull();
+    click(button("Save a copy…"));
+    await flush();
+    expect(m.api.saveAs).toHaveBeenCalledWith(1, false);
+    expect(m.app.unsavedCount).toBe(0);
+  });
+
   it("tells the user to open the file again when it changed in place, and offers no copy", async () => {
     const m = await openDirty();
     m.api.save.mockRejectedValueOnce({ code: "save_source_changed", message: "x" });

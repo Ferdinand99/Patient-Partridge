@@ -557,6 +557,25 @@ describe("filling in", () => {
     expect(r.host.querySelector(".form-bar")?.hasAttribute("hidden")).toBe(true);
   });
 
+  it("says when a fill did more than the field and was taken back or kept, or the file changed", async () => {
+    const cases: [string, string][] = [
+      ["edit_unexpected", "so it was taken back"],
+      ["edit_unexpected_kept", "Save a copy"],
+      ["source_changed", "open the file again"],
+      ["source_unreadable", "open the file again"],
+    ];
+    for (const [code, words] of cases) {
+      const r = await rig([[field({ index: 0, name: "a", value: "old" })]]);
+      r.api.setFormField.mockRejectedValueOnce({ code, message: "x" });
+      const input = r.control(0) as HTMLInputElement;
+      input.value = "new";
+      change(input);
+      await flush();
+      expect(r.edits, code).toHaveLength(0);
+      expect(r.bar(), code).toContain(words);
+    }
+  });
+
   it("sends the changes one after the other, in the order they were made", async () => {
     const r = await rig([[field({ index: 0, name: "a" }), field({ index: 1, name: "b" })]]);
     let release: () => void = () => undefined;
