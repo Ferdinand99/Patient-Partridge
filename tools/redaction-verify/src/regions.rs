@@ -32,7 +32,7 @@
 //!    of the file as it is, and a word whose box overlaps a region, less [`XRAY_MARGIN`], is a
 //!    leak, ink or not. A word of the file that the x-ray copy does not have at the same place,
 //!    positions that cannot be read, and a page that shows more than [`MAX_PAGE_GLYPHS`] glyphs
-//!    are problems.
+//!    with an advance under 3 points are problems.
 //!
 //! An annotation that is not a widget, lies over a region and has text that a viewer shows on a
 //! hover or a click (`/Contents`, `/RC`, `/T`, `/Subj`, a pop-up) is a leak, whatever its
@@ -1417,8 +1417,9 @@ fn merge(into: &mut Marks, from: Marks) {
     }
 }
 
-/// The most glyphs on a page whose text positions Poppler gives in full: past 50 000 characters,
-/// its text extraction drops every character whose advance is small (`TextPage::addChar`).
+/// The most small glyphs on a page whose text positions Poppler gives in full: past 50 000
+/// characters whose advance is under 3 points across and down, its text extraction drops every
+/// further one (`TextPage::addChar`).
 pub const MAX_PAGE_GLYPHS: u64 = 50_000;
 
 /// Checks the regions against the pages of the normalised copy of a file. `bytes` is that copy.
@@ -1500,10 +1501,10 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
         }
         let notes = annotations(&mut w, page, container, &doc.resolve(res).clone(), &acro);
         budget = w.budget;
-        if w.glyphs > MAX_PAGE_GLYPHS {
+        if w.small_glyphs > MAX_PAGE_GLYPHS {
             rep.problem(format!(
-                "images: page {page_no}: the page shows {} glyphs, and Poppler's text extraction drops the small ones after the first {MAX_PAGE_GLYPHS}, so the text positions in the regions are not known in full",
-                w.glyphs
+                "images: page {page_no}: the page shows {} glyphs with an advance under 3 points, and Poppler's text extraction drops such glyphs after the first {MAX_PAGE_GLYPHS}, so the text positions in the regions are not known in full",
+                w.small_glyphs
             ));
         }
         if w.aborted() {

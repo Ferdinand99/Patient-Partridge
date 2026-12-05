@@ -58,7 +58,8 @@
 //!    as it is, and a word whose box overlaps a region is a leak, whether it draws ink or not
 //!    (invisible, white, empty outlines, hidden by a clip, in a soft mask). A word of the file that
 //!    the x-ray copy does not have at the same place, positions that cannot be read, and a page of
-//!    more than 50 000 glyphs (Poppler drops small characters after that) are "could not check".
+//!    more than 50 000 small glyphs (an advance under 3 points: Poppler drops such characters
+//!    after that many) are "could not check".
 //!
 //! Poppler and the tool's own code are the judge, PDFium a veto: exit status 0 needs both renders
 //! clean, and a PDFium helper or library that is missing or fails is "could not check", like a

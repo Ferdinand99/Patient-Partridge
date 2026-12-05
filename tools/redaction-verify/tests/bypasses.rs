@@ -573,12 +573,28 @@ fn more_glyphs_on_a_page_than_poppler_keeps_the_positions_of_is_could_not_check(
     could_not_check(
         "50 001 tiny glyphs, then the secret in inkless glyphs",
         &page_file(&[filler.as_slice(), secret, BOX].concat(), res, &objs, ""),
-        "drops the small ones after the first 50000",
+        "drops such glyphs after the first 50000",
     );
     leak(
         "the secret in inkless glyphs alone",
         &page_file(&[secret.as_slice(), BOX].concat(), res, &objs, ""),
         TEXT,
+    );
+    // Many glyphs of a normal size are kept by Poppler, whatever their number: 60 000 letters of
+    // 5 points elsewhere on the page are not a reason to refuse.
+    let lines: Vec<u8> = (0..750)
+        .flat_map(|i| {
+            format!(
+                "BT /F1 10 Tf 140 {:.1} Td ({}) Tj ET\n",
+                780.0 - f64::from(i) * 0.8,
+                "x".repeat(80)
+            )
+            .into_bytes()
+        })
+        .collect();
+    clean(
+        "60 000 glyphs of 5 points elsewhere",
+        &page_file(&[lines.as_slice(), BOX].concat(), res, &objs, ""),
     );
 }
 

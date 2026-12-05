@@ -129,8 +129,9 @@ Poppler's (see "The parser is not the judge" below). Then a region must pass fiv
    one that does not means that the page the check looked at is not the page Poppler shows, and is
    "could not check". When pdftotext fails, reports an error, writes no page, or gives a word
    without a box, or a page of another size, the check is "could not check". This check sees what
-   Poppler extracts: Poppler drops the small characters of a page after the first 50 000, so a
-   region page that shows more than 50 000 glyphs is "could not check".
+   Poppler extracts: Poppler drops the small characters of a page (an advance under 3 points across
+   and down) after the first 50 000, so a region page that shows more than 50 000 glyphs that may
+   be that small (a glyph whose width is not known counts) is "could not check".
 
 An annotation that is not a widget, lies over the region and has text that a viewer shows on a hover
 or a click (`/Contents`, `/RC`, `/T`, `/Subj`, or a pop-up) is a leak, whatever its appearance draws
@@ -297,8 +298,8 @@ understands fully (`src/profile.rs`). What is outside it is "could not check", n
   whose `/Length` does not end at `endstream`, a page tree that qpdf repairs or that Poppler reads
   otherwise (page count, media boxes, or a word of the file that the x-ray copy does not have), a
   `/Contents` entry that is not a stream, a file with more than one revision;
-- a region page that shows more than 50 000 glyphs (Poppler's text extraction keeps the small ones
-  only up to that);
+- a region page that shows more than 50 000 glyphs with an advance under 3 points (Poppler's text
+  extraction keeps such characters only up to that);
 - a walk that needs more steps or time than its budget, a region too small to leave a pixel after
   the edge, a page too large to render, a render that fails or that Poppler reports an error for;
 - text positions that Poppler cannot give (check 5).

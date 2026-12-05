@@ -661,10 +661,12 @@ pub struct Walker<'a, 'd> {
     pub budget: Budget,
     ticks: u64,
     aborted: bool,
-    /// The glyphs that the walk saw shown (each code of each string, wherever it is drawn: the
-    /// page, its forms, its appearances, Type 3 glyphs). Poppler's text extraction drops the small
-    /// glyphs of a page after the first 50 000, so above that the text positions are not known.
-    pub glyphs: u64,
+    /// The small glyphs that the walk saw shown, wherever they are drawn (the page, its forms, its
+    /// appearances, Type 3 glyphs): those whose advance on the page may be under 3 points across
+    /// and down. Poppler's text extraction drops such glyphs of a page after the first 50 000
+    /// (`TextPage::addChar`), so above that the text positions are not known. A glyph whose width
+    /// is not known counts as small.
+    pub small_glyphs: u64,
 }
 
 /// The state of one stream that is being interpreted.
@@ -712,7 +714,7 @@ impl<'a, 'd> Walker<'a, 'd> {
             budget,
             ticks: 0,
             aborted: false,
-            glyphs: 0,
+            small_glyphs: 0,
         }
     }
 
@@ -1485,7 +1487,6 @@ impl<'a, 'd> Walker<'a, 'd> {
                         if !self.tick(1) {
                             return;
                         }
-                        self.glyphs += 1;
                         let w = match font.width(code, whole) {
                             Ok(w) => w,
                             Err(why) => {
@@ -1496,6 +1497,13 @@ impl<'a, 'd> Walker<'a, 'd> {
                                 None
                             }
                         };
+                        // The advance of the glyph alone (no character or word spacing), on the
+                        // page, as Poppler measures it for its limit of small characters.
+                        let m = mul(&f.text.tm, &gs.ctm);
+                        let a = w.map_or(0.0, f64::abs) * size * h;
+                        if !((a * m[0]).abs() >= 3.0 || (a * m[1]).abs() >= 3.0) {
+                            self.small_glyphs += 1;
+                        }
                         let space = if code == 32 && !whole {
                             gs.word_space
                         } else {
