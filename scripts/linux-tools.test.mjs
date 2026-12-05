@@ -82,8 +82,8 @@ describe("linux tools", () => {
   it("the lock names the three files the bundler looks for, with full checksums", () => {
     const real = JSON.parse(readFileSync(new URL("./linux-tools.lock.json", import.meta.url), "utf8"));
     expect(real.tools.map((t) => t.file)).toEqual(["AppRun-x86_64", "linuxdeploy-07333c6-x86_64.AppImage", "linuxdeploy-plugin-appimage.AppImage"]);
-    // The one that comes from a release called "continuous" is marked, so a mismatch explains itself.
-    expect(real.tools.filter((t) => t.rolling).map((t) => t.url)).toEqual([expect.stringContaining("/releases/download/continuous/")]);
+    // No tool comes from a release that upstream replaces ("continuous"); each one is a versioned asset.
+    expect(real.tools.filter((t) => t.rolling || t.url.includes("/releases/download/continuous/"))).toEqual([]);
     for (const t of real.tools) {
       expect(t.sha256).toMatch(/^[0-9a-f]{64}$/);
       expect(t.url.startsWith("https://github.com/")).toBe(true);

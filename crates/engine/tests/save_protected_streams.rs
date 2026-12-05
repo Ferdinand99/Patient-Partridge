@@ -248,6 +248,122 @@ fn plain_in(file: &[u8], text: &str) -> bool {
     contains(file, text.as_bytes())
 }
 
+fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The number of the object that `/Metadata N 0 R` names in `line`.
+fn metadata_ref(line: &[u8]) -> Option<usize> {
+    let at = position(line, b"/Metadata ")? + b"/Metadata ".len();
+    let digits = line[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || !line[at + digits..].starts_with(b" 0 R") {
+        return None;
+    }
+    std::str::from_utf8(&line[at..at + digits])
+        .ok()?
+        .parse()
+        .ok()
+}
+
+/// `file`, a protected file that qpdf wrote from `kit::xmp_pdf(true, true)`, with the XMP stream
+/// of the page written again in the clear: `packet` as it is, under the dictionary qpdf gave such
+/// a stream before version 12.1, and the offsets of the objects after it moved to match.
+///
+/// qpdf writes this file with a classic cross-reference table, one section, and every object and
+/// every dictionary on lines of their own; anything else fails the test rather than being guessed.
+fn with_page_xmp_in_the_clear(file: &[u8], packet: &str, what: &str) -> Vec<u8> {
+    // The page's metadata stream: the `/Metadata` reference that is not on the catalog.
+    let refs: Vec<(bool, usize)> = file
+        .split(|b| *b == b'\n')
+        .filter_map(|line| {
+            metadata_ref(line).map(|n| (position(line, b"/Type /Catalog").is_some(), n))
+        })
+        .collect();
+    let catalog: Vec<usize> = refs.iter().filter(|r| r.0).map(|r| r.1).collect();
+    let page: Vec<usize> = refs.iter().filter(|r| !r.0).map(|r| r.1).collect();
+    assert!(
+        catalog.len() == 1 && page.len() == 1 && catalog[0] != page[0],
+        "{what}: not one catalog and one page metadata stream: {refs:?}"
+    );
+    let number = page[0];
+
+    // The object's body, from the end of `N 0 obj` to the start of `endobj`.
+    let header = format!("\n{number} 0 obj\n");
+    let start = position(file, header.as_bytes())
+        .unwrap_or_else(|| panic!("{what}: object {number} is not on a line of its own"))
+        + header.len();
+    let end = start
+        + position(&file[start..], b"\nendobj")
+            .unwrap_or_else(|| panic!("{what}: object {number} has no end"));
+    let body = &file[start..end];
+    assert!(
+        position(body, b"/Type /Metadata").is_some() && position(body, b"\nstream").is_some(),
+        "{what}: object {number} is not a metadata stream"
+    );
+    let mut new_body = format!(
+        "<< /Subtype /XML /Type /Metadata /Length {} >>\nstream\n",
+        packet.len()
+    )
+    .into_bytes();
+    new_body.extend_from_slice(packet.as_bytes());
+    new_body.extend_from_slice(b"\nendstream");
+    let delta = new_body.len() as i64 - body.len() as i64;
+
+    let mut out = file[..start].to_vec();
+    out.extend_from_slice(&new_body);
+    out.extend_from_slice(&file[end..]);
+
+    // The one cross-reference table: every entry is 20 bytes, its offset the first 10.
+    let xref_at = position(&out, b"\nxref\n").unwrap_or_else(|| {
+        panic!("{what}: no cross-reference table (a stream or object streams?)")
+    }) + b"\nxref\n".len();
+    assert!(
+        position(&out[xref_at..], b"\nxref\n").is_none()
+            && position(&out[xref_at..], b"/Prev").is_none(),
+        "{what}: more than one cross-reference section"
+    );
+    let line_end = xref_at + position(&out[xref_at..], b"\n").unwrap();
+    let subsection = std::str::from_utf8(&out[xref_at..line_end]).unwrap();
+    let count: usize = match subsection.split(' ').collect::<Vec<_>>()[..] {
+        ["0", count] => count.parse().unwrap(),
+        _ => panic!("{what}: a cross-reference table in more than one part: {subsection}"),
+    };
+    for i in 0..count {
+        let entry = line_end + 1 + i * 20;
+        if out[entry + 17] != b'n' {
+            continue;
+        }
+        let offset: i64 = std::str::from_utf8(&out[entry..entry + 10])
+            .unwrap()
+            .parse()
+            .unwrap();
+        if offset >= start as i64 {
+            let moved = format!("{:010}", offset + delta);
+            out[entry..entry + 10].copy_from_slice(moved.as_bytes());
+        }
+    }
+    let startxref = position(&out, b"\nstartxref\n")
+        .unwrap_or_else(|| panic!("{what}: no startxref"))
+        + b"\nstartxref\n".len();
+    let digits = out[startxref..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let old: i64 = std::str::from_utf8(&out[startxref..startxref + digits])
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(
+        old,
+        (xref_at - b"xref\n".len()) as i64 - delta,
+        "{what}: startxref does not point at the table"
+    );
+    let mut fixed = out[..startxref].to_vec();
+    fixed.extend_from_slice((old + delta).to_string().as_bytes());
+    fixed.extend_from_slice(&out[startxref + digits..]);
+    fixed
+}
+
 #[test]
 fn the_streams_of_a_protected_file_are_written_encrypted_with_and_without_an_edit() {
     if !have_qpdf() {
@@ -402,17 +518,29 @@ fn clear_metadata_that_a_save_would_damage_is_refused() {
     }
     let dir = Dir::new("clear-damage");
     let packet = kit::xmp_packet(kit::XMP_CATALOG_TITLE);
+    let page_packet = kit::xmp_packet(kit::XMP_PAGE_TITLE);
     for way in &CLEAR_WAYS {
-        // A second XMP stream (on a page) is in the clear in this file too (qpdf leaves every
-        // metadata stream alone), but PDFium takes it for an encrypted one and decrypts it.
-        let what = format!("{}, a stream on a page", way.name);
-        let bytes = protect(&dir, &kit::xmp_pdf(true, true), way);
-        assert!(
-            plain_in(&bytes, &kit::xmp_packet(kit::XMP_PAGE_TITLE)),
-            "{what}"
-        );
         let mut guard = engine();
         let e = &mut guard.0;
+
+        // A second XMP stream (on a page), encrypted as the file says: `/EncryptMetadata false`
+        // leaves only the document level stream in the clear. PDFium decrypts it on the way in
+        // and would write it in the clear.
+        let what = format!("{}, a stream on a page", way.name);
+        let bytes = protect(&dir, &kit::xmp_pdf(true, true), way);
+        let doc = open(e, &bytes, Some(PASSWORD)).unwrap();
+        let (code, _) = refused(try_save(e, doc), &what);
+        assert_eq!(code, ErrorCode::SaveMetadataNotEncrypted, "{what}");
+        ask(e, RequestBody::Close { doc });
+
+        // The same stream in the clear, as qpdf wrote it before version 12.1 (it left every
+        // metadata stream alone, not only the document level one). PDFium takes it for an
+        // encrypted one and decrypts it.
+        let what = format!("{}, a stream on a page in the clear", way.name);
+        let bytes = with_page_xmp_in_the_clear(&bytes, &page_packet, &what);
+        assert!(plain_in(&bytes, &page_packet), "{what}");
+        assert!(plain_in(&bytes, &packet), "{what}");
+        assert_clean(&dir, &bytes, &what);
         let doc = open(e, &bytes, Some(PASSWORD)).unwrap();
         let (code, _) = refused(try_save(e, doc), &what);
         assert_eq!(code, ErrorCode::SaveMetadataNotEncrypted, "{what}");
