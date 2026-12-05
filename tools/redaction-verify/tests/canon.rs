@@ -108,6 +108,8 @@ struct Engine {
     object_streams: Bytes,
     inherited: Bytes,
     office: Bytes,
+    /// A tagged page: marked content with inline property lists (`/P <</MCID 0>> BDC`).
+    tagged: Bytes,
     /// The text input saved with no change: the name is still there.
     saved: Bytes,
 }
@@ -228,6 +230,28 @@ fn engine() -> &'static Engine {
             pdf.xref("/Root 1 0 R /Info 6 0 R");
             pdf.finish()
         };
+        // A tagged document, as a word processor exports one with accessibility tags: each line is
+        // marked content with an inline property list, and the structure tree names them.
+        let tagged = {
+            let mut pdf = Pdf::new("1.7");
+            pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R /MarkInfo << /Marked true >> /StructTreeRoot 6 0 R >>");
+            pdf.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+            pdf.obj(3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R /StructParents 0 >>");
+            let content = concat!(
+                "/P <</MCID 0>> BDC BT /F1 12 Tf 72 700 Td (Kept line at the top) Tj ET EMC\n",
+                "/P <</MCID 1>> BDC BT /F1 12 Tf 75 420 Td (Ola Nordmann) Tj ET EMC\n",
+                "/P <</MCID 2>> BDC BT /F1 12 Tf 72 300 Td (Another kept line) Tj ET EMC\n",
+                "/Artifact <</Type /Pagination>> BDC BT /F1 9 Tf 300 40 Td (1) Tj ET EMC\n",
+            );
+            pdf.stream(4, "/Filter /FlateDecode", &flate(content.as_bytes()));
+            pdf.obj(5, HELV.as_bytes());
+            pdf.obj(6, b"<< /Type /StructTreeRoot /K [7 0 R 8 0 R 9 0 R] >>");
+            pdf.obj(7, b"<< /Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K 0 >>");
+            pdf.obj(8, b"<< /Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K 1 >>");
+            pdf.obj(9, b"<< /Type /StructElem /S /P /P 6 0 R /Pg 3 0 R /K 2 >>");
+            pdf.xref("/Root 1 0 R");
+            pdf.finish()
+        };
         Engine {
             text: redact(&pdfium, &text, true),
             rgb: redact(&pdfium, &rgb, true),
@@ -236,6 +260,7 @@ fn engine() -> &'static Engine {
             object_streams: redact(&pdfium, &with_object_streams(&rgb), true),
             inherited: redact(&pdfium, &inherited, true),
             office: redact(&pdfium, &office, true),
+            tagged: redact(&pdfium, &tagged, true),
             saved: redact(&pdfium, &text, false),
         }
     })
@@ -279,6 +304,22 @@ fn what_the_engine_writes_is_inside_the_profile_and_clean() {
         assert_eq!(r.code, 0, "{name}: not clean\n{}", r.out);
         assert!(!r.out.contains("PROBLEM"), "{name}\n{}", r.out);
     }
+    // A tagged page: PDFium writes the marked content back with its inline property lists
+    // (`/P <</MCID 0>> BDC`), which are dictionaries, not comments (re-review 10, I58).
+    let r = checked(&e.tagged);
+    assert_eq!(r.code, 0, "a tagged page: not clean\n{}", r.out);
+    assert!(!r.out.contains("PROBLEM"), "{}", r.out);
+    let doc = Doc::scan(&e.tagged);
+    let content: Vec<u8> = doc
+        .entries()
+        .filter_map(|x| doc.stream_data(x))
+        .flat_map(|d| d.data)
+        .collect();
+    let text = String::from_utf8_lossy(&content);
+    assert!(
+        text.contains("BDC") && text.contains("/MCID"),
+        "PDFium kept no marked content with a property list, so the case does not test it\n{text}"
+    );
     // A scrub of the document-level places is clean too where there are none.
     for bytes in [&e.text, &e.rgb, &e.gray] {
         let r = run(

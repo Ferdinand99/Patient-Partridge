@@ -17,6 +17,9 @@
 //! leftover cross-reference stream, choice fields and names in widgets, the syntax of a file in a
 //! character map. Each is exit 1 or 2 with and without `--scrubbed`, the files with a key named
 //! twice also with only the byte and text layers. `c0_clean` is their control (exit 0).
+//!
+//! Re-review 10 (`rr10`): the files that its findings rest on, each checked by the test that names
+//! the finding (tagged pages, which are clean, among them).
 
 mod common;
 
@@ -319,4 +322,83 @@ fn each_finding_of_re_review_9_is_closed_where_it_was_open() {
     assert_eq!(r.code, 2, "{}", r.out);
     assert!(r.out.contains("holds a trailer"), "{}", r.out);
     assert!(r.out.contains("holds an object header"), "{}", r.out);
+}
+
+fn ten(name: &str, args: &[&str]) -> Run {
+    cli_on(&dir("rr10").join(format!("{name}.pdf")), args, &[])
+}
+
+/// The files of re-review 10 that its findings rest on (`rr10`), byte for byte: tagged pages,
+/// names with a bad `#` escape, names in PDFDocEncoding, a URI with a byte that is no UTF-8,
+/// control characters inside a word.
+#[test]
+fn each_finding_of_re_review_10_is_closed_where_it_was_open() {
+    let region = ["--region", REGION];
+    let scrubbed_region = ["--scrubbed", "--region", REGION];
+    // I58: marked content with an inline property list is no comment. A tagged page and an
+    // artifact are clean, like the same marks through /Properties and the page without marks.
+    for name in ["k0_clean_r", "k1_mcid_r", "k2_mcid_name_r", "k3_artifact_r"] {
+        for args in [&region[..], &scrubbed_region[..]] {
+            let r = ten(name, args);
+            assert_eq!(r.code, 0, "{name} {args:?}\n{}", r.out);
+        }
+    }
+    // A reference inside a property list (content has no objects to refer to; qpdf takes it for a
+    // key that is no name) is refused.
+    for args in [&region[..], &scrubbed_region[..]] {
+        let r = ten("e_bdc_ref_r", args);
+        assert_eq!(r.code, 2, "{args:?} {}", r.out);
+        assert!(r.out.contains("a dictionary with a reference"), "{}", r.out);
+    }
+    // A hex string that does not end, inside a property list, is still refused.
+    let r = ten("d_bdc_after_badhex_r", &region);
+    assert_eq!(r.code, 2, "{}", r.out);
+    assert!(
+        r.out.contains("a hex string that does not end"),
+        "{}",
+        r.out
+    );
+    // m40: a name with a bad # escape is outside the profile, whatever layers run.
+    for name in ["b_info_badhex_n", "b_info_badhex2_n", "b_field_badhex_n"] {
+        for args in [
+            &["--text", "Ola Nordmann"][..],
+            &["--scrubbed", "--text", "Ola Nordmann"][..],
+            &["--only", "raw,qdf,carve,decode", "--text", "Ola Nordmann"][..],
+        ] {
+            let r = ten(name, args);
+            assert_ne!(r.code, 0, "{name} {args:?}\n{}", r.out);
+            assert!(
+                r.out.contains("that is not followed by two hex digits"),
+                "{name} {args:?}\n{}",
+                r.out
+            );
+        }
+    }
+    let r = ten("b_key_badhex_r", &region);
+    assert_eq!(r.code, 2, "{}", r.out);
+    assert!(
+        r.out.contains("that is not followed by two hex digits"),
+        "{}",
+        r.out
+    );
+    // m41: names read in PDFDocEncoding, as PDFium reads them; a URI with a byte that is no UTF-8
+    // is read in UTF-8 (the other bytes replaced) as well as in Latin-1.
+    for (name, needle) in [
+        ("b_field_pdfdoc_n", "\u{141}ukasz Nowak"),
+        ("b_field_pdfdoc_quote_n", "O\u{2019}Brien"),
+        ("u_mixed_n", "\u{C5}se Nordmann"),
+    ] {
+        for args in [
+            &["--text", needle][..],
+            &["--scrubbed", "--text", needle][..],
+        ] {
+            let r = ten(name, args);
+            assert_eq!(r.code, 1, "{name} {args:?}\n{}", r.out);
+        }
+    }
+    // Control characters inside the word are invisible like format characters.
+    for name in ["c_bel_n", "c_nul_n"] {
+        let r = ten(name, &["--text", "Ola Nordmann"]);
+        assert_eq!(r.code, 1, "{name}\n{}", r.out);
+    }
 }
