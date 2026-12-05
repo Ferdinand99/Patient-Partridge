@@ -207,13 +207,19 @@ fn is_blank(c: char) -> bool {
 /// Characters that a reader does not show, which can sit inside a word without changing what is
 /// seen: the format characters of Unicode (category Cf: the soft hyphen, zero-width space and
 /// joiners, bidirectional marks, the word joiner, the byte order mark, invisible operators, tags),
-/// variation selectors, the other default-ignorable code points, and the escape character that
-/// opens and closes a language code in a PDF text string. They are taken out of the needle and of
-/// every text before the two are compared.
+/// variation selectors, the other default-ignorable code points, and the control characters other
+/// than white space (C0 except tab, line feed, vertical tab, form feed and carriage return; DEL; C1
+/// except next line), the escape character that opens and closes a language code of a PDF text
+/// string among them. They are taken out of the needle and of every text before the two are
+/// compared.
 pub fn is_invisible(c: char) -> bool {
     matches!(
         c as u32,
-        0x1B | 0xAD
+        0x00..=0x08
+            | 0x0E..=0x1F
+            | 0x7F..=0x84
+            | 0x86..=0x9F
+            | 0xAD
             | 0x34F
             | 0x600..=0x605
             | 0x61C
@@ -337,11 +343,37 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// The texts that bytes can be read as by a reader of PDF: Latin-1 (which PDFDocEncoding equals
-/// for letters), UTF-8 when they are valid, and UTF-16 (big endian with or without a byte order
+/// The characters of PDFDocEncoding that are not those of Latin-1 (ISO 32000-1, Annex D):
+/// 0x18 to 0x1F and 0x80 to 0xA0. Codes the encoding leaves undefined (0x7F, 0x9F, 0xAD) are read
+/// as Latin-1.
+const PDFDOC_18: [char; 8] = [
+    '\u{2D8}', '\u{2C7}', '\u{2C6}', '\u{2D9}', '\u{2DD}', '\u{2DB}', '\u{2DA}', '\u{2DC}',
+];
+const PDFDOC_80: [char; 33] = [
+    '\u{2022}', '\u{2020}', '\u{2021}', '\u{2026}', '\u{2014}', '\u{2013}', '\u{192}', '\u{2044}',
+    '\u{2039}', '\u{203A}', '\u{2212}', '\u{2030}', '\u{201E}', '\u{201C}', '\u{201D}', '\u{2018}',
+    '\u{2019}', '\u{201A}', '\u{2122}', '\u{FB01}', '\u{FB02}', '\u{141}', '\u{152}', '\u{160}',
+    '\u{178}', '\u{17D}', '\u{131}', '\u{142}', '\u{153}', '\u{161}', '\u{17E}', '\u{9F}',
+    '\u{20AC}',
+];
+
+/// Bytes read as PDFDocEncoding, as PDFium reads a name as text.
+pub fn pdfdoc(b: &[u8]) -> String {
+    b.iter()
+        .map(|&c| match c {
+            0x18..=0x1F => PDFDOC_18[usize::from(c - 0x18)],
+            0x80..=0xA0 => PDFDOC_80[usize::from(c - 0x80)],
+            _ => char::from(c),
+        })
+        .collect()
+}
+
+/// The texts that bytes can be read as by a reader of PDF: Latin-1, PDFDocEncoding (as PDFium reads
+/// a name as text), UTF-8 when they are valid, and UTF-16 (big endian with or without a byte order
 /// mark, little endian with one) when there is an even number of them.
 pub fn text_forms(b: &[u8]) -> Vec<String> {
     let mut out: Vec<String> = vec![b.iter().map(|c| char::from(*c)).collect()];
+    out.push(pdfdoc(b));
     if let Ok(s) = std::str::from_utf8(b) {
         out.push(s.trim_start_matches('\u{FEFF}').to_owned());
     }
@@ -370,33 +402,49 @@ pub fn text_forms(b: &[u8]) -> Vec<String> {
     out
 }
 
-/// Bytes as text: UTF-8 when they are, else Latin-1.
-fn bytes_text(b: &[u8]) -> String {
+/// Bytes as text: UTF-8 when they are; else every reading a reader may take: UTF-8 with the bytes
+/// that are no UTF-8 replaced (what a browser makes of a parameter), Latin-1, and PDFDocEncoding.
+fn bytes_texts(b: &[u8]) -> Vec<String> {
     match std::str::from_utf8(b) {
-        Ok(s) => s.to_owned(),
-        Err(_) => b.iter().map(|c| char::from(*c)).collect(),
+        Ok(s) => vec![s.to_owned()],
+        Err(_) => {
+            let mut v = vec![
+                String::from_utf8_lossy(b).into_owned(),
+                b.iter().map(|c| char::from(*c)).collect(),
+                pdfdoc(b),
+            ];
+            v.dedup();
+            v
+        }
     }
 }
 
 /// The decoded forms of a value that may be a URI (a link, a file specification, the target of an
 /// action, a resource of XMP): percent escapes undone, again until nothing changes (at most three
-/// times, for an escape of an escape), and `+` read as a space (as in the query of a URL and the
-/// headers of a `mailto:` address). Each form is a superset reading; the value as it is is not
-/// among them.
+/// times, for an escape of an escape), each in every reading of its bytes (see [`bytes_texts`]),
+/// and `+` read as a space (as in the query of a URL and the headers of a `mailto:` address). Each
+/// form is a superset reading; the value as it is is not among them.
 pub fn uri_variants(value: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if !value.contains('%') && !value.contains('+') {
         return out;
     }
-    let mut stages = vec![value.to_owned()];
-    let mut cur = value.to_owned();
+    let mut stages: Vec<String> = vec![value.to_owned()];
+    let mut frontier: Vec<String> = vec![value.to_owned()];
     for _ in 0..3 {
-        let next = bytes_text(&percent_decode(&cur));
-        if next == cur {
+        let mut next: Vec<String> = Vec::new();
+        for cur in &frontier {
+            for t in bytes_texts(&percent_decode(cur)) {
+                if !stages.contains(&t) && !next.contains(&t) {
+                    next.push(t);
+                }
+            }
+        }
+        if next.is_empty() {
             break;
         }
-        stages.push(next.clone());
-        cur = next;
+        stages.extend(next.iter().cloned());
+        frontier = next;
     }
     for (i, s) in stages.iter().enumerate() {
         if i > 0 {
@@ -406,9 +454,10 @@ pub fn uri_variants(value: &str) -> Vec<String> {
             let spaced = s.replace('+', " ");
             out.push(spaced.clone());
             // `+` as a space, then the escapes undone (form encoding: `%2B` stays a plus).
-            let decoded = bytes_text(&percent_decode(&spaced));
-            if decoded != spaced {
-                out.push(decoded);
+            for decoded in bytes_texts(&percent_decode(&spaced)) {
+                if decoded != spaced {
+                    out.push(decoded);
+                }
             }
         }
     }
@@ -1211,5 +1260,23 @@ mod normal_form_tests {
         assert!(forms.iter().any(|f| f == "Ola"), "{forms:?}");
         let forms = text_forms(b"Nord\xADmann");
         assert!(forms.iter().any(|f| f == "Nord\u{AD}mann"), "{forms:?}");
+        // PDFDocEncoding, as PDFium reads a name: 0x95 is Ł, 0x90 a right single quote.
+        let forms = text_forms(b"\x95ukasz O\x90Brien");
+        assert!(
+            forms.iter().any(|f| f == "\u{141}ukasz O\u{2019}Brien"),
+            "{forms:?}"
+        );
+        // A URI with one byte that is no UTF-8: the other bytes are still read as UTF-8.
+        let v = uri_variants("https://example.invalid/?a=%FF&n=%C3%85se%20Nordmann");
+        assert!(v.iter().any(|s| s.contains("\u{C5}se Nordmann")), "{v:?}");
+        // Control characters inside a word are invisible.
+        let set = NeedleSet::new(&[(0, "Ola Nordmann")], Features::default());
+        for v in [
+            "Ola Nord\u{7}mann",
+            "Ola Nord\u{0}mann",
+            "Ola\u{1F} Nordmann",
+        ] {
+            assert!(!set.search_value(v).is_empty(), "{v:?}");
+        }
     }
 }

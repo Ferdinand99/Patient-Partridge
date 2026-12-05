@@ -237,6 +237,11 @@ fn lint_problems(at: &str, lint: &pdfobj::Lint, out: &mut Vec<String>) {
             "{at} refers to object {n} with the generation {g}, and PDFium writes 0 for every reference (qpdf and Poppler take a reference whose generation is not the object's for null, PDFium ignores it)"
         ));
     }
+    if let Some(name) = lint.bad_escapes.first() {
+        out.push(format!(
+            "{at} has the name /{name} with a # that is not followed by two hex digits (PDFium reads the two characters after it whatever they are, qpdf and Poppler keep the bytes, so the readers would see other names; PDFium writes every escape with two hex digits)"
+        ));
+    }
 }
 
 /// Reads the file in the order it is written. Returns the objects, the trailer and the offset of
@@ -2616,11 +2621,8 @@ impl Checker<'_> {
         if let Some(why) = content_dict_lint(data, &inline_data) {
             issues.push(why);
         }
-        if has_comment(data, &inline_data) {
-            issues.push(
-                "a comment, which a reader skips and a scan of the bytes may not (PDFium writes none)"
-                    .to_owned(),
-            );
+        if let Some(what) = comment_or_bad_string(data, &inline_data) {
+            issues.push(what.to_owned());
         }
         for i in issues {
             self.problem(format!("{at}: its content has {i}"));
@@ -2802,8 +2804,19 @@ fn find(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// A dictionary in content (the properties of marked content) that names a key twice, or a
-/// reference: what it is, or `None`. Strings and the data of inline images are skipped.
+/// Whether a value holds a reference `N G R` anywhere.
+fn holds_ref(o: &Obj) -> bool {
+    match o {
+        Obj::Ref(_) => true,
+        Obj::Array(a) => a.iter().any(holds_ref),
+        Obj::Dict(d) => d.iter().any(|(_, v)| holds_ref(v)),
+        _ => false,
+    }
+}
+
+/// A dictionary in content (the properties of marked content) that names a key twice, has a name
+/// with a bad `#` escape, or a reference: what it is, or `None`. Strings and the data of inline
+/// images are skipped; a string that does not end is left to [`comment_or_bad_string`].
 fn content_dict_lint(data: &[u8], inline: &[Range<usize>]) -> Option<String> {
     // The inline images are in the order of the stream.
     let mut next = 0;
@@ -2817,57 +2830,70 @@ fn content_dict_lint(data: &[u8], inline: &[Range<usize>]) -> Option<String> {
             continue;
         }
         match data[i] {
-            b'(' => match crate::strings::parse_literal(data, i) {
-                Some((_, end, _)) => i = end,
-                None => return None,
-            },
+            b'(' => {
+                i = crate::strings::parse_literal(data, i).map_or(i + 1, |(_, end, _)| end);
+            }
             b'<' if data.get(i + 1) == Some(&b'<') => match pdfobj::parse_lint(data, i) {
-                Some((_, end, lint)) => {
+                Some((d, end, lint)) => {
                     if !lint.dup_keys.is_empty() {
                         return Some(format!(
                             "a dictionary that names the key /{} more than once",
                             lint.dup_keys[0]
                         ));
                     }
-                    if !lint.ref_gens.is_empty() {
-                        return Some("a dictionary with a reference".to_owned());
+                    if let Some(n) = lint.bad_escapes.first() {
+                        return Some(format!(
+                            "a dictionary with the name /{n}, whose # is not followed by two hex digits"
+                        ));
+                    }
+                    if !lint.ref_gens.is_empty() || holds_ref(&d) {
+                        return Some("a dictionary with a reference (content has no objects to refer to, and readers take `N G R` there in their own ways)".to_owned());
                     }
                     i = end.max(i + 2);
                 }
                 None => i += 2,
             },
-            b'<' => match crate::strings::parse_hex(data, i) {
-                Some((_, end)) => i = end,
-                None => return None,
-            },
+            b'<' => i = crate::strings::parse_hex(data, i).map_or(i + 1, |(_, end)| end),
             _ => i += 1,
         }
     }
     None
 }
 
-/// Whether content has a comment: a `%` outside strings and the data of inline images.
-fn has_comment(data: &[u8], inline: &[Range<usize>]) -> bool {
+/// A comment in content (a `%` outside strings and the data of inline images), or a string that
+/// does not end (after which a reader may take anything for a comment): what it is, or `None`. The
+/// `<<` and `>>` of a dictionary (the properties of marked content, `/P <</MCID 0>> BDC`) are no
+/// strings.
+fn comment_or_bad_string(data: &[u8], inline: &[Range<usize>]) -> Option<&'static str> {
+    let mut next = 0;
     let mut i = 0;
     while i < data.len() {
-        if let Some(r) = inline.iter().find(|r| r.start <= i && i < r.end) {
+        while next < inline.len() && inline[next].end <= i {
+            next += 1;
+        }
+        if let Some(r) = inline.get(next).filter(|r| r.start <= i) {
             i = r.end;
             continue;
         }
         match data[i] {
             b'(' => match crate::strings::parse_literal(data, i) {
                 Some((_, end, _)) => i = end,
-                None => return true,
+                None => return Some("a string that does not end"),
             },
-            b'<' if data.get(i + 1) != Some(&b'<') => match crate::strings::parse_hex(data, i) {
+            b'<' if data.get(i + 1) == Some(&b'<') => i += 2,
+            b'<' => match crate::strings::parse_hex(data, i) {
                 Some((_, end)) => i = end,
-                None => return true,
+                None => return Some("a hex string that does not end or holds a character that is no hex digit"),
             },
-            b'%' => return true,
+            b'%' => {
+                return Some(
+                    "a comment, which a reader skips and a scan of the bytes may not (PDFium writes none)",
+                )
+            }
             _ => i += 1,
         }
     }
-    false
+    None
 }
 
 /// The syntax of a file inside data (an object header `N G obj`, `endobj`, `stream` after a
@@ -3106,6 +3132,13 @@ mod tests {
     fn a_file_in_the_shape_that_pdfium_writes_is_inside() {
         let p = problems(&build(&page(b"0 g 72 400 50 50 re f"), "", b""));
         assert!(p.is_empty(), "{p:?}");
+        // Marked content with inline property lists, as a tagged page has it: no comment.
+        let p = problems(&build(
+            &page(b"/P <</MCID 0>> BDC 0 g 72 400 50 50 re f EMC /Artifact <</Type /Pagination>> BDC EMC"),
+            "",
+            b"",
+        ));
+        assert!(p.is_empty(), "{p:?}");
     }
 
     #[test]
@@ -3158,6 +3191,27 @@ mod tests {
             (
                 "a key twice in the trailer",
                 build(&base, " /Root 1 0 R", b""),
+            ),
+            ("a name with a bad # escape", {
+                let mut o = base.clone();
+                o[0].1 = b"<</PageMode/Use#4GNone/Pages 2 0 R /Type/Catalog>>".to_vec();
+                build(&o, "", b"")
+            }),
+            (
+                "a reference in marked-content properties",
+                build(
+                    &page(b"/P <</X 5 0 R>> BDC EMC 0 g 72 400 50 50 re f"),
+                    "",
+                    b"",
+                ),
+            ),
+            (
+                "a name with a bad # escape in marked-content properties",
+                build(
+                    &page(b"/P <</Alt /Ola#2GNordmann>> BDC EMC 0 g 72 400 50 50 re f"),
+                    "",
+                    b"",
+                ),
             ),
             ("a reference of generation 1", {
                 let mut o = base.clone();

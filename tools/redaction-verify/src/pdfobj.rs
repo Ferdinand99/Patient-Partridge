@@ -116,11 +116,13 @@ pub struct Lint {
     /// ignores the generation; qpdf and Poppler take a reference whose generation is not the
     /// object's for null.
     pub ref_gens: Vec<(u32, u64)>,
+    /// Names (keys or values) with a `#` that is not followed by two hex digits, as written.
+    pub bad_escapes: Vec<String>,
 }
 
 impl Lint {
     pub fn is_empty(&self) -> bool {
-        self.dup_keys.is_empty() && self.ref_gens.is_empty()
+        self.dup_keys.is_empty() && self.ref_gens.is_empty() && self.bad_escapes.is_empty()
     }
 }
 
@@ -131,24 +133,36 @@ pub fn parse_lint(buf: &[u8], pos: usize) -> Option<(Obj, usize, Lint)> {
     Some((o, e, lint))
 }
 
-fn parse_name(buf: &[u8], i: usize) -> (String, usize) {
+/// A name at `i` (the slash): its bytes as Latin-1 characters with `#xx` escapes undone, the offset
+/// after it, and whether it has a `#` that is not followed by two hex digits. Readers differ on
+/// such a name (PDFium takes the two characters after `#` whatever they are, a character that is no
+/// hex digit counting as 0; qpdf and Poppler keep the bytes): it is kept as written here, and the
+/// canonical profile refuses it.
+fn parse_name(buf: &[u8], i: usize) -> (String, usize, bool) {
     let end = token_end(buf, i + 1);
     let raw = &buf[i + 1..end];
     let mut out = String::with_capacity(raw.len());
+    let mut bad = false;
     let mut j = 0;
     while j < raw.len() {
-        if raw[j] == b'#' && j + 2 < raw.len() {
-            let hex = std::str::from_utf8(&raw[j + 1..j + 3]).ok();
-            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+        if raw[j] == b'#' {
+            let hex = raw
+                .get(j + 1..j + 3)
+                .filter(|h| h.iter().all(u8::is_ascii_hexdigit));
+            if let Some(v) = hex
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+            {
                 out.push(v as char);
                 j += 3;
                 continue;
             }
+            bad = true;
         }
         out.push(raw[j] as char);
         j += 1;
     }
-    (out, end)
+    (out, end, bad)
 }
 
 /// The deepest nesting of arrays and dictionaries that is read. qpdf, Poppler and PDFium read
@@ -175,7 +189,10 @@ fn parse_at(buf: &[u8], i: usize, depth: usize, lint: &mut Lint) -> Option<(Obj,
                 if buf.get(j) != Some(&b'/') {
                     return None;
                 }
-                let (key, after) = parse_name(buf, j);
+                let (key, after, bad) = parse_name(buf, j);
+                if bad {
+                    lint.bad_escapes.push(key.clone());
+                }
                 let (val, end) = parse_at(buf, after, depth + 1, lint)?;
                 // A key named twice: the last one counts, as in PDFium and qpdf.
                 if let Some(p) = entries.iter().position(|(k, _): &(String, Obj)| *k == key) {
@@ -204,7 +221,10 @@ fn parse_at(buf: &[u8], i: usize, depth: usize, lint: &mut Lint) -> Option<(Obj,
             }
         }
         b'/' => {
-            let (n, e) = parse_name(buf, i);
+            let (n, e, bad) = parse_name(buf, i);
+            if bad {
+                lint.bad_escapes.push(n.clone());
+            }
             Some((Obj::Name(n), e))
         }
         b'+' | b'-' | b'.' | b'0'..=b'9' => {
@@ -608,6 +628,11 @@ mod tests {
         assert_eq!(lint.ref_gens, [(5, 1)]);
         let (_, _, clean) = parse_lint(b"<< /A 1 0 R /B [2 0 R] >>", 0).unwrap();
         assert!(clean.is_empty());
+        // A # that is not followed by two hex digits (a sign is no hex digit either).
+        let (o, _, lint) =
+            parse_lint(b"<< /A /Ola#2GNordmann /B /x#+1 /C /y#41 /D /z# >>", 0).unwrap();
+        assert_eq!(lint.bad_escapes, ["Ola#2GNordmann", "x#+1", "z#"]);
+        assert_eq!(o.get("C"), Some(&Obj::Name("yA".into())));
     }
 
     #[test]
