@@ -1244,6 +1244,25 @@ impl State {
                     code: ErrorCode::FormFieldRefused,
                     ..
                 } => {}
+                // The fill changed more than its field and was taken back. A damaged file does
+                // that without any action of its own: PDFium numbers a new object (a font, an
+                // appearance) after the last object it read, and a reference of the file to that
+                // number, which pointed at nothing, now points at the new object.
+                ResponseBody::Error {
+                    code: ErrorCode::EditUnexpected,
+                    ..
+                } => {}
+                // The same, when it could not be taken back: the document must say so, so that
+                // the app writes it to a new file and not over its own.
+                ResponseBody::Error {
+                    code: ErrorCode::EditUnexpectedKept,
+                    ..
+                } => match self.ask(RequestBody::DocInfo { doc }) {
+                    ResponseBody::DocInfo { unexpected, .. } => {
+                        assert!(unexpected, "a change kept against the rules is not marked");
+                    }
+                    other => panic!("unexpected answer to DocInfo: {other:?}"),
+                },
                 other => panic!("unexpected answer to SetFormField: {other:?}"),
             }
         }

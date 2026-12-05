@@ -563,3 +563,25 @@ pub fn forms_hostile_pdf() -> Vec<u8> {
         objs.bodies,
     )
 }
+
+/// A form of one page with one empty text field (`name`, object 4, with an empty appearance,
+/// object 6) whose font has no encoding of its own (Helvetica in its standard encoding, which has
+/// no `å`), and, with `dangling`, a second entry in the list of annotations of the page: `7 0 R`,
+/// the number after the last object of the file, which points at nothing. PDFium gives the first
+/// object that a change makes (the font it adds to show an `å`) that number, so the reference then
+/// points at the new object. A fuzz run found this on a damaged form.
+pub fn forms_dangling_reference_pdf(dangling: bool) -> Vec<u8> {
+    let annots = if dangling { "4 0 R 7 0 R" } else { "4 0 R" };
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DR << /Font << /Helv 5 0 R >> >> /DA (/Helv 12 Tf 0 g) >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Annots [{annots}] >>").into_bytes(),
+        b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V () /Rect [100 660 300 680] /F 4 /P 3 0 R /DA (/Helv 12 Tf 0 g) /AP << /N 6 0 R >> >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        stream_object(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /Helv 5 0 R >> >>",
+            "",
+        ),
+    ];
+    super::assemble(&objects, "")
+}
