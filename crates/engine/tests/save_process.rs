@@ -748,8 +748,10 @@ fn after_a_change_a_file_rewritten_in_place_still_lets_the_work_out() {
     let path = dir.write("a.pdf", &kit::padded_pdf(1024 * 1024));
     let pool = pool();
     let (handle, _) = pool.open(&text(&path), None).unwrap();
+    assert!(!pool.pin_state(handle).unwrap());
     pool.add_note(handle, 0, 100.0, 100.0, YELLOW, "mine")
         .unwrap();
+    assert!(pool.pin_state(handle).unwrap());
 
     // Another program rewrites the file in place (on Windows too: the handle allows it).
     let theirs = kit::simple_pdf(5);
@@ -778,7 +780,7 @@ fn after_a_change_a_file_rewritten_in_place_still_lets_the_work_out() {
 }
 
 #[test]
-fn after_a_change_a_file_cut_off_or_deleted_still_lets_the_work_out() {
+fn after_a_change_a_file_cut_off_still_lets_the_work_out() {
     let dir = Dir::new("pin2");
     let original = kit::simple_pdf(6);
     let path = dir.write("a.pdf", &original);

@@ -2582,7 +2582,8 @@ fn a_file_that_changed_in_place_stops_every_tool_that_reads_the_document_again()
     let e = &mut guard.0;
     // A file that is not pinned (one over the limit, see `source`): its changes on the disk still
     // reach the document. (A pinned file is in `tests/foundation.rs`.)
-    e.set_pin_limit_for_tests(0);
+    let mut limit = PinLimit::set(e, 0);
+    let e = &mut *limit;
     for tool in [
         "delete",
         "move",
@@ -2676,7 +2677,6 @@ fn a_file_that_changed_in_place_stops_every_tool_that_reads_the_document_again()
         );
         ask(e, RequestBody::Close { doc });
     }
-    e.set_pin_limit_for_tests(partridge_protocol::MAX_SAVE_BYTES as u64);
 }
 
 #[test]
@@ -3240,7 +3240,8 @@ fn a_restore_that_cannot_start_leaves_the_copy_where_it_was_for_the_next_try() {
     let e = &mut guard.0;
     // A file that is not pinned (one over the limit, see `source`), so that a change of it on the
     // disk still stops the engine from writing the document out.
-    e.set_pin_limit_for_tests(0);
+    let mut limit = PinLimit::set(e, 0);
+    let e = &mut *limit;
     let original = kit::simple_pdf(3);
     let (doc, file) = open_doc(e, &original);
     let (_, token, _) = changed(page_op(
@@ -3282,7 +3283,6 @@ fn a_restore_that_cannot_start_leaves_the_copy_where_it_was_for_the_next_try() {
         .unwrap_err(),
         ErrorCode::SourceChanged
     );
-    e.set_pin_limit_for_tests(partridge_protocol::MAX_SAVE_BYTES as u64);
 }
 
 #[test]
@@ -3639,4 +3639,37 @@ fn a_page_that_is_added_keeps_its_own_size_and_turn_under_a_node_that_turns_and_
     // Taking the insert back gives the document it was.
     let (back, _, _) = changed(page_op(e, PagesRequest::Restore { doc, snapshot }));
     assert_eq!(back.len(), 2);
+}
+/// The engine with a pin limit of its own for one test, put back when the test ends, also when it
+/// fails: the engine is shared by the tests of a file.
+pub struct PinLimit<'e> {
+    engine: &'e mut Engine,
+    before: u64,
+}
+
+impl<'e> PinLimit<'e> {
+    pub fn set(engine: &'e mut Engine, limit: u64) -> PinLimit<'e> {
+        let before = engine.pin_limit_for_tests();
+        engine.set_pin_limit_for_tests(limit);
+        PinLimit { engine, before }
+    }
+}
+
+impl std::ops::Deref for PinLimit<'_> {
+    type Target = Engine;
+    fn deref(&self) -> &Engine {
+        self.engine
+    }
+}
+
+impl std::ops::DerefMut for PinLimit<'_> {
+    fn deref_mut(&mut self) -> &mut Engine {
+        self.engine
+    }
+}
+
+impl Drop for PinLimit<'_> {
+    fn drop(&mut self) {
+        self.engine.set_pin_limit_for_tests(self.before);
+    }
 }

@@ -310,8 +310,38 @@ impl FormEnv {
     pub fn snapshot(
         &self,
         scope: &crate::changecheck::Scope,
+        progress: &mut dyn FnMut(u32),
     ) -> Result<crate::changecheck::Snapshot, crate::changecheck::Unreadable> {
-        crate::changecheck::snapshot_raw(self.bindings, self.document, Some(self.handle), scope)
+        crate::changecheck::snapshot_raw(
+            self.bindings,
+            self.document,
+            Some(self.handle),
+            scope,
+            progress,
+        )
+    }
+
+    /// The full name of the field of a widget, as the UTF-16 code units PDFium hands out, without
+    /// its terminator and without any decoding (see `changecheck::FieldSummary::name`). `None`
+    /// when it is longer than `MAX_READ_BYTES` or changes while it is read.
+    fn raw_name(&self, annot: &Annot<'_>) -> Option<Vec<u16>> {
+        let read = |buffer: *mut FPDF_WCHAR, len: c_ulong| unsafe {
+            // SAFETY: the handles are valid; the buffer holds `len` bytes.
+            self.bindings
+                .FPDFAnnot_GetFormFieldName(self.handle, annot.handle, buffer, len)
+        };
+        let len = read(ptr::null_mut(), 0) as usize;
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        if len > MAX_READ_BYTES {
+            return None;
+        }
+        let mut buffer = vec![0u16; len.div_ceil(2)];
+        if read(buffer.as_mut_ptr(), (buffer.len() * 2) as c_ulong) as usize != len {
+            return None;
+        }
+        Some(crate::changecheck::without_terminator(buffer))
     }
 
     fn open_with(
@@ -396,7 +426,7 @@ impl FormEnv {
         ordinal: u32,
         name: &str,
         value: &FormValue,
-        reached: &mut Option<String>,
+        reached: &mut Option<Vec<u16>>,
     ) -> Result<(), Failure> {
         let page = self.load(index)?;
         let mut found = None;
@@ -437,16 +467,14 @@ impl FormEnv {
         // left: PDFium draws a new appearance for the widgets it has a page for, and a widget on a
         // page that is not loaded would keep its old one.
         let _siblings = self.siblings(&page, index, &annot, &field.name);
-        // The full name, not the one cut for the window: two fields that start alike are two.
-        // A name that cannot be read whole is no name to check a change against.
-        let full = page.string(|buffer, len| unsafe {
-            self.bindings
-                .FPDFAnnot_GetFormFieldName(self.handle, annot.handle, buffer, len)
-        });
-        let Some(full) = full else {
-            return Err(refused("the name of the field cannot be read"));
-        };
-        *reached = Some(full);
+        // The full name as PDFium's code units, not the one cut and decoded for the window: two
+        // fields whose names decode alike (a zero at the end, two lone surrogates) are two. A name
+        // that cannot be read whole, or that is empty, is no name to check a change against.
+        let full = self.raw_name(&annot);
+        match full {
+            Some(full) if !full.is_empty() => *reached = Some(full),
+            _ => return Err(refused("the name of the field cannot be read")),
+        }
         let result = match (field.kind, value) {
             (FormFieldKind::Text, FormValue::Text(text)) => page.set_text(&annot, text),
             (FormFieldKind::Combo, FormValue::Text(text)) if field.has(field_flag::EDITABLE) => {

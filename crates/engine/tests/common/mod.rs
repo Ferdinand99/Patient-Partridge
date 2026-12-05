@@ -322,3 +322,37 @@ impl SourceFile for ControlledFile {
         true
     }
 }
+
+/// The engine with a pin limit of its own for one test, put back when the test ends, also when it
+/// fails: the engine is shared by the tests of a file.
+pub struct PinLimit<'e> {
+    engine: &'e mut Engine,
+    before: u64,
+}
+
+impl<'e> PinLimit<'e> {
+    pub fn set(engine: &'e mut Engine, limit: u64) -> PinLimit<'e> {
+        let before = engine.pin_limit_for_tests();
+        engine.set_pin_limit_for_tests(limit);
+        PinLimit { engine, before }
+    }
+}
+
+impl std::ops::Deref for PinLimit<'_> {
+    type Target = Engine;
+    fn deref(&self) -> &Engine {
+        self.engine
+    }
+}
+
+impl std::ops::DerefMut for PinLimit<'_> {
+    fn deref_mut(&mut self) -> &mut Engine {
+        self.engine
+    }
+}
+
+impl Drop for PinLimit<'_> {
+    fn drop(&mut self) {
+        self.engine.set_pin_limit_for_tests(self.before);
+    }
+}

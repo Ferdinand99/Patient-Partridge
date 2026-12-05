@@ -141,8 +141,10 @@ pub struct AnnotSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldSummary {
-    /// The full name of the field.
-    pub name: String,
+    /// The full name of the field, as the UTF-16 code units PDFium hands out, without its
+    /// terminator and without any decoding: two names that differ in any unit (an embedded zero,
+    /// two different lone surrogates) are two names. Empty when the name cannot be read.
+    pub name: Vec<u16>,
     /// The value, the checked state and the choices that are picked.
     pub value: Digest,
 }
@@ -171,8 +173,9 @@ pub enum Expect {
     /// Nothing may differ.
     Nothing,
     /// The widgets of the field with this full name may get another value and another appearance
-    /// (not another box, flags or text). Nothing else may differ.
-    OnlyField(String),
+    /// (not another box, flags or text). The name is the full name in raw UTF-16 code units (see
+    /// [`FieldSummary::name`]); an empty name allows nothing. Nothing else may differ.
+    OnlyField(Vec<u16>),
     /// These items are gone, and the others are as they were, in the same order.
     Removed(BTreeSet<Item>),
     /// This item may be anything now; it is still in its place.
@@ -242,7 +245,7 @@ impl fmt::Display for Deviation {
 
 #[derive(Default)]
 struct Allowed {
-    fields: Vec<String>,
+    fields: Vec<Vec<u16>>,
     removed: BTreeSet<Item>,
     replaced: BTreeSet<Item>,
     /// Page: new objects and new annotations.
@@ -252,7 +255,11 @@ struct Allowed {
 fn gather(expect: &Expect, into: &mut Allowed) {
     match expect {
         Expect::Nothing => {}
-        Expect::OnlyField(name) => into.fields.push(name.clone()),
+        Expect::OnlyField(name) => {
+            if !name.is_empty() {
+                into.fields.push(name.clone());
+            }
+        }
         Expect::Removed(items) => into.removed.extend(items.iter().copied()),
         Expect::Replaced(item) => {
             into.replaced.insert(*item);
@@ -374,6 +381,28 @@ pub fn check(before: &Snapshot, after: &Snapshot, expect: &Expect) -> Result<(),
     }
 }
 
+/// True when two snapshots of the same pages differ, if at all, only in the appearances of
+/// annotations (`look`): the same pages, objects and annotations, with the same boxes, flags,
+/// texts and field values.
+pub fn differ_only_in_looks(a: &Snapshot, b: &Snapshot) -> bool {
+    a.page_count == b.page_count
+        && a.pages.len() == b.pages.len()
+        && a.pages.iter().zip(&b.pages).all(|(p, q)| {
+            p.index == q.index
+                && p.size == q.size
+                && p.rotation == q.rotation
+                && p.objects == q.objects
+                && p.annots.len() == q.annots.len()
+                && p.annots.iter().zip(&q.annots).all(|(x, y)| {
+                    x.subtype == y.subtype
+                        && x.rect == y.rect
+                        && x.flags == y.flags
+                        && x.contents == y.contents
+                        && x.field == y.field
+                })
+        })
+}
+
 /// The places on `page` of the items in `set` that are page objects (`objects`) or annotations.
 fn indices(set: &BTreeSet<Item>, page: u32, objects: bool) -> BTreeSet<usize> {
     set.iter()
@@ -419,7 +448,7 @@ fn align<T>(
 
 /// The same annotation, or a widget of one of the `fields` that only got another value and
 /// appearance.
-fn same_annot(before: &AnnotSummary, after: &AnnotSummary, fields: &[String]) -> bool {
+fn same_annot(before: &AnnotSummary, after: &AnnotSummary, fields: &[Vec<u16>]) -> bool {
     if before == after {
         return true;
     }
@@ -428,7 +457,9 @@ fn same_annot(before: &AnnotSummary, after: &AnnotSummary, fields: &[String]) ->
         && before.flags == after.flags
         && before.contents == after.contents;
     match (&before.field, &after.field) {
-        (Some(b), Some(a)) => fixed && b.name == a.name && fields.contains(&b.name),
+        (Some(b), Some(a)) => {
+            fixed && !b.name.is_empty() && b.name == a.name && fields.contains(&b.name)
+        }
         _ => false,
     }
 }
@@ -441,16 +472,27 @@ fn same_annot(before: &AnnotSummary, after: &AnnotSummary, fields: &[String]) ->
 pub fn snapshot(document: &PdfDocument<'_>, scope: &Scope) -> Result<Snapshot, Unreadable> {
     let handle = crate::annots::raw_document(document)
         .ok_or(Unreadable("the document cannot be reached"))?;
-    snapshot_raw(document.bindings(), handle, None, scope)
+    snapshot_raw(document.bindings(), handle, None, scope, &mut |_| {})
+}
+
+/// The units of a string PDFium handed out, without the one terminator it always adds. Nothing
+/// else is cut or decoded: a zero inside the string stays a unit of it.
+pub fn without_terminator(mut units: Vec<u16>) -> Vec<u16> {
+    if units.last() == Some(&0) {
+        units.pop();
+    }
+    units
 }
 
 /// As [`snapshot`], on the handles themselves. With `form`, the fields of widgets are read through
 /// that form environment, the way PDFium's form code sees them (with values a field inherits).
+/// `progress` is told how many pages are done, now and then.
 pub(crate) fn snapshot_raw(
     bindings: &dyn PdfiumLibraryBindings,
     document: FPDF_DOCUMENT,
     form: Option<FPDF_FORMHANDLE>,
     scope: &Scope,
+    progress: &mut dyn FnMut(u32),
 ) -> Result<Snapshot, Unreadable> {
     // SAFETY: a read of a valid document handle.
     let count = unsafe { bindings.FPDF_GetPageCount(document) };
@@ -471,8 +513,11 @@ pub(crate) fn snapshot_raw(
         objects: 0,
     };
     let mut pages = Vec::with_capacity(indices.len());
-    for index in indices {
+    for (done, index) in indices.into_iter().enumerate() {
         pages.push(reader.page(document, index, scope.objects)?);
+        if done % 16 == 15 {
+            progress(done as u32 + 1);
+        }
     }
     Ok(Snapshot {
         page_count: count,
@@ -925,9 +970,8 @@ impl<'b> Reader<'b> {
             .iter()
             .map(|c| u16::from_le_bytes(*c))
             .collect();
-        let end = units.iter().position(|c| *c == 0).unwrap_or(units.len());
         Ok(FieldSummary {
-            name: String::from_utf16_lossy(&units[..end]),
+            name: without_terminator(units),
             value: value.finish(),
         })
     }
@@ -936,6 +980,52 @@ impl<'b> Reader<'b> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn u(name: &str) -> Vec<u16> {
+        name.encode_utf16().collect()
+    }
+
+    #[test]
+    fn names_that_decode_alike_are_still_two_names() {
+        let before = base();
+        // `name` and `name` followed by a zero; two different lone surrogates.
+        let pairs: [(Vec<u16>, Vec<u16>); 2] = [
+            (u("name"), [u("name"), vec![0]].concat()),
+            (vec![u16::from(b't'), 0xD800], vec![u16::from(b't'), 0xD801]),
+        ];
+        for (filled, other) in pairs {
+            assert_eq!(
+                String::from_utf16_lossy(&filled),
+                String::from_utf16_lossy(&other).trim_end_matches('\0')
+            );
+            let mut b = before.clone();
+            b.pages[0].annots[0].field.as_mut().unwrap().name = filled.clone();
+            b.pages[0].annots[1].field.as_mut().unwrap().name = other.clone();
+            // The other field is cleared by the fill of the first.
+            let mut a = b.clone();
+            a.pages[0].annots[1].field.as_mut().unwrap().value[0] ^= 1;
+            a.pages[0].annots[1].look[0] ^= 1;
+            assert_eq!(
+                kinds(&diff(&b, &a, &Expect::OnlyField(filled))),
+                [(Some(0), DeviationKind::Annot(1))]
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_name_allows_nothing_and_only_the_terminator_is_cut() {
+        let mut before = base();
+        before.pages[0].annots[0].field.as_mut().unwrap().name = Vec::new();
+        let mut after = before.clone();
+        after.pages[0].annots[0].look[0] ^= 1;
+        assert_eq!(
+            kinds(&diff(&before, &after, &Expect::OnlyField(Vec::new()))),
+            [(Some(0), DeviationKind::Annot(0))]
+        );
+        assert_eq!(without_terminator(vec![1, 0, 0]), vec![1, 0]);
+        assert_eq!(without_terminator(vec![1, 2]), vec![1, 2]);
+        assert_eq!(without_terminator(vec![0]), Vec::<u16>::new());
+    }
 
     fn object(kind: i32, x: i64, content: u8) -> ObjectSummary {
         ObjectSummary {
@@ -953,7 +1043,7 @@ mod tests {
             contents: [1; 32],
             look: [2; 32],
             field: field.map(|(name, v)| FieldSummary {
-                name: name.to_string(),
+                name: u(name),
                 value: [v; 32],
             }),
         }
@@ -1043,7 +1133,7 @@ mod tests {
             |a| a.contents[5] ^= 1,
             |a| a.look[5] ^= 1,
             |a| a.field.as_mut().unwrap().value[0] ^= 1,
-            |a| a.field.as_mut().unwrap().name.push('x'),
+            |a| a.field.as_mut().unwrap().name.push(u16::from(b'x')),
         ];
         for change in changes {
             let mut after = base();
@@ -1064,7 +1154,7 @@ mod tests {
     #[test]
     fn only_the_named_field_may_get_another_value_and_look() {
         let before = base();
-        let only = Expect::OnlyField("name".into());
+        let only = Expect::OnlyField(u("name"));
         let mut filled = base();
         {
             let a = &mut filled.pages[0].annots[0];
@@ -1103,7 +1193,7 @@ mod tests {
             );
         }
         // Another name is another field.
-        assert!(!diff(&before, &filled, &Expect::OnlyField("nam".into())).is_empty());
+        assert!(!diff(&before, &filled, &Expect::OnlyField(u("nam"))).is_empty());
     }
 
     #[test]
