@@ -777,6 +777,24 @@ fn fill_as_samples(
         }
     }
     let cs = dict.get("ColorSpace").or_else(|| dict.get("CS"));
+    // Samples of fewer than 8 bits are scaled to 0..255 exactly; a fill between their values is
+    // one that no sample can have.
+    let bits = doc
+        .dget(dict, "BitsPerComponent")
+        .int()
+        .or_else(|| doc.dget(dict, "BPC").int())
+        .unwrap_or(8);
+    if (1..8).contains(&bits) {
+        let max = (1u32 << bits) - 1;
+        if fill
+            .iter()
+            .any(|v| !(u32::from(*v) * max).is_multiple_of(255))
+        {
+            return Err(format!(
+                "samples of {bits} bit(s), which cannot have the fill colour of the region"
+            ));
+        }
+    }
     match cs.map(|c| doc.resolve(c)) {
         Some(Obj::Name(n)) if matches!(n.as_str(), "DeviceGray" | "G") && px.ncomp == 1 => {
             Ok(gray(fill))
@@ -1222,10 +1240,14 @@ fn inherited<'d>(doc: &'d Doc, page: &'d Entry, key: &str) -> &'d Obj {
     &crate::pdfobj::NULL
 }
 
-/// The box of a page in points (y up), and how it is turned.
+/// The box of a page in units of its default user space (y up), how it is turned, and its
+/// `/UserUnit` (the size of one unit in points). The regions, the content and the walk are all in
+/// units of the default user space; only a renderer may draw a page at its size in points (the unit
+/// times the box). A render or text positions of either size are placed by what they are.
 struct Geometry {
     media: [f64; 4],
     rotate: i64,
+    unit: f64,
 }
 
 fn geometry(doc: &Doc, page: &Entry) -> std::result::Result<Geometry, String> {
@@ -1245,7 +1267,18 @@ fn geometry(doc: &Doc, page: &Entry) -> std::result::Result<Geometry, String> {
     if rotate % 90 != 0 {
         return Err(format!("the page is turned by {rotate} degrees"));
     }
-    Ok(Geometry { media, rotate })
+    let unit = match inherited(doc, page, "UserUnit") {
+        Obj::Null => 1.0,
+        u => match u.num() {
+            Some(v) if v.is_finite() && v > 0.0 => v,
+            _ => return Err("the page has a /UserUnit that is not a positive number".to_owned()),
+        },
+    };
+    Ok(Geometry {
+        media,
+        rotate,
+        unit,
+    })
 }
 
 impl Geometry {
@@ -1263,9 +1296,13 @@ impl Geometry {
             (ph, pw)
         };
         let s = f64::from(RENDER_DPI) / 72.0;
-        if (rw * s - w as f64).abs() > 2.0 || (rh * s - h as f64).abs() > 2.0 {
+        // A renderer that ignores /UserUnit draws one unit as one point; one that follows it draws
+        // the page `unit` times as large. Either is placed by its own size; any other is refused.
+        let fits =
+            |k: f64| (rw * s * k - w as f64).abs() <= 2.0 && (rh * s * k - h as f64).abs() <= 2.0;
+        if !fits(1.0) && !fits(self.unit) {
             return Err(format!(
-                "the render is {w} x {h} pixels, and a page of {rw:.1} x {rh:.1} points at {RENDER_DPI} dpi should be about {:.0} x {:.0}",
+                "the render is {w} x {h} pixels, and a page of {rw:.1} x {rh:.1} units at {RENDER_DPI} dpi should be about {:.0} x {:.0}",
                 rw * s,
                 rh * s
             ));
@@ -2054,7 +2091,21 @@ fn text_in_regions(
         (ph, pw)
     };
     // Poppler gives the size of the page before it is turned, and the boxes of the words on the
-    // page as it is shown.
+    // page as it is shown. A Poppler that follows /UserUnit gives both in points: they are taken
+    // back to units.
+    let mut words = words;
+    let scaled = geo.unit != 1.0
+        && (words.width - pw * geo.unit).abs() <= 1.0
+        && (words.height - ph * geo.unit).abs() <= 1.0;
+    if scaled {
+        words.width /= geo.unit;
+        words.height /= geo.unit;
+        for b in &mut words.boxes {
+            for v in b.iter_mut() {
+                *v /= geo.unit;
+            }
+        }
+    }
     if (words.width - pw).abs() > 1.0 || (words.height - ph).abs() > 1.0 {
         rep.problem(format!(
             "images: {place}: the text positions in the regions were not read: pdftotext gives a page of {:.1} x {:.1} points, and the page is {pw:.1} x {ph:.1}",
@@ -2725,6 +2776,7 @@ mod tests {
         let g = |rotate| Geometry {
             media: [0.0, 0.0, 100.0, 200.0],
             rotate,
+            unit: 1.0,
         };
         let m = g(0).mapper(200, 400).unwrap();
         assert_eq!(m(0.0, 200.0), (0.0, 0.0));
@@ -2739,5 +2791,41 @@ mod tests {
         assert_eq!(m(0.0, 200.0), (0.0, 200.0));
         // A render of another size is refused.
         assert!(g(0).mapper(300, 400).is_err());
+    }
+
+    #[test]
+    fn a_render_at_the_size_of_the_user_unit_is_placed_by_its_size() {
+        // 100 x 200 units of 2 points: a renderer that ignores /UserUnit draws 200 x 400 pixels at
+        // 144 dpi, one that follows it 400 x 800. A point of the page lands on the same place of
+        // the page in both, turned or not; a size that is neither is refused.
+        for rotate in [0, 90, 180, 270] {
+            let g = Geometry {
+                media: [0.0, 0.0, 100.0, 200.0],
+                rotate,
+                unit: 2.0,
+            };
+            let (w, h) = if rotate % 180 == 0 {
+                (200, 400)
+            } else {
+                (400, 200)
+            };
+            let small = g.mapper(w, h).unwrap();
+            let large = g.mapper(w * 2, h * 2).unwrap();
+            for (x, y) in [(0.0, 0.0), (72.0, 150.0), (100.0, 200.0)] {
+                let (a, b) = (small(x, y), large(x, y));
+                assert_eq!(
+                    (a.0 * 2.0, a.1 * 2.0),
+                    b,
+                    "turned {rotate}, point ({x}, {y})"
+                );
+            }
+            assert!(g.mapper(w * 3, h * 3).is_err());
+        }
+        let one = Geometry {
+            media: [0.0, 0.0, 100.0, 200.0],
+            rotate: 0,
+            unit: 1.0,
+        };
+        assert!(one.mapper(400, 800).is_err());
     }
 }

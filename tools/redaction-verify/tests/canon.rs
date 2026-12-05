@@ -1139,3 +1139,220 @@ fn output_intents_with_an_icc_profile_and_xmp_anywhere_are_inside() {
     p.objs.get_mut(&profile).unwrap().1 = Some(flate(&[0u8; 132]));
     outside("not an ICC profile", &write(&p), "ICC profile");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Rulings after round 9: bilevel scans, /UserUnit, references to nothing.
+
+/// The text redaction of the engine with a 1-bit gray picture of 80 x 80 samples over the page
+/// at (60, 390)-(140, 470), which holds the region: `under(x, y)` gives the bit of each sample
+/// whose square meets the region widened by 1 point, the others are a pattern.
+fn bilevel(filter: Option<&str>, under: impl Fn(usize, usize) -> u8) -> Bytes {
+    let n = 80usize;
+    let row = n.div_ceil(8);
+    let mut data = vec![0u8; row * n];
+    for y in 0..n {
+        for x in 0..n {
+            // One point per sample; rows from the top (y = 470).
+            let (px, py) = (60.0 + x as f64, 470.0 - y as f64);
+            let meets = px + 1.0 > 71.0 && px < 123.0 && py > 399.0 && py - 1.0 < 451.0;
+            let bit = if meets {
+                under(x, y)
+            } else {
+                ((x / 3 + y / 5) % 2) as u8
+            };
+            if bit == 1 {
+                data[y * row + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
+    let mut p = base();
+    let mut entries = vec![
+        ("Type", name("XObject")),
+        ("Subtype", name("Image")),
+        ("Width", Obj::Int(n as i64)),
+        ("Height", Obj::Int(n as i64)),
+        ("ColorSpace", name("DeviceGray")),
+        ("BitsPerComponent", Obj::Int(1)),
+    ];
+    let stored = match filter {
+        Some(f) => {
+            entries.push(("Filter", name(f)));
+            if f == "FlateDecode" {
+                flate(&data)
+            } else {
+                data
+            }
+        }
+        None => data,
+    };
+    let im = add(&mut p, dict(&entries), Some(stored));
+    add_content(
+        &mut p,
+        b"q 80 0 0 80 60 390 cm /Im9 Do Q",
+        &[("XObject", "Im9", Obj::Ref(im))],
+    );
+    write(&p)
+}
+
+#[test]
+fn a_bilevel_scan_is_inside_and_judged_by_its_samples() {
+    // Redacted: every sample under the region is black (0), the fill. Clean, stored with Flate
+    // and with no filter.
+    for filter in [Some("FlateDecode"), None] {
+        let r = run(&bilevel(filter, |_, _| 0), &["--region", REGION]);
+        assert_eq!(r.code, 0, "{filter:?}\n{}", r.out);
+    }
+    // The picture is still under the region: a leak.
+    let r = run(
+        &bilevel(Some("FlateDecode"), |x, y| ((x + y) % 2) as u8),
+        &["--region", REGION],
+    );
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.out.contains("not blank"), "{}", r.out);
+    // A white region (1) where the fill is black: a leak too.
+    let r = run(
+        &bilevel(Some("FlateDecode"), |_, _| 1),
+        &["--region", REGION],
+    );
+    assert_eq!(r.code, 1, "{}", r.out);
+    // JBIG2 is not decoded, and its global data can share shapes between pages: outside.
+    let r = run(
+        &bilevel(Some("JBIG2Decode"), |_, _| 0),
+        &["--region", REGION],
+    );
+    assert_eq!(r.code, 2, "{}", r.out);
+    assert!(r.out.contains("JBIG2"), "{}", r.out);
+}
+
+/// The text redaction with this /UserUnit and /Rotate on its page, and this content added.
+fn unit_page(unit: f64, rotate: i64, content: &[u8]) -> Bytes {
+    let mut p = base();
+    if !content.is_empty() {
+        add_content(&mut p, content, &[]);
+    }
+    let page = page_of(&p);
+    let mut pv = p.objs[&page].0.clone();
+    set(&mut pv, "UserUnit", Obj::Real(unit));
+    set(&mut pv, "Rotate", Obj::Int(rotate));
+    p.objs.get_mut(&page).unwrap().0 = pv;
+    write(&p)
+}
+
+#[test]
+fn a_page_with_a_user_unit_is_checked_in_units_of_its_user_space() {
+    // Invisible text inside the region, on top of the box: neither the render of the page nor a
+    // viewer shows it; the x-ray render and the text positions must find it where the region is,
+    // whatever the unit and the turn.
+    let hidden = b"BT 3 Tr /FXF1 12 Tf 80 420 Td (Ola) Tj ET";
+    for unit in [2.0, 0.5] {
+        for rotate in [0, 90, 180, 270] {
+            let r = run(&unit_page(unit, rotate, b""), &["--region", REGION]);
+            assert_eq!(r.code, 0, "clean, unit {unit}, turned {rotate}\n{}", r.out);
+            let r = run(&unit_page(unit, rotate, hidden), &["--region", REGION]);
+            assert_eq!(r.code, 1, "leak, unit {unit}, turned {rotate}\n{}", r.out);
+            assert!(
+                r.out.contains("text inside a redaction region"),
+                "{}",
+                r.out
+            );
+        }
+    }
+    // A unit that is no positive number is outside.
+    let mut p = base();
+    let page = page_of(&p);
+    let mut pv = p.objs[&page].0.clone();
+    set(&mut pv, "UserUnit", Obj::Int(0));
+    p.objs.get_mut(&page).unwrap().0 = pv;
+    outside("/UserUnit 0", &write(&p), "/UserUnit");
+}
+
+/// The page drawn by Poppler at 72 dpi.
+fn drawn(bytes: &[u8]) -> Vec<u8> {
+    let dir = Dir::new();
+    let f = dir.put("f.pdf", bytes);
+    let out = dir.0.path().join("p");
+    let s = std::process::Command::new("pdftoppm")
+        .args(["-r", "72", "-f", "1", "-l", "1"])
+        .arg(&f)
+        .arg(&out)
+        .status()
+        .expect("pdftoppm runs");
+    assert!(s.success());
+    let file = std::fs::read_dir(dir.0.path())
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.extension().is_some_and(|x| x == "ppm"))
+        .unwrap();
+    std::fs::read(file).unwrap()
+}
+
+#[test]
+fn a_reference_to_nothing_is_null() {
+    // An object number that the file does not have, below /Size: an object with that number is
+    // added to the table as free by leaving a gap.
+    let mut p = base();
+    let gap = next(&p);
+    let keep = gap + 1;
+    // An object after the gap that the page uses, so that the number is inside the table.
+    p.objs.insert(
+        keep,
+        (
+            dict(&[("Type", name("ExtGState")), ("CA", Obj::Int(1))]),
+            None,
+        ),
+    );
+    let page = page_of(&p);
+    let mut pv = p.objs[&page].0.clone();
+    let mut res = pv.get("Resources").cloned().unwrap();
+    let mut gs = res
+        .get("ExtGState")
+        .cloned()
+        .unwrap_or(Obj::Dict(Vec::new()));
+    set(&mut gs, "GSkeep", Obj::Ref(keep));
+    set(&mut res, "ExtGState", gs);
+    // The reference to nothing, in the resources, used by nothing.
+    set(&mut res, "XObject", dict(&[("Im9", Obj::Ref(gap))]));
+    set(&mut pv, "Resources", res);
+    p.objs.get_mut(&page).unwrap().0 = pv;
+    let with_null = write(&p);
+    let r = checked(&with_null);
+    assert_eq!(
+        r.code, 0,
+        "a reference to nothing in the resources\n{}",
+        r.out
+    );
+    // The page draws what it drew without it.
+    assert_eq!(drawn(&with_null), drawn(&engine().text));
+    // Drawn as an XObject: what it draws is not known.
+    let mut q = p.clone();
+    add_content(&mut q, b"q /Im9 Do Q", &[]);
+    let r = checked(&write(&q));
+    assert_eq!(
+        r.code, 2,
+        "a reference to nothing drawn as a stream\n{}",
+        r.out
+    );
+    // As a content stream of the page.
+    let mut q = p.clone();
+    let mut pv = q.objs[&page].0.clone();
+    let contents = pv.get("Contents").cloned().unwrap();
+    let list = match contents {
+        Obj::Ref(a) if q.objs[&a].1.is_none() => match q.objs[&a].0.clone() {
+            Obj::Array(mut items) => {
+                items.push(Obj::Ref(gap));
+                Obj::Array(items)
+            }
+            _ => unreachable!(),
+        },
+        c => Obj::Array(vec![c, Obj::Ref(gap)]),
+    };
+    set(&mut pv, "Contents", list);
+    q.objs.get_mut(&page).unwrap().0 = pv;
+    let r = checked(&write(&q));
+    assert_eq!(r.code, 2, "a reference to nothing as content\n{}", r.out);
+    assert!(
+        r.out.contains("is not a stream") || r.out.contains("not in the file"),
+        "{}",
+        r.out
+    );
+}

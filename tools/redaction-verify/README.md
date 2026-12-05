@@ -37,7 +37,10 @@ hold them to the profile (`tests/canon.rs`).
   them (no comment, no stray byte, no control byte outside a string), one classic cross-reference
   table that gives each object at the offset where it is, one trailer with `/Size`, `/Root`, `/Info`
   and `/ID` only (PDFium always writes `/ID`), one `startxref` that points at the table, one
-  `%%EOF`, and only white space after it. Every object number once. No object that nothing refers
+  `%%EOF`, and only white space after it. Every object number once. A reference to an object that
+  the file does not have is null, as the specification says: it is allowed where a key may be null
+  (an unused entry of the resources, say) and "could not check" where something must be there (a
+  content stream, a `Do` of it, a page, the catalog). No object that nothing refers
   to, except the cross-reference stream of the file that PDFium read, which it keeps as an object of
   its own; that stream must hold entries of the widths it names and nothing else. Object streams, a
   cross-reference stream as the table, an incremental update, encryption: outside.
@@ -64,8 +67,11 @@ hold them to the profile (`tests/canon.rs`).
   object in each place.
 - **Images.** 8 bits per component in `DeviceGray`, `DeviceRGB`, an ICC profile of 1 or 3
   components, or the ramp of grays that PDFium writes for a gray image whose samples were set
-  (`[/Indexed /DeviceRGB 255 ...]` whose entry `i` is the gray `i`, compared as gray); or a stencil
-  mask of 1 bit. No `/Decode`, no colour key mask; a soft mask is an 8-bit gray image itself. The
+  (`[/Indexed /DeviceRGB 255 ...]` whose entry `i` is the gray `i`, compared as gray); a bilevel
+  scan of 1 bit in `DeviceGray`, stored with no filter or Flate (its samples are compared with the
+  fill, which must be black or white; JBIG2 and CCITT are outside: they are not decoded, and JBIG2
+  can share the shapes of glyphs between pages); or a stencil mask of 1 bit. No `/Decode`, no
+  colour key mask; a soft mask is an 8-bit gray image itself. The
   data is exactly as long as the samples. A JPEG holds the segments of the picture only: no EXIF,
   ICC or other application segment (an EXIF segment can hold a thumbnail of the picture), no
   comment, nothing after its end. An inline image is 8-bit gray or RGB (or a stencil), with no
@@ -142,7 +148,10 @@ settings.
 ## Regions
 
 A region (`{"page": 1, "rect": [x0, y0, x1, y1], "fill": "#000000"}`) is a rectangle of the page,
-in its default user space, that was redacted.
+in its default user space, that was redacted. Its numbers are units of that space, as the content
+of the page has them, also on a page with a `/UserUnit` other than 1 (which only says how large a
+unit is); a render or text positions that a tool gives at the size in points are placed by that
+size.
 
 **The contract.** Once the box that redacts is taken away, neither renderer draws anything inside
 the region: not with the colours, clips, masks, transparency, render modes, optional content and

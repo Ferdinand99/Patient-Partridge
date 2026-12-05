@@ -39,7 +39,8 @@
 //!   each place.
 //! - **Images.** 8 bits per component in `DeviceGray`, `DeviceRGB`, an ICC profile of 1 or 3
 //!   components, or the ramp of grays that PDFium writes for a gray image
-//!   (`[/Indexed /DeviceRGB 255 ...]` with entry `i` the gray `i`), or a stencil mask of 1 bit;
+//!   (`[/Indexed /DeviceRGB 255 ...]` with entry `i` the gray `i`), a 1-bit gray image (a bilevel
+//!   scan) with no filter or Flate, or a stencil mask of 1 bit;
 //!   no `/Decode`, no colour key mask, a soft mask that is itself such a gray image. The data is
 //!   exactly as long as the image (no bytes after the samples), and a JPEG holds the segments of
 //!   the image only (no EXIF, ICC or other application segment, which can carry a thumbnail of the
@@ -859,16 +860,17 @@ impl Checker<'_> {
     }
 
     /// The value of an object number, or a problem.
-    fn object(&mut self, n: u32, from: &str) -> Option<&Object> {
-        let o = self.objects.get(&n);
-        if o.is_none() {
-            self.problem(format!("{from} names object {n}, which is not in the file"));
-        }
-        o
+    /// Whether a value is a reference to an object that the file does not have. Such a reference
+    /// is null (the specification says so, and every reader takes it so): it carries nothing, and
+    /// it is no problem where null is a value the key may have. Where something must be there (a
+    /// stream of the content, a page, the catalog), the caller says so.
+    fn dangling(&self, v: &Obj) -> bool {
+        matches!(v, Obj::Ref(n) if !self.objects.contains_key(n))
     }
 
     /// Enters a value in a role: for a reference, the object once per role. Returns where it is
-    /// (for messages), the value, and the object number.
+    /// (for messages), the value, and the object number. A reference to an object that is not in
+    /// the file is null, like `Obj::Null`: nothing to enter.
     fn enter(
         &mut self,
         v: &Obj,
@@ -878,7 +880,8 @@ impl Checker<'_> {
         match v {
             Obj::Ref(n) => {
                 let n = *n;
-                let value = self.object(n, from)?.value.clone();
+                let _ = from;
+                let value = self.objects.get(&n)?.value.clone();
                 self.roles.entry(n).or_default().insert(role);
                 if !self.seen.insert((n, role)) {
                     return None;
@@ -960,6 +963,8 @@ impl Checker<'_> {
 
     fn trailer(&mut self, t: &Obj) {
         match t.get("Root") {
+            Some(r @ Obj::Ref(_)) if self.dangling(r) => self
+                .problem("the trailer's /Root names an object that is not in the file".to_owned()),
             Some(r @ Obj::Ref(_)) => self.catalog(&r.clone()),
             _ => self.problem("the trailer has no /Root that names an object".to_owned()),
         }
@@ -1076,6 +1081,12 @@ impl Checker<'_> {
             self.problem("a /Kids entry of the page tree is not a reference".to_owned());
             return;
         };
+        if self.dangling(v) {
+            self.problem(format!(
+                "the page tree names object {n}, which is not in the file"
+            ));
+            return;
+        }
         let kind = self
             .objects
             .get(n)
@@ -1159,10 +1170,18 @@ impl Checker<'_> {
                 "VP",
             ],
         );
-        if d.get("UserUnit")
-            .is_some_and(|u| self.doc.resolve(u).num() != Some(1.0))
-        {
-            self.problem(format!("{at} has a /UserUnit other than 1"));
+        // The regions and the content are in units of the default user space; `/UserUnit` only
+        // says how large a unit is (see `regions::Geometry`).
+        if d.get("UserUnit").is_some_and(|u| {
+            !self
+                .doc
+                .resolve(u)
+                .num()
+                .is_some_and(|v| v.is_finite() && v > 0.0)
+        }) {
+            self.problem(format!(
+                "{at} has a /UserUnit that is not a positive number"
+            ));
         }
         if let Some(g) = d.get("Group") {
             self.group(&g.clone(), at);
@@ -1179,6 +1198,13 @@ impl Checker<'_> {
             None => Vec::new(),
             Some(c @ Obj::Ref(n)) if self.objects.get(n).is_some_and(|o| o.body.is_some()) => {
                 vec![c.clone()]
+            }
+            // A reference to nothing where the content must be: the content is used as a stream.
+            Some(c @ Obj::Ref(n)) if self.dangling(c) => {
+                self.problem(format!(
+                    "{at}: its /Contents names object {n}, which is not in the file"
+                ));
+                Vec::new()
             }
             Some(c) => match self.enter(&c.clone(), "a content array", at) {
                 Some((_, Obj::Array(a), _)) => a,
@@ -1294,6 +1320,11 @@ impl Checker<'_> {
     }
 
     fn xobject(&mut self, v: &Obj, from: &str) {
+        // An entry that names no object is null: it draws nothing, and a `Do` of it is refused
+        // where the content is read.
+        if self.dangling(v) {
+            return;
+        }
         let Obj::Ref(n) = v else {
             self.problem(format!("{from}: an XObject is not a reference to a stream"));
             return;
@@ -1451,9 +1482,24 @@ impl Checker<'_> {
                 self.problem(format!("{at} is a stencil mask with a mask of its own"));
             }
         } else {
-            if bits != Some(8) {
+            // 8 bits, or 1 bit of gray (a bilevel scan, which the engine writes with Flate). A
+            // 1-bit gray image is checked below for its colour space and filter.
+            let bilevel = bits == Some(1)
+                && d.get("ColorSpace").map(|c| self.doc.resolve(c).name())
+                    == Some(Some("DeviceGray"));
+            if bilevel
+                && !matches!(
+                    coding(self.doc, &d, true),
+                    Ok(Coding::Plain | Coding::Flate(_))
+                )
+            {
                 self.problem(format!(
-                    "{at} has {} bits per component, and the profile has 8 (16 bits are not compared at their full depth, fewer are not written by the engine)",
+                    "{at} is a 1-bit image with a filter other than none or Flate (JBIG2 and CCITT data are not decoded, and JBIG2 shares shapes between pages)"
+                ));
+            }
+            if bits != Some(8) && !bilevel {
+                self.problem(format!(
+                    "{at} has {} bits per component, and the profile has 8, or 1 for a gray image (16 bits are not compared at their full depth)",
                     bits.map_or_else(|| "no".to_owned(), |b| b.to_string())
                 ));
             }
@@ -1517,7 +1563,11 @@ impl Checker<'_> {
             }
             return;
         }
-        let bits = if stencil { 1 } else { 8 };
+        let bits = if stencil || int("BitsPerComponent") == Some(1) {
+            1
+        } else {
+            8
+        };
         let want = (w * ncomp * bits).div_ceil(8) * h;
         if data.len() != want {
             self.problem(format!(
@@ -2525,9 +2575,14 @@ impl Checker<'_> {
         }
         for (kind, name) in names {
             let name: String = name.iter().map(|b| char::from(*b)).collect();
+            // A name whose entry is null, or a reference to an object that is not there, names
+            // nothing.
             let found = res.is_some_and(|r| {
                 !matches!(
-                    self.doc.resolve(self.doc.dget(r, kind)).get(&name),
+                    self.doc
+                        .resolve(self.doc.dget(r, kind))
+                        .get(&name)
+                        .map(|v| self.doc.resolve(v)),
                     None | Some(Obj::Null)
                 )
             });
