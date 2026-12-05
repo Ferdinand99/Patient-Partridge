@@ -186,6 +186,8 @@
         case "get_outline":
         case "missed_fonts":
           return [];
+        case "pin_state":
+          return true;
         case "close_pdf":
           docs.delete(args.doc);
           return null;

@@ -485,6 +485,20 @@ impl EngineClient {
         )
     }
 
+    /// Whether the engine holds the whole file of the document in memory (it does from the first
+    /// change on, for a file within the save limit and when memory allows). Cheap: nothing is read.
+    pub fn pin_state(&self, doc: u64) -> Result<bool, ClientError> {
+        self.call(
+            doc,
+            "pin state",
+            |doc| RequestBody::PinState { doc },
+            |body| match body {
+                ResponseBody::PinState { pinned } => Ok(pinned),
+                other => Err(other),
+            },
+        )
+    }
+
     /// The text of one page with the box of every character.
     pub fn page_text(&self, doc: u64, page: u32) -> Result<PageText, ClientError> {
         self.call(

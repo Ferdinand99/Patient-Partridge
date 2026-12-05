@@ -298,6 +298,10 @@ export const api = {
    * ("japanese", "korean", "chinese-simplified", ...): text in them that the PDF does not carry a
    * font for is drawn as blanks.
    */
+  /** Whether the engine of a document holds its whole file in memory (see `pin_state`). */
+  pinState(doc: number): Promise<boolean> {
+    return invoke<boolean>("pin_state", { doc });
+  },
   missedFonts(doc: number): Promise<string[]> {
     return invoke<string[]>("missed_fonts", { doc });
   },

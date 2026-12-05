@@ -434,6 +434,8 @@
         m.design = next;
         return changed(m, snapshot, args.ops.length);
       }
+      case "pin_state":
+        return true;
       case "missed_fonts":
         return [];
       case "set_dirty":

@@ -136,6 +136,7 @@ interface Rig {
   state: FormFieldInfo[][];
   edits: FormEdit[];
   redraws: number[];
+  kept: { count: number };
   controls(): HTMLElement[];
   control(index: number): HTMLElement;
   bar(): string;
@@ -152,9 +153,11 @@ async function rig(
   document.body.append(host);
   const edits: FormEdit[] = [];
   const redraws: number[] = [];
+  const kept = { count: 0 };
   const layer = new FormLayer(7, pages.map(() => letter), api, host, {
     onEdit: (e) => edits.push(e),
     onRedraw: (p) => redraws.push(p),
+    onKept: () => (kept.count += 1),
   });
   layer.start();
   await flush();
@@ -173,6 +176,7 @@ async function rig(
     state,
     edits,
     redraws,
+    kept,
     controls: () => [...page.querySelectorAll<HTMLElement>(".form-field")],
     control: (index) => page.querySelector<HTMLElement>(`.form-field[data-form-index="${index}"]`) as HTMLElement,
     bar: () => host.querySelector(".form-bar:not([hidden]) .form-bar-text")?.textContent ?? "",
@@ -574,6 +578,29 @@ describe("filling in", () => {
       expect(r.edits, code).toHaveLength(0);
       expect(r.bar(), code).toContain(words);
     }
+  });
+
+  it("asks every page again, draws it again and marks the document after a fill that did too much was kept", async () => {
+    const r = await rig([[field({ index: 0, name: "a" })], [field({ index: 0, name: "b", value: "kept" })]]);
+    r.api.setFormField.mockRejectedValueOnce({ code: "edit_unexpected_kept", message: "x" });
+    // The engine cleared the field on the other page.
+    r.state[1][0].value = "";
+    const asked = r.api.getFormFields.mock.calls.length;
+    const input = r.control(0) as HTMLInputElement;
+    input.value = "new";
+    change(input);
+    await flush();
+    expect(r.kept.count).toBe(1);
+    expect(r.edits).toHaveLength(0);
+    const pagesAsked = r.api.getFormFields.mock.calls.slice(asked).map((c) => c[1]);
+    expect(new Set(pagesAsked)).toEqual(new Set([0, 1]));
+    expect(new Set(r.redraws)).toEqual(new Set([0, 1]));
+    // A fill that was taken back asks only its own page and marks nothing.
+    r.api.setFormField.mockRejectedValueOnce({ code: "edit_unexpected", message: "x" });
+    input.value = "again";
+    change(input);
+    await flush();
+    expect(r.kept.count).toBe(1);
   });
 
   it("sends the changes one after the other, in the order they were made", async () => {

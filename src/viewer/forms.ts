@@ -99,6 +99,11 @@ export interface FormsEvents {
    * change on its way. Told each time the answer changes.
    */
   onPending?(pending: boolean): void;
+  /**
+   * A fill changed more than its field and the engine could not take that back: the document holds
+   * a change nobody asked for. The receiver marks the document changed (it cannot be undone).
+   */
+  onKept?(): void;
   /** The engine of the document was lost while a field was changed: the document is gone. */
   onLost?(error: unknown): void;
 }
@@ -1043,7 +1048,17 @@ export class FormLayer {
           this.refused.set(`${page}:${before.index}`, { text: value.text, label: fieldLabel(before) });
           this.markRefused(view, true);
         }
-        await this.resync(page);
+        if (toAppError(error).code === "edit_unexpected_kept") {
+          // The fill changed other fields too, on any page, and the engine could not take it back:
+          // every page is asked again and drawn again, and the document counts as changed.
+          this.events.onKept?.();
+          for (const other of [...this.pages.keys()]) {
+            await this.resync(other);
+            this.events.onRedraw(other);
+          }
+        } else {
+          await this.resync(page);
+        }
         this.tell(refusedText ? TEXT_REFUSED : this.explain(before, error));
       } finally {
         this.inFlight -= 1;

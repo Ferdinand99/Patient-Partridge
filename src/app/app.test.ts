@@ -146,6 +146,7 @@ function make(
       Promise.resolve({ text: "Hello world", rects: layoutRects("Hello world") }),
     ),
     missedFonts: vi.fn((_doc: number): Promise<string[]> => Promise.resolve([])),
+    pinState: vi.fn((_doc: number): Promise<boolean> => Promise.resolve(true)),
     getPageLinks: vi.fn((_doc: number, page: number) =>
       Promise.resolve(
         page === 0
@@ -2842,6 +2843,32 @@ describe("App: a save that cannot replace the file", () => {
     m.app.recordEdit({ label: "Change", undo: () => undefined, redo: () => undefined });
     return m;
   }
+
+  it("says once, after the first change, when the file could not be kept in memory", async () => {
+    const m = make();
+    m.api.pinState.mockResolvedValue(false);
+    await m.app.openPath("/docs/book.pdf");
+    await flush();
+    expect(m.api.pinState).not.toHaveBeenCalled();
+    m.app.recordEdit({ label: "Change", undo: () => undefined, redo: () => undefined });
+    await flush();
+    expect(m.api.pinState).toHaveBeenCalledTimes(1);
+    expect(notice()?.textContent).toContain("Changes on the disk are not caught");
+    expect(notice()?.textContent).toContain("512 MB");
+    click(button("OK"));
+    await flush();
+    m.app.recordEdit({ label: "Change", undo: () => undefined, redo: () => undefined });
+    await flush();
+    expect(m.api.pinState).toHaveBeenCalledTimes(1);
+    expect(notice()).toBeNull();
+  });
+
+  it("says nothing when the file is kept in memory", async () => {
+    const m = await openDirty();
+    await flush();
+    expect(m.api.pinState).toHaveBeenCalled();
+    expect(notice()).toBeNull();
+  });
 
   it("offers a copy when the file is held open, shared under several names, or someone else's", async () => {
     for (const code of ["save_locked", "save_hard_link", "save_owner_changes", "save_access_kept", "save_read_only"]) {

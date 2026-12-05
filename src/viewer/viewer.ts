@@ -84,6 +84,8 @@ export interface ViewerOptions {
     api: FormsApi;
     record(edit: FormEdit): void;
     pending?(pending: boolean): void;
+    /** A fill changed more than its field and it could not be taken back: the document counts as changed. */
+    kept?(): void;
     /** The picture of a page is out of date after a change of a field (the side panel draws it again). */
     redrawn?(page: number): void;
   };
@@ -234,6 +236,7 @@ export class DocumentView {
         options.forms?.redrawn?.(page);
       },
       onPending: (pending) => options.forms?.pending?.(pending),
+      onKept: () => options.forms?.kept?.(),
       onLost: (error) => this.engineLost(toAppError(error)),
     });
   }

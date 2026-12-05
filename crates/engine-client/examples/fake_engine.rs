@@ -195,6 +195,9 @@ fn main() {
             RequestBody::PageLinks { .. } => {
                 reply(&mut output, id, ResponseBody::PageLinks { links: vec![] })
             }
+            RequestBody::PinState { .. } => {
+                reply(&mut output, id, ResponseBody::PinState { pinned: true })
+            }
             RequestBody::FontReport => {
                 reply(&mut output, id, ResponseBody::FontReport { missed: vec![] })
             }
