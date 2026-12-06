@@ -984,6 +984,119 @@ fn a_name_over_a_column_break_is_found() {
     assert_eq!(scan(&file, &text_spec()), Verdict::Clean);
 }
 
+/// `t` shown one letter at a time, so that the byte layers do not see the words.
+fn spaced(t: &str) -> String {
+    let items: Vec<String> = t.chars().map(|c| format!("({c})")).collect();
+    format!("[{}] TJ", items.join(" 0 "))
+}
+
+const HELVETICA: &[u8] =
+    b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+
+#[test]
+fn a_name_over_a_page_break_is_found() {
+    // "Ola" ends page 1 and "Nordmann" starts page 2: the streams of a page and of the next are
+    // searched together.
+    let two_pages = |first: &str, second: &str| {
+        pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 7 0 R >> >> >>".to_vec(),
+                stream("", format!("BT /F1 12 Tf 72 700 Td (This is a story) Tj 0 -14 Td {} ET", spaced(first)).as_bytes()),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 6 0 R /Resources << /Font << /F1 7 0 R >> >> >>".to_vec(),
+                stream("", format!("BT /F1 12 Tf 72 700 Td {} ET", spaced(second)).as_bytes()),
+                HELVETICA.to_vec(),
+            ],
+            "",
+        )
+    };
+    only(
+        scan(&two_pages("named Ola", "Nordmann went home"), &text_spec()),
+        Place::FontText,
+    );
+    // Without the name over the break: clean.
+    assert_eq!(
+        scan(&two_pages("named Kari", "Nordmann went home"), &text_spec()),
+        Verdict::Clean
+    );
+}
+
+#[test]
+fn a_name_over_a_line_break_into_a_form_the_page_draws_is_found() {
+    let file = |first: &str| {
+        pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 6 0 R >> /XObject << /X1 5 0 R >> >> >>".to_vec(),
+                stream("", format!("BT /F1 12 Tf 72 700 Td {} ET q 1 0 0 1 72 686 cm /X1 Do Q", spaced(first)).as_bytes()),
+                stream(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 400 20] /Resources << /Font << /F1 6 0 R >> >>",
+                    format!("BT /F1 12 Tf 0 0 Td {} ET", spaced("Nordmann went home")).as_bytes(),
+                ),
+                HELVETICA.to_vec(),
+            ],
+            "",
+        )
+    };
+    only(scan(&file("said to be Ola"), &text_spec()), Place::FontText);
+    assert_eq!(scan(&file("said to be Kari"), &text_spec()), Verdict::Clean);
+}
+
+#[test]
+fn accents_drawn_as_glyphs_of_their_own_are_read_without_diacritics() {
+    // A circumflex (U+02C6, WinAnsi 0x88) drawn after the i it sits over, the letters one at a
+    // time: the reading without diacritics of the needle and of the text compares them.
+    let content = b"BT /F1 14 Tf 72 700 Td [(B) 0 (e) 0 (n) 0 (o) 0 (i) 277.5 (\\210) 55.5 (t) 0 ( ) 0 (D) 0 (a) 0 (h) 0 (l)] TJ ET";
+    let file = pdf(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+            stream("", content),
+            HELVETICA.to_vec(),
+        ],
+        "",
+    );
+    let spec = CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Text, "Benoît Dahl")],
+        ..CheckSpec::default()
+    };
+    only(scan(&file, &spec), Place::FontText);
+    // The same reading of the needle alone: a needle with a stroke letter is found in text
+    // without it, and in text with a spacing accent in it.
+    let needles = bytes::Needles::prepare(&CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Text, "Bjørn Sæther")],
+        ..CheckSpec::default()
+    })
+    .unwrap();
+    // With a code the font gives no character (a control code) in the name too: could not
+    // check.
+    let content = b"BT /F1 14 Tf 72 700 Td [(B) 0 (e) 0 (n) 0 (o) 0 (i) 277.5 (\\210) 55.5 (t) 0 ( ) 0 (\\001) 0 (a) 0 (h) 0 (l)] TJ ET";
+    let file = pdf(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+            stream("", content),
+            HELVETICA.to_vec(),
+        ],
+        "",
+    );
+    assert_eq!(scan(&file, &spec), Verdict::CouldNotCheck(Unchecked::Font));
+    assert_eq!(needles.find_folded(&bytes::fold("Bjorn Sæther")).len(), 1);
+    assert_eq!(
+        needles
+            .find_folded(&bytes::fold("Bjo\u{2C6}rn Sæther"))
+            .len(),
+        1
+    );
+    assert!(needles
+        .find_folded(&bytes::fold("Bjarne Sæther"))
+        .is_empty());
+}
+
 #[test]
 fn texts_are_compared_in_nfkc() {
     // The needle in mathematical sans-serif letters (compatibility forms that NFKC folds to the

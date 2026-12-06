@@ -466,3 +466,110 @@ fn the_value_of_one_field_is_read_by_pdfium() {
     );
     assert!(places(&v).contains(&Place::FormField), "{v:?}");
 }
+
+// ---- the page text over breaks, accents and right-to-left text ---------------------------------
+
+/// A file of one page for each of `contents`, all with Helvetica as /F1.
+fn pages(contents: &[&str]) -> Vec<u8> {
+    let n = contents.len();
+    let font = 3 + 2 * n;
+    let kids: Vec<String> = (0..n).map(|i| format!("{} 0 R", 3 + 2 * i)).collect();
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Pages /Kids [{}] /Count {n} >>", kids.join(" ")).into_bytes(),
+    ];
+    for (i, content) in contents.iter().enumerate() {
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font} 0 R >> >> /Contents {} 0 R >>",
+                4 + 2 * i
+            )
+            .into_bytes(),
+        );
+        objects.push(stream("", content.as_bytes()));
+    }
+    objects.push(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for o in offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn needle(t: &str) -> CheckSpec {
+    CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Text, t)],
+        ..CheckSpec::default()
+    }
+}
+
+#[test]
+fn a_name_over_a_page_break_is_found_in_the_page_text() {
+    // PDFium gives the text of each page on its own: the end of one page is joined with the start
+    // of the next.
+    let file = pages(&[
+        "BT /F1 12 Tf 72 700 Td (This is a story about a man said to be) Tj 0 -14 Td (named Ola) Tj ET",
+        "BT /F1 12 Tf 72 700 Td (Nordmann, who went home after) Tj 0 -14 Td (the long day.) Tj ET",
+    ]);
+    let v = check(&file, needle("Ola Nordmann"));
+    assert!(places(&v).contains(&Place::PageText), "{v:?}");
+    // Not the other way round, and not two names that are not there.
+    let v = check(&file, needle("Nordmann Ola"));
+    assert!(!places(&v).contains(&Place::PageText), "{v:?}");
+}
+
+#[test]
+fn a_name_over_two_rows_of_a_table_is_found_in_the_page_text() {
+    // Each row of the table is one TJ whose big kern jumps to the second cell: PDFium reads the
+    // rows as lines, and the cells of each line are cut where the gap is an em or more.
+    let file = pages(&[
+        "BT /F1 12 Tf 72 700 Td [(Navn: Ola) -16000 (Merknad: sokte om stotte)] TJ 0 -14 Td [(Nordmann) -19800 (til ombygging av huset)] TJ 0 -14 Td [(Hansen) -21000 (i fjor og fikk svar)] TJ ET",
+    ]);
+    for name in ["Ola Nordmann", "Ola Nordmann Hansen"] {
+        let v = check(&file, needle(name));
+        assert!(places(&v).contains(&Place::PageText), "{name}: {v:?}");
+    }
+}
+
+#[test]
+fn accents_drawn_as_glyphs_of_their_own_are_found_in_the_page_text() {
+    // A grave (U+0060) drawn after the e it sits over: PDFium gives it as a character of its own,
+    // and the reading without diacritics compares the name.
+    let file = pages(&["BT /F1 14 Tf 72 700 Td [(Gise) 444.5 (\\140) -111.5 (le Berg)] TJ ET"]);
+    let v = check(&file, needle("Gisèle Berg"));
+    assert!(places(&v).contains(&Place::PageText), "{v:?}");
+}
+
+#[test]
+fn arabic_that_pdfium_does_not_reorder_is_found_in_the_page_text() {
+    // Chromium's print to PDF of an Arabic sentence: PDFium puts the words in order but keeps the
+    // letters of most of them as they are drawn. The page text is read with each word turned too.
+    let raw = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/real-documents/producers/chromium-no-cjk.pdf"),
+    )
+    .unwrap();
+    let v = check(&raw, needle("محمد الأحمد"));
+    assert!(places(&v).contains(&Place::PageText), "{v:?}");
+}

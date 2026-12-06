@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use partridge_protocol::{wipe_bytes, CheckSpec, NeedleKind, Unchecked};
 
 use crate::metadata::{is_delimiter, is_space, name, skip_space, token};
-use partridge_pdftext::fold::strip_norm;
+use partridge_pdftext::fold::{split_over, strip_norm, Segment};
 
 /// Bytes that are overwritten with zeros when they are dropped.
 pub(crate) struct Secret(pub Vec<u8>);
@@ -55,6 +55,14 @@ pub(crate) struct TextNeedle {
     /// Where a line or a column break may cut the folded needle (see
     /// `partridge_pdftext::fold::cuts`): after each of its words.
     pub cuts: Vec<usize>,
+    /// The folded needle with its diacritics taken out (`partridge_pdftext::fold::bare`): an extra
+    /// reading, compared with the same reading of every text, so that an accent drawn as a glyph
+    /// of its own cannot hide a name. Empty when nothing is left of it.
+    pub bare: SecretText,
+    /// The same, as characters.
+    pub bare_chars: SecretChars,
+    /// The cuts of the bare needle.
+    pub bare_cuts: Vec<usize>,
 }
 
 /// An image needle: the SHA-256 of the data or the samples of an image.
@@ -104,12 +112,21 @@ impl Needles {
                 let w = SecretText(fold_secret(word));
                 w.0.chars().count()
             });
+            let bare_chars = SecretChars(partridge_pdftext::fold::bare(&chars));
+            let bare = SecretText(bare_chars.0.iter().collect());
+            let bare_cuts = partridge_pdftext::fold::cuts(text, bare_chars.0.len(), &|word| {
+                let w = SecretChars(fold_secret(word).chars().collect());
+                SecretChars(partridge_pdftext::fold::bare(&w.0)).0.len()
+            });
             texts.push(TextNeedle {
                 kind: needle.kind,
                 forms: encodings(text),
                 folded,
                 folded_chars: SecretChars(chars),
                 cuts,
+                bare,
+                bare_chars,
+                bare_cuts,
             });
         }
         let mut first = vec![Vec::new(); 256];
@@ -161,14 +178,70 @@ impl Needles {
         Ok(found)
     }
 
-    /// The text needles whose folded form is in `folded` (a text already folded with [`fold`]).
+    /// The text needles whose folded form is in `folded` (a text already folded with [`fold`]), as
+    /// it is or with the diacritics of both taken out (`partridge_pdftext::fold::bare`).
     pub fn find_folded(&self, folded: &str) -> BTreeSet<usize> {
+        let bare: Option<SecretText> = folded
+            .chars()
+            .any(partridge_pdftext::fold::is_diacritic)
+            .then(|| {
+                let chars: Vec<char> = folded.chars().collect();
+                let b = SecretText(partridge_pdftext::fold::bare(&chars).into_iter().collect());
+                partridge_pdftext::fold::wipe_chars(chars);
+                b
+            });
+        let bare_text = bare.as_ref().map_or(folded, |b| b.0.as_str());
         self.texts
             .iter()
             .enumerate()
-            .filter(|(_, n)| !n.folded.0.is_empty() && folded.contains(n.folded.0.as_str()))
+            .filter(|(_, n)| {
+                !n.folded.0.is_empty() && folded.contains(n.folded.0.as_str())
+                    || !n.bare.0.is_empty()
+                        && (bare.is_some() || n.bare.0 != n.folded.0)
+                        && bare_text.contains(n.bare.0.as_str())
+            })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// The text needles that run over breaks between `segs` (runs, cells, lines and pages of text,
+    /// folded as the needles are; `bare`: the same without diacritics, where that differs), by
+    /// index: (found, possible behind gaps). See `partridge_pdftext::fold::split_over`.
+    pub fn find_split(
+        &self,
+        segs: &[Segment],
+        bare: Option<&[Segment]>,
+    ) -> (BTreeSet<usize>, BTreeSet<usize>) {
+        let (mut found, mut possible) = (BTreeSet::new(), BTreeSet::new());
+        for (i, needle) in self.texts.iter().enumerate() {
+            let mut r = split_over(segs, &needle.folded_chars.0, &needle.cuts);
+            if !r.0
+                && !needle.bare_chars.0.is_empty()
+                && (bare.is_some() || needle.bare_chars.0 != needle.folded_chars.0)
+            {
+                let b = split_over(
+                    bare.unwrap_or(segs),
+                    &needle.bare_chars.0,
+                    &needle.bare_cuts,
+                );
+                r = (r.0 || b.0, r.1 || b.1);
+            }
+            if r.0 {
+                found.insert(i);
+            } else if r.1 {
+                possible.insert(i);
+            }
+        }
+        (found, possible)
+    }
+
+    /// The longest needle, in folded characters (as it is or bare).
+    pub fn longest(&self) -> usize {
+        self.texts
+            .iter()
+            .map(|n| n.folded_chars.0.len().max(n.bare_chars.0.len()))
+            .max()
+            .unwrap_or(0)
     }
 
     /// The image needles whose digest is `digest`, by index.

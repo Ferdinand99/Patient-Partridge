@@ -17,6 +17,8 @@ use std::ptr;
 use partridge_protocol::{CheckRegion, CheckSpec, Place, Unchecked};
 use pdfium_render::prelude::*;
 
+use partridge_pdftext::fold::{self as pfold, Segment};
+
 use super::bytes::{fold, Needles};
 use super::structure::Facts;
 use super::Report;
@@ -209,6 +211,7 @@ pub(crate) fn check(
     if spec.regions.iter().any(|r| r.page >= count) {
         report.stop(Unchecked::Region);
     }
+    let mut carry = Carry::default();
     for index in 0..count {
         progress(index);
         let regions: Vec<&CheckRegion> = spec.regions.iter().filter(|r| r.page == index).collect();
@@ -228,7 +231,7 @@ pub(crate) fn check(
         if text.is_null() {
             report.stop(Unchecked::PageText);
         } else {
-            page_text(b, text, needles, &regions, report);
+            page_text(b, text, needles, &regions, report, &mut carry);
         }
         annotations(b, page, needles, &regions, report);
         if !regions.is_empty() {
@@ -274,6 +277,7 @@ fn flattened(
         report.stop(Unchecked::Pdfium);
         return;
     }
+    let mut carry = Carry::default();
     for index in 0..count {
         // SAFETY: the index is below the page count; the page is closed below.
         let page = unsafe { b.FPDF_LoadPage(document, index as c_int) };
@@ -287,7 +291,10 @@ fn flattened(
         unsafe { b.FPDF_ClosePage(page) };
         match flat {
             // FLATTEN_NOTHINGTODO: no annotation; the page text was read already.
-            2 => continue,
+            2 => {
+                carry = Carry::default();
+                continue;
+            }
             1 => {}
             _ => {
                 report.stop(Unchecked::Pdfium);
@@ -309,7 +316,7 @@ fn flattened(
             report.stop(Unchecked::PageText);
         } else {
             let mut found = Report::default();
-            page_text(b, text, needles, &[], &mut found);
+            page_text(b, text, needles, &[], &mut found, &mut carry);
             for ((place, kind), n) in found.found {
                 let place = if place == Place::PageText {
                     Place::FlattenedText
@@ -336,13 +343,24 @@ fn flattened(
     }
 }
 
-/// The text of the page, and the characters that meet a region.
+/// What one page leaves for the next: its cells and lines of text, folded and trimmed (see
+/// [`page_extras`]), and how many lines they are on.
+#[derive(Default)]
+pub(crate) struct Carry {
+    segs: Vec<Segment>,
+    bare: Vec<Segment>,
+    lines: usize,
+}
+
+/// The text of the page, and the characters that meet a region. `carry` holds the cells and lines
+/// of the page before, and is given those of this page.
 fn page_text(
     b: &dyn PdfiumLibraryBindings,
     text: FPDF_TEXTPAGE,
     needles: &Needles,
     regions: &[&CheckRegion],
     report: &mut Report,
+    carry: &mut Carry,
 ) {
     // SAFETY: the text page is open.
     let n = unsafe { b.FPDFText_CountChars(text) };
@@ -370,6 +388,7 @@ fn page_text(
             drop(super::bytes::SecretText(folded));
             partridge_protocol::wipe_bytes(bytemuck_u16(&mut buffer));
         }
+        page_extras(b, text, n, needles, report, carry);
     }
     if regions.is_empty() {
         return;
@@ -402,6 +421,169 @@ fn page_text(
             report.found(Place::RegionText, None);
         }
     }
+}
+
+/// One character of a PDFium text page: where its glyph is drawn (its origin, its loose box along
+/// the line) and the size of its font.
+struct PageChar {
+    c: char,
+    origin: (f64, f64),
+    left: f32,
+    right: f32,
+    size: f64,
+}
+
+/// The text of a page read in two more ways than in one piece:
+///
+/// - by cells and lines: a cell ends where the next glyph starts an em or more to the right of the
+///   one before, a line where PDFium ends a line. A needle that runs from the end of one to the
+///   start of others on other lines (a table drawn row by row, three lines of a narrow cell, a
+///   page break: the cells and lines of the page before, in `carry`, are searched with these) is
+///   found, as a reader that joins lines and columns reads it;
+/// - each line with its right-to-left stretches turned around, glyph by glyph (the characters of
+///   one glyph share an origin): text drawn in visual order that PDFium did not reorder.
+fn page_extras(
+    b: &dyn PdfiumLibraryBindings,
+    text: FPDF_TEXTPAGE,
+    n: c_int,
+    needles: &Needles,
+    report: &mut Report,
+    carry: &mut Carry,
+) {
+    let mut chars: Vec<PageChar> = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        // SAFETY: the index is below the count; the outputs are written by the calls.
+        let code = unsafe { b.FPDFText_GetUnicode(text, i) };
+        let (mut x, mut y) = (0.0f64, 0.0f64);
+        let placed = b.is_true(unsafe { b.FPDFText_GetCharOrigin(text, i, &mut x, &mut y) });
+        let size = unsafe { b.FPDFText_GetFontSize(text, i) };
+        let mut r = FS_RECTF {
+            left: f32::NAN,
+            top: 0.0,
+            right: f32::NAN,
+            bottom: 0.0,
+        };
+        if !b.is_true(unsafe { b.FPDFText_GetLooseCharBox(text, i, &mut r) }) {
+            r.left = f32::NAN;
+            r.right = f32::NAN;
+        }
+        chars.push(PageChar {
+            c: char::from_u32(code).unwrap_or('\u{FFFD}'),
+            origin: if placed { (x, y) } else { (f64::NAN, f64::NAN) },
+            left: r.left,
+            right: r.right,
+            size: if size.is_finite() { size } else { 0.0 },
+        });
+    }
+    // Cells and lines, and the lines with the starts of their glyphs.
+    let mut raw: Vec<(usize, Vec<char>)> = Vec::new();
+    let mut lines: Vec<(Vec<char>, Vec<bool>)> = Vec::new();
+    let (mut cell, mut line_text, mut starts) = (Vec::new(), Vec::new(), Vec::new());
+    let mut line = 0usize;
+    let mut last: Option<&PageChar> = None;
+    for ch in &chars {
+        if ch.c == '\n' || ch.c == '\r' {
+            if !cell.is_empty() {
+                raw.push((line, std::mem::take(&mut cell)));
+            }
+            if !line_text.is_empty() {
+                lines.push((std::mem::take(&mut line_text), std::mem::take(&mut starts)));
+                line += 1;
+            }
+            last = None;
+            continue;
+        }
+        let mut start = true;
+        if !ch.c.is_whitespace() {
+            if let Some(prev) = last {
+                let em = prev.size.max(ch.size).max(1.0) as f32;
+                if ch.left - prev.right >= em && !cell.is_empty() {
+                    raw.push((line, std::mem::take(&mut cell)));
+                }
+                start = prev.origin != ch.origin || ch.origin.0.is_nan();
+            }
+            last = Some(ch);
+        }
+        cell.push(ch.c);
+        line_text.push(ch.c);
+        starts.push(start);
+    }
+    if !cell.is_empty() {
+        raw.push((line, cell));
+    }
+    if !line_text.is_empty() {
+        lines.push((line_text, starts));
+        line += 1;
+    }
+    // Right to left.
+    let mut turned: Vec<char> = Vec::new();
+    for (t, s) in &lines {
+        // Glyph by glyph, and character by character (PDFium may give the characters of a
+        // ligature in either order).
+        let each = vec![true; t.len()];
+        for r in [
+            pfold::rtl_reversed(t, s),
+            pfold::rtl_words_reversed(t, s),
+            pfold::rtl_reversed(t, &each),
+            pfold::rtl_words_reversed(t, &each),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            turned.extend(r);
+            turned.push(' ');
+        }
+    }
+    if !turned.is_empty() {
+        let folded = fold(&turned.iter().collect::<String>());
+        for i in needles.find_folded(&folded) {
+            report.found(Place::PageText, Some(needles.texts[i].kind));
+        }
+        drop(super::bytes::SecretText(folded));
+    }
+    // Over breaks, with the page before.
+    let fold_one =
+        |r: &[char]| -> Vec<char> { fold(&r.iter().collect::<String>()).chars().collect() };
+    let segs: Vec<Segment> = raw
+        .iter()
+        .map(|(l, t)| Segment::of(t, *l, &fold_one))
+        .collect();
+    let bare: Vec<Segment> = segs
+        .iter()
+        .map(|s| {
+            let mut b = s.clone();
+            b.chars = pfold::bare(&s.chars);
+            b
+        })
+        .collect();
+    let base = carry.lines;
+    let mut pool_segs = carry.segs.clone();
+    let mut pool_bare = carry.bare.clone();
+    for (from, into) in [(&segs, &mut pool_segs), (&bare, &mut pool_bare)] {
+        into.extend(from.iter().map(|s| {
+            let mut s = s.clone();
+            s.line += base;
+            s
+        }));
+    }
+    let (found, _) = needles.find_split(&pool_segs, Some(&pool_bare));
+    for i in found {
+        report.found(Place::PageText, Some(needles.texts[i].kind));
+    }
+    let keep = needles.longest();
+    let trimmed = |v: Vec<Segment>| -> Vec<Segment> {
+        v.into_iter()
+            .map(|mut s| {
+                s.trim(keep);
+                s
+            })
+            .collect()
+    };
+    *carry = Carry {
+        segs: trimmed(segs),
+        bare: trimmed(bare),
+        lines: line.max(1),
+    };
 }
 
 /// The units of a UTF-16 buffer as bytes, to overwrite them.

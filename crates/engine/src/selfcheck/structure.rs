@@ -13,7 +13,8 @@
 use std::collections::{HashMap, HashSet};
 
 use partridge_pdftext::carve as pcarve;
-use partridge_pdftext::fold::{could_match, split_over, strip_markup, Segment};
+use partridge_pdftext::fold as pfold;
+use partridge_pdftext::fold::{could_match, strip_markup, Segment};
 use partridge_pdftext::strings as pstrings;
 use partridge_pdftext::{content, fonts, pdfobj, roles, textdec};
 use partridge_protocol::{CheckSpec, Place, ScrubSet, Unchecked};
@@ -226,6 +227,7 @@ fn through_fonts(
     reader: &mut Reader<'_>,
     read_text: bool,
 ) -> HashMap<usize, roles::Kind> {
+    let keep = reader.needles.longest();
     let mut pass = FontPass {
         reader,
         read_text,
@@ -233,6 +235,8 @@ fn through_fonts(
         roles: Vec::new(),
         seen: HashSet::new(),
         kinds: HashMap::new(),
+        pooled: Vec::new(),
+        keep,
         out_of_work: false,
     };
     pcarve::carve(file, &mut pass);
@@ -240,6 +244,28 @@ fn through_fonts(
         pass.reader.report.stop(Unchecked::BadStream);
     }
     pass.kinds
+}
+
+/// Where the text of a content stream was read from: a stream, or the streams of the contents of a
+/// page read as one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Source {
+    Stream(u32),
+    Page(u32),
+}
+
+/// The runs and lines of every reading of one content stream, folded and trimmed (see
+/// [`folded_segments`]), kept to search them together with the streams drawn on the same page and
+/// the page after it.
+#[derive(Default)]
+struct Pooled {
+    segs: Vec<Segment>,
+    /// Their reading without diacritics, where it differs.
+    bare: Vec<Segment>,
+    /// The number of their lines (one more than the highest).
+    lines: usize,
+    /// Every reading is without gaps.
+    cleared: bool,
 }
 
 /// The reading of [`through_fonts`], stream by stream.
@@ -255,6 +281,11 @@ struct FontPass<'p, 'r> {
     seen: HashSet<u32>,
     /// The kind of each stream of the file itself, by where its data starts.
     kinds: HashMap<usize, roles::Kind>,
+    /// The runs and lines of the content streams of each buffer being read, by where they come
+    /// from.
+    pooled: Vec<HashMap<Source, Pooled>>,
+    /// The longest needle (folded characters): what a segment is trimmed to.
+    keep: usize,
     out_of_work: bool,
 }
 
@@ -264,6 +295,7 @@ impl pcarve::Visitor for FontPass<'_, '_> {
             self.resolvers.push(textdec::Resolver::new(doc));
         }
         self.roles.push(roles::of(doc));
+        self.pooled.push(HashMap::new());
     }
 
     fn stream(&mut self, c: &pcarve::Carved) {
@@ -294,7 +326,8 @@ impl pcarve::Visitor for FontPass<'_, '_> {
                     self.reader.report.stop(Unchecked::Font);
                     return;
                 }
-                self.read(c.doc, c.entry, &c.decoded.data);
+                let source = c.entry.map(|e| Source::Stream(e.num));
+                self.read(c.doc, c.entry, &c.decoded.data, source);
             }
         }
     }
@@ -322,17 +355,26 @@ impl pcarve::Visitor for FontPass<'_, '_> {
                         _ => self.reader.report.stop(Unchecked::Font),
                     }
                 }
-                self.read(doc, Some(page), &data);
+                self.read(doc, Some(page), &data, Some(Source::Page(page.num)));
             }
+            self.across_streams(doc);
         }
         self.resolvers.pop();
         self.roles.pop();
+        self.pooled.pop();
     }
 }
 
 impl FontPass<'_, '_> {
-    /// Reads the text of one content stream through its fonts.
-    fn read(&mut self, doc: &pdfobj::Doc, entry: Option<&pdfobj::Entry>, data: &[u8]) {
+    /// Reads the text of one content stream through its fonts, and keeps its runs and lines by
+    /// `source` for [`FontPass::across_streams`].
+    fn read(
+        &mut self,
+        doc: &pdfobj::Doc,
+        entry: Option<&pdfobj::Entry>,
+        data: &[u8],
+        source: Option<Source>,
+    ) {
         // Content that readers may read in more than one way (an inline image whose end is not
         // certain, an operand that is not a clean token): what is drawn may not be what was read.
         if content::has_unsure_inline_image(data) || content::has_bad_operand(data) {
@@ -353,6 +395,12 @@ impl FontPass<'_, '_> {
         if !read.problems.is_empty() {
             self.reader.report.stop(Unchecked::Font);
         }
+        let mut pooled = Pooled {
+            cleared: true,
+            ..Pooled::default()
+        };
+        let mut seen: HashSet<(usize, Vec<char>, bool)> = HashSet::new();
+        let mut seen_bare: HashSet<(usize, Vec<char>, bool)> = HashSet::new();
         for variant in &read.variants {
             let mut texts: Vec<&[char]> = vec![&variant.text];
             if let Some(o) = &variant.ordered {
@@ -361,9 +409,191 @@ impl FontPass<'_, '_> {
             for text in texts {
                 self.reader.search_gapped(text, variant.cleared);
             }
-            self.reader.search_split(&variant.segments, variant.cleared);
+            let size: usize = variant.segments.iter().map(|(_, s)| s.len()).sum();
+            if self.reader.budget.spend(size as u64).is_err() {
+                self.reader.report.stop(Unchecked::TooMuchWork);
+                continue;
+            }
+            let (segs, bare) = folded_segments(&variant.segments);
+            self.reader
+                .search_segments(&segs, bare.as_deref(), variant.cleared);
+            if source.is_none() || self.reader.needles.texts.is_empty() {
+                continue;
+            }
+            pooled.cleared &= variant.cleared;
+            let bare = bare.unwrap_or_else(|| segs.clone());
+            for (from, into, seen) in [
+                (segs, &mut pooled.segs, &mut seen),
+                (bare, &mut pooled.bare, &mut seen_bare),
+            ] {
+                for mut s in from {
+                    pooled.lines = pooled.lines.max(s.line + 1);
+                    if seen.insert((s.line, s.chars.clone(), s.hyphen)) {
+                        s.trim(self.keep);
+                        into.push(s);
+                    }
+                }
+            }
+        }
+        if let (Some(source), Some(map)) = (source, self.pooled.last_mut()) {
+            if !pooled.segs.is_empty() {
+                let slot = map.entry(source).or_insert_with(|| Pooled {
+                    cleared: true,
+                    ..Pooled::default()
+                });
+                // Another copy of the same object (an older revision): read beside it.
+                let base = slot.lines;
+                for (from, into) in [(pooled.segs, &mut slot.segs), (pooled.bare, &mut slot.bare)] {
+                    into.extend(from.into_iter().map(|mut s| {
+                        s.line += base;
+                        s
+                    }));
+                }
+                slot.lines += pooled.lines;
+                slot.cleared &= pooled.cleared;
+            }
         }
     }
+
+    /// A phrase may run from one content stream into another drawn on the same page (the streams
+    /// of its contents, the forms it draws) and from the end of a page to the start of the next:
+    /// the runs and lines of all the streams of a page and of the page after it are searched
+    /// together, each stream with lines of its own.
+    fn across_streams(&mut self, doc: &pdfobj::Doc) {
+        if self.reader.needles.texts.is_empty() {
+            return;
+        }
+        let Some(map) = self.pooled.last() else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        let pages: Vec<Vec<Source>> = doc
+            .pages()
+            .iter()
+            .map(|(page, inherited)| {
+                page_sources(doc, page, inherited)
+                    .into_iter()
+                    .filter(|s| map.contains_key(s))
+                    .collect()
+            })
+            .collect();
+        let mut pools: Vec<Vec<Source>> = Vec::new();
+        for (i, own) in pages.iter().enumerate() {
+            let mut pool = own.clone();
+            if let Some(next) = pages.get(i + 1) {
+                for s in next {
+                    if !pool.contains(s) {
+                        pool.push(*s);
+                    }
+                }
+            }
+            if pool.len() >= 2 {
+                pools.push(pool);
+            }
+        }
+        for pool in pools {
+            let Some(map) = self.pooled.last() else {
+                return;
+            };
+            let (mut segs, mut bare) = (Vec::new(), Vec::new());
+            let (mut base, mut cleared) = (0usize, true);
+            for source in &pool {
+                let Some(p) = map.get(source) else {
+                    continue;
+                };
+                for (from, into) in [(&p.segs, &mut segs), (&p.bare, &mut bare)] {
+                    into.extend(from.iter().map(|s| {
+                        let mut s = s.clone();
+                        s.line += base;
+                        s
+                    }));
+                }
+                base += p.lines;
+                cleared &= p.cleared;
+            }
+            self.reader.search_segments(&segs, Some(&bare), cleared);
+        }
+    }
+}
+
+/// The content streams a page draws: its contents (one stream, or its streams read as one) and the
+/// forms of its resources and of theirs, as far as [`MAX_FORM_DEPTH`] down.
+fn page_sources(doc: &pdfobj::Doc, page: &pdfobj::Entry, inherited: &pdfobj::Obj) -> Vec<Source> {
+    let mut out = Vec::new();
+    match doc.dget(&page.value, "Contents") {
+        pdfobj::Obj::Array(parts) if parts.len() >= 2 => out.push(Source::Page(page.num)),
+        pdfobj::Obj::Array(parts) => {
+            if let Some(pdfobj::Obj::Ref(n)) = parts.first() {
+                out.push(Source::Stream(*n));
+            }
+        }
+        _ => {
+            if let Some(pdfobj::Obj::Ref(n)) = page.value.get("Contents") {
+                out.push(Source::Stream(*n));
+            }
+        }
+    }
+    let res = page.value.get("Resources").unwrap_or(inherited).clone();
+    let mut todo: Vec<(pdfobj::Obj, usize)> = vec![(res, 0)];
+    let mut seen: HashSet<u32> = HashSet::new();
+    while let Some((res, depth)) = todo.pop() {
+        if depth > MAX_FORM_DEPTH {
+            continue;
+        }
+        let rd = doc.resolve(&res);
+        for (_, v) in doc.dget(rd, "XObject").entries() {
+            let pdfobj::Obj::Ref(n) = v else {
+                continue;
+            };
+            if !seen.insert(*n) {
+                continue;
+            }
+            let Some(e) = doc.latest(*n) else {
+                continue;
+            };
+            if e.value.get("Subtype").and_then(pdfobj::Obj::name) != Some("Form") {
+                continue;
+            }
+            out.push(Source::Stream(*n));
+            if let Some(r) = e.value.get("Resources") {
+                todo.push((r.clone(), depth + 1));
+            }
+        }
+    }
+    out
+}
+
+/// How deep forms inside forms are followed when the streams of a page are joined.
+const MAX_FORM_DEPTH: usize = 8;
+
+/// The runs and lines of a reading (see `textdec::Variant::segments`) folded as the needles are (a
+/// gap kept as `fonts::GAP`), and their reading without diacritics where it differs.
+fn folded_segments(segments: &[(usize, Vec<char>)]) -> (Vec<Segment>, Option<Vec<Segment>>) {
+    let fold_one = |raw: &[char]| -> Vec<char> {
+        fold_gaps(raw)
+            .into_iter()
+            .map(|c| if c == GAP_MARK { fonts::GAP } else { c })
+            .collect()
+    };
+    let segs: Vec<Segment> = segments
+        .iter()
+        .map(|(line, s)| Segment::of(s, *line, &fold_one))
+        .collect();
+    let bare = segs
+        .iter()
+        .any(|s| pfold::has_diacritics(&s.chars))
+        .then(|| {
+            segs.iter()
+                .map(|s| {
+                    let mut b = s.clone();
+                    b.chars = pfold::bare(&s.chars);
+                    b
+                })
+                .collect()
+        });
+    (segs, bare)
 }
 
 /// The objects of an object stream, by their numbers, in its order.
@@ -725,47 +955,51 @@ impl Reader<'_> {
             .iter()
             .map(|c| if *c == GAP_MARK { fonts::GAP } else { *c })
             .collect();
+        let gapped_bare = pfold::bare(&gapped);
+        let plain_bare: String = gapped_bare.iter().filter(|c| **c != fonts::GAP).collect();
         for (i, needle) in self.needles.texts.iter().enumerate() {
             if found_any.contains(&i) {
                 continue;
             }
+            let bare = !needle.bare_chars.0.is_empty()
+                && (could_match(&gapped_bare, &needle.bare_chars.0)
+                    || plain_bare.contains(needle.bare.0.as_str()));
             if could_match(&gapped, &needle.folded_chars.0)
                 || plain.contains(needle.folded.0.as_str())
+                || bare
             {
                 self.report.stop(Unchecked::Font);
             }
         }
     }
 
-    /// Text read through fonts as runs and lines (`segments`): a needle that runs from the end of
-    /// one to the start of another (a line or a column break between its words, a word broken
-    /// with a hyphen) is a finding; one that could run so behind gaps is "could not check".
-    fn search_split(&mut self, segments: &[(usize, Vec<char>)], cleared: bool) {
-        if self.needles.texts.is_empty() || segments.is_empty() {
+    /// Text read through fonts as runs and lines, folded already (`bare`: their reading without
+    /// diacritics, where it differs): a needle that runs from the end of one to the start of
+    /// others (a line, a column or a page break between its words, a word broken with a hyphen) is
+    /// a finding; one that could run so behind gaps is "could not check".
+    fn search_segments(&mut self, segs: &[Segment], bare: Option<&[Segment]>, cleared: bool) {
+        if self.needles.texts.is_empty() || segs.len() < 2 {
             return;
         }
-        let size: usize = segments.iter().map(|(_, s)| s.len()).sum();
-        if self.budget.spend(size as u64).is_err() {
+        let needles = self.needles;
+        let words = (needles.longest() / 64 + 1) as u64;
+        let work: u64 = segs
+            .iter()
+            .map(|s| s.chars.len() as u64 + 1)
+            .sum::<u64>()
+            .saturating_mul(words)
+            .saturating_mul(needles.texts.len() as u64 * 2);
+        if self.budget.spend(work).is_err() {
             self.report.stop(Unchecked::TooMuchWork);
             return;
         }
-        let fold_one = |raw: &[char]| -> Vec<char> {
-            fold_gaps(raw)
-                .into_iter()
-                .map(|c| if c == GAP_MARK { fonts::GAP } else { c })
-                .collect()
-        };
-        let segs: Vec<Segment> = segments
-            .iter()
-            .map(|(line, s)| Segment::of(s, *line, &fold_one))
-            .collect();
-        let needles = self.needles;
-        for needle in &needles.texts {
-            match split_over(&segs, &needle.folded_chars.0, &needle.cuts) {
-                (true, _) => self.report.found(Place::FontText, Some(needle.kind)),
-                (false, true) if !cleared => self.report.stop(Unchecked::Font),
-                _ => {}
-            }
+        let (found, possible) = needles.find_split(segs, bare);
+        for i in found {
+            self.report
+                .found(Place::FontText, Some(needles.texts[i].kind));
+        }
+        if !possible.is_empty() && !cleared {
+            self.report.stop(Unchecked::Font);
         }
     }
 
