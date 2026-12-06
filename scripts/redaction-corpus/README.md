@@ -88,7 +88,7 @@ The chain runs in a mode (`redact_batch --mode`), which `run.txt` names:
 | `clean` | the verifier gives exit 1 or 2, a reader other than the verifier still finds a text of the spec, a reader fails, or the chain did not save the file | |
 | `leak` | the verifier gives exit 0 (a clean verdict on a file that still holds its secret), or exit 1 without the findings that the column `finding` names | exit 2, with the reason the verifier gives |
 | `gone` | the verifier gives exit 1, another reader still finds the text, or a reader fails | exit 2 |
-| `outside` | the verifier gives exit 1, another reader finds a text of the spec, or the verifier reports a problem that the case does not name (`problem:` in the column `finding`) | exit 2 with only the named problems: the file holds what the canonical profile leaves out (own-features in passthrough, a requirement of the scrub), or what the verifier cannot draw (page-giant: a page too large to render) or follow (image-in-pattern: an image drawn through a tiling pattern), where failing closed is right |
+| `outside` | the verifier gives exit 1 or exit 0, another reader finds a text of the spec, the verifier reports a problem that the case does not name (`problem:` in the column `finding`), or a named problem is missing | exit 2 with only the named problems: the file holds what the canonical profile leaves out (own-features in passthrough, a requirement of the scrub), or what the verifier cannot draw (page-giant: a page too large to render) or follow (image-in-pattern: an image drawn through a tiling pattern), where failing closed is right |
 | `refuse` | the chain saved the file | |
 
 The column `finding` pins what the verifier must report while a case leaks: each needle of the
@@ -109,10 +109,54 @@ macOS `seatbelt`. A missing tool, or a tool of another version than the image pi
 (`REDACTION_TOOL_VERSIONS`), fails the run before anything is checked; so does a missing folder of
 outputs, and a folder whose `run.txt` names another system than its name.
 
-When the redaction engine can redact, the `redact` run holds the outputs to the `redact` column;
-its step adds the differential rule of the plan then (the
-self-check of the engine never says clean where the verifier gives exit 1), because the self-check
-does not exist before it. The other cross-checks of the plan (`pdfimages -list` and `-all`,
+An exit 2 must name its problems: an exit 2 without a `PROBLEM` line (a crash or a usage error of
+the verifier) fails the run, and for an `outside` case every `problem:` of the manifest must appear
+among them.
+
+**The self-check of the engine.** The chain gives every saved file to the engine's own self-check
+(`Redact(Check)`, see `crates/engine/src/selfcheck`) with the marks of the case, in a fresh
+sandboxed engine, and writes its verdict into the sixth column of `results.tsv` (`clean`, `found`
+with the kinds and counts, `unchecked` with the reason, or `failed`). The check holds it to the
+differential rule of the plan: the self-check never says `clean` where the verifier gives exit 1. A
+saved file without a verdict, and a self-check that failed, fail the run. The table counts the
+verdicts against the exits of the verifier; on Linux in passthrough (205 cases) it is
+`clean/0: 12, found/1: 189, found/2: 3, unchecked/2: 1`: the self-check is clean exactly on the
+app's own files and the four whose secret the rewrite removes, finds every leak the verifier finds,
+and holds every file to the same canonical profile as the verifier (`own-features`, which has an
+attachment and a Launch action, is outside it for both).
+
+Ten cases hold the places that the first version of the self-check did not read (the probes of its
+review): a JPEG comment behind Flate (`image-jpeg-comment`), rich text split by tags
+(`annot-rich-text-tags`), the glyph names of `/Differences` in a font nothing uses
+(`font-differences-unused`), an appearance in glyph codes of a subset font
+(`annot-appearance-glyph-codes`), WinAnsi text in a form nothing draws (`form-winansi-undrawn`), a
+widget value without `/FT` (`field-widget-without-ft`), XFA data with a character reference
+(`doc-xfa-reference`), XMP with filter parameters by reference (`filter-parms-by-reference`), the
+name in compatibility forms that NFKC folds (`text-compatibility`), and a Launch action with a file
+attachment annotation under a scrub (`doc-launch-attachment`). Three more come from the second
+review: an appearance stream without `/Subtype` (`annot-appearance-without-subtype`), and
+ToUnicode maps whose code space is not the one of their font, in a simple font
+(`annot-appearance-simple-font-map`) and in Identity-H (`annot-appearance-identity-map`). Three
+come from the third review: a ToUnicode map that has the first letter only
+(`annot-appearance-partial-map`) or empty destinations for the other codes
+(`annot-appearance-empty-map-entries`), whose text readers take from the encoding code by code,
+and letters drawn right to left by the offsets of one TJ (`text-tj-reversed`).
+
+The structural probes (objects in object streams, duplicate object numbers, a length that swallows
+an object, a header glued to `endobj`, objects inside strings or stream data, an indirect
+`/Length`, a `stream` keyword with odd white space) cannot be corpus cases: the full rewrite of the
+passthrough chain writes every file anew, so the saved file no longer has them. They are tests of
+the engine (`crates/engine/tests/selfcheck_probes.rs`, `selfcheck_rereview_probes.rs` and the unit
+tests of the self-check), and the canonical profile keeps every such file from being called
+clean.
+
+CI runs the chain in passthrough on every system and asks the check for that run
+(`--require-mode passthrough`): a folder of each system in that mode must be there, or the run
+fails before anything is checked. `proofs.sh` checks that CI does both.
+
+When the redaction engine can redact, the `redact` run holds the outputs to the `redact` column
+and saves through the self-check of the save itself (`save_as_checked`), which refuses a file it
+does not call clean. The other cross-checks of the plan (`pdfimages -list` and `-all`,
 `pdffonts`, `qpdf --json` and `--qdf` as checks of their own, and the damage outside the regions
 measured as a difference of the drawing) come with the redaction request too: before it there is
 nothing redacted to compare.

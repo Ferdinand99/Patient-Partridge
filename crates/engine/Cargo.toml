@@ -17,6 +17,9 @@ path = "src/main.rs"
 
 [dependencies]
 partridge-protocol = { path = "../protocol" }
+# The reading of text through fonts, shared with the redaction verifier so that both judges read
+# text alike (see crates/pdftext). Pure Rust, no I/O.
+partridge-pdftext = { path = "../pdftext" }
 partridge-sandbox = { path = "../sandbox" }
 # The PDFium version feature must match the binary pinned in pdfium.lock.json.
 # No default features: no `image` crate and no thread-safe wrapper (the engine is single threaded).

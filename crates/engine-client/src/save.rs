@@ -19,6 +19,10 @@
 //!    same password), have the pages the document has, be protected the way the document is, carry
 //!    the same signatures, and agree on a fingerprint of every page (size, text, number of objects
 //!    and annotations). A file that does not pass is never put in place.
+//!    4b. A save that removed something (a redaction, a scrub) has that engine check the new file
+//!    against what must be gone (`Redact(Check)`, see the engine's `selfcheck`). Only `Clean` lets
+//!    the file go on: something found, and a file that could not be checked in full, stop the save
+//!    (the check fails closed). The needles of the check go to that engine and nowhere else.
 //! 5. If the target was changed by someone else since it was opened, the caller is asked first
 //!    (`SaveError::Changed`), unless it said to overwrite.
 //! 6. The new file replaces the target in one rename, and the folder is flushed.
@@ -33,7 +37,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use partridge_protocol::ErrorCode;
+use partridge_protocol::{CheckSpec, ErrorCode, Finding, Unchecked, Verdict};
 
 use crate::pool::same_file;
 use crate::{ClientError, EngineClient, EngineConfig, SaveStreamError};
@@ -160,6 +164,10 @@ pub enum SaveError {
     /// The file the new file would replace could not be read, so it cannot be told whether it
     /// holds a digital signature.
     TargetUnreadable,
+    /// The self-check of the new file found something that must be gone (kinds and counts only).
+    RedactionLeft(Vec<Finding>),
+    /// The new file could not be checked in full for what must be gone, so it is not used.
+    RedactionUnchecked(Unchecked),
 }
 
 impl SaveError {
@@ -191,6 +199,8 @@ impl SaveError {
             SaveError::TargetOpen => "save_target_open",
             SaveError::TargetSigned => "save_target_signed",
             SaveError::TargetUnreadable => "save_target_unreadable",
+            SaveError::RedactionLeft(_) => "save_redaction_left",
+            SaveError::RedactionUnchecked(_) => "save_redaction_unchecked",
         }
     }
 }
@@ -272,6 +282,16 @@ impl fmt::Display for SaveError {
             SaveError::TargetOpen => write!(f, "the file is open as another document"),
             SaveError::TargetSigned => write!(f, "the file holds a digital signature"),
             SaveError::TargetUnreadable => write!(f, "the file could not be read"),
+            SaveError::RedactionLeft(findings) => write!(
+                f,
+                "the new file still holds what was to be removed ({}), so it was not used",
+                crate::redact::describe(findings)
+            ),
+            SaveError::RedactionUnchecked(why) => write!(
+                f,
+                "the new file could not be checked for what was to be removed ({}), so it was not used",
+                crate::redact::describe_unchecked(*why)
+            ),
         }
     }
 }
@@ -659,6 +679,19 @@ pub fn verify_written(
     expected: DocInfo,
     print: Option<&Fingerprint>,
 ) -> Result<(), SaveError> {
+    verify_written_checked(config, path, password, expected, print, None)
+}
+
+/// As [`verify_written`], and with `check` the same engine then runs the self-check of the new file
+/// against it (step 4b at the top of this module): anything but `Clean` refuses the file.
+pub fn verify_written_checked(
+    config: &EngineConfig,
+    path: &Path,
+    password: Option<&str>,
+    expected: DocInfo,
+    print: Option<&Fingerprint>,
+    check: Option<&CheckSpec>,
+) -> Result<(), SaveError> {
     let verify = |why: String| SaveError::Verify(why);
     // Whatever a bug above may have done to the document, a file of no pages is never put in place.
     if expected.pages == 0 {
@@ -712,6 +745,16 @@ pub fn verify_written(
                 return Err(verify(
                     "its pages (their size, text or contents) are not those of the document".into(),
                 ));
+            }
+        }
+        if let Some(spec) = check {
+            // The engine that opened the new file checks its bytes. A failure of the request is a
+            // file that could not be checked: it is not used either.
+            match client.self_check(opened.doc, spec.clone()) {
+                Ok(Verdict::Clean) => {}
+                Ok(Verdict::Found(findings)) => return Err(SaveError::RedactionLeft(findings)),
+                Ok(Verdict::CouldNotCheck(why)) => return Err(SaveError::RedactionUnchecked(why)),
+                Err(_) => return Err(SaveError::RedactionUnchecked(Unchecked::Unreadable)),
             }
         }
         Ok(())

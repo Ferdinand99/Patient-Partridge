@@ -82,6 +82,11 @@ jobs:
           - target: metadata_check
             dict: pdf
             args: "-max_len=100000 -timeout=5 -malloc_limit_mb=256"
+          # The pure part of the self-check: bytes and needles. It inflates and decodes the streams
+          # of the file (at most 128 MiB each), so it has room for that in the allocation limit.
+          - target: selfcheck
+            dict: pdf
+            args: "-max_len=100000 -timeout=10 -malloc_limit_mb=1024"
           # Also inflates data from the file, up to a limit: room for that in the allocation limit.
           - target: metadata_repair
             dict: pdf

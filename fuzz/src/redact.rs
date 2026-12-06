@@ -1,0 +1,248 @@
+//! The messages of redaction for the fuzz targets: valid messages built from fuzzer bytes, the caps
+//! as assertions, and the input of the `selfcheck` target.
+
+use arbitrary::{Result, Unstructured};
+use partridge_protocol::{
+    CheckRegion, CheckSpec, Finding, Needle, NeedleKind, Place, RedactRequest, RedactResponse,
+    ScrubSet, Unchecked, Verdict, IMAGE_HASH_LEN, MAX_CHECK_REGIONS, MAX_FINDINGS, MAX_NEEDLES,
+    MAX_NEEDLE_LEN,
+};
+
+use crate::chance;
+
+fn arb_needle(u: &mut Unstructured) -> Result<Needle> {
+    let kind = *u.choose(&NeedleKind::ALL)?;
+    let bytes = if kind == NeedleKind::ImageSha256 {
+        u.bytes(IMAGE_HASH_LEN)?.to_vec()
+    } else {
+        // Text of one to the longest number of bytes; never blank, so that it is a needle.
+        let len = if chance(u, 10)? {
+            MAX_NEEDLE_LEN
+        } else {
+            u.int_in_range(1..=40usize)?
+        };
+        let mut text = String::new();
+        while text.len() < len {
+            let c = match u.int_in_range(0..=3u8)? {
+                0 => '\u{e6}',
+                1 => ' ',
+                _ => char::from(u.int_in_range(b'a'..=b'z')?),
+            };
+            if text.len() + c.len_utf8() > len {
+                break;
+            }
+            text.push(c);
+        }
+        if text.trim().is_empty() {
+            text = "x".into();
+        }
+        text.into_bytes()
+    };
+    Ok(Needle { kind, bytes })
+}
+
+fn coordinate(u: &mut Unstructured) -> Result<f32> {
+    Ok(u.int_in_range(-20_000i32..=20_000)? as f32 / 4.0)
+}
+
+fn arb_region(u: &mut Unstructured) -> Result<CheckRegion> {
+    let x0 = coordinate(u)?;
+    let y0 = coordinate(u)?;
+    let w = u.int_in_range(1..=4000u16)? as f32 / 4.0;
+    let h = u.int_in_range(1..=4000u16)? as f32 / 4.0;
+    Ok(CheckRegion {
+        page: u.int_in_range(0..=10u32)?,
+        rect: [x0, y0, x0 + w, y0 + h],
+        fill: [u.arbitrary()?, u.arbitrary()?, u.arbitrary()?],
+    })
+}
+
+/// A spec the protocol carries whole: at least one thing to look for, inside every cap, now and
+/// then with the most needles or regions.
+pub fn arb_check_spec(u: &mut Unstructured) -> Result<CheckSpec> {
+    let scrub =
+        ScrubSet::from_bits(u.arbitrary::<u32>()? & ScrubSet::ALL.bits()).unwrap_or(ScrubSet::NONE);
+    let needles = if chance(u, 20)? {
+        MAX_NEEDLES
+    } else {
+        u.int_in_range(0..=4usize)?
+    };
+    let regions = if chance(u, 20)? {
+        MAX_CHECK_REGIONS
+    } else {
+        u.int_in_range(0..=3usize)?
+    };
+    let mut spec = CheckSpec {
+        scrub,
+        needles: (0..needles).map(|_| arb_needle(u)).collect::<Result<_>>()?,
+        regions: (0..regions).map(|_| arb_region(u)).collect::<Result<_>>()?,
+    };
+    if spec.is_empty() {
+        spec.needles.push(Needle::text(NeedleKind::Text, "x"));
+    }
+    Ok(spec)
+}
+
+pub fn arb_redact_request(u: &mut Unstructured) -> Result<RedactRequest> {
+    Ok(RedactRequest::Check {
+        doc: u.arbitrary()?,
+        spec: arb_check_spec(u)?,
+    })
+}
+
+pub fn arb_verdict(u: &mut Unstructured) -> Result<Verdict> {
+    Ok(match u.int_in_range(0..=2u8)? {
+        0 => Verdict::Clean,
+        1 => {
+            let n = if chance(u, 20)? {
+                MAX_FINDINGS
+            } else {
+                u.int_in_range(1..=5usize)?
+            };
+            let mut findings = Vec::with_capacity(n);
+            for _ in 0..n {
+                findings.push(Finding {
+                    place: *u.choose(&Place::ALL)?,
+                    needle: if u.arbitrary()? {
+                        Some(*u.choose(&NeedleKind::ALL)?)
+                    } else {
+                        None
+                    },
+                    count: u.int_in_range(1..=u32::MAX)?,
+                });
+            }
+            Verdict::Found(findings)
+        }
+        _ => Verdict::CouldNotCheck(*u.choose(&Unchecked::ALL)?),
+    })
+}
+
+pub fn arb_redact_response(u: &mut Unstructured) -> Result<RedactResponse> {
+    Ok(RedactResponse::Checked(arb_verdict(u)?))
+}
+
+/// Panics when a request is outside the caps.
+pub fn check_redact_request_caps(request: &RedactRequest) {
+    match request {
+        RedactRequest::Check { spec, .. } => {
+            assert!(!spec.is_empty(), "a check of nothing");
+            assert!(
+                spec.needles.len() <= MAX_NEEDLES,
+                "{} needles",
+                spec.needles.len()
+            );
+            assert!(
+                spec.regions.len() <= MAX_CHECK_REGIONS,
+                "{} regions",
+                spec.regions.len()
+            );
+            for n in &spec.needles {
+                assert!(n.is_valid(), "a needle that is not one: {n:?}");
+            }
+            for r in &spec.regions {
+                assert!(
+                    r.rect.iter().all(|v| v.is_finite())
+                        && r.rect[0] < r.rect[2]
+                        && r.rect[1] < r.rect[3],
+                    "a region that is not a box"
+                );
+            }
+            assert_eq!(
+                ScrubSet::from_bits(spec.scrub.bits()),
+                Some(spec.scrub),
+                "an unknown part of the scrub"
+            );
+        }
+    }
+}
+
+/// Panics when an answer is outside the caps.
+pub fn check_redact_response_caps(response: &RedactResponse) {
+    match response {
+        RedactResponse::Checked(Verdict::Found(findings)) => {
+            assert!(!findings.is_empty(), "found nothing");
+            assert!(
+                findings.len() <= MAX_FINDINGS,
+                "{} findings",
+                findings.len()
+            );
+            assert!(
+                findings.iter().all(|f| f.count > 0),
+                "a finding seen no times"
+            );
+        }
+        RedactResponse::Checked(_) => {}
+    }
+}
+
+/// The input of the `selfcheck` target, read from its bytes:
+///
+/// - byte 0: the number of needles (1 to 4);
+/// - per needle a length byte (1 to 64) and that many bytes of text (not UTF-8 is read lossily; a
+///   blank one becomes `x`);
+/// - a byte that says whether the first needle is planted into the file, and two bytes for where;
+/// - four bytes of the scrub (only the known bits count);
+/// - the rest is the file.
+pub struct SelfcheckInput {
+    pub spec: CheckSpec,
+    pub file: Vec<u8>,
+    /// The bytes of each text needle in UTF-8.
+    pub texts: Vec<Vec<u8>>,
+}
+
+pub fn selfcheck_input(data: &[u8]) -> Option<SelfcheckInput> {
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Option<&[u8]> {
+        let s = data.get(at..at + n)?;
+        at += n;
+        Some(s)
+    };
+    let count = usize::from(*take(1)?.first()? % 4) + 1;
+    let mut texts = Vec::with_capacity(count);
+    for _ in 0..count {
+        let len = usize::from(take(1)?[0] % 64) + 1;
+        let raw = take(len)?;
+        let mut text = String::from_utf8_lossy(raw).into_owned();
+        if text.trim().is_empty() {
+            text = "x".into();
+        }
+        texts.push(text);
+    }
+    let plant = take(1)?[0] & 1 == 1;
+    let where_ = take(2)?;
+    let place = usize::from(u16::from_le_bytes([where_[0], where_[1]]));
+    let scrub_raw = take(4)?;
+    let scrub = ScrubSet::from_bits(
+        u32::from_le_bytes([scrub_raw[0], scrub_raw[1], scrub_raw[2], scrub_raw[3]])
+            & ScrubSet::ALL.bits(),
+    )
+    .unwrap_or(ScrubSet::NONE);
+    let mut file = data[at..].to_vec();
+    if plant {
+        let p = place.min(file.len());
+        file.splice(p..p, texts[0].bytes());
+    }
+    Some(SelfcheckInput {
+        spec: CheckSpec {
+            scrub,
+            needles: texts
+                .iter()
+                .map(|t| Needle::text(NeedleKind::Text, t))
+                .collect(),
+            regions: Vec::new(),
+        },
+        texts: texts.into_iter().map(String::into_bytes).collect(),
+        file,
+    })
+}
+
+/// The bytes of a `selfcheck` input with one needle, planted or not, and `file`.
+pub fn selfcheck_seed(needle: &str, plant: bool, scrub: ScrubSet, file: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8, needle.len() as u8 - 1];
+    out.extend_from_slice(needle.as_bytes());
+    out.push(u8::from(plant));
+    out.extend_from_slice(&((file.len().min(65_535) / 2) as u16).to_le_bytes());
+    out.extend_from_slice(&scrub.bits().to_le_bytes());
+    out.extend_from_slice(file);
+    out
+}

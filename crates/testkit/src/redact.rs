@@ -171,6 +171,48 @@ impl Marks {
         texts.chain(images).collect()
     }
 
+    /// The marks as the spec of the engine's self-check: the same needles by kind, the regions
+    /// (pages from 0) with their fill, and the whole scrub when the document data is scrubbed.
+    pub fn check_spec(&self) -> partridge_protocol::CheckSpec {
+        use partridge_protocol::{CheckRegion, CheckSpec, Needle, NeedleKind, ScrubSet};
+        let mut needles = Vec::new();
+        for (kind, values) in [
+            (NeedleKind::Text, &self.text),
+            (NeedleKind::Metadata, &self.metadata),
+            (NeedleKind::Field, &self.fields),
+            (NeedleKind::Bookmark, &self.bookmarks),
+            (NeedleKind::Attachment, &self.attachments),
+        ] {
+            needles.extend(values.iter().map(|v| Needle::text(kind, v)));
+        }
+        for hex in &self.image_sha256 {
+            let bytes = (0..hex.len() / 2)
+                .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("a hex digest"))
+                .collect();
+            needles.push(Needle {
+                kind: NeedleKind::ImageSha256,
+                bytes,
+            });
+        }
+        CheckSpec {
+            scrub: if self.scrub {
+                ScrubSet::ALL
+            } else {
+                ScrubSet::NONE
+            },
+            needles,
+            regions: self
+                .regions
+                .iter()
+                .map(|r| CheckRegion {
+                    page: r.page - 1,
+                    rect: r.rect.map(|v| v as f32),
+                    fill: r.fill,
+                })
+                .collect(),
+        }
+    }
+
     /// The marks as a spec of the redaction verifier (`redaction-verify --spec`): the needles by
     /// kind, the regions with their fill colour, and `scrubbed`.
     pub fn spec_json(&self) -> String {
@@ -441,6 +483,28 @@ fn places() -> Vec<Place> {
         place!("image-reused", "an image drawn twice on page 1 and once on page 2; only one placement marked", TWO, image_reused),
         place!("image-jpx", "a JPEG 2000 image with a black square", TWO, image_jpx),
         place!("image-jbig2", "a JBIG2 image (generic region, MMR) with a black square", TWO, image_jbig2),
+        // The places the first self-check did not read (the probes of its review); each also a
+        // case for the differential rule (the self-check is never clean where the verifier gives 1).
+        place!("image-jpeg-comment", "a JPEG behind Flate whose comment segment holds the name", ONE, image_jpeg_comment),
+        place!("annot-rich-text-tags", "a note whose /RC splits the name with tags, and no /Contents", TWO, annot_rich_text_tags),
+        place!("font-differences-unused", "a font the page lists and does not use, whose /Differences glyph names spell the name", TWO, font_differences_unused),
+        place!("annot-appearance-glyph-codes", "a stamp whose appearance draws the name in glyph codes of a subset font (codes in glyph order)", TWO, annot_appearance_glyph_codes),
+        // The places of the second review: appearances whose text only a reading through fonts
+        // that cuts codes as the font does finds.
+        place!("annot-appearance-without-subtype", "a stamp whose appearance stream has no /Subtype /Form, in glyph codes of a subset font", TWO, annot_appearance_without_subtype),
+        place!("annot-appearance-simple-font-map", "a stamp in a simple font whose ToUnicode map declares two-byte codes (its one-byte entries spell the name)", TWO, annot_appearance_simple_font_map),
+        place!("annot-appearance-identity-map", "a stamp in Identity-H whose ToUnicode map declares one-byte codes (its two-byte entries spell the name)", TWO, annot_appearance_identity_map),
+        // The places of the third review: a ToUnicode map read together with the encoding, code
+        // by code, and letters drawn right to left.
+        place!("annot-appearance-partial-map", "a stamp in Helvetica whose ToUnicode map has the first letter only (the rest come from WinAnsi)", TWO, annot_appearance_partial_map),
+        place!("annot-appearance-empty-map-entries", "a stamp whose ToUnicode map gives every other code an empty destination (PDFium reads those from WinAnsi)", TWO, annot_appearance_empty_map_entries),
+        place!("text-tj-reversed", "the letters of the name in reverse order in one TJ, each kerned back past the one before", TWO, text_tj_reversed),
+        place!("form-winansi-undrawn", "a form the page lists and does not draw, with a WinAnsi apostrophe in the name", TWO, form_winansi_undrawn),
+        place!("field-widget-without-ft", "a widget with a name and a value and no /FT or /Parent", TWO, field_widget_without_ft),
+        place!("doc-xfa-reference", "XFA data whose name has a character reference between its words", ONE, doc_xfa_reference),
+        place!("filter-parms-by-reference", "XMP whose /DecodeParms (a PNG predictor) is a reference", ONE, filter_parms_by_reference),
+        place!("text-compatibility", "the name in full-width letters and a phrase in mathematical letters in the document data", TWO, text_compatibility),
+        place!("doc-launch-attachment", "a Launch action and a file attachment annotation, the document data scrubbed", ONE, doc_launch_attachment),
     ]
 }
 
@@ -1501,6 +1565,492 @@ fn image_jpeg() -> Doc {
     d.marks = Marks::default()
         .region(1, [96.0, 384.0, 192.0, 480.0])
         .image(&data);
+    d
+}
+
+/// A JPEG behind Flate whose comment segment (COM, right after the start of the image) holds the
+/// name: the bytes of the picture, once the filters ahead of DCT are undone.
+fn jpeg_with_comment() -> Vec<u8> {
+    let jpeg = jpeg_48();
+    let text = NAME.as_bytes();
+    let mut data = jpeg[..2].to_vec();
+    data.extend_from_slice(&[0xFF, 0xFE]);
+    data.extend_from_slice(&((text.len() + 2) as u16).to_be_bytes());
+    data.extend_from_slice(text);
+    data.extend_from_slice(&jpeg[2..]);
+    data
+}
+
+fn image_jpeg_comment() -> Doc {
+    let mut d = Doc::new();
+    let data = jpeg_with_comment();
+    let im = d.raw(
+        "/Type /XObject /Subtype /Image /Width 48 /Height 48 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter [/FlateDecode /DCTDecode]",
+        &crate::flate(&data),
+    );
+    d.page(
+        &three_lines("q 144 0 0 144 72 360 cm /Im1 Do Q\n"),
+        "",
+        &format!("/XObject << /Im1 {im} 0 R >>"),
+    );
+    d.marks = Marks::default().text(NAME);
+    d
+}
+
+/// A note whose rich text splits the name with tags (as Acrobat writes a change of style inside
+/// a word), with no /Contents.
+fn annot_rich_text_tags() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let rc = "<?xml version=\"1.0\"?><body xmlns=\"http://www.w3.org/1999/xhtml\"><p>Ola <b>Nord</b>mann</p></body>";
+    let note = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Text /Rect [72 600 92 620] /RC {} /T (Reviewer) /F 4 >>",
+        lit(rc)
+    ));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{note} 0 R]"),
+    );
+    d.marks = Marks::default().text(NAME);
+    d
+}
+
+/// A font the page lists and never uses, whose /Differences glyph names spell the name: what a
+/// subset or a rewrite of fonts can leave behind.
+fn font_differences_unused() -> Doc {
+    let mut d = Doc::new();
+    let names: Vec<String> = NAME.chars().map(glyph_name).collect();
+    let font = d.dict(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [1 /{}] >> >>",
+        names.join(" /")
+    ));
+    d.page(&three_lines(""), &format!("/F7 {font} 0 R"), "");
+    d.marks = Marks::default().text(NAME);
+    d
+}
+
+/// A stamp whose appearance draws the name in two-byte codes of a subset font: the codes are given
+/// in the order of the glyphs (the characters sorted), not of the name, and the ToUnicode map lists
+/// them so. PDFium's page text does not read appearances.
+fn annot_appearance_glyph_codes() -> Doc {
+    let mut d = Doc::new();
+    let mut glyphs = distinct(NAME);
+    glyphs.sort_unstable();
+    let mut cmap = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
+         1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+    );
+    let _ = writeln!(cmap, "{} beginbfchar", glyphs.len());
+    for (i, c) in glyphs.iter().enumerate() {
+        let _ = writeln!(cmap, "<{:04X}> <{:04X}>", i + 1, u32::from(*c));
+    }
+    cmap.push_str("endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    let font = d.type0_with_map("ABCDEF+Subset", &cmap, false);
+    let codes = subset_codes();
+    let ap = d.stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 180 24] /Resources << /Font << /F9 {font} 0 R >> >>"
+        ),
+        format!("BT /F9 12 Tf 2 6 Td <{codes}> Tj ET\n").as_bytes(),
+    );
+    let page = d.reserve();
+    let stamp = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Stamp /Rect [72 200 252 224] /P {page} 0 R /F 4 /AP << /N {ap} 0 R >> >>"
+    ));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{stamp} 0 R]"),
+    );
+    d.marks = Marks::default().text(NAME);
+    d
+}
+
+/// A ToUnicode map with these code space ranges and character entries (code, destination), in
+/// hex.
+fn code_space_map(spaces: &[(&str, &str)], chars: &[(String, String)]) -> String {
+    let mut s = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Probe def\n",
+    );
+    let _ = writeln!(s, "{} begincodespacerange", spaces.len());
+    for (lo, hi) in spaces {
+        let _ = writeln!(s, "<{lo}> <{hi}>");
+    }
+    let _ = writeln!(s, "endcodespacerange\n{} beginbfchar", chars.len());
+    for (src, dst) in chars {
+        let _ = writeln!(s, "<{src}> <{dst}>");
+    }
+    s.push_str("endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    s
+}
+
+/// A page with a stamp whose appearance (with `ap_dict`) shows `shown` with the font `font`.
+fn stamp_page(d: &mut Doc, ap_dict: &str, font: u32, shown: &str) {
+    let ap = d.stream(
+        &format!("{ap_dict} /BBox [0 0 180 24] /Resources << /Font << /F9 {font} 0 R >> >>"),
+        format!("BT /F9 12 Tf 2 6 Td <{shown}> Tj ET\n").as_bytes(),
+    );
+    let page = d.reserve();
+    let stamp = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Stamp /Rect [72 200 252 224] /P {page} 0 R /F 4 /AP << /N {ap} 0 R >> >>"
+    ));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{stamp} 0 R]"),
+    );
+    d.marks = Marks::default().text(NAME);
+}
+
+/// A stamp whose appearance stream says no `/Subtype /Form`: a viewer draws it all the same.
+fn annot_appearance_without_subtype() -> Doc {
+    let mut d = Doc::new();
+    let mut glyphs = distinct(NAME);
+    glyphs.sort_unstable();
+    let chars: Vec<(String, String)> = glyphs
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (format!("{:04X}", i + 1), format!("{:04X}", u32::from(*c))))
+        .collect();
+    let font = d.type0_with_map(
+        "ABCDEF+Subset",
+        &code_space_map(&[("0000", "FFFF")], &chars),
+        false,
+    );
+    stamp_page(&mut d, "/Type /XObject", font, &subset_codes());
+    d
+}
+
+/// The one-byte codes of the name, 1 to 12.
+fn one_byte_codes() -> Vec<u8> {
+    (1..=NAME.chars().count() as u8).collect()
+}
+
+/// A stamp in a simple TrueType font (one-byte codes) whose ToUnicode map declares a two-byte code
+/// space: its one-byte entries spell the name, its two-byte entries for the same bytes read in
+/// pairs spell "x".
+fn annot_appearance_simple_font_map() -> Doc {
+    let mut d = Doc::new();
+    let codes = one_byte_codes();
+    let mut chars: Vec<(String, String)> = NAME
+        .chars()
+        .zip(&codes)
+        .map(|(c, code)| (format!("{code:02X}"), format!("{:04X}", u32::from(c))))
+        .collect();
+    // In the order of the characters, so that the map itself does not spell the name.
+    chars.sort_by(|a, b| a.1.cmp(&b.1));
+    for pair in codes.chunks(2) {
+        chars.push((format!("{:02X}{:02X}", pair[0], pair[1]), "0078".into()));
+    }
+    let map = d.stream("", code_space_map(&[("0000", "FFFF")], &chars).as_bytes());
+    let font = d.dict(&format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FirstChar 1 /LastChar 12 \
+         /Widths [600 600 600 600 600 600 600 600 600 600 600 600] /ToUnicode {map} 0 R >>"
+    ));
+    let shown: String = codes.iter().map(|b| format!("{b:02X}")).collect();
+    stamp_page(&mut d, "/Type /XObject /Subtype /Form", font, &shown);
+    d
+}
+
+/// The two-byte codes of the name, 0101 on.
+fn two_byte_codes() -> Vec<u16> {
+    (0..NAME.chars().count() as u16)
+        .map(|i| 0x0101 + i)
+        .collect()
+}
+
+/// A stamp in an Identity-H font (two-byte codes) whose ToUnicode map declares a one-byte code
+/// space: its two-byte entries spell the name, its one-byte entries spell "x".
+fn annot_appearance_identity_map() -> Doc {
+    let mut d = Doc::new();
+    let codes = two_byte_codes();
+    let mut chars: Vec<(String, String)> = NAME
+        .chars()
+        .zip(&codes)
+        .map(|(c, code)| (format!("{code:04X}"), format!("{:04X}", u32::from(c))))
+        .collect();
+    chars.sort_by(|a, b| a.1.cmp(&b.1));
+    for b in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 0x0A, 0x0B, 0x0C] {
+        chars.push((format!("{b:02X}"), "0078".into()));
+    }
+    let font = d.type0_with_map(
+        "ABCDEF+Subset",
+        &code_space_map(&[("00", "FF")], &chars),
+        false,
+    );
+    let shown: String = codes.iter().map(|c| format!("{c:04X}")).collect();
+    stamp_page(&mut d, "/Type /XObject /Subtype /Form", font, &shown);
+    d
+}
+
+/// The bytes of the name with its first letter as code 01 (the rest are WinAnsi letters).
+fn first_letter_coded() -> Vec<u8> {
+    let mut bytes = vec![0x01u8];
+    bytes.extend_from_slice(&NAME.as_bytes()[1..]);
+    bytes
+}
+
+/// A one-byte ToUnicode map with these entries (code, destination; an empty destination is
+/// written `<>`).
+fn one_byte_map(chars: &[(u8, String)]) -> String {
+    let mut s = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Probe def\n\
+         1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
+    );
+    let _ = writeln!(s, "{} beginbfchar", chars.len());
+    for (code, dst) in chars {
+        let _ = writeln!(s, "<{code:02X}> <{dst}>");
+    }
+    s.push_str("endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    s
+}
+
+/// Helvetica with WinAnsi and this ToUnicode map.
+fn helvetica_with_map(d: &mut Doc, map: &str) -> u32 {
+    let map = d.stream("", map.as_bytes());
+    d.dict(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode {map} 0 R >>"
+    ))
+}
+
+/// A stamp whose ToUnicode map has the first letter only: readers take the other codes from the
+/// encoding, code by code.
+fn annot_appearance_partial_map() -> Doc {
+    let mut d = Doc::new();
+    let font = helvetica_with_map(&mut d, &one_byte_map(&[(1, "004F".into())]));
+    let shown: String = first_letter_coded()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    stamp_page(&mut d, "/Type /XObject /Subtype /Form", font, &shown);
+    d
+}
+
+/// As [`annot_appearance_partial_map`], and the map gives every other code an empty destination:
+/// PDFium reads those codes from the encoding.
+fn annot_appearance_empty_map_entries() -> Doc {
+    let mut d = Doc::new();
+    let mut chars = vec![(1u8, "004F".to_owned())];
+    for b in &NAME.as_bytes()[1..] {
+        if !chars.iter().any(|(c, _)| c == b) {
+            chars.push((*b, String::new()));
+        }
+    }
+    let font = helvetica_with_map(&mut d, &one_byte_map(&chars));
+    let shown: String = first_letter_coded()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    stamp_page(&mut d, "/Type /XObject /Subtype /Form", font, &shown);
+    d
+}
+
+/// The TJ of [`text_tj_reversed`]: the letters of the name in reverse order, each kerned back
+/// past the one before.
+fn reversed_tj() -> String {
+    let items: Vec<String> = NAME
+        .chars()
+        .filter(|c| *c != ' ')
+        .rev()
+        .map(|c| format!("<{:02X}>", u32::from(c)))
+        .collect();
+    format!("[{}] TJ", items.join(" 400 "))
+}
+
+/// The letters of the name in reverse order in one TJ, with narrow glyphs (/Widths 200) and a kern
+/// back of 400 each: every letter is drawn to the left of the one before, so the line reads the
+/// name from the left.
+fn text_tj_reversed() -> Doc {
+    let mut d = Doc::new();
+    let widths = vec!["200"; 91].join(" ");
+    let font = d.dict(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 122 /Widths [{widths}] >>"
+    ));
+    d.page(
+        &three_lines(&format!("BT /F7 14 Tf 300 300 Td {} ET\n", reversed_tj())),
+        &format!("/F7 {font} 0 R"),
+        "",
+    );
+    d.marks = Marks::default().text(NAME);
+    d
+}
+
+/// The codes of the name in a font whose glyphs are its characters, sorted.
+fn subset_codes() -> String {
+    let mut glyphs = distinct(NAME);
+    glyphs.sort_unstable();
+    NAME.chars()
+        .map(|c| {
+            format!(
+                "{:04X}",
+                glyphs.iter().position(|g| *g == c).unwrap_or(0) + 1
+            )
+        })
+        .collect()
+}
+
+/// The name with a curly apostrophe (WinAnsi code 222 octal) in a form XObject that the page lists
+/// and never draws.
+fn form_winansi_undrawn() -> Doc {
+    let mut d = Doc::new();
+    let helv = d.helvetica();
+    let form = d.stream(
+        &format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 {helv} 0 R >> >>"
+        ),
+        b"BT /F1 12 Tf 2 6 Td (Ola O\\222Brien) Tj ET\n",
+    );
+    d.page(
+        &three_lines(""),
+        "",
+        &format!("/XObject << /Fx {form} 0 R >>"),
+    );
+    d.marks = Marks::default().text("Ola O\u{2019}Brien");
+    d
+}
+
+/// A widget with a name and a value that has no /FT and no /Parent (a field and its widget at the
+/// top of the form), with the field values scrubbed.
+fn field_widget_without_ft() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let widget = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Widget /T (holder) /V {} /Rect [72 600 252 622] /P {page} 0 R /F 4 >>",
+        lit(NAME)
+    ));
+    d.catalog_extra = format!(" /AcroForm << /Fields [{widget} 0 R] >>");
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{widget} 0 R]"),
+    );
+    let mut m = Marks::default().scrub();
+    m.fields = vec![NAME.into()];
+    d.marks = m;
+    d
+}
+
+/// XFA data (the datasets packet of a form) whose name has a character reference between its
+/// words.
+fn doc_xfa_reference() -> Doc {
+    let mut d = Doc::new();
+    let xml = "<?xml version=\"1.0\"?><xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data><form><name>Ola&#32;Nordmann</name></form></xfa:data></xfa:datasets>";
+    let data = d.stream("", xml.as_bytes());
+    d.catalog_extra = format!(" /AcroForm << /Fields [] /XFA [(datasets) {data} 0 R] >>");
+    plain_page(&mut d);
+    d.marks = Marks {
+        fields: vec![NAME.into()],
+        ..Marks::default()
+    };
+    d
+}
+
+/// XMP compressed with Flate and a PNG predictor (Sub), whose /DecodeParms is a reference.
+fn filter_parms_by_reference() -> Doc {
+    let mut d = Doc::new();
+    let row = 4usize;
+    let mut plain = xmp(NAME).into_bytes();
+    while !plain.len().is_multiple_of(row) {
+        plain.push(b' ');
+    }
+    let mut predicted = Vec::with_capacity(plain.len() / row * (row + 1));
+    for chunk in plain.chunks(row) {
+        predicted.push(1u8);
+        for i in 0..row {
+            let left = if i == 0 { 0 } else { chunk[i - 1] };
+            predicted.push(chunk[i].wrapping_sub(left));
+        }
+    }
+    let parms = d.dict(&format!("<< /Predictor 12 /Columns {row} >>"));
+    let meta = d.raw(
+        &format!("/Type /Metadata /Subtype /XML /Filter /FlateDecode /DecodeParms {parms} 0 R"),
+        &crate::flate(&predicted),
+    );
+    d.catalog_extra = format!(" /Metadata {meta} 0 R");
+    plain_page(&mut d);
+    d.marks = Marks {
+        metadata: vec![NAME.into()],
+        ..Marks::default()
+    };
+    d
+}
+
+/// The name in the document title in full-width letters, and a second phrase in the subject in
+/// mathematical sans-serif letters: compatibility forms that NFKC folds to the plain letters.
+fn text_compatibility() -> Doc {
+    let mut d = Doc::new();
+    plain_page(&mut d);
+    let wide = wide_name();
+    d.info = Some(format!(
+        "<< /Title {} /Subject {} >>",
+        utf16_hex(&wide),
+        utf16_hex(&math_sans("Staff list"))
+    ));
+    d.marks = Marks {
+        metadata: vec![NAME.into(), "Staff list".into()],
+        ..Marks::default()
+    };
+    d
+}
+
+/// A text in mathematical sans-serif letters (from U+1D5A0).
+fn math_sans(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            'A'..='Z' => char::from_u32(0x1D5A0 + (u32::from(c) - u32::from('A'))).unwrap_or(c),
+            'a'..='z' => char::from_u32(0x1D5BA + (u32::from(c) - u32::from('a'))).unwrap_or(c),
+            c => c,
+        })
+        .collect()
+}
+
+/// The name in full-width letters, with an ideographic space.
+fn wide_name() -> String {
+    NAME.chars()
+        .map(|c| match c {
+            '!'..='~' => char::from_u32(u32::from(c) - 0x21 + 0xFF01).unwrap_or(c),
+            ' ' => '\u{3000}',
+            c => c,
+        })
+        .collect()
+}
+
+/// A link whose action launches a program and a file attachment annotation, with the document
+/// data scrubbed: both are places a scrub empties.
+fn doc_launch_attachment() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let file = d.stream("/Type /EmbeddedFile", b"a note\n");
+    let link = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Link /Rect [72 500 200 520] /P {page} 0 R /A << /S /Launch /F (cmd.exe) >> >>"
+    ));
+    let attach = d.dict(&format!(
+        "<< /Type /Annot /Subtype /FileAttachment /Rect [72 540 92 560] /P {page} 0 R /F 4 /FS << /Type /Filespec /F (note.txt) /EF << /F {file} 0 R >> >> >>"
+    ));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{link} 0 R {attach} 0 R]"),
+    );
+    d.marks = Marks::default().scrub();
     d
 }
 
@@ -2983,7 +3533,8 @@ mod tests {
                 || !m.fields.is_empty()
                 || !m.bookmarks.is_empty()
                 || !m.attachments.is_empty()
-                || !m.regions.is_empty();
+                || !m.regions.is_empty()
+                || m.scrub;
             assert!(any, "{} marks nothing", c.name);
             assert!(c.pdf.starts_with(b"%PDF-"), "{}", c.name);
             assert!(
@@ -3096,6 +3647,34 @@ mod tests {
             }
             "text-ligature" => format!("{LIGATURE:04X}").into_bytes(),
             "field-checkbox" | "field-radio" => NAME_AS_NAME.as_bytes().to_vec(),
+            "image-jpeg-comment" => crate::flate(&jpeg_with_comment()),
+            "annot-rich-text-tags" => b"Ola <b>Nord</b>mann".to_vec(),
+            "font-differences-unused" => b"/O /l /a /space /N /o /r /d /m /a /n /n".to_vec(),
+            "annot-appearance-glyph-codes" | "annot-appearance-without-subtype" => {
+                subset_codes().into_bytes()
+            }
+            "annot-appearance-simple-font-map" => one_byte_codes()
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<String>()
+                .into_bytes(),
+            "annot-appearance-partial-map" | "annot-appearance-empty-map-entries" => {
+                first_letter_coded()
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<String>()
+                    .into_bytes()
+            }
+            "text-tj-reversed" => reversed_tj().into_bytes(),
+            "annot-appearance-identity-map" => two_byte_codes()
+                .iter()
+                .map(|c| format!("{c:04X}"))
+                .collect::<String>()
+                .into_bytes(),
+            "form-winansi-undrawn" => b"(Ola O\\222Brien)".to_vec(),
+            "doc-xfa-reference" => b"Ola&#32;Nordmann".to_vec(),
+            "filter-parms-by-reference" => b"/Predictor 12".to_vec(),
+            "text-compatibility" => utf16_hex(&wide_name()).into_bytes(),
             _ => return None,
         })
     }

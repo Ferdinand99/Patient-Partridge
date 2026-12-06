@@ -66,6 +66,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "selfcheck"
+path = "fuzz_targets/selfcheck.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "engine_open_render"
 path = "fuzz_targets/engine_open_render.rs"
 test = false

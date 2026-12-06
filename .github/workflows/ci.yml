@@ -495,7 +495,7 @@ jobs:
             -e VERIFIER_PDFIUM_DIR=/w/vendor/pdfium/linux-x64 \
             -e REDACTION_VERIFY=/w/target-verify/release/redaction-verify \
             -v "$GITHUB_WORKSPACE:/w" -v "$RUNNER_TEMP/outputs:/o" redaction-verify:ci \
-            python3 /w/scripts/redaction-corpus/check.py --table /o/table.md \
+            python3 /w/scripts/redaction-corpus/check.py --table /o/table.md --require-mode passthrough \
             /o/redaction-outputs-linux /o/redaction-outputs-windows /o/redaction-outputs-macos
       - name: The check fails when it must
         run: |

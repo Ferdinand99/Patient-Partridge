@@ -1,5 +1,5 @@
-# Patient Partridge protocol. Request tags (1 to 25, 40 to 42, 60, 80 to 91), answer tags (129 to 147,
-# 170, 171, 190, 200 to 205, 255), the presence byte of an optional string, error codes, link kinds, and the numbers where the
+# Patient Partridge protocol. Request tags (1 to 25, 40 to 42, 60, 80 to 91, 100 to 102, 110 to 112,
+# 120), answer tags (129 to 147, 170, 171, 190, 200 to 205, 210, 211, 220, 221, 230, 255), the presence byte of an optional string, error codes, link kinds, and the numbers where the
 # decoders have limits (little endian u32).
 
 req_hello="\x01"
@@ -72,6 +72,21 @@ res_annots="\x90"
 res_annot="\x91"
 res_annot_removed="\x92"
 res_pin_state="\x93"
+
+# Redaction (protocol 14): the self-check, request tag 120 and answer tag 230; the verdicts (0
+# clean, 1 found, 2 could not check), an image needle, and the caps (256 needles of 1 024 bytes,
+# 1 000 regions, 128 findings) and the bits of the scrub.
+req_redact_check="\x78"
+res_redact_checked="\xe6"
+verdict_clean="\x00"
+verdict_found="\x01"
+verdict_unchecked="\x02"
+needle_image="\x07\x20\x00\x00\x00"
+cap_needles="\x00\x01\x00\x00"
+cap_needle_len="\x00\x04\x00\x00"
+cap_regions="\xe8\x03\x00\x00"
+cap_findings="\x80\x00\x00\x00"
+scrub_all="\xff\x07\x00\x00"
 res_error="\xff"
 
 # A message starts with a tag and a request id.

@@ -23,6 +23,8 @@
 //!   it were unread.
 //! - `save-unexpected`: like `save-good`, but the description says a change did more than it was
 //!   asked to and was kept.
+//! - `check-clean`, `check-found`, `check-unchecked`: answer a self-check (`Redact(Check)`) with that
+//!   verdict; `check-wrong` answers it with an answer of another kind.
 //! - `save-no-pages`: like `save-good`, but the document describes itself as one of no pages.
 //! - `sig-good`, `sig-trusted-no-list`, `sig-trusted-no-name`, `sig-no-list-with-list`,
 //!   `sig-wrong-order`, `sig-count`: answer `Signatures` with a report that is fine, or with one that
@@ -534,6 +536,40 @@ fn main() {
                     message: "this stand-in has no form designer".into(),
                 },
             ),
+            RequestBody::Redact(_) => {
+                use partridge_protocol::{
+                    Finding, NeedleKind, Place, RedactResponse, Unchecked, Verdict,
+                };
+                let verdict = match mode.as_str() {
+                    "check-clean" => Some(Verdict::Clean),
+                    "check-found" => Some(Verdict::Found(vec![Finding {
+                        place: Place::PageText,
+                        needle: Some(NeedleKind::Text),
+                        count: 3,
+                    }])),
+                    "check-unchecked" => Some(Verdict::CouldNotCheck(Unchecked::UnknownFilter)),
+                    _ => None,
+                };
+                match verdict {
+                    Some(v) => reply(
+                        &mut output,
+                        id,
+                        ResponseBody::Redact(RedactResponse::Checked(v)),
+                    ),
+                    // An answer of another kind: the client must stop the engine.
+                    None if mode == "check-wrong" => {
+                        reply(&mut output, id, ResponseBody::PinState { pinned: true })
+                    }
+                    None => reply(
+                        &mut output,
+                        id,
+                        ResponseBody::Error {
+                            code: ErrorCode::InvalidRequest,
+                            message: "this stand-in does not check files".into(),
+                        },
+                    ),
+                }
+            }
             RequestBody::Sign(_) => reply(
                 &mut output,
                 id,

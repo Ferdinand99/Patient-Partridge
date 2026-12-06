@@ -1,0 +1,365 @@
+//! Redaction in the app process: what must be gone from a document's next save (the needles, the
+//! regions and the scrub), and the self-check of a file against it.
+//!
+//! The needles are secrets. They live in the memory of this process and of the engine, and nowhere
+//! else: never in the window (an answer to it names kinds and counts, never a value), never in a
+//! log or an error message (a `CheckSpec` shows only the kind and length of a needle). Every copy is
+//! overwritten when it is dropped (`partridge_protocol::Needle`), as the signer's password is.
+//!
+//! A document's spec is held for the whole redaction session of that document: until the document
+//! is closed or the person leaves redaction, not one save. Every save of it is checked against it,
+//! an undo or a snapshot that brings content back cannot drop it, and a second redaction adds to it
+//! (the union of the needles, the regions and the scrub). Signing a copy and copying pages out are
+//! refused while a spec is held, because they write the document without the check. The redaction
+//! engine (Plan and Apply) hands its spec to [`Redactions::put`].
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use partridge_engine_client::{
+    check_spec_ok, describe_unchecked, CheckSpec, ClientError, EnginePool, SaveOptions,
+    SaveOutcome, Verdict,
+};
+use serde::Serialize;
+use tauri::State;
+
+use crate::{blocking, CommandError, Engine};
+
+/// The spec of each document in a redaction session, by the handle of the document.
+#[derive(Default)]
+pub struct Redactions(Mutex<HashMap<u64, CheckSpec>>);
+
+/// `spec` with `more` added: the needles and regions of both (each once), and both scrubs.
+fn union(mut spec: CheckSpec, more: CheckSpec) -> CheckSpec {
+    spec.scrub = spec.scrub.union(more.scrub);
+    for n in &more.needles {
+        if !spec.needles.contains(n) {
+            spec.needles.push(n.clone());
+        }
+    }
+    for r in more.regions {
+        if !spec.regions.contains(&r) {
+            spec.regions.push(r);
+        }
+    }
+    spec
+}
+
+impl Redactions {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, CheckSpec>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Adds `spec` to what every save of `doc` is checked against, for the rest of its redaction
+    /// session. Needles and regions that are held already are not added twice.
+    ///
+    /// The caller (the redaction engine, Task 7) must call `put` *before* it applies the redaction
+    /// to the document: a save copies the spec when it starts, and signing and copying pages out
+    /// check for a spec when they start, so a redaction applied before its `put` could be written
+    /// in that window without the check.
+    ///
+    /// A spec that one check cannot carry is refused here, and the held spec stays as it was: the
+    /// person is told before the redaction is applied, instead of every later save of the document
+    /// failing. Each reason has its own code: `redaction_spec_full` (more needles or regions than
+    /// one check carries; save, then redact further), `redaction_spec_empty` (nothing to look for)
+    /// and `redaction_spec_invalid` (a text or a region the check cannot take).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn put(&self, doc: u64, spec: CheckSpec) -> Result<(), CommandError> {
+        let mut all = self.lock();
+        let merged = match all.get(&doc) {
+            Some(held) => union(held.clone(), spec),
+            None => spec,
+        };
+        if let Err(e) = check_spec_ok(&merged) {
+            return Err(spec_refused(&merged, &e.to_string()));
+        }
+        all.insert(doc, merged);
+        Ok(())
+    }
+
+    /// A copy of the spec of `doc`, for a check (the copy is overwritten when it is dropped).
+    pub fn get(&self, doc: u64) -> Option<CheckSpec> {
+        self.lock().get(&doc).cloned()
+    }
+
+    /// Ends the redaction session of `doc`: its document closed, or the person left redaction.
+    /// A save never ends it.
+    pub fn forget(&self, doc: u64) {
+        self.lock().remove(&doc);
+    }
+
+    /// Whether `doc` is in a redaction session.
+    pub fn holds(&self, doc: u64) -> bool {
+        self.lock().contains_key(&doc)
+    }
+}
+
+/// The error of a spec that `check_spec_ok` refused, by its reason.
+fn spec_refused(spec: &CheckSpec, why: &str) -> CommandError {
+    if spec.is_empty() {
+        CommandError {
+            code: "redaction_spec_empty".into(),
+            message: format!("the redaction has nothing to remove ({why})"),
+        }
+    } else if spec.needles.len() > partridge_protocol::MAX_NEEDLES
+        || spec.regions.len() > partridge_protocol::MAX_CHECK_REGIONS
+    {
+        CommandError {
+            code: "redaction_spec_full".into(),
+            message: format!(
+                "this redaction cannot be added to the ones already marked in the document ({why}); save the document first, then redact further"
+            ),
+        }
+    } else {
+        CommandError {
+            code: "redaction_spec_invalid".into(),
+            message: format!("the redaction cannot be checked ({why})"),
+        }
+    }
+}
+
+/// Refuses a write of `doc` that does not go through the self-check (signing a copy, copying
+/// pages out) while the document is in a redaction session.
+pub fn refuse_while_redacting(redactions: &Redactions, doc: u64) -> Result<(), CommandError> {
+    if redactions.holds(doc) {
+        return Err(CommandError {
+            code: "redaction_pending".into(),
+            message: "the document has content marked to be removed; save it first, then sign or copy pages from the saved file".into(),
+        });
+    }
+    Ok(())
+}
+
+/// One kind of finding, for the window: where, what kind of needle, how often. Never a value.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FindingView {
+    place: &'static str,
+    kind: Option<&'static str>,
+    count: u32,
+}
+
+/// The answer of a self-check, for the window.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckView {
+    clean: bool,
+    findings: Vec<FindingView>,
+    /// Why the file could not be checked, in words, when it could not.
+    unchecked: Option<&'static str>,
+}
+
+/// The window's view of a verdict.
+pub fn view(verdict: &Verdict) -> CheckView {
+    match verdict {
+        Verdict::Clean => CheckView {
+            clean: true,
+            findings: Vec::new(),
+            unchecked: None,
+        },
+        Verdict::Found(findings) => CheckView {
+            clean: false,
+            findings: findings
+                .iter()
+                .map(|f| FindingView {
+                    place: f.place.name(),
+                    kind: f.needle.map(|k| k.name()),
+                    count: f.count,
+                })
+                .collect(),
+            unchecked: None,
+        },
+        Verdict::CouldNotCheck(why) => CheckView {
+            clean: false,
+            findings: Vec::new(),
+            unchecked: Some(describe_unchecked(*why)),
+        },
+    }
+}
+
+/// Saves `doc` (to `target`, or to its own file), with the new file checked against `spec` before
+/// it is put in place when there is one (step 4b of the save). Every save of a document that has a
+/// spec goes this way, so that nothing that was to be removed is saved unchecked; the spec stays
+/// held after the save.
+pub fn save_checked(
+    pool: &EnginePool,
+    doc: u64,
+    target: Option<&std::path::Path>,
+    options: SaveOptions,
+    spec: Option<CheckSpec>,
+) -> Result<SaveOutcome, ClientError> {
+    match (target, spec) {
+        (Some(t), Some(spec)) => pool.save_as_checked(doc, t, options, &spec),
+        (None, Some(spec)) => pool.save_checked(doc, options, &spec),
+        (Some(t), None) => pool.save_as(doc, t, options),
+        (None, None) => pool.save(doc, options),
+    }
+}
+
+/// Checks the file of `doc` as it is on the disk against the spec the app holds for it. The
+/// window gets kinds and counts; the needles stay here.
+#[tauri::command]
+pub async fn redaction_check(
+    engine: State<'_, Engine>,
+    redactions: State<'_, Redactions>,
+    doc: u64,
+) -> Result<CheckView, CommandError> {
+    let Some(spec) = redactions.get(doc) else {
+        return Err(CommandError {
+            code: "redaction_nothing_to_check".into(),
+            message: "nothing of this document is marked to be removed".into(),
+        });
+    };
+    let pool = engine.0.clone();
+    let verdict = blocking(move || pool.self_check(doc, spec)).await?;
+    Ok(view(&verdict))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use partridge_engine_client::{Finding, Needle, NeedleKind, Place, SaveError, Unchecked};
+
+    const SECRET: &str = "Ola Nordmann";
+
+    fn spec() -> CheckSpec {
+        CheckSpec {
+            needles: vec![Needle::text(NeedleKind::Field, SECRET)],
+            ..CheckSpec::default()
+        }
+    }
+
+    #[test]
+    fn the_window_gets_kinds_and_counts_and_never_a_needle() {
+        let found = Verdict::Found(vec![Finding {
+            place: Place::FormField,
+            needle: Some(NeedleKind::Field),
+            count: 2,
+        }]);
+        let json = serde_json::to_string(&view(&found)).unwrap();
+        assert_eq!(
+            json,
+            r#"{"clean":false,"findings":[{"place":"form_field","kind":"field","count":2}],"unchecked":null}"#
+        );
+        let json =
+            serde_json::to_string(&view(&Verdict::CouldNotCheck(Unchecked::Encrypted))).unwrap();
+        assert!(json.contains("encrypted"));
+        assert!(view(&Verdict::Clean).clean);
+    }
+
+    #[test]
+    fn an_error_of_a_checked_save_holds_no_needle() {
+        // What the window gets for a save the self-check refused: the code and the kinds.
+        for err in [
+            SaveError::RedactionLeft(vec![Finding {
+                place: Place::PageText,
+                needle: Some(NeedleKind::Text),
+                count: 1,
+            }]),
+            SaveError::RedactionUnchecked(Unchecked::Image),
+        ] {
+            let command = CommandError::from(ClientError::Save(err));
+            let shown = format!("{} {}", command.code, command.message);
+            assert!(command.code.starts_with("save_redaction_"));
+            assert!(!shown.contains(SECRET));
+        }
+    }
+
+    #[test]
+    fn a_spec_is_kept_per_document_and_forgotten() {
+        let r = Redactions::default();
+        assert!(r.get(1).is_none());
+        r.put(1, spec()).unwrap();
+        let copy = r.get(1).unwrap();
+        assert_eq!(copy.needles[0].as_text(), Some(SECRET));
+        // The state never shows a needle in its debug form either.
+        assert!(!format!("{:?}", r.0.lock().unwrap()).contains(SECRET));
+        r.forget(1);
+        assert!(r.get(1).is_none());
+    }
+
+    #[test]
+    fn a_spec_is_held_for_the_whole_session_and_grows() {
+        let r = Redactions::default();
+        r.put(1, spec()).unwrap();
+        // A copy for a save does not take it away: a second save is checked as well.
+        let first = r.get(1).unwrap();
+        drop(first);
+        assert!(r.get(1).is_some());
+        // A second redaction while a save runs adds to it; nothing is lost.
+        let more = CheckSpec {
+            needles: vec![Needle::text(NeedleKind::Text, "Kari")],
+            scrub: partridge_engine_client::ScrubSet::INFO,
+            ..CheckSpec::default()
+        };
+        r.put(1, more).unwrap();
+        r.put(1, spec()).unwrap();
+        let held = r.get(1).unwrap();
+        assert_eq!(held.needles.len(), 2);
+        assert!(held.scrub.contains(partridge_engine_client::ScrubSet::INFO));
+        // Another document is not in a session.
+        assert!(!r.holds(2));
+    }
+
+    #[test]
+    fn signing_and_copying_pages_out_are_refused_while_a_spec_is_held() {
+        let r = Redactions::default();
+        assert!(refuse_while_redacting(&r, 1).is_ok());
+        r.put(1, spec()).unwrap();
+        let err = refuse_while_redacting(&r, 1).unwrap_err();
+        assert_eq!(err.code, "redaction_pending");
+        assert!(!err.message.contains(SECRET));
+        r.forget(1);
+        assert!(refuse_while_redacting(&r, 1).is_ok());
+    }
+    #[test]
+    fn a_redaction_that_would_go_past_the_caps_is_refused_when_it_is_put() {
+        let r = Redactions::default();
+        let one = |i: usize| CheckSpec {
+            needles: vec![Needle::text(NeedleKind::Text, &format!("name {i}"))],
+            ..CheckSpec::default()
+        };
+        let mut first_refused = None;
+        for i in 0..300 {
+            if let Err(e) = r.put(1, one(i)) {
+                assert_eq!(e.code, "redaction_spec_full");
+                assert!(!e.message.contains("name "), "{}", e.message);
+                first_refused = Some(i);
+                break;
+            }
+        }
+        // As many as one check carries, and not one more.
+        assert_eq!(first_refused, Some(256));
+        assert_eq!(r.get(1).unwrap().needles.len(), 256);
+        // A needle that is held already adds nothing, so it is taken.
+        assert!(r.put(1, one(3)).is_ok());
+        assert_eq!(r.get(1).unwrap().needles.len(), 256);
+    }
+
+    #[test]
+    fn each_refusal_of_a_spec_has_its_own_code() {
+        let r = Redactions::default();
+        // Nothing to look for.
+        let e = r.put(1, CheckSpec::default()).unwrap_err();
+        assert_eq!(e.code, "redaction_spec_empty");
+        // A text the check cannot take (blank).
+        let blank = CheckSpec {
+            needles: vec![Needle::text(NeedleKind::Text, "   ")],
+            ..CheckSpec::default()
+        };
+        let e = r.put(1, blank).unwrap_err();
+        assert_eq!(e.code, "redaction_spec_invalid");
+        // A region that is no box.
+        let flat = CheckSpec {
+            regions: vec![partridge_protocol::CheckRegion {
+                page: 0,
+                rect: [10.0, 10.0, 10.0, 20.0],
+                fill: [0, 0, 0],
+            }],
+            ..CheckSpec::default()
+        };
+        let e = r.put(1, flat).unwrap_err();
+        assert_eq!(e.code, "redaction_spec_invalid");
+        assert!(r.get(1).is_none());
+    }
+}

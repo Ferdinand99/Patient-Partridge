@@ -10,8 +10,9 @@
 #           (counted); exit 1 fails the run
 #   refuse  the chain must decline the file (status refused)
 #   outside the verifier cannot vouch for the file (outside the canonical profile, a page too large
-#           to draw): exit 2 is counted when every problem it reports is one of the problem:
-#           items of the column finding; any other problem, or exit 1, fails; exit 0 passes
+#           to draw): exit 2 is counted when it reports every problem: item of the column
+#           finding and no other; any other problem, a named problem that is missing, exit 1 or
+#           exit 0 fails
 # input: valid (qpdf --check must pass the input without a warning) or damaged (made broken on
 #   purpose; qpdf --check must not pass it).
 # chain: ok (a failure of the chain fails the run), or `may-fail: <reason>` (a failure of the chain
@@ -206,3 +207,31 @@ image-jpx.plain	corpus	leak	clean	valid	ok	image-sha256#0;rule:rendered pixels i
 image-jpx.compressed	corpus	leak	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
 image-jbig2.plain	corpus	leak	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
 image-jbig2.compressed	corpus	leak	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
+image-jpeg-comment.plain	corpus	leak	clean	valid	ok	text#0@not undone: DCTDecode
+annot-rich-text-tags.plain	corpus	leak	clean	valid	ok	text#0@/RC (markup taken out)
+annot-rich-text-tags.compressed	corpus	leak	clean	valid	ok	text#0@/RC (markup taken out)
+font-differences-unused.plain	corpus	leak	clean	valid	ok	text#0@/Differences
+font-differences-unused.compressed	corpus	leak	clean	valid	ok	text#0@/Differences
+annot-appearance-glyph-codes.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-glyph-codes.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+form-winansi-undrawn.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+form-winansi-undrawn.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+field-widget-without-ft.plain	corpus	leak	clean	valid	ok	field#0@/V;rule:/V is present
+field-widget-without-ft.compressed	corpus	leak	clean	valid	ok	field#0@/V;rule:/V is present
+doc-xfa-reference.plain	corpus	outside	clean	valid	ok	problem:has /XFA;problem:a stream that no structure of the profile explains
+filter-parms-by-reference.plain	corpus	outside	clean	valid	ok	problem:it has /DecodeParms and no filter
+text-compatibility.plain	corpus	leak	clean	valid	ok	metadata#0@/Title;metadata#1@/Subject
+text-compatibility.compressed	corpus	leak	clean	valid	ok	metadata#0@/Title;metadata#1@/Subject
+doc-launch-attachment.plain	corpus	outside	clean	valid	ok	problem:an action of the type Launch;problem:an annotation of the subtype FileAttachment;problem:has /EF (an attached file);problem:a stream that no structure of the profile explains
+annot-appearance-without-subtype.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-without-subtype.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-simple-font-map.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-simple-font-map.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-identity-map.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-identity-map.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-partial-map.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-partial-map.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-empty-map-entries.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-empty-map-entries.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+text-tj-reversed.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+text-tj-reversed.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
