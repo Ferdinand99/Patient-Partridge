@@ -606,6 +606,31 @@ impl CMap {
         self.map.is_empty()
     }
 
+    /// The code space ranges the map declares: (code length in bytes, first code, last code).
+    pub fn code_space(&self) -> &[(usize, u32, u32)] {
+        &self.spaces
+    }
+
+    /// The code lengths the map defines characters for.
+    fn lengths(&self) -> Vec<usize> {
+        let mut l: Vec<usize> = self.map.keys().map(|k| k.0).collect();
+        l.dedup();
+        l
+    }
+
+    /// The characters of a code by its value, as PDFium looks a code up in a ToUnicode map: the
+    /// entries written with the length of the code first, then (or, with `other_first`, before
+    /// them) the entries of the other lengths that have the same value.
+    fn lookup_value(&self, len: usize, code: u32, other_first: bool) -> Option<Vec<u16>> {
+        let mut order: Vec<usize> = self.lengths().into_iter().filter(|l| *l != len).collect();
+        if other_first {
+            order.push(len);
+        } else {
+            order.insert(0, len);
+        }
+        order.into_iter().find_map(|l| self.lookup(l, code))
+    }
+
     fn lookup(&self, len: usize, code: u32) -> Option<Vec<u16>> {
         let (&(l, _), run) = self.map.range(..=(len, code)).next_back()?;
         if l != len || code > run.end {
@@ -618,37 +643,16 @@ impl CMap {
         Some(u)
     }
 
-    pub fn decode(&self, bytes: &[u8], default_len: usize) -> Vec<char> {
-        let mut lens: Vec<usize> = self.spaces.iter().map(|s| s.0).collect();
-        lens.sort_unstable();
-        lens.dedup();
-        if lens.is_empty() {
-            lens.push(default_len);
-        }
+    /// The characters of the bytes of a shown string. The bytes are cut into codes the way the
+    /// font cuts them (`split`: one byte for a simple font, the code space of the encoding of a
+    /// composite font), never by the code space of this map, and each code is looked up by its
+    /// value (see [`CMap::lookup_value`]).
+    pub fn decode(&self, bytes: &[u8], split: &CodeSplit, other_first: bool) -> Vec<char> {
         let mut out = Vec::new();
         let mut pos = 0;
         while pos < bytes.len() {
-            let mut used = None;
-            for &l in &lens {
-                if l == 0 || pos + l > bytes.len() {
-                    continue;
-                }
-                let code = be(&bytes[pos..pos + l]);
-                if self.spaces.is_empty()
-                    || self
-                        .spaces
-                        .iter()
-                        .any(|(sl, lo, hi)| *sl == l && code >= *lo && code <= *hi)
-                {
-                    used = Some((l, code));
-                    break;
-                }
-            }
-            let (l, code) = used.unwrap_or_else(|| {
-                let l = lens[0].max(1).min(bytes.len() - pos);
-                (l, be(&bytes[pos..pos + l]))
-            });
-            match self.lookup(l, code) {
+            let (l, code) = split.next(bytes, pos);
+            match self.lookup_value(l, code, other_first) {
                 Some(u) => out.extend(char::decode_utf16(u).map(|r| r.map_or(GAP, trusted))),
                 None => out.push(GAP),
             }
@@ -674,13 +678,60 @@ impl CMap {
     }
 }
 
+/// How a font cuts the bytes of a string into codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeSplit {
+    /// Every code has this many bytes: one for a simple font, two for `Identity-H` and
+    /// `Identity-V` and the UCS-2 CMaps.
+    Fixed(usize),
+    /// The code space of an embedded CMap: (length, first code, last code). A code is the shortest
+    /// run of bytes that falls into a range of its length, as PDFium reads it.
+    Ranges(Vec<(usize, u32, u32)>),
+}
+
+impl CodeSplit {
+    /// The length and the value of the code at `pos` (which is inside `bytes`).
+    fn next(&self, bytes: &[u8], pos: usize) -> (usize, u32) {
+        let left = bytes.len() - pos;
+        match self {
+            CodeSplit::Fixed(l) => {
+                let l = (*l).clamp(1, 4).min(left);
+                (l, be(&bytes[pos..pos + l]))
+            }
+            CodeSplit::Ranges(spaces) => {
+                for l in 1..=4usize.min(left) {
+                    let code = be(&bytes[pos..pos + l]);
+                    if spaces
+                        .iter()
+                        .any(|(sl, lo, hi)| *sl == l && code >= *lo && code <= *hi)
+                    {
+                        return (l, code);
+                    }
+                }
+                // No range holds it: one code of the shortest length.
+                let l = spaces
+                    .iter()
+                    .map(|s| s.0)
+                    .min()
+                    .unwrap_or(1)
+                    .clamp(1, 4)
+                    .min(left);
+                (l, be(&bytes[pos..pos + l]))
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Mappers.
 
 /// A way to read the bytes of shown strings.
 #[derive(Clone)]
 pub enum Mapper {
-    Cmap(Rc<CMap>, usize),
+    /// A ToUnicode map, the way the font cuts codes, and whether entries of other code lengths
+    /// with the same value come first (a second reading when the map has entries of more than one
+    /// length).
+    Cmap(Rc<CMap>, CodeSplit, bool),
     Table(Rc<Vec<Option<char>>>),
     /// Two-byte codes that are UTF-16BE (the `Uni*-UCS2-*` and `Uni*-UTF16-*` CMaps).
     Ucs2,
@@ -691,7 +742,7 @@ pub enum Mapper {
 impl Mapper {
     pub fn decode(&self, bytes: &[u8]) -> Vec<char> {
         match self {
-            Mapper::Cmap(cm, len) => cm.decode(bytes, *len),
+            Mapper::Cmap(cm, split, other_first) => cm.decode(bytes, split, *other_first),
             Mapper::Table(t) => bytes
                 .iter()
                 .map(|b| t[usize::from(*b)].map_or(GAP, trusted))
@@ -712,25 +763,71 @@ impl Mapper {
 }
 
 fn stream_bytes(doc: &Doc, o: &Obj) -> Option<Vec<u8>> {
-    let Obj::Ref(n) = o else { return None };
-    doc.all(*n)
-        .iter()
-        .rev()
-        .find_map(|e| doc.stream_data(e))
-        .map(|d| d.data)
+    stream_copies(doc, o).pop()
 }
 
-fn to_unicode(doc: &Doc, font: &Obj, default_len: usize) -> Option<Mapper> {
-    let tu = font.get("ToUnicode")?;
-    match tu {
-        Obj::Name(n) if n == "Identity-H" => None,
+/// The data of every copy of the stream `o` refers to (a file that has an object more than once
+/// may be read with any copy, so each is a reading of its own).
+fn stream_copies(doc: &Doc, o: &Obj) -> Vec<Vec<u8>> {
+    let Obj::Ref(n) = o else { return Vec::new() };
+    doc.all(*n)
+        .iter()
+        .filter_map(|e| doc.stream_data(e))
+        .map(|d| d.data)
+        .collect()
+}
+
+/// The maps of every copy of the ToUnicode stream of a font, as readings cut by `split`.
+fn to_unicode(doc: &Doc, font: &Obj, split: &CodeSplit) -> Vec<Mapper> {
+    let Some(tu) = font.get("ToUnicode") else {
+        return Vec::new();
+    };
+    if matches!(tu, Obj::Name(n) if n == "Identity-H") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for data in stream_copies(doc, tu) {
+        let cm = CMap::parse(&data);
+        if cm.is_empty() {
+            continue;
+        }
+        let cm = Rc::new(cm);
+        let more = cm.lengths().len() > 1;
+        out.push(Mapper::Cmap(cm.clone(), split.clone(), false));
+        if more {
+            out.push(Mapper::Cmap(cm, split.clone(), true));
+        }
+    }
+    out
+}
+
+/// How the encoding of a composite font cuts codes, or why that is not known.
+fn composite_split(doc: &Doc, font: &Obj) -> Result<CodeSplit, String> {
+    let enc = font.get("Encoding").unwrap_or(&Obj::Null);
+    if let Obj::Ref(n) = enc {
+        if doc.all(*n).len() > 1 {
+            return Err(format!(
+                "its encoding (object {n}) is in the file more than once"
+            ));
+        }
+    }
+    match doc.resolve(enc) {
+        Obj::Name(n) if n == "Identity-H" || n == "Identity-V" => Ok(CodeSplit::Fixed(2)),
+        Obj::Name(n) if n.starts_with("Uni") && (n.contains("UCS2") || n.contains("UTF16")) => {
+            Ok(CodeSplit::Fixed(2))
+        }
+        Obj::Name(n) => Err(format!(
+            "the code lengths of its predefined CMap {n} are not known"
+        )),
         _ => {
-            let data = stream_bytes(doc, tu)?;
-            let cm = CMap::parse(&data);
-            if cm.is_empty() {
-                None
+            let Some(data) = stream_copies(doc, enc).pop() else {
+                return Err("its encoding is neither a CMap name nor a CMap stream".into());
+            };
+            let space = CMap::parse(&data).code_space().to_vec();
+            if space.is_empty() {
+                Err("its embedded CMap declares no code space of its own".into())
             } else {
-                Some(Mapper::Cmap(Rc::new(cm), default_len))
+                Ok(CodeSplit::Ranges(space))
             }
         }
     }
@@ -750,7 +847,14 @@ pub fn mappers(doc: &Doc, font: &Obj) -> Vec<Mapper> {
     let subtype = doc.dget(font, "Subtype").name().unwrap_or("");
     let mut out = Vec::new();
     if subtype == "Type0" {
-        out.extend(to_unicode(doc, font, 2));
+        let split = match composite_split(doc, font) {
+            Ok(s) => s,
+            Err(why) => {
+                out.push(Mapper::Unknown(format!("composite font: {why}")));
+                return out;
+            }
+        };
+        out.extend(to_unicode(doc, font, &split));
         if let Obj::Name(n) = doc.dget(font, "Encoding") {
             if n.starts_with("Uni") && (n.contains("UCS2") || n.contains("UTF16")) {
                 out.push(Mapper::Ucs2);
@@ -768,7 +872,25 @@ pub fn mappers(doc: &Doc, font: &Obj) -> Vec<Mapper> {
         }
         return out;
     }
-    out.extend(to_unicode(doc, font, 1));
+    out.extend(to_unicode(doc, font, &CodeSplit::Fixed(1)));
+    // An encoding or its differences given by a reference to an object the file has more than
+    // once: any copy may be the one a reader takes.
+    if let Some(Obj::Ref(n)) = font.get("Encoding") {
+        if doc.all(*n).len() > 1 {
+            out.push(Mapper::Unknown(format!(
+                "its encoding (object {n}) is in the file more than once"
+            )));
+            return out;
+        }
+    }
+    if let Some(Obj::Ref(n)) = doc.dget(font, "Encoding").get("Differences") {
+        if doc.all(*n).len() > 1 {
+            out.push(Mapper::Unknown(format!(
+                "its differences (object {n}) are in the file more than once"
+            )));
+            return out;
+        }
+    }
     let desc = doc.dget(font, "FontDescriptor");
     let flags = doc.dget(desc, "Flags").int().unwrap_or(0);
     let symbolic = flags & 4 != 0 && flags & 32 == 0;
@@ -876,9 +998,11 @@ pub fn traces(doc: &Doc, font: &Obj) -> FontTraces {
         && base.as_bytes()[6] == b'+'
         && base[..6].bytes().all(|b| b.is_ascii_uppercase());
     let mut chars: BTreeMap<char, Vec<u32>> = BTreeMap::new();
-    if let Some(Mapper::Cmap(cm, _)) = to_unicode(doc, font, 1) {
-        for (code, c) in cm.entries() {
-            chars.entry(c).or_default().push(code);
+    for m in to_unicode(doc, font, &CodeSplit::Fixed(1)) {
+        if let Mapper::Cmap(cm, _, false) = m {
+            for (code, c) in cm.entries() {
+                chars.entry(c).or_default().push(code);
+            }
         }
     }
     if let Obj::Dict(_) = doc.dget(font, "Encoding") {
@@ -944,7 +1068,7 @@ mod tests {
               2 beginbfchar <0001> <004F> <0002> <F04F> endbfchar",
         );
         assert_eq!(
-            cm.decode(&[0, 1, 0, 2], 2),
+            cm.decode(&[0, 1, 0, 2], &CodeSplit::Fixed(2), false),
             ['O', GAP],
             "the private use character is a gap"
         );
@@ -1027,8 +1151,119 @@ mod tests {
               1 beginbfrange <0110> <0112> <0061> endbfrange",
         );
         assert_eq!(
-            cm.decode(&[1, 1, 1, 2, 1, 0x11, 9, 9], 2),
+            cm.decode(&[1, 1, 1, 2, 1, 0x11, 9, 9], &CodeSplit::Fixed(2), false),
             ['O', 'l', 'b', GAP]
         );
+    }
+
+    /// A ToUnicode map with entries of two code lengths, as the probes of the re-review have it.
+    fn two_length_map(one_byte: &[(u8, char)], two_byte: &[(u16, char)], space: &str) -> CMap {
+        let mut text = format!(
+            "1 begincodespacerange {space} endcodespacerange
+"
+        );
+        text.push_str(&format!(
+            "{} beginbfchar
+",
+            one_byte.len() + two_byte.len()
+        ));
+        for (code, c) in one_byte {
+            text.push_str(&format!(
+                "<{code:02X}> <{:04X}>
+",
+                u32::from(*c)
+            ));
+        }
+        for (code, c) in two_byte {
+            text.push_str(&format!(
+                "<{code:04X}> <{:04X}>
+",
+                u32::from(*c)
+            ));
+        }
+        text.push_str(
+            "endbfchar
+",
+        );
+        CMap::parse(text.as_bytes())
+    }
+
+    #[test]
+    fn a_simple_font_cuts_one_byte_codes_whatever_the_code_space_of_its_map() {
+        // The map declares two-byte codes; one-byte entries spell "Ola", two-byte entries for the
+        // same bytes in pairs spell "x". The font is simple: its codes are one byte each.
+        let cm = two_length_map(
+            &[(1, 'O'), (2, 'l'), (3, 'a')],
+            &[(0x0102, 'x'), (0x0301, 'x')],
+            "<0000> <FFFF>",
+        );
+        assert_eq!(
+            cm.decode(&[1, 2, 3], &CodeSplit::Fixed(1), false),
+            ['O', 'l', 'a']
+        );
+    }
+
+    #[test]
+    fn a_two_byte_font_cuts_two_byte_codes_whatever_the_code_space_of_its_map() {
+        // Identity-H codes; the map declares one-byte codes, its one-byte entries spell "x".
+        let cm = two_length_map(
+            &[(1, 'x'), (2, 'x')],
+            &[(0x0101, 'O'), (0x0102, 'l')],
+            "<00> <FF>",
+        );
+        assert_eq!(
+            cm.decode(&[1, 1, 1, 2], &CodeSplit::Fixed(2), false),
+            ['O', 'l']
+        );
+        // A code is looked up by its value: a one-byte entry serves a two-byte code of that value.
+        let cm = two_length_map(&[(0x41, 'A')], &[], "<00> <FF>");
+        assert_eq!(cm.decode(&[0, 0x41], &CodeSplit::Fixed(2), false), ['A']);
+    }
+
+    #[test]
+    fn the_code_space_of_an_embedded_cmap_cuts_codes_of_mixed_lengths() {
+        let split = CodeSplit::Ranges(vec![(1, 0x00, 0x80), (2, 0x8140, 0x9FFC)]);
+        let cm = two_length_map(&[(0x41, 'A')], &[(0x8140, '\u{3000}')], "<00> <FF>");
+        assert_eq!(
+            cm.decode(&[0x41, 0x81, 0x40, 0x41], &split, false),
+            ['A', '\u{3000}', 'A']
+        );
+    }
+    #[test]
+    fn every_copy_of_a_tounicode_map_is_a_reading() {
+        // Object 9 twice: one copy spells "Ola", the other "xxx". Each is a reading of its own.
+        let map = |a: &str, b: &str, c: &str| {
+            let text = format!(
+                "1 begincodespacerange <0000> <FFFF> endcodespacerange\n\
+                 3 beginbfchar <0001> <{a}> <0002> <{b}> <0003> <{c}> endbfchar"
+            );
+            format!(
+                "9 0 obj\n<< /Length {} >>\nstream\n{text}\nendstream\nendobj\n",
+                text.len()
+            )
+        };
+        let buf = format!(
+            "%PDF-1.7\n7 0 obj\n<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 9 0 R >>\nendobj\n{}{}",
+            map("004F", "006C", "0061"),
+            map("0078", "0078", "0078"),
+        );
+        let doc = Doc::scan(buf.as_bytes());
+        let font = doc.latest(7).expect("the font").value.clone();
+        let readings: Vec<String> = mappers(&doc, &font)
+            .iter()
+            .map(|m| m.decode(&[0, 1, 0, 2, 0, 3]).into_iter().collect())
+            .collect();
+        assert!(readings.contains(&"Ola".to_owned()), "{readings:?}");
+        assert!(readings.contains(&"xxx".to_owned()), "{readings:?}");
+    }
+
+    #[test]
+    fn a_predefined_cmap_whose_code_lengths_are_not_known_is_not_read() {
+        let buf = b"%PDF-1.7\n7 0 obj\n<< /Type /Font /Subtype /Type0 /Encoding /90ms-RKSJ-H >>\nendobj\n";
+        let doc = Doc::scan(buf);
+        let font = doc.latest(7).expect("the font").value.clone();
+        let m = mappers(&doc, &font);
+        assert_eq!(m.len(), 1);
+        assert!(m[0].unknown().is_some());
     }
 }

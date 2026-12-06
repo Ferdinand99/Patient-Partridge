@@ -118,7 +118,7 @@ pub mod canon;
 mod layers;
 pub mod profile;
 mod regions;
-pub mod roles;
+
 pub mod search;
 pub mod stdfonts;
 mod structure;
@@ -129,7 +129,7 @@ pub mod xray;
 // The reading of PDF objects, streams, content and text through fonts is shared with the engine's
 // self-check (crates/pdftext), so that the two judges read text alike. The verifier stays a test
 // and CI tool; the crate is pure Rust with no I/O.
-pub use partridge_pdftext::{carve, content, fonts, pdfobj, strings, textdec};
+pub use partridge_pdftext::{carve, content, fonts, pdfobj, roles, strings, textdec};
 
 pub use search::{Encoding, Features, Form, Via};
 

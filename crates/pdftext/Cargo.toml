@@ -13,3 +13,5 @@ description = "Reads PDF objects, streams, content and text through fonts; share
 [dependencies]
 flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 unicode-normalization = "=0.1.26"
+# The canonical profile decodes a JPEG to check its size and components (no rayon, no SIMD).
+jpeg-decoder = { version = "=0.3.2", default-features = false }

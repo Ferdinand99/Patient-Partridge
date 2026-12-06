@@ -177,7 +177,7 @@ pub enum Kind {
     Unsure(String),
 }
 
-pub use partridge_pdftext::ops::is_operator;
+pub use crate::ops::is_operator;
 
 /// How the operators of `data` look: the number of operators, how many are known operators, and
 /// how many show a string.

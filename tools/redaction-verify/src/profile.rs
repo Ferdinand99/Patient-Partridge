@@ -45,26 +45,15 @@
 //! The contract with the redaction engine is in the README: once the box is taken away, no
 //! renderer may draw anything inside the region.
 
-use crate::pdfobj::{Doc, Obj};
-
 pub use partridge_pdftext::ops::{is_known, operand_problem};
 
-/// The numbers of an array of exactly `n` entries that are all finite numbers (references
-/// followed), or `None`.
-pub fn exact_numbers(o: &Obj, doc: &Doc, n: usize) -> Option<Vec<f64>> {
-    let a = doc.resolve(o).array()?;
-    if a.len() != n {
-        return None;
-    }
-    a.iter()
-        .map(|x| doc.resolve(x).num().filter(|v| v.is_finite()))
-        .collect()
-}
+pub use partridge_pdftext::canon::exact_numbers;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::content::for_each_op;
+    use crate::pdfobj::{Doc, Obj};
 
     fn problems(content: &[u8]) -> Vec<String> {
         let mut out = Vec::new();

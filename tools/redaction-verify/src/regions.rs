@@ -816,42 +816,7 @@ fn fill_as_samples(
     }
 }
 
-/// Whether a colour space is `[/Indexed /DeviceRGB 255 lookup]` whose entry `i` is the gray
-/// `(i, i, i)`: the samples are then gray values, as in `DeviceGray`.
-pub(crate) fn is_gray_ramp(doc: &Doc, cs: &Obj) -> bool {
-    let Some(a) = cs.array() else {
-        return false;
-    };
-    let [kind, base, hival, lookup] = a else {
-        return false;
-    };
-    if !matches!(doc.resolve(kind).name(), Some("Indexed" | "I"))
-        || !matches!(doc.resolve(base).name(), Some("DeviceRGB" | "RGB"))
-        || doc.resolve(hival).int() != Some(255)
-    {
-        return false;
-    }
-    let table: Vec<u8> = match lookup {
-        Obj::Str(s) => s.clone(),
-        Obj::Ref(n) => match doc.latest(*n) {
-            Some(e) if e.stream.is_some() => match doc.stream_data(e) {
-                Some(d) if d.problem.is_none() && d.stopped_at.is_none() => d.data,
-                _ => return false,
-            },
-            Some(e) => match &e.value {
-                Obj::Str(s) => s.clone(),
-                _ => return false,
-            },
-            None => return false,
-        },
-        _ => return false,
-    };
-    table.len() == 768
-        && table
-            .chunks(3)
-            .enumerate()
-            .all(|(i, c)| c.iter().all(|v| usize::from(*v) == i))
-}
+pub(crate) use partridge_pdftext::canon::is_gray_ramp;
 
 /// Whether the unit square of an image drawn with `ctm` holds the rectangle `r`, give or take
 /// [`crate::walk::BOX_TOLERANCE`].

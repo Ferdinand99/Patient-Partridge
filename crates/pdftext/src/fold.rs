@@ -101,6 +101,50 @@ pub fn strip_norm(text: &str) -> String {
     strip_key(&key(text))
 }
 
+/// [`strip_norm`] of a secret (a needle): the same result, but every buffer on the way is sized
+/// once for the worst case (NFKC and case folding make a text at most 18 times as long) and
+/// overwritten with zeros before it is let go of, so that no copy of the secret stays behind in
+/// freed memory from here. (The buffers inside the normalisation iterators are out of reach.)
+/// The caller wipes the result.
+pub fn strip_norm_secret(text: &str) -> String {
+    let room = text.len().saturating_mul(18).saturating_add(16);
+    let mut visible = String::with_capacity(text.len());
+    visible.extend(text.chars().filter(|c| !is_invisible(*c)));
+    let mut folded = String::with_capacity(room);
+    for c in visible.nfkc() {
+        fold_case(c, &mut folded);
+    }
+    wipe_string(visible);
+    let mut chars: Vec<char> = Vec::with_capacity(room);
+    chars.extend(folded.nfkd().filter(|c| !is_invisible(*c) && !is_blank(*c)));
+    wipe_string(folded);
+    let mut out = String::with_capacity(chars.len().saturating_mul(4));
+    for (i, c) in chars.iter().enumerate() {
+        let joins = matches!(c, '-' | '\u{2010}')
+            && i > 0
+            && chars[i - 1].is_alphanumeric()
+            && chars.get(i + 1).is_some_and(|n| n.is_alphanumeric());
+        if !joins {
+            out.push(*c);
+        }
+    }
+    wipe_chars(chars);
+    out
+}
+
+/// Overwrites a string with zeros, then lets it go.
+pub fn wipe_string(s: String) {
+    let mut b = s.into_bytes();
+    b.fill(0);
+    std::hint::black_box(&b);
+}
+
+/// Overwrites characters with zeros, then lets them go.
+pub fn wipe_chars(mut c: Vec<char>) {
+    c.fill('\0');
+    std::hint::black_box(&c);
+}
+
 /// [`strip_norm`] of a text that is a key already.
 pub fn strip_key(k: &str) -> String {
     let chars: Vec<char> = k.chars().filter(|c| !is_blank(*c)).collect();
@@ -259,11 +303,16 @@ pub fn strip_markup(s: &str, gap: &str) -> String {
                 }
             }
         } else if c == '&' {
-            let semi = rest
-                .char_indices()
-                .take(12)
-                .find(|(_, ch)| *ch == ';')
-                .map(|(i, _)| i);
+            // A reference runs to its `;` over name characters, however long (XML allows any
+            // number of leading zeros in a character reference).
+            let name_len: usize = rest[1..]
+                .chars()
+                .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '#')
+                .map(char::len_utf8)
+                .sum();
+            let semi = rest[1 + name_len..]
+                .starts_with(';')
+                .then_some(1 + name_len);
             match semi.and_then(|e| entity(&rest[1..e]).map(|d| (d, e))) {
                 Some((d, e)) => {
                     out.push(d);
@@ -324,6 +373,32 @@ fn entity(name: &str) -> Option<char> {
                 None => n.parse().ok()?,
             };
             char::from_u32(v)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_character_reference_with_many_leading_zeros_is_undone() {
+        assert_eq!(strip_markup("N&#0000000111;rdmann", ""), "Nordmann");
+        assert_eq!(strip_markup("a&#x000000000041;b", ""), "aAb");
+        // Not a reference: kept as it is.
+        assert_eq!(strip_markup("a & b; c &#;", ""), "a & b; c &#;");
+    }
+
+    #[test]
+    fn the_fold_of_a_secret_is_the_fold_of_a_text() {
+        for text in [
+            "Ola Nordmann",
+            "\u{FF2F}\u{FF4C}\u{FF41} Nord-mann",
+            "STRA\u{DF}E \u{FB00}",
+            "A\u{30A}se\u{AD}\u{200B} x",
+            "\u{1D5AE}\u{1D5C5}",
+        ] {
+            assert_eq!(strip_norm_secret(text), strip_norm(text), "{text:?}");
         }
     }
 }

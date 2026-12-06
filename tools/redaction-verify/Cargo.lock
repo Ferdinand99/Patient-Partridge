@@ -370,6 +370,7 @@ name = "partridge-pdftext"
 version = "0.0.0"
 dependencies = [
  "flate2",
+ "jpeg-decoder",
  "unicode-normalization",
 ]
 

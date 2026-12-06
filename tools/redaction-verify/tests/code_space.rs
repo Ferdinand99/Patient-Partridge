@@ -1,0 +1,175 @@
+//! The decode layer reads codes the way the font cuts them, not the way a ToUnicode map declares
+//! its code space, and reads every copy of a ToUnicode map that the file holds more than once.
+//! Each file shows the name in a form appearance, where only the decode layer (and Poppler's page
+//! text) reads it; the decode layer alone must find it.
+
+mod common;
+
+use common::*;
+
+const NAME: &str = "Ola Nordmann";
+
+fn spec() -> String {
+    format!(r#"{{"text":["{NAME}"]}}"#)
+}
+
+/// A file of one page with a stamp whose appearance (object 6) shows `shown` with font 7, whose
+/// descendant or spare object is 8 and whose ToUnicode map is 9; `tail` is written after the last
+/// object (before the table).
+fn appearance_file(font: &[u8], descendant: &[u8], map: &str, shown: &str, tail: &[u8]) -> Vec<u8> {
+    let stream = |dict: &str, data: &[u8]| {
+        let mut out = format!("<< {dict} /Length {} >>\nstream\n", data.len()).into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\nendstream");
+        out
+    };
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Annots [5 0 R] >>"
+            .to_vec(),
+        stream("", b"0 0 m 10 10 l S"),
+        b"<< /Type /Annot /Subtype /Stamp /Rect [72 200 252 224] /F 4 /AP << /N 6 0 R >> >>"
+            .to_vec(),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 180 24] /Resources << /Font << /F1 7 0 R >> >>",
+            shown.as_bytes(),
+        ),
+        font.to_vec(),
+        descendant.to_vec(),
+        stream("", map.as_bytes()),
+    ];
+    let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    out.extend_from_slice(tail);
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+    );
+    for o in &offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+/// A ToUnicode map with these code spaces and character entries (code, destination), in hex.
+fn map(spaces: &[(&str, &str)], chars: &[(String, String)]) -> String {
+    let mut s = String::from(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /P def\n",
+    );
+    s.push_str(&format!("{} begincodespacerange\n", spaces.len()));
+    for (lo, hi) in spaces {
+        s.push_str(&format!("<{lo}> <{hi}>\n"));
+    }
+    s.push_str(&format!("endcodespacerange\n{} beginbfchar\n", chars.len()));
+    for (src, dst) in chars {
+        s.push_str(&format!("<{src}> <{dst}>\n"));
+    }
+    s.push_str("endbfchar endcmap CMapName currentdict /CMap defineresource pop end end");
+    s
+}
+
+const TYPE0: &[u8] = b"<< /Type /Font /Subtype /Type0 /BaseFont /ABCDEF+Probe /Encoding /Identity-H /DescendantFonts [8 0 R] /ToUnicode 9 0 R >>";
+const CID: &[u8] = b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /ABCDEF+Probe /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /DW 600 >>";
+
+#[track_caller]
+fn found_by_decode(file: &[u8]) {
+    let r = cli(file, Some(&spec()), &["--only", "decode"], &[]);
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert!(r.layers().contains("decode"), "{}", r.out);
+}
+
+#[test]
+fn a_simple_font_reads_one_byte_codes_whatever_its_map_declares() {
+    // TrueType: one-byte codes. The map declares two-byte codes; its one-byte entries spell the
+    // name, its two-byte entries for the same bytes in pairs spell "x".
+    let letters: Vec<char> = NAME.chars().collect();
+    let codes: Vec<u8> = (1..=letters.len() as u8).collect();
+    let mut chars: Vec<(String, String)> = letters
+        .iter()
+        .zip(&codes)
+        .map(|(c, code)| (format!("{code:02X}"), format!("{:04X}", u32::from(*c))))
+        .collect();
+    chars.sort_by(|a, b| a.1.cmp(&b.1));
+    for pair in codes.chunks(2) {
+        chars.push((format!("{:02X}{:02X}", pair[0], pair[1]), "0078".into()));
+    }
+    let hex: String = codes.iter().map(|b| format!("{b:02X}")).collect();
+    let file = appearance_file(
+        b"<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FirstChar 1 /LastChar 12 /Widths [600 600 600 600 600 600 600 600 600 600 600 600] /ToUnicode 9 0 R >>",
+        b"<< /Producer (spare) >>",
+        &map(&[("0000", "FFFF")], &chars),
+        &format!("BT /F1 12 Tf 2 6 Td <{hex}> Tj ET"),
+        b"",
+    );
+    found_by_decode(&file);
+}
+
+#[test]
+fn identity_h_reads_two_byte_codes_whatever_its_map_declares() {
+    // Identity-H: two-byte codes. The map declares one-byte codes; its two-byte entries spell the
+    // name, its one-byte entries spell "x".
+    let letters: Vec<char> = NAME.chars().collect();
+    let codes: Vec<u16> = (0..letters.len() as u16).map(|i| 0x0101 + i).collect();
+    let mut chars: Vec<(String, String)> = letters
+        .iter()
+        .zip(&codes)
+        .map(|(c, code)| (format!("{code:04X}"), format!("{:04X}", u32::from(*c))))
+        .collect();
+    chars.sort_by(|a, b| a.1.cmp(&b.1));
+    chars.push(("01".into(), "0078".into()));
+    chars.push(("02".into(), "0078".into()));
+    let hex: String = codes.iter().map(|c| format!("{c:04X}")).collect();
+    let file = appearance_file(
+        TYPE0,
+        CID,
+        &map(&[("00", "FF")], &chars),
+        &format!("BT /F1 12 Tf 2 6 Td <{hex}> Tj ET"),
+        b"",
+    );
+    found_by_decode(&file);
+}
+
+#[test]
+fn every_copy_of_a_tounicode_map_is_read() {
+    // Object 9 twice: the copy the table names spells the name, a later copy spells "x".
+    let order = [' ', 'N', 'O', 'a', 'd', 'l', 'm', 'n', 'o', 'r'];
+    let codes: String = NAME
+        .chars()
+        .map(|c| format!("{:04X}", order.iter().position(|o| *o == c).unwrap() + 1))
+        .collect();
+    let real: Vec<(String, String)> = order
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (format!("{:04X}", i + 1), format!("{:04X}", u32::from(*c))))
+        .collect();
+    let decoy: Vec<(String, String)> = (1..=order.len())
+        .map(|i| (format!("{i:04X}"), "0078".to_owned()))
+        .collect();
+    let decoy_map = map(&[("0000", "FFFF")], &decoy);
+    let mut tail = b"9 0 obj\n".to_vec();
+    tail.extend_from_slice(format!("<< /Length {} >>\nstream\n", decoy_map.len()).as_bytes());
+    tail.extend_from_slice(decoy_map.as_bytes());
+    tail.extend_from_slice(b"\nendstream\nendobj\n");
+    let file = appearance_file(
+        TYPE0,
+        CID,
+        &map(&[("0000", "FFFF")], &real),
+        &format!("BT /F1 12 Tf 2 6 Td <{codes}> Tj ET"),
+        &tail,
+    );
+    found_by_decode(&file);
+}
