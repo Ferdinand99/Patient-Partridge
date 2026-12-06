@@ -1620,6 +1620,11 @@ fn main() {
         ("marked", kit::marked_pdf(4)),
         ("circular_tree", kit::circular_tree_pdf()),
         ("deep_tree", kit::deep_tree_pdf(300)),
+        // A list of kids that a damaged byte cuts short under a count that claims far more pages
+        // than it lists, over chains of nested nodes: every lookup of a page that cannot be found
+        // walks the tree again in PDFium. A fuzzer found the shape (the same family as the file
+        // `slow_unit_broken_kids.pdf`, which is kept as it was found); the engine refuses it.
+        ("broken_kids_tree", kit::broken_kids_pdf(10_000, 80, 280)),
         ("page_count_lie", kit::page_count_lie_pdf(2_000_000_000)),
         ("odd_rotation", kit::odd_rotation_pdf()),
         ("odd_boxes", kit::odd_boxes_pdf()),

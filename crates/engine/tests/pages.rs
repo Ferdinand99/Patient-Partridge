@@ -3673,3 +3673,79 @@ impl Drop for PinLimit<'_> {
         self.engine.set_pin_limit_for_tests(self.before);
     }
 }
+
+// A page tree whose list of kids is cut short by a damaged byte: every page past the cut cannot be
+// found, and every lookup of one walks the whole tree again inside PDFium. The sizes of the pages
+// and the fingerprint ask for each page in turn, so a file of a few hundred kilobytes kept the
+// engine busy for minutes. A run of pages that cannot be found is a tree that does not hold the
+// pages it claims: the document is refused at once.
+
+/// What a refusal may take. The file below needs more than ten seconds (an optimised build, on a
+/// fast machine) when every page is looked for, and a refusal a few milliseconds, so this tells
+/// the two apart by a wide margin on any machine.
+const REFUSED_WITHIN: Duration = Duration::from_secs(3);
+
+#[test]
+fn a_tree_that_claims_pages_it_cannot_find_is_refused_at_once() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    // 10 000 pages claimed, 80 found, 280 nodes deep: a file of about 28 kilobytes.
+    let bytes = kit::broken_kids_pdf(10_000, 80, 280);
+    assert!(bytes.len() < 100_000, "{}", bytes.len());
+    let started = Instant::now();
+    let opened = open(e, &bytes, None);
+    let took = started.elapsed();
+    assert_eq!(opened, Err(ErrorCode::Corrupt));
+    assert!(
+        took < REFUSED_WITHIN,
+        "the file was refused after {took:?}, it should not look for every page"
+    );
+    // The engine is still usable, and holds nothing of the refused file.
+    let (doc, _file) = open_doc(e, &kit::simple_pdf(2));
+    assert_eq!(info(e, doc).0, 2);
+}
+
+#[test]
+fn the_claimed_page_count_is_what_makes_the_refusal() {
+    // The same shape with a count the pages can bear out is a document with 80 pages.
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let (doc, _file) = open_doc(e, &kit::broken_kids_pdf(80, 80, 280));
+    assert_eq!(info(e, doc).0, 80);
+    let (pages, failed, _) = fingerprint(e, doc);
+    assert_eq!((pages, failed), (80, 0));
+}
+
+#[test]
+fn a_few_pages_that_cannot_be_found_do_not_refuse_the_document() {
+    // Under the limit (a document that lost a page or two is still shown, with placeholders).
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let (doc, _file) = open_doc(e, &kit::broken_kids_pdf(83, 80, 280));
+    match ask(e, RequestBody::DocInfo { doc }) {
+        ResponseBody::DocInfo { pages, .. } => assert_eq!(pages, 83),
+        other => panic!("{other:?}"),
+    }
+    let (pages, failed, _) = fingerprint(e, doc);
+    assert_eq!(pages, 83);
+    assert_eq!(
+        failed, 3,
+        "the three pages past the cut are told as unreadable"
+    );
+}
+
+#[test]
+fn a_large_valid_document_still_opens_and_is_fingerprinted_in_full() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let bytes = kit::blank_pages_pdf(5_000);
+    let file = TempFile::new("pages.pdf", &bytes);
+    e.set_document(File::open(file.path()).unwrap());
+    let ResponseBody::Opened { doc, pages } = ask(e, RequestBody::Open { password: None }) else {
+        panic!("the document was not opened");
+    };
+    assert_eq!(pages.len(), 5_000);
+    assert!(pages.iter().all(|p| (p.width, p.height) == (612.0, 792.0)));
+    let (counted, failed, _) = fingerprint(e, doc);
+    assert_eq!((counted, failed), (5_000, 0));
+}

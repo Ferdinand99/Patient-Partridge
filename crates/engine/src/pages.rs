@@ -285,6 +285,76 @@ impl PageTools {
     }
 }
 
+/// How many pages in a row may be unreadable before a document is called damaged. A page that
+/// cannot be found makes PDFium walk the page tree from the top for each lookup, and a file that
+/// claims many pages and resolves few of them (a broken `/Kids` under a large `/Count`) turns the
+/// loops over the pages into minutes of work. A real document that lost a page or two still opens;
+/// eight pages in a row that cannot be read is a tree that does not hold the pages it claims, and
+/// the window would show only placeholders for them.
+pub(crate) const MAX_UNREADABLE_IN_A_ROW: u32 = 8;
+
+/// How long the lookups that fail may take in all, over a whole loop. This catches what the run
+/// limit does not: a tree where every other page is unreadable. It counts time spent on failures
+/// only, so a valid document of any size is not touched by it, and it is far above what the few
+/// failures of a mended document cost.
+pub(crate) const UNREADABLE_BUDGET: Duration = Duration::from_secs(5);
+
+/// Keeps count of the pages a loop could not read, so that it can stop early. Used by every loop
+/// that asks PDFium for each page in turn (the open and the fingerprint).
+#[derive(Debug, Default)]
+pub(crate) struct UnreadablePages {
+    in_a_row: u32,
+    spent: Duration,
+}
+
+impl UnreadablePages {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// A page was read: the run of failures ends.
+    pub(crate) fn readable(&mut self) {
+        self.in_a_row = 0;
+    }
+
+    /// A page could not be read, and the lookup took `took`. Answers `Corrupt` when the loop
+    /// should stop.
+    pub(crate) fn unreadable(&mut self, took: Duration) -> Result<(), Failure> {
+        self.in_a_row += 1;
+        self.spent = self.spent.saturating_add(took);
+        if self.in_a_row >= MAX_UNREADABLE_IN_A_ROW || self.spent >= UNREADABLE_BUDGET {
+            return fail(
+                ErrorCode::Corrupt,
+                "the page tree does not hold the pages it claims",
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The size of every page, as the window lays them out, for a document that has just been loaded.
+/// One unreadable page gets a placeholder size and does not refuse the document, but a run of
+/// them does (see [`MAX_UNREADABLE_IN_A_ROW`]).
+pub fn page_sizes_checked(document: &PdfDocument<'_>) -> Result<Vec<PageSize>, Failure> {
+    let list = document.pages();
+    let mut unreadable = UnreadablePages::new();
+    let mut sizes = Vec::with_capacity(list.len() as usize);
+    for i in 0..list.len() {
+        let started = Instant::now();
+        match list.page_size(i) {
+            Ok(r) => {
+                unreadable.readable();
+                sizes.push(sane_size(r.width().value, r.height().value));
+            }
+            Err(_) => {
+                unreadable.unreadable(started.elapsed())?;
+                sizes.push(sane_size(0.0, 0.0));
+            }
+        }
+    }
+    Ok(sizes)
+}
+
 /// The size of every page, as the window lays them out.
 pub fn page_sizes(document: &PdfDocument<'_>) -> Vec<PageSize> {
     let list = document.pages();
@@ -2040,7 +2110,7 @@ fn export_begin(
     // with a page is mended as it is there.
     let bytes = save::serialise_up_to(&fresh, MAX_SAVE_BYTES, progress)?;
     let bytes = save::mended(bytes, MAX_SAVE_BYTES, progress)?;
-    let (size, print) = (bytes.len(), save::fingerprint(&fresh, progress));
+    let (size, print) = (bytes.len(), save::fingerprint(&fresh, progress)?);
     let ResponseBody::Fingerprint {
         pages: printed,
         failed: unreadable,
@@ -2098,5 +2168,53 @@ pub fn warm_up(pdfium: &'static Pdfium, source: &PdfDocument<'_>) {
             }
             let _ = save::serialise(&again);
         }
+    }
+}
+
+#[cfg(test)]
+mod unreadable_tests {
+    use super::*;
+
+    #[test]
+    fn a_short_run_of_unreadable_pages_is_let_through() {
+        let mut run = UnreadablePages::new();
+        for _ in 0..MAX_UNREADABLE_IN_A_ROW - 1 {
+            run.unreadable(Duration::ZERO).expect("a short run is fine");
+        }
+    }
+
+    #[test]
+    fn a_run_of_unreadable_pages_is_corrupt() {
+        let mut run = UnreadablePages::new();
+        for _ in 0..MAX_UNREADABLE_IN_A_ROW - 1 {
+            run.unreadable(Duration::ZERO).unwrap();
+        }
+        let (code, words) = run.unreadable(Duration::ZERO).unwrap_err();
+        assert_eq!(code, ErrorCode::Corrupt);
+        assert!(words.contains("page tree"), "{words}");
+    }
+
+    #[test]
+    fn a_page_that_reads_ends_the_run() {
+        let mut run = UnreadablePages::new();
+        // Many failures in all, never a full run: a mended document with scattered gaps.
+        for _ in 0..100 {
+            for _ in 0..MAX_UNREADABLE_IN_A_ROW - 1 {
+                run.unreadable(Duration::ZERO).unwrap();
+            }
+            run.readable();
+        }
+    }
+
+    #[test]
+    fn failures_that_are_slow_are_corrupt_even_when_they_are_not_in_a_row() {
+        let mut run = UnreadablePages::new();
+        let slice = UNREADABLE_BUDGET / 4;
+        for _ in 0..3 {
+            run.unreadable(slice).unwrap();
+            run.readable();
+        }
+        let (code, _) = run.unreadable(slice).unwrap_err();
+        assert_eq!(code, ErrorCode::Corrupt);
     }
 }

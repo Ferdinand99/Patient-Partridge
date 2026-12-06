@@ -871,6 +871,15 @@ impl State {
                 assert_eq!(seen, count, "the fingerprint names another number of pages");
                 (failed, digest)
             }
+            // A run of pages that cannot be loaded is a page tree that does not hold the pages it
+            // claims: the fingerprint refuses it like the open does, and there is nothing to save.
+            ResponseBody::Error {
+                code: ErrorCode::Corrupt,
+                ..
+            } => {
+                self.ask(RequestBody::Close { doc });
+                return;
+            }
             other => panic!("unexpected answer to Fingerprint: {other:?}"),
         };
         assert_eq!(pages, count, "DocInfo names another number of pages");

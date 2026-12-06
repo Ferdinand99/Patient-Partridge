@@ -266,6 +266,50 @@ pub fn deep_tree_pdf(depth: usize) -> Vec<u8> {
     assemble(&objects, "")
 }
 
+/// A page tree that a damaged byte has cut short, the shape of a file a fuzzer found that kept the
+/// engine busy for a minute: the root says it has `claimed` pages, but its list of kids ends at a
+/// byte that is not a reference after `listed` entries, so the rest of the pages cannot be found.
+/// Each listed kid is the head of a chain of nested nodes (the chain is `depth` nodes long, the
+/// kid at index `i` starts `i` nodes down it), so every walk through the tree for a page that
+/// cannot be found passes about `listed * depth / 2` nodes. The cost of reading the sizes of all
+/// the pages is then about the number of pages that cannot be found times that.
+pub fn broken_kids_pdf(claimed: usize, listed: usize, depth: usize) -> Vec<u8> {
+    assert!(
+        listed <= depth,
+        "each kid starts at its own node of the chain"
+    );
+    let mut kids = String::new();
+    for i in 0..listed {
+        let _ = write!(kids, "{} 0 R ", 3 + i);
+    }
+    let mut objects: Vec<Vec<u8>> = vec![b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), Vec::new()];
+    let mut root = format!("<< /Type /Pages /Kids [{kids}").into_bytes();
+    // The damage: the byte of a reference that ends the list, and what would have followed.
+    root.extend_from_slice(b"\xc32 0 R 3 0 R] /Count ");
+    root.extend_from_slice(claimed.to_string().as_bytes());
+    root.extend_from_slice(b" >>");
+    objects[1] = root;
+    for level in 0..depth {
+        let id = 3 + level;
+        objects.push(
+            format!(
+                "<< /Type /Pages /Parent {} 0 R /Kids [{} 0 R] /Count 1 >>",
+                if level == 0 { 2 } else { id - 1 },
+                id + 1
+            )
+            .into_bytes(),
+        );
+    }
+    objects.push(
+        format!(
+            "<< /Type /Page /Parent {} 0 R /MediaBox [0 0 612 792] >>",
+            2 + depth
+        )
+        .into_bytes(),
+    );
+    assemble(&objects, "")
+}
+
 /// Two real pages in a tree that says it has `claim` pages.
 pub fn page_count_lie_pdf(claim: u64) -> Vec<u8> {
     let objects: Vec<Vec<u8>> = vec![

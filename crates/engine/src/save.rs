@@ -396,7 +396,13 @@ pub fn doc_info(
 /// A digest of what a reader sees of the document, page by page: the size, the text, the number
 /// of page objects and of annotations. The same document written out and read again gives the
 /// same digest; a page that lost its text or its drawing instructions does not.
-pub fn fingerprint(document: &PdfDocument<'_>, progress: &mut dyn FnMut(u32)) -> ResponseBody {
+///
+/// A run of pages that cannot be loaded (see [`crate::pages::MAX_UNREADABLE_IN_A_ROW`]) is a
+/// damaged page tree and is answered with `Corrupt`, like at the open.
+pub fn fingerprint(
+    document: &PdfDocument<'_>,
+    progress: &mut dyn FnMut(u32),
+) -> Result<ResponseBody, Failure> {
     fingerprint_with(document, false, progress)
 }
 
@@ -407,19 +413,23 @@ pub fn fingerprint_with(
     document: &PdfDocument<'_>,
     skip_signature_fields: bool,
     progress: &mut dyn FnMut(u32),
-) -> ResponseBody {
+) -> Result<ResponseBody, Failure> {
     let pages = document.pages();
+    let mut unreadable = crate::pages::UnreadablePages::new();
     let mut failed = 0u32;
     let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
     let mut put = |bytes: &[u8]| {
         digest = fnv(&[&digest.to_le_bytes()[..], bytes].concat());
     };
     for index in 0..pages.len() {
+        let started = std::time::Instant::now();
         let Ok(page) = pages.get(index) else {
+            unreadable.unreadable(started.elapsed())?;
             failed += 1;
             put(b"unreadable page");
             continue;
         };
+        unreadable.readable();
         put(&page.width().value.to_bits().to_le_bytes());
         put(&page.height().value.to_bits().to_le_bytes());
         match crate::text::page_chars(&page, false) {
@@ -450,11 +460,11 @@ pub fn fingerprint_with(
             progress(index as u32 + 1);
         }
     }
-    ResponseBody::Fingerprint {
+    Ok(ResponseBody::Fingerprint {
         pages: pages.len() as u32,
         failed,
         digest,
-    }
+    })
 }
 
 #[cfg(test)]
