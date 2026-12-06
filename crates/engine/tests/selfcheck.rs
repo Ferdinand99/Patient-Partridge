@@ -117,11 +117,22 @@ fn a_region_on_a_page_the_file_does_not_have_could_not_be_checked() {
 
 /// A page of 200 by 200 points with `content`, its resources and more objects from number 5.
 fn page(content: &str, resources: &str, extra: &[Vec<u8>]) -> Vec<u8> {
+    page_with("", "", content, resources, extra)
+}
+
+/// As [`page`], with more keys in the catalog and in the page.
+fn page_with(
+    catalog: &str,
+    page: &str,
+    content: &str,
+    resources: &str,
+    extra: &[Vec<u8>],
+) -> Vec<u8> {
     let mut objects: Vec<Vec<u8>> = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>").into_bytes(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << {resources} >> /Contents 4 0 R >>"
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << {resources} >> /Contents 4 0 R {page} >>"
         )
         .into_bytes(),
         stream("", content.as_bytes()),
@@ -401,4 +412,40 @@ fn a_drawing_inside_a_form_under_the_box_is_found() {
         )),
         vec![Place::RegionDrawing]
     );
+}
+
+/// The contents of one annotation, or the value of one field, as PDFium reads them, with the
+/// needle in that key alone (and as a string the structure layer finds as well, which counts as a
+/// place of its own).
+fn needle_in_annotation(annotation: &str) -> Verdict {
+    let file = page_with(
+        "/AcroForm << /Fields [5 0 R] >>",
+        "/Annots [5 0 R]",
+        "",
+        "",
+        &[annotation.as_bytes().to_vec()],
+    );
+    check(
+        &file,
+        CheckSpec {
+            needles: vec![Needle::text(NeedleKind::Text, "Ola Nordmann")],
+            ..CheckSpec::default()
+        },
+    )
+}
+
+#[test]
+fn the_contents_of_one_annotation_are_read_by_pdfium() {
+    let v = needle_in_annotation(
+        "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /Contents (Ola Nordmann) >>",
+    );
+    assert!(places(&v).contains(&Place::Annotation), "{v:?}");
+}
+
+#[test]
+fn the_value_of_one_field_is_read_by_pdfium() {
+    let v = needle_in_annotation(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [10 10 90 30] /V (Ola Nordmann) >>",
+    );
+    assert!(places(&v).contains(&Place::FormField), "{v:?}");
 }
