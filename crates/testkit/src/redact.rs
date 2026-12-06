@@ -171,6 +171,21 @@ impl Marks {
         texts.chain(images).collect()
     }
 
+    /// What a run of the scrub alone (no redaction of the pages) must have taken out: the needles of
+    /// the document data (metadata, bookmarks, attachments), every place of the scrub, and what
+    /// must stay. Text, field values, images and regions are left to the redaction.
+    pub fn scrub_marks(&self) -> Marks {
+        Marks {
+            metadata: self.metadata.clone(),
+            bookmarks: self.bookmarks.clone(),
+            attachments: self.attachments.clone(),
+            scrub: true,
+            keep: self.keep.clone(),
+            keep_images: self.keep_images.clone(),
+            ..Marks::default()
+        }
+    }
+
     /// The marks as the spec of the engine's self-check: the same needles by kind, the regions
     /// (pages from 0) with their fill, and the whole scrub when the document data is scrubbed.
     pub fn check_spec(&self) -> partridge_protocol::CheckSpec {
@@ -196,7 +211,7 @@ impl Marks {
         }
         CheckSpec {
             scrub: if self.scrub {
-                ScrubSet::ALL
+                ScrubSet::SCRUBBED
             } else {
                 ScrubSet::NONE
             },

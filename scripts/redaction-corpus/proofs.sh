@@ -24,16 +24,20 @@
 #  17. an exit 2 of the verifier without a PROBLEM line, and an `outside` case whose named problems
 #      do not all appear (with exit 2 or exit 0), fail the run;
 #  18. a run without the passthrough folder of a system fails with --require-mode passthrough, and
-#      CI runs the chain in passthrough and asks for it.
+#      CI runs the chain in passthrough and asks for it; the same for the scrub run;
+#  19. in a folder of the scrub run: a file that still holds what the scrub removes, and a scrub
+#      the chain refused where the manifest wants it saved, fail the run.
 #
-# usage: scripts/redaction-corpus/proofs.sh DIR
+# usage: scripts/redaction-corpus/proofs.sh DIR [SCRUB_DIR]
 #
-# DIR is a folder of redact_batch outputs (mode passthrough) that check.py passes; it is not
-# changed (the cases are spoiled in a copy). Needs what check.py needs.
+# DIR is a folder of redact_batch outputs (mode passthrough) that check.py passes, SCRUB_DIR one of
+# the mode scrub of the same system; neither is changed (the cases are spoiled in copies). Needs
+# what check.py needs.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-dir=${1:?usage: proofs.sh DIR}
+dir=${1:?usage: proofs.sh DIR [SCRUB_DIR]}
+scrub_dir=${2:-}
 python=$(command -v python3)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -70,7 +74,7 @@ for spoil in "text-run.plain|rule:|'rule:' names no text" \
   "own-simple|no-needles|no-needles needs a rule that the verifier must report"; do
   IFS='|' read -r case bad message <<<"$spoil"
   pattern="${case//./\\.}"
-  sed "s/^\($pattern\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t\).*/\1$bad/" "$here/manifest.tsv" >"$work/manifest.tsv"
+  sed "s/^\($pattern\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t\).*/\1$bad/" "$here/manifest.tsv" >"$work/manifest.tsv"
   grep -q "^$case	.*$bad\$" "$work/manifest.tsv" || fail "the manifest could not be spoiled for $case"
   set +e
   out=$("$python" "$here/check.py" --manifest "$work/manifest.tsv" "$dir" 2>&1)
@@ -93,9 +97,41 @@ set -e
 [ "$rc" -eq 1 ] || fail "a run without passthrough passed --require-mode passthrough (exit $rc): $out"
 grep -q "no folder of the mode passthrough for " <<<"$out" || fail "the missing mode was not named: $out"
 ci="$here/../../.github/workflows/ci.yml"
-grep -q -- "--mode passthrough" "$ci" || fail "CI does not run the chain in passthrough"
+grep -q -- "for mode in passthrough scrub" "$ci" || fail "CI does not run the chain in passthrough"
 grep -q -- "--require-mode passthrough" "$ci" || fail "CI does not ask the check for the passthrough run"
 echo "ok: the passthrough run must be there, and CI runs it and asks for it"
+set +e
+out=$("$python" "$here/check.py" --require-mode scrub "$modes" 2>&1)
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "a run without scrub passed --require-mode scrub (exit $rc): $out"
+grep -q "no folder of the mode scrub for " <<<"$out" || fail "the missing mode was not named: $out"
+grep -q -- "for mode in passthrough scrub" "$ci" || fail "CI does not run the chain in the mode scrub"
+grep -q -- "--require-mode scrub" "$ci" || fail "CI does not ask the check for the scrub run"
+echo "ok: the scrub run must be there, and CI runs it and asks for it"
+
+# 19. The scrub run: a file that still holds what the scrub removes (the passthrough file of the
+# document information), and a refusal where a saved file is wanted, fail the run.
+if [ -n "$scrub_dir" ]; then
+  "$python" "$here/check.py" "$scrub_dir" >/dev/null 2>&1 || fail "check.py does not pass the scrub folder as it is"
+  scopy="$work/scrub"
+  cp -R "$scrub_dir" "$scopy"
+  rm -rf "$scopy/check" "$scopy/check.tsv"
+  cp "$dir/doc-info.plain.pdf" "$scopy/doc-info.plain.pdf"
+  sed -i 's/^\(doc-xmp\.plain\t[^\t]*\t[^\t]*\t\)saved\t.*/\1refused\tscrub_unchecked: spoiled on purpose\t/' "$scopy/results.tsv"
+  grep -q "^doc-xmp.plain.*refused" "$scopy/results.tsv" || fail "the scrub results could not be spoiled"
+  set +e
+  out=$("$python" "$here/check.py" "$scopy" 2>&1)
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] || fail "check.py passed spoiled scrub outputs (exit $rc)"
+  grep -q "FAIL doc-info.plain: the verifier found a leak" <<<"$out" ||
+    grep -q "FAIL doc-info.plain: the self-check of the engine calls clean" <<<"$out" ||
+    fail "a scrubbed file that still holds its document information passed: $out"
+  grep -q "FAIL doc-xmp.plain: the chain refused it" <<<"$out" ||
+    fail "a refused scrub where a saved file is wanted passed: $out"
+  echo "ok: a scrub output that still holds what the scrub removes, or a refused scrub, fails the run"
+fi
 
 # 5. A tool of another version.
 set +e

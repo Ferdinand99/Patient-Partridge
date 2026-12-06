@@ -999,6 +999,8 @@ pub fn run() {
             render_page,
             close_pdf,
             redact::redaction_check,
+            redact::scrub_survey,
+            redact::scrub_apply,
             set_dirty,
             save_pdf,
             save_pdf_as,

@@ -143,6 +143,12 @@ impl PageTools {
         }
     }
 
+    /// Lets go of every copy kept for a step back (after a scrub, a step back would bring back
+    /// what was taken out). A token of one of them is no longer known.
+    pub fn forget_snapshots(&mut self) {
+        self.snapshots.clear();
+    }
+
     fn keep(
         &mut self,
         bytes: Vec<u8>,

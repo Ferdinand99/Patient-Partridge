@@ -1,0 +1,618 @@
+//! Writing the scrubbed document: one full rewrite, in the shape of the canonical profile.
+//!
+//! The objects that a chain of references from the new trailer reaches are written, numbered from
+//! 1 in the order they are reached, each with generation 0; nothing else is (no object of an older
+//! revision, no object that nothing uses, no cross-reference stream). Then one classic
+//! cross-reference table, a trailer of `/Size`, `/Root`, `/Info` (when it is kept) and `/ID`,
+//! `startxref` and `%%EOF`.
+//!
+//! Every stream is written with its filters undone and Flate alone put on (no ASCII85 or other
+//! chains), but for the data of an image codec (JPEG, JPEG 2000, JBIG2, CCITT), which is written
+//! as it is with that one filter. A JPEG loses its application segments (EXIF, XMP, ICC, a
+//! thumbnail) and its comments, but for JFIF and Adobe's, which say how its colours are coded. A
+//! content stream loses its comments, and its tags when the structure is scrubbed (see
+//! `content`).
+//!
+//! A reference to an object that is not written is null, and an entry of a dictionary whose value
+//! is null is left out (the specification makes the two the same).
+
+use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
+
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use partridge_pdftext::carve::{self, FilterSpec, Params};
+use partridge_pdftext::pdfobj::Obj;
+use partridge_protocol::{ScrubSet, MAX_SAVE_BYTES};
+
+use super::content;
+use super::keys::{Graph, Scrubber, SYNTHETIC};
+use super::read::Source;
+use super::ScrubError;
+
+/// The keys of a stream dictionary that the writer sets itself.
+const STREAM_KEYS: [&str; 7] = [
+    "Length",
+    "Filter",
+    "DecodeParms",
+    "DL",
+    "F",
+    "FFilter",
+    "FDecodeParms",
+];
+
+/// The filters of a stream: their names, their parameters as the decoder reads them, and their
+/// parameters as they are written.
+type Filters = (Vec<String>, Vec<Params>, Vec<Obj>);
+
+/// The data of a stream with its filters undone up to an image codec, and the filters (with their
+/// parameters) that are left.
+type Decoded = (Vec<u8>, Vec<(String, Obj)>);
+
+/// What the writer made.
+pub struct Written {
+    pub bytes: Vec<u8>,
+    /// How many tags of the structure the content streams lost.
+    pub marks: u32,
+}
+
+struct Writer<'a> {
+    src: &'a Source<'a>,
+    g: &'a Graph,
+    s: &'a Scrubber<'a>,
+    /// Old number (or synthetic) to new number.
+    map: HashMap<u32, u32>,
+    order: Vec<u32>,
+    marks: u32,
+    strip_marks: bool,
+}
+
+/// Whether a reference is to an object that is written.
+fn kept(s: &Scrubber<'_>, n: u32) -> bool {
+    if n >= SYNTHETIC {
+        return ((n - SYNTHETIC) as usize) < s.merged.len();
+    }
+    s.out.contains_key(&n) && !s.dropped.contains(&n)
+}
+
+fn collect_refs(v: &Obj, out: &mut Vec<u32>) {
+    match v {
+        Obj::Ref(n) => out.push(*n),
+        Obj::Array(a) => a.iter().for_each(|x| collect_refs(x, out)),
+        Obj::Dict(d) => d.iter().for_each(|(_, x)| collect_refs(x, out)),
+        _ => {}
+    }
+}
+
+/// Writes the scrubbed document.
+pub fn write(
+    src: &Source<'_>,
+    g: &Graph,
+    s: &Scrubber<'_>,
+    set: ScrubSet,
+) -> Result<Written, ScrubError> {
+    let info = match g.trailer.get("Info") {
+        Some(Obj::Ref(n)) if !set.contains(ScrubSet::INFO) && kept(s, *n) => {
+            s.out.get(n).filter(|v| v.is_dict()).map(|_| *n)
+        }
+        _ => None,
+    };
+    let mut w = Writer {
+        src,
+        g,
+        s,
+        map: HashMap::new(),
+        order: Vec::new(),
+        marks: 0,
+        strip_marks: set.contains(ScrubSet::STRUCTURE),
+    };
+    // Number what is reached, breadth first from the catalog (and the document information).
+    let mut todo: VecDeque<u32> = VecDeque::new();
+    todo.push_back(g.root);
+    todo.extend(info);
+    while let Some(n) = todo.pop_front() {
+        if w.map.contains_key(&n) || !kept(s, n) {
+            continue;
+        }
+        w.order.push(n);
+        w.map.insert(n, w.order.len() as u32);
+        if n < SYNTHETIC {
+            let mut found = Vec::new();
+            collect_refs(&s.out[&n], &mut found);
+            todo.extend(found);
+        }
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(format!("%PDF-{}\n", src.version).as_bytes());
+    // A line of high bytes, as PDFium writes it: the file is binary.
+    out.extend_from_slice(&[b'%', 0xE2, 0xE3, 0xCF, 0xD3, b'\n']);
+    let mut offsets = Vec::with_capacity(w.order.len());
+    for i in 0..w.order.len() {
+        let n = w.order[i];
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        if n >= SYNTHETIC {
+            let parts = &s.merged[(n - SYNTHETIC) as usize];
+            let mut data = Vec::new();
+            for p in parts {
+                let (decoded, rest) = w.decoded(*p)?;
+                if !rest.is_empty() {
+                    return Err(ScrubError::Unreadable("page content in an image codec"));
+                }
+                data.extend_from_slice(&decoded);
+                data.push(b'\n');
+            }
+            let data = w.content(data)?;
+            w.put_flate(&mut out, &[], &data);
+        } else if g.is_stream(n) {
+            w.stream(&mut out, n)?;
+        } else {
+            w.put(&mut out, &s.out[&n]);
+            out.push(b'\n');
+        }
+        out.extend_from_slice(b"endobj\n");
+        if out.len() > MAX_SAVE_BYTES {
+            return Err(ScrubError::TooLarge);
+        }
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+    );
+    for o in &offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    let id = match g.trailer.get("ID") {
+        Some(Obj::Array(a)) if a.len() == 2 && a.iter().all(|x| matches!(x, Obj::Str(_))) => {
+            a.clone()
+        }
+        // A file identifier made of the bytes written, so that the same input always gives the
+        // same file.
+        _ => {
+            let d = ring::digest::digest(&ring::digest::SHA256, &out);
+            let id = d.as_ref()[..16].to_vec();
+            vec![Obj::Str(id.clone()), Obj::Str(id)]
+        }
+    };
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {} /Root 1 0 R", offsets.len() + 1).as_bytes(),
+    );
+    if let Some(i) = info.and_then(|n| w.map.get(&n)) {
+        out.extend_from_slice(format!(" /Info {i} 0 R").as_bytes());
+    }
+    out.extend_from_slice(b" /ID ");
+    w.put(&mut out, &Obj::Array(id));
+    out.extend_from_slice(format!(" >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    if out.len() > MAX_SAVE_BYTES {
+        return Err(ScrubError::TooLarge);
+    }
+    Ok(Written {
+        bytes: out,
+        marks: w.marks,
+    })
+}
+
+/// Whether a byte may stand in a name as it is.
+fn regular(b: u8) -> bool {
+    (0x21..=0x7e).contains(&b)
+        && !matches!(
+            b,
+            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%' | b'#'
+        )
+}
+
+fn put_name(out: &mut Vec<u8>, name: &str) {
+    out.push(b'/');
+    for c in name.chars() {
+        let b = c as u32 as u8;
+        if regular(b) {
+            out.push(b);
+        } else {
+            out.extend_from_slice(format!("#{b:02X}").as_bytes());
+        }
+    }
+}
+
+fn put_string(out: &mut Vec<u8>, s: &[u8]) {
+    let plain = s
+        .iter()
+        .filter(|b| (0x20..0x7f).contains(*b) || matches!(b, b'\n' | b'\t'))
+        .count();
+    if s.len() < 30_000 && plain * 4 >= s.len() * 3 {
+        out.push(b'(');
+        for &b in s {
+            match b {
+                b'(' | b')' | b'\\' => {
+                    out.push(b'\\');
+                    out.push(b);
+                }
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b if b < 0x20 || b == 0x7f => {
+                    out.extend_from_slice(format!("\\{b:03o}").as_bytes())
+                }
+                b => out.push(b),
+            }
+        }
+        out.push(b')');
+    } else {
+        out.push(b'<');
+        for b in s {
+            out.extend_from_slice(format!("{b:02X}").as_bytes());
+        }
+        out.push(b'>');
+    }
+}
+
+fn put_real(out: &mut Vec<u8>, r: f64) {
+    // The shortest form that reads back as the same number, never with an exponent.
+    let mut text = format!("{r}");
+    if text == "-0" {
+        text = "0".to_owned();
+    }
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// The longest JPEG that is cleaned of its application segments (bigger ones are left as they
+/// are, for the profile to judge).
+const MAX_JPEG: usize = 256 * 1024 * 1024;
+
+/// A JPEG without its application segments and comments (but for JFIF and Adobe) and without what
+/// follows its end. Data that does not read as a JPEG is given back as it is: the profile then
+/// says what is wrong with it.
+pub fn clean_jpeg(d: &[u8]) -> Vec<u8> {
+    if d.len() > MAX_JPEG || !d.starts_with(&[0xFF, 0xD8]) {
+        return d.to_vec();
+    }
+    let mut out = vec![0xFF, 0xD8];
+    let mut i = 2;
+    loop {
+        if d.get(i) != Some(&0xFF) {
+            return d.to_vec();
+        }
+        while d.get(i) == Some(&0xFF) {
+            i += 1;
+        }
+        let Some(&m) = d.get(i) else {
+            return d.to_vec();
+        };
+        i += 1;
+        match m {
+            0xD9 => {
+                out.extend_from_slice(&[0xFF, 0xD9]);
+                return out;
+            }
+            0xD0..=0xD7 | 0x01 => {
+                out.extend_from_slice(&[0xFF, m]);
+            }
+            _ => {
+                let (Some(&hi), Some(&lo)) = (d.get(i), d.get(i + 1)) else {
+                    return d.to_vec();
+                };
+                let len = usize::from(hi) << 8 | usize::from(lo);
+                if len < 2 || i + len > d.len() {
+                    return d.to_vec();
+                }
+                let body = &d[i + 2..i + len];
+                let keep = match m {
+                    0xE0 => body.starts_with(b"JFIF\0"),
+                    0xEE => body.starts_with(b"Adobe"),
+                    0xE1..=0xEF | 0xFE => false,
+                    _ => true,
+                };
+                if keep {
+                    out.extend_from_slice(&[0xFF, m]);
+                    out.extend_from_slice(&d[i..i + len]);
+                }
+                i += len;
+                if m == 0xDA {
+                    let start = i;
+                    while i + 1 < d.len() {
+                        if d[i] == 0xFF && d[i + 1] != 0 && !(0xD0..=0xD7).contains(&d[i + 1]) {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if i + 1 >= d.len() {
+                        return d.to_vec();
+                    }
+                    out.extend_from_slice(&d[start..i]);
+                }
+            }
+        }
+    }
+}
+
+fn flate(data: &[u8]) -> Vec<u8> {
+    let mut e = ZlibEncoder::new(Vec::with_capacity(data.len() / 2 + 64), Compression::new(6));
+    // Writing to a vector does not fail.
+    let _ = e.write_all(data);
+    e.finish().unwrap_or_default()
+}
+
+fn is_image_filter(name: &str) -> bool {
+    carve::is_image_filter(name)
+}
+
+impl Writer<'_> {
+    fn resolve<'s>(&'s self, v: &'s Obj) -> &'s Obj {
+        self.g.resolve(v)
+    }
+
+    /// Writes a value, with references renumbered and null entries left out.
+    fn put(&self, out: &mut Vec<u8>, v: &Obj) {
+        match v {
+            Obj::Null => out.extend_from_slice(b"null"),
+            Obj::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+            Obj::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
+            Obj::Real(r) => put_real(out, *r),
+            Obj::Name(n) => put_name(out, n),
+            Obj::Str(s) => put_string(out, s),
+            Obj::Array(a) => {
+                out.push(b'[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b' ');
+                    }
+                    self.put(out, x);
+                }
+                out.push(b']');
+            }
+            Obj::Dict(d) => {
+                out.extend_from_slice(b"<<");
+                for (k, x) in d {
+                    if self.is_null(x) {
+                        continue;
+                    }
+                    put_name(out, k);
+                    out.push(b' ');
+                    self.put(out, x);
+                }
+                out.extend_from_slice(b">>");
+            }
+            Obj::Ref(n) => match self.map.get(n) {
+                Some(m) => out.extend_from_slice(format!("{m} 0 R").as_bytes()),
+                None => out.extend_from_slice(b"null"),
+            },
+        }
+    }
+
+    fn is_null(&self, v: &Obj) -> bool {
+        match v {
+            Obj::Null => true,
+            Obj::Ref(n) => !self.map.contains_key(n),
+            _ => false,
+        }
+    }
+
+    /// The filters of a stream of the file and their parameters.
+    fn filters(&self, dict: &Obj) -> Result<Filters, ScrubError> {
+        let bad = || ScrubError::Unreadable("a stream whose filters cannot be read");
+        let names: Vec<String> = match dict.get("Filter").map(|f| self.resolve(f)) {
+            None | Some(Obj::Null) => Vec::new(),
+            Some(Obj::Name(n)) => vec![n.clone()],
+            Some(Obj::Array(a)) => a
+                .iter()
+                .map(|x| self.resolve(x).name().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(bad)?,
+            Some(_) => return Err(bad()),
+        };
+        let raw: Vec<Obj> = match dict.get("DecodeParms").map(|p| self.resolve(p)) {
+            None | Some(Obj::Null) => vec![Obj::Null; names.len()],
+            Some(d @ Obj::Dict(_)) => vec![d.clone(); names.len()],
+            Some(Obj::Array(a)) => {
+                let mut v: Vec<Obj> = a.iter().map(|x| self.resolve(x).clone()).collect();
+                v.resize(names.len(), Obj::Null);
+                v
+            }
+            Some(_) => return Err(bad()),
+        };
+        let params = raw
+            .iter()
+            .map(|d| {
+                let n = |k: &str, default: i64| {
+                    self.g.get(d, k).int().unwrap_or(default).clamp(1, 1 << 20) as usize
+                };
+                Params {
+                    predictor: self.g.get(d, "Predictor").int().unwrap_or(1),
+                    colors: n("Colors", 1),
+                    bits: n("BitsPerComponent", 8),
+                    columns: n("Columns", 1),
+                    early_change: self.g.get(d, "EarlyChange").int().unwrap_or(1) != 0,
+                }
+            })
+            .collect();
+        Ok((names, params, raw))
+    }
+
+    /// The data of stream `n` with every filter undone up to an image codec, and the filters (with
+    /// their parameters) that are left.
+    fn decoded(&self, n: u32) -> Result<Decoded, ScrubError> {
+        let l = &self.g.objs[&n];
+        let range = l
+            .data
+            .clone()
+            .ok_or(ScrubError::Unreadable("not a stream"))?;
+        if ["F", "FFilter", "FDecodeParms"]
+            .iter()
+            .any(|k| l.value.get(k).is_some())
+        {
+            return Err(ScrubError::Unreadable(
+                "a stream whose data is in another file",
+            ));
+        }
+        let (names, params, raw) = self.filters(&l.value)?;
+        let spec = FilterSpec {
+            names: names.clone(),
+            params,
+            unreadable: false,
+        };
+        let d = carve::decode_spec(&self.src.bytes[range], &spec);
+        if d.problem.is_some() {
+            return Err(ScrubError::Unreadable("a stream that cannot be decoded"));
+        }
+        let rest: Vec<(String, Obj)> = names.into_iter().zip(raw).skip(d.applied.len()).collect();
+        if rest.first().is_some_and(|(f, _)| !is_image_filter(f)) {
+            return Err(ScrubError::Unreadable(
+                "a stream with a filter that is not undone",
+            ));
+        }
+        Ok((d.data, rest))
+    }
+
+    /// Content data cleaned: comments out, and tags out when the structure is scrubbed.
+    fn content(&mut self, data: Vec<u8>) -> Result<Vec<u8>, ScrubError> {
+        let data = content::strip_comments(&data)?;
+        if self.strip_marks {
+            let (data, n) = content::strip_marks(&data);
+            self.marks += n;
+            Ok(data)
+        } else {
+            Ok(data)
+        }
+    }
+
+    fn stream(&mut self, out: &mut Vec<u8>, n: u32) -> Result<(), ScrubError> {
+        let dict = &self.s.out[&n];
+        let (data, rest) = self.decoded(n)?;
+        let is_content = self.s.content.contains(&n)
+            || matches!(dict.get("Subtype"), Some(Obj::Name(s)) if s == "Form")
+            || matches!(dict.get("PatternType"), Some(Obj::Int(1)));
+        let entries: Vec<(String, Obj)> = dict
+            .entries()
+            .iter()
+            .filter(|(k, _)| !STREAM_KEYS.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        if rest.is_empty() {
+            let data = if is_content {
+                self.content(data)?
+            } else {
+                data
+            };
+            self.put_flate(out, &entries, &data);
+        } else {
+            // An image codec: its data as it is, with that filter alone.
+            let data = match rest[0].0.as_str() {
+                "DCTDecode" | "DCT" if rest.len() == 1 => clean_jpeg(&data),
+                _ => data,
+            };
+            let filters: Vec<(String, Obj)> = rest
+                .into_iter()
+                .map(|(f, p)| {
+                    let f = match f.as_str() {
+                        "DCT" => "DCTDecode".to_owned(),
+                        "CCF" => "CCITTFaxDecode".to_owned(),
+                        _ => f,
+                    };
+                    (f, p)
+                })
+                .collect();
+            let mut tail = Vec::new();
+            if filters.len() == 1 {
+                tail.push(("Filter".to_owned(), Obj::Name(filters[0].0.clone())));
+                if filters[0].1 != Obj::Null {
+                    tail.push(("DecodeParms".to_owned(), filters[0].1.clone()));
+                }
+            } else {
+                tail.push((
+                    "Filter".to_owned(),
+                    Obj::Array(filters.iter().map(|(f, _)| Obj::Name(f.clone())).collect()),
+                ));
+                if filters.iter().any(|(_, p)| *p != Obj::Null) {
+                    tail.push((
+                        "DecodeParms".to_owned(),
+                        Obj::Array(filters.iter().map(|(_, p)| p.clone()).collect()),
+                    ));
+                }
+            }
+            self.put_raw_stream(out, &entries, &data, tail);
+        }
+        Ok(())
+    }
+
+    /// A stream of `data`, Flate compressed.
+    fn put_flate(&self, out: &mut Vec<u8>, entries: &[(String, Obj)], data: &[u8]) {
+        self.put_raw_stream(
+            out,
+            entries,
+            &flate(data),
+            vec![("Filter".to_owned(), Obj::Name("FlateDecode".to_owned()))],
+        );
+    }
+
+    fn put_raw_stream(
+        &self,
+        out: &mut Vec<u8>,
+        entries: &[(String, Obj)],
+        data: &[u8],
+        tail: Vec<(String, Obj)>,
+    ) {
+        let mut d: Vec<(String, Obj)> = entries.to_vec();
+        d.push(("Length".to_owned(), Obj::Int(data.len() as i64)));
+        d.extend(tail);
+        self.put(out, &Obj::Dict(d));
+        out.extend_from_slice(b"\nstream\n");
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\nendstream\n");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_and_strings_are_written_so_that_they_read_back() {
+        let mut out = Vec::new();
+        put_name(&mut out, "A B#(\u{e6}");
+        assert_eq!(out, b"/A#20B#23#28#E6".to_vec());
+        let mut out = Vec::new();
+        put_string(&mut out, b"a (b) \\ c\r\n");
+        assert_eq!(out, b"(a \\(b\\) \\\\ c\\r\\n)".to_vec());
+        let mut out = Vec::new();
+        put_string(&mut out, &[0, 1, 2, 0xFF]);
+        assert_eq!(out, b"<000102FF>".to_vec());
+        for (r, text) in [
+            (0.1, "0.1"),
+            (1e21, "1000000000000000000000"),
+            (-0.0, "0"),
+            (2.5e-7, "0.00000025"),
+        ] {
+            let mut out = Vec::new();
+            put_real(&mut out, r);
+            assert_eq!(String::from_utf8(out).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_jpeg_keeps_its_image_and_loses_the_rest() {
+        let seg = |m: u8, body: &[u8]| {
+            let mut v = vec![0xFF, m];
+            let len = body.len() + 2;
+            v.push((len >> 8) as u8);
+            v.push(len as u8);
+            v.extend_from_slice(body);
+            v
+        };
+        let mut jpeg = vec![0xFF, 0xD8];
+        jpeg.extend(seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"));
+        jpeg.extend(seg(0xE1, b"Exif\0\0thumbnail"));
+        jpeg.extend(seg(0xFE, b"a comment"));
+        jpeg.extend(seg(0xDB, &[0; 65]));
+        jpeg.extend(seg(0xDA, &[1, 1, 0, 0, 63, 0]));
+        jpeg.extend_from_slice(&[0x12, 0xFF, 0x00, 0x34]);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg.extend_from_slice(b"trailing");
+        let clean = clean_jpeg(&jpeg);
+        assert!(!clean.windows(4).any(|w| w == b"Exif"));
+        assert!(!clean.windows(7).any(|w| w == b"comment"));
+        assert!(!clean.ends_with(b"trailing"));
+        assert!(clean.windows(4).any(|w| w == b"JFIF"));
+        assert!(clean.windows(4).any(|w| w == [0x12, 0xFF, 0x00, 0x34]));
+        assert!(clean.ends_with(&[0xFF, 0xD9]));
+        // Not a JPEG: as it is.
+        assert_eq!(clean_jpeg(b"not a jpeg"), b"not a jpeg".to_vec());
+    }
+}

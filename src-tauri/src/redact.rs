@@ -1,5 +1,6 @@
 //! Redaction in the app process: what must be gone from a document's next save (the needles, the
-//! regions and the scrub), and the self-check of a file against it.
+//! regions and the scrub), the self-check of a file against it, and the scrub of hidden data
+//! ("Fjern skjulte data": the survey of what a document holds, and its removal).
 //!
 //! The needles are secrets. They live in the memory of this process and of the engine, and nowhere
 //! else: never in the window (an answer to it names kinds and counts, never a value), never in a
@@ -18,7 +19,7 @@ use std::sync::Mutex;
 
 use partridge_engine_client::{
     check_spec_ok, describe_unchecked, CheckSpec, ClientError, EnginePool, SaveOptions,
-    SaveOutcome, Verdict,
+    SaveOutcome, ScrubReport, ScrubSet, Verdict,
 };
 use serde::Serialize;
 use tauri::State;
@@ -63,7 +64,6 @@ impl Redactions {
     /// failing. Each reason has its own code: `redaction_spec_full` (more needles or regions than
     /// one check carries; save, then redact further), `redaction_spec_empty` (nothing to look for)
     /// and `redaction_spec_invalid` (a text or a region the check cannot take).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn put(&self, doc: u64, spec: CheckSpec) -> Result<(), CommandError> {
         let mut all = self.lock();
         let merged = match all.get(&doc) {
@@ -91,6 +91,20 @@ impl Redactions {
     /// Whether `doc` is in a redaction session.
     pub fn holds(&self, doc: u64) -> bool {
         self.lock().contains_key(&doc)
+    }
+
+    /// Puts back what was held for `doc` before a `put` whose change did not happen (a scrub the
+    /// engine refused, which left the document as it was).
+    fn restore(&self, doc: u64, held: Option<CheckSpec>) {
+        let mut all = self.lock();
+        match held {
+            Some(spec) => {
+                all.insert(doc, spec);
+            }
+            None => {
+                all.remove(&doc);
+            }
+        }
     }
 }
 
@@ -177,6 +191,101 @@ pub fn view(verdict: &Verdict) -> CheckView {
     }
 }
 
+/// One place of a scrub, for the window: its name and how many things of it there are.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaceView {
+    place: &'static str,
+    count: u32,
+}
+
+/// A survey or the report of a scrub, for the window. Pages are counted from 1.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScrubView {
+    counts: Vec<PlaceView>,
+    /// The places every scrub takes out (the dialog shows them ticked and fixed).
+    required: Vec<&'static str>,
+    /// The places the dialog offers ticked.
+    defaults: Vec<&'static str>,
+    hidden_layers: u32,
+    hidden_pages_total: u32,
+    hidden_pages: Vec<u32>,
+}
+
+/// The window's view of a scrub report.
+pub fn scrub_view(report: &ScrubReport) -> ScrubView {
+    let names = |set: ScrubSet| set.places().filter_map(ScrubSet::name).collect();
+    ScrubView {
+        counts: report
+            .counts
+            .iter()
+            .filter_map(|(p, c)| p.name().map(|place| PlaceView { place, count: *c }))
+            .collect(),
+        required: names(ScrubSet::REQUIRED),
+        defaults: names(ScrubSet::DEFAULT),
+        hidden_layers: report.hidden_layers,
+        hidden_pages_total: report.hidden_pages_total,
+        hidden_pages: report.hidden_pages.iter().map(|p| p + 1).collect(),
+    }
+}
+
+/// The set of the places the window named, with those every scrub takes. An unknown name is
+/// refused (the window and the app must agree on every place).
+pub fn scrub_set(places: &[String]) -> Result<ScrubSet, CommandError> {
+    let mut set = ScrubSet::REQUIRED;
+    for p in places {
+        match ScrubSet::from_name(p) {
+            Some(one) => set = set.union(one),
+            None => {
+                return Err(CommandError {
+                    code: "scrub_unknown_place".into(),
+                    message: format!("the window asked to remove an unknown kind of data ({p})"),
+                })
+            }
+        }
+    }
+    Ok(set)
+}
+
+/// What the document `doc` holds of each place of a scrub (with its changes), and its hidden layers.
+#[tauri::command]
+pub async fn scrub_survey(engine: State<'_, Engine>, doc: u64) -> Result<ScrubView, CommandError> {
+    let pool = engine.0.clone();
+    let report = blocking(move || pool.scrub_survey(doc)).await?;
+    Ok(scrub_view(&report))
+}
+
+/// Takes the named places (and those every scrub takes) out of the document `doc`. From here on,
+/// every save of the document is checked against them (the self-check of the save, which fails
+/// closed): the spec is held before the engine changes the document, and given back as it was when
+/// the engine refuses (the document is then as it was).
+#[tauri::command]
+pub async fn scrub_apply(
+    engine: State<'_, Engine>,
+    redactions: State<'_, Redactions>,
+    doc: u64,
+    places: Vec<String>,
+) -> Result<ScrubView, CommandError> {
+    let set = scrub_set(&places)?;
+    let held = redactions.get(doc);
+    redactions.put(
+        doc,
+        CheckSpec {
+            scrub: set,
+            ..CheckSpec::default()
+        },
+    )?;
+    let pool = engine.0.clone();
+    match blocking(move || pool.scrub(doc, set)).await {
+        Ok(report) => Ok(scrub_view(&report)),
+        Err(e) => {
+            redactions.restore(doc, held);
+            Err(e)
+        }
+    }
+}
+
 /// Saves `doc` (to `target`, or to its own file), with the new file checked against `spec` before
 /// it is put in place when there is one (step 4b of the save). Every save of a document that has a
 /// spec goes this way, so that nothing that was to be removed is saved unchecked; the spec stays
@@ -227,6 +336,54 @@ mod tests {
             needles: vec![Needle::text(NeedleKind::Field, SECRET)],
             ..CheckSpec::default()
         }
+    }
+
+    #[test]
+    fn the_window_gets_the_places_of_a_scrub_by_name_with_pages_from_one() {
+        let mut r = ScrubReport::default();
+        r.add(ScrubSet::INFO, 2);
+        r.add(ScrubSet::THUMBNAILS, 1);
+        r.hidden_layers = 1;
+        r.hidden_pages_total = 1;
+        r.hidden_pages = vec![0];
+        let json = serde_json::to_string(&scrub_view(&r)).unwrap();
+        assert!(json.starts_with(r#"{"counts":[{"place":"info","count":2},{"place":"thumbnails","count":1}],"required":["#), "{json}");
+        assert!(
+            json.ends_with(r#""hiddenLayers":1,"hiddenPagesTotal":1,"hiddenPages":[1]}"#),
+            "{json}"
+        );
+        let v = scrub_view(&r);
+        assert!(v.required.contains(&"scripts") && !v.required.contains(&"form"));
+        assert!(v.defaults.contains(&"info") && !v.defaults.contains(&"field_values"));
+    }
+
+    #[test]
+    fn a_scrub_takes_what_it_must_and_refuses_unknown_places() {
+        let set = scrub_set(&["info".into(), "form".into()]).unwrap();
+        assert!(set.contains(ScrubSet::INFO) && set.contains(ScrubSet::FORM));
+        assert!(set.contains(ScrubSet::REQUIRED));
+        assert_eq!(scrub_set(&[]).unwrap(), ScrubSet::REQUIRED);
+        let e = scrub_set(&["everything".into()]).unwrap_err();
+        assert_eq!(e.code, "scrub_unknown_place");
+    }
+
+    #[test]
+    fn a_refused_scrub_leaves_what_was_held() {
+        let r = Redactions::default();
+        r.put(1, spec()).unwrap();
+        let held = r.get(1);
+        r.put(
+            1,
+            CheckSpec {
+                scrub: ScrubSet::ALL,
+                ..CheckSpec::default()
+            },
+        )
+        .unwrap();
+        r.restore(1, held);
+        assert_eq!(r.get(1).unwrap().scrub, ScrubSet::NONE);
+        r.restore(2, None);
+        assert!(!r.holds(2));
     }
 
     #[test]

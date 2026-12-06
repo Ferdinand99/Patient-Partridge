@@ -61,6 +61,43 @@
   pointer-events: none;
 }
 
+/* The box for removing hidden data. */
+.scrub-sheet {
+  width: min(34rem, calc(100vw - 32px));
+}
+
+.scrub-places {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  max-height: min(50vh, 26rem);
+  overflow-y: auto;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+
+.scrub-place {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: baseline;
+  gap: var(--sp-2);
+}
+
+.scrub-count {
+  color: var(--text-muted);
+  font-size: 0.85em;
+  white-space: nowrap;
+}
+
+.scrub-none .scrub-words {
+  color: var(--text-muted);
+}
+
+.scrub-layers {
+  margin-top: var(--sp-2);
+}
+
 /* The box for cropping. */
 .crop-sheet {
   width: min(30rem, calc(100vw - 32px));

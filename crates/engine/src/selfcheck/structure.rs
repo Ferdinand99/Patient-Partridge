@@ -707,16 +707,101 @@ fn is_field(dict: &Dict) -> bool {
                 || dict.get(b"DV").is_some()))
 }
 
-/// The scrub that a dictionary itself is a place of: an action that launches a program or runs a
-/// script, an attachment (a file attachment annotation, an embedded file).
-fn scrubbed_kind(dict: &Dict) -> Option<ScrubSet> {
-    if dict.is_name(b"S", b"Launch") || dict.is_name(b"S", b"JavaScript") {
-        return Some(ScrubSet::SCRIPTS);
+/// The subtypes of annotations.
+const ANNOT_SUBTYPES: [&[u8]; 28] = [
+    b"Text",
+    b"Link",
+    b"FreeText",
+    b"Line",
+    b"Square",
+    b"Circle",
+    b"Polygon",
+    b"PolyLine",
+    b"Highlight",
+    b"Underline",
+    b"Squiggly",
+    b"StrikeOut",
+    b"Stamp",
+    b"Caret",
+    b"Ink",
+    b"Popup",
+    b"FileAttachment",
+    b"Sound",
+    b"Movie",
+    b"Widget",
+    b"Screen",
+    b"PrinterMark",
+    b"TrapNet",
+    b"Watermark",
+    b"3D",
+    b"Redact",
+    b"RichMedia",
+    b"Projection",
+];
+
+/// A dictionary of an annotation: a subtype of one, and a rectangle or the type of one.
+fn is_annotation(dict: &Dict) -> bool {
+    matches!(dict.get(b"Subtype"), Some(Obj::Name(n)) if ANNOT_SUBTYPES.contains(&n.as_slice()))
+        && (dict.get(b"Rect").is_some() || dict.is_name(b"Type", b"Annot"))
+}
+
+/// The scrubs that a dictionary itself is a place of: an action that launches a program, runs a
+/// script, plays media or follows a thread; an attachment (a file attachment annotation, an
+/// embedded file); a pop-up, a widget of the form, a multimedia annotation.
+fn scrubbed_kinds(dict: &Dict) -> Vec<ScrubSet> {
+    let mut out = Vec::new();
+    let s = |v: &[u8]| dict.is_name(b"S", v);
+    if s(b"Launch") || s(b"JavaScript") {
+        out.push(ScrubSet::SCRIPTS);
+    }
+    if s(b"Rendition") || s(b"Movie") || s(b"Sound") || s(b"GoTo3DView") || s(b"RichMediaExecute") {
+        out.push(ScrubSet::MEDIA);
+    }
+    if s(b"Thread") {
+        out.push(ScrubSet::THREADS);
     }
     if dict.is_name(b"Subtype", b"FileAttachment") || dict.is_name(b"Type", b"EmbeddedFile") {
-        return Some(ScrubSet::ATTACHMENTS);
+        out.push(ScrubSet::ATTACHMENTS);
     }
-    None
+    if is_annotation(dict) {
+        let sub = |v: &[u8]| dict.is_name(b"Subtype", v);
+        if sub(b"Popup") {
+            out.push(ScrubSet::POPUPS);
+        }
+        if sub(b"Widget") {
+            out.push(ScrubSet::FORM);
+        }
+        if sub(b"Screen") || sub(b"Movie") || sub(b"Sound") || sub(b"RichMedia") || sub(b"3D") {
+            out.push(ScrubSet::MEDIA);
+        }
+    }
+    if dict.is_name(b"FT", b"Sig") {
+        out.push(ScrubSet::SIGNATURES);
+    }
+    out
+}
+
+/// The part of the scrub that the entry `key` of `dict` belongs to, for the places that depend on
+/// what the dictionary is (protocol 15): the author and text of an annotation (not of a form
+/// field, whose `/T` is its name), its pop-up, the threads of a page.
+fn scrubbed_entry(dict: &Dict, key: &[u8]) -> Option<ScrubSet> {
+    let annot = is_annotation(dict);
+    let widget = annot && dict.is_name(b"Subtype", b"Widget");
+    Some(match key {
+        b"Dests" => ScrubSet::DESTINATIONS,
+        b"PageLabels" => ScrubSet::PAGE_LABELS,
+        b"Threads" => ScrubSet::THREADS,
+        b"B" if dict.is_name(b"Type", b"Page") => ScrubSet::THREADS,
+        b"T" | b"CreationDate" if annot && !widget => ScrubSet::ANNOT_AUTHORS,
+        b"M" if annot => ScrubSet::ANNOT_AUTHORS,
+        b"Contents" if annot => ScrubSet::ANNOT_CONTENTS,
+        b"Subj" if annot && !widget => ScrubSet::ANNOT_CONTENTS,
+        b"Popup" if annot => ScrubSet::POPUPS,
+        b"AcroForm" => ScrubSet::FORM,
+        b"SigFlags" => ScrubSet::SIGNATURES,
+        b"3DD" | b"3DA" | b"RichMediaContent" | b"RichMediaSettings" => ScrubSet::MEDIA,
+        _ => return None,
+    })
 }
 
 fn is_empty_direct(value: &Obj) -> bool {
@@ -1092,7 +1177,7 @@ impl Reader<'_> {
 
     fn walk_dict(&mut self, dict: &Dict, depth: usize) {
         let field = is_field(dict);
-        if let Some(part) = scrubbed_kind(dict) {
+        for part in scrubbed_kinds(dict) {
             if self.spec.scrub.contains(part) {
                 self.report.found(Place::Scrub, None);
             }
@@ -1105,6 +1190,11 @@ impl Reader<'_> {
                     && (part != ScrubSet::FIELD_VALUES || field)
                     && !self.is_empty(value)
                 {
+                    self.report.found(Place::Scrub, None);
+                }
+            }
+            if let Some(part) = scrubbed_entry(dict, key) {
+                if self.spec.scrub.contains(part) && !self.is_empty(value) {
                     self.report.found(Place::Scrub, None);
                 }
             }

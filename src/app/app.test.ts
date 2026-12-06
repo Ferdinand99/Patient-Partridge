@@ -4012,3 +4012,86 @@ describe("App: a file that was signed here", () => {
     expect(pages.pagesRotate).toHaveBeenCalled();
   });
 });
+
+describe("App: removing hidden data", () => {
+  const survey = {
+    counts: [
+      { place: "info", count: 1 },
+      { place: "thumbnails", count: 2 },
+    ],
+    required: ["thumbnails", "piece_info", "attachments", "scripts", "media", "one_revision"],
+    defaults: ["info", "metadata", "outlines", "structure", "destinations", "page_labels", "threads"],
+    hiddenLayers: 0,
+    hiddenPagesTotal: 0,
+    hiddenPages: [],
+  };
+  const scrubbing = () => ({
+    scrubSurvey: vi.fn((_doc: number) => Promise.resolve(survey)),
+    scrubApply: vi.fn((_doc: number, _places: string[]) => Promise.resolve(survey)),
+  });
+  const scrubButton = () => document.getElementById("scrub-button") as HTMLButtonElement;
+  const saveButton = () => document.getElementById("save-button") as HTMLButtonElement;
+
+  it("has no menu entry where the app process cannot remove hidden data", async () => {
+    const plain = make();
+    await plain.app.openPath("/docs/book.pdf");
+    await flush();
+    expect(scrubButton().hidden).toBe(true);
+  });
+
+  it("counts, asks, removes the ticked kinds, and leaves the document changed with no step back", async () => {
+    const m = make();
+    const api = Object.assign(m.api, scrubbing());
+    await m.app.openPath("/docs/book.pdf");
+    await flush();
+    const undo = vi.fn();
+    m.app.recordEdit({ label: "Change", undo, redo: () => undefined });
+    expect(scrubButton().hidden).toBe(false);
+    expect(scrubButton().disabled).toBe(false);
+    scrubButton().click();
+    await flush();
+    expect(api.scrubSurvey).toHaveBeenCalledTimes(1);
+    expect(notice()?.textContent).toContain("Remove hidden data");
+    expect(scrubButton().disabled).toBe(true);
+    click(button("Remove"));
+    await flush();
+    expect(api.scrubApply).toHaveBeenCalledTimes(1);
+    const places = api.scrubApply.mock.calls[0][1];
+    expect(places).toContain("info");
+    expect(places).toContain("thumbnails");
+    expect(places).not.toContain("form");
+    expect(notice()?.textContent).toContain("Hidden data removed");
+    click(button("OK"));
+    await flush();
+    // Changed, and the change before it cannot be taken back.
+    expect(saveButton().disabled).toBe(false);
+    key("z", { ctrlKey: true });
+    await flush();
+    expect(undo).not.toHaveBeenCalled();
+  });
+
+  it("says that nothing was removed when the engine refuses, and nothing is cancelled into a change", async () => {
+    const m = make();
+    const api = Object.assign(m.api, scrubbing());
+    api.scrubApply.mockImplementation(() =>
+      Promise.reject({ code: "scrub_unchecked", message: "the document holds something" }),
+    );
+    await m.app.openPath("/docs/book.pdf");
+    await flush();
+    scrubButton().click();
+    await flush();
+    click(button("Remove"));
+    await flush();
+    expect(notice()?.textContent).toContain("nothing was removed");
+    click(button("OK"));
+    await flush();
+    expect(saveButton().disabled).toBe(true);
+    // Cancelled: nothing is asked of the engine.
+    scrubButton().click();
+    await flush();
+    click(button("Cancel"));
+    await flush();
+    expect(api.scrubApply).toHaveBeenCalledTimes(1);
+    expect(saveButton().disabled).toBe(true);
+  });
+});

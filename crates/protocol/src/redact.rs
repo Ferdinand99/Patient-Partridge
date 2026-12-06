@@ -1,6 +1,7 @@
-//! The messages of redaction. For now one request: `Check`, the self-check of a file before it is
-//! put in place. The plan and the apply of a redaction come with the redaction engine and take the
-//! next tags of the range.
+//! The messages of redaction: `Check`, the self-check of a file before it is put in place, and the
+//! scrub of hidden data (`Survey` counts what a document holds of each kind, `Scrub` takes the kinds
+//! it is given out of the document). The plan and the apply of a redaction come with the redaction
+//! engine and take the next tags of the range.
 //!
 //! A check is told what must be gone from a file (the needles: the texts, field values, contents of
 //! annotations and hashes of images that were redacted), which regions of which pages were
@@ -34,13 +35,21 @@ pub const MAX_FINDINGS: usize = 128;
 /// The length of an image hash needle (SHA-256).
 pub const IMAGE_HASH_LEN: usize = 32;
 
+/// Most pages a scrub report names as needing to be made flat (hidden layers); the count says how
+/// many there are in all.
+pub const MAX_REPORT_PAGES: usize = 1_000;
+
 pub(crate) const FIRST_REQUEST_TAG: u8 = 120;
-pub(crate) const LAST_REQUEST_TAG: u8 = 120;
+pub(crate) const LAST_REQUEST_TAG: u8 = 122;
 pub(crate) const FIRST_RESPONSE_TAG: u8 = 230;
-pub(crate) const LAST_RESPONSE_TAG: u8 = 230;
+pub(crate) const LAST_RESPONSE_TAG: u8 = 232;
 
 const TAG_CHECK: u8 = 120;
+const TAG_SURVEY: u8 = 121;
+const TAG_SCRUB: u8 = 122;
 const TAG_CHECKED: u8 = 230;
+const TAG_SURVEYED: u8 = 231;
+const TAG_SCRUBBED: u8 = 232;
 
 const VERDICT_CLEAN: u8 = 0;
 const VERDICT_FOUND: u8 = 1;
@@ -194,10 +203,10 @@ impl fmt::Debug for Needle {
     }
 }
 
-/// The parts of a document that a scrub emptied, and so must be empty in the file. The set of
-/// Task 5 (`scrub::apply`) uses this type; it starts with the places of the verifier's
-/// `scrubbed` spec and one revision, and grows with the scrub (a new place is a new bit and a new
-/// protocol version).
+/// The parts of a document that a scrub empties (the engine's `scrub::apply`), and so must be empty
+/// in the file it writes. The first eleven are the places of the verifier's `scrubbed` spec and one
+/// revision ([`ScrubSet::SCRUBBED`]); protocol 15 added the rest. A new place is a new bit and a
+/// new protocol version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct ScrubSet(u32);
 
@@ -222,16 +231,133 @@ impl ScrubSet {
     pub const RICH_TEXT: ScrubSet = ScrubSet(1 << 8);
     /// The values and defaults of form fields (`/V`, `/DV` of a field).
     pub const FIELD_VALUES: ScrubSet = ScrubSet(1 << 9);
-    /// One revision: one cross-reference section, one `startxref`, one `%%EOF`, no `/Prev`.
+    /// One revision: one cross-reference section, one `startxref`, one `%%EOF`, no `/Prev`. The
+    /// scrub also counts here what any full rewrite drops: objects that nothing uses, a
+    /// cross-reference stream of the input, trailer keys other than `/Size`, `/Root`, `/Info` and
+    /// `/ID` (`/DocChecksum`), and the signature data that a rewrite makes void (`/Perms`, `/DSS`,
+    /// `/Legal`).
     pub const ONE_REVISION: ScrubSet = ScrubSet(1 << 10);
+    /// Named destinations (`/Dests`, the `/Dests` tree of `/Names`). Links, bookmarks and actions
+    /// that go to a named destination are given the place it names.
+    pub const DESTINATIONS: ScrubSet = ScrubSet(1 << 11);
+    /// Page labels (`/PageLabels`).
+    pub const PAGE_LABELS: ScrubSet = ScrubSet(1 << 12);
+    /// Article threads (`/Threads`, the beads `/B` of pages, thread actions).
+    pub const THREADS: ScrubSet = ScrubSet(1 << 13);
+    /// Who wrote an annotation and when (`/T`, `/CreationDate`, `/M`), not of form fields (whose
+    /// `/T` is their name).
+    pub const ANNOT_AUTHORS: ScrubSet = ScrubSet(1 << 14);
+    /// The text of annotations (`/Contents`, `/Subj`).
+    pub const ANNOT_CONTENTS: ScrubSet = ScrubSet(1 << 15);
+    /// Pop-up annotations and the `/Popup` that names them.
+    pub const POPUPS: ScrubSet = ScrubSet(1 << 16);
+    /// The whole form: `/AcroForm`, its fields and their widgets (and what they show).
+    pub const FORM: ScrubSet = ScrubSet(1 << 17);
+    /// Signature fields, their widgets and their signatures.
+    pub const SIGNATURES: ScrubSet = ScrubSet(1 << 18);
+    /// Multimedia: 3D, rich media, sound, movie and screen annotations, and their actions.
+    pub const MEDIA: ScrubSet = ScrubSet(1 << 19);
 
     /// Nothing scrubbed.
     pub const NONE: ScrubSet = ScrubSet(0);
-    /// Everything above: what the verifier's `scrubbed: true` asks for.
-    pub const ALL: ScrubSet = ScrubSet((1 << 11) - 1);
+    /// Every place above.
+    pub const ALL: ScrubSet = ScrubSet((1 << 20) - 1);
+    /// What the verifier's `scrubbed: true` asks for: the first eleven places.
+    pub const SCRUBBED: ScrubSet = ScrubSet((1 << 11) - 1);
+    /// The places every scrub empties, whatever it was asked: a file that keeps one of them is
+    /// outside the canonical profile, so the self-check could not vouch for it and the save would
+    /// be refused.
+    pub const REQUIRED: ScrubSet = ScrubSet(
+        ScrubSet::THUMBNAILS.0
+            | ScrubSet::PIECE_INFO.0
+            | ScrubSet::ATTACHMENTS.0
+            | ScrubSet::SCRIPTS.0
+            | ScrubSet::MEDIA.0
+            | ScrubSet::ONE_REVISION.0,
+    );
+    /// What the dialog offers ticked: the document data and the structure. Fields, signatures and
+    /// what annotations say are the person's choice.
+    pub const DEFAULT: ScrubSet = ScrubSet(
+        ScrubSet::REQUIRED.0
+            | ScrubSet::INFO.0
+            | ScrubSet::METADATA.0
+            | ScrubSet::OUTLINES.0
+            | ScrubSet::STRUCTURE.0
+            | ScrubSet::DESTINATIONS.0
+            | ScrubSet::PAGE_LABELS.0
+            | ScrubSet::THREADS.0,
+    );
+
+    /// Every place, one bit each, in the order of the bits.
+    pub const PLACES: [ScrubSet; 20] = [
+        ScrubSet::INFO,
+        ScrubSet::METADATA,
+        ScrubSet::OUTLINES,
+        ScrubSet::STRUCTURE,
+        ScrubSet::THUMBNAILS,
+        ScrubSet::PIECE_INFO,
+        ScrubSet::ATTACHMENTS,
+        ScrubSet::SCRIPTS,
+        ScrubSet::RICH_TEXT,
+        ScrubSet::FIELD_VALUES,
+        ScrubSet::ONE_REVISION,
+        ScrubSet::DESTINATIONS,
+        ScrubSet::PAGE_LABELS,
+        ScrubSet::THREADS,
+        ScrubSet::ANNOT_AUTHORS,
+        ScrubSet::ANNOT_CONTENTS,
+        ScrubSet::POPUPS,
+        ScrubSet::FORM,
+        ScrubSet::SIGNATURES,
+        ScrubSet::MEDIA,
+    ];
 
     pub fn bits(self) -> u32 {
         self.0
+    }
+
+    /// The name of a place of one bit (for the window and the logs), `None` for a set of another
+    /// number of bits.
+    pub fn name(self) -> Option<&'static str> {
+        const NAMES: [&str; 20] = [
+            "info",
+            "metadata",
+            "outlines",
+            "structure",
+            "thumbnails",
+            "piece_info",
+            "attachments",
+            "scripts",
+            "rich_text",
+            "field_values",
+            "one_revision",
+            "destinations",
+            "page_labels",
+            "threads",
+            "annot_authors",
+            "annot_contents",
+            "popups",
+            "form",
+            "signatures",
+            "media",
+        ];
+        (self.0.count_ones() == 1)
+            .then(|| NAMES.get(self.0.trailing_zeros() as usize).copied())
+            .flatten()
+    }
+
+    /// The place of one bit by its name (see [`ScrubSet::name`]).
+    pub fn from_name(name: &str) -> Option<ScrubSet> {
+        ScrubSet::PLACES
+            .into_iter()
+            .find(|p| p.name() == Some(name))
+    }
+
+    /// The places of this set, one bit each.
+    pub fn places(self) -> impl Iterator<Item = ScrubSet> {
+        ScrubSet::PLACES
+            .into_iter()
+            .filter(move |p| self.contains(*p))
     }
 
     /// The set of these bits, or `None` when a bit is not one of the places above.
@@ -249,6 +375,54 @@ impl ScrubSet {
 
     pub fn union(self, other: ScrubSet) -> ScrubSet {
         ScrubSet(self.0 | other.0)
+    }
+
+    pub fn without(self, other: ScrubSet) -> ScrubSet {
+        ScrubSet(self.0 & !other.0)
+    }
+}
+
+/// What a document holds of each place of a scrub (`Survey`), or what a scrub took out (`Scrub`),
+/// and the hidden layers, which no scrub takes out.
+///
+/// A count is the number of things of the place: entries, objects, annotations, fields. Hidden
+/// optional content (layers that are off when the document opens) is never removed by a scrub:
+/// taking `/OCProperties` away would show what the layers hide. The pages that draw something in a
+/// hidden layer are named instead, for the person to make them flat (an image of the page as it is
+/// shown), which takes the hidden content out.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ScrubReport {
+    /// One entry per place that has something, in the order of the bits, each place once.
+    pub counts: Vec<(ScrubSet, u32)>,
+    /// How many optional content groups are off when the document opens.
+    pub hidden_layers: u32,
+    /// How many pages draw something in such a layer.
+    pub hidden_pages_total: u32,
+    /// Those pages (from 0), at most [`MAX_REPORT_PAGES`] of them.
+    pub hidden_pages: Vec<u32>,
+}
+
+impl ScrubReport {
+    /// The count of one place (0 when it has none).
+    pub fn count(&self, place: ScrubSet) -> u32 {
+        self.counts
+            .iter()
+            .find(|(p, _)| *p == place)
+            .map_or(0, |(_, c)| *c)
+    }
+
+    /// Adds `n` to the count of one place.
+    pub fn add(&mut self, place: ScrubSet, n: u32) {
+        if n == 0 || place.name().is_none() {
+            return;
+        }
+        match self.counts.iter_mut().find(|(p, _)| *p == place) {
+            Some((_, c)) => *c = c.saturating_add(n),
+            None => {
+                self.counts.push((place, n));
+                self.counts.sort_by_key(|(p, _)| p.bits());
+            }
+        }
     }
 }
 
@@ -488,12 +662,24 @@ pub enum RedactRequest {
     /// with its changes) against `spec`. The engine reads the whole file into memory (it pins it,
     /// see `PinState`), so the request may take long and reports its progress.
     Check { doc: u32, spec: CheckSpec },
+    /// Count what the document (with its changes) holds of each place of a scrub, and its hidden
+    /// layers. Changes nothing.
+    Survey { doc: u32 },
+    /// Take the places of `set` (and [`ScrubSet::REQUIRED`]) out of the document, in one full
+    /// rewrite, and keep them out of every later save of it. Nothing is removed when any part of
+    /// the document cannot be read, when it is encrypted, or when the result would be outside the
+    /// shape that the self-check reads.
+    Scrub { doc: u32, set: ScrubSet },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RedactResponse {
     /// The answer to `Check`.
     Checked(Verdict),
+    /// The answer to `Survey`: what the document holds.
+    Surveyed(ScrubReport),
+    /// The answer to `Scrub`: what was taken out.
+    Scrubbed(ScrubReport),
 }
 
 /// The fewest bytes one needle takes on the wire: its kind and its length.
@@ -594,6 +780,65 @@ fn get_spec(r: &mut Reader<'_>) -> Result<CheckSpec, ProtocolError> {
     Ok(spec)
 }
 
+fn put_report(out: &mut Vec<u8>, report: &ScrubReport) {
+    let counts: Vec<&(ScrubSet, u32)> = report
+        .counts
+        .iter()
+        .filter(|(p, c)| p.name().is_some() && *c > 0)
+        .take(ScrubSet::PLACES.len())
+        .collect();
+    out.push(counts.len() as u8);
+    for (place, count) in counts {
+        out.push(place.bits().trailing_zeros() as u8);
+        put_u32(out, *count);
+    }
+    put_u32(out, report.hidden_layers);
+    put_u32(out, report.hidden_pages_total);
+    let pages = &report.hidden_pages[..report.hidden_pages.len().min(MAX_REPORT_PAGES)];
+    put_u32(out, pages.len() as u32);
+    for p in pages {
+        put_u32(out, *p);
+    }
+}
+
+fn get_report(r: &mut Reader<'_>) -> Result<ScrubReport, ProtocolError> {
+    let n = r.u8()? as usize;
+    if n > ScrubSet::PLACES.len() {
+        return Err(ProtocolError::InvalidLength);
+    }
+    let mut counts: Vec<(ScrubSet, u32)> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let bit = r.u8()?;
+        let place = ScrubSet::PLACES
+            .get(bit as usize)
+            .copied()
+            .ok_or(ProtocolError::UnknownValue(bit))?;
+        let count = r.u32()?;
+        // Each place once, in the order of the bits, and only places that have something: one
+        // encoding for each report.
+        if count == 0 || counts.last().is_some_and(|(p, _)| p.bits() >= place.bits()) {
+            return Err(ProtocolError::InvalidLength);
+        }
+        counts.push((place, count));
+    }
+    let hidden_layers = r.u32()?;
+    let hidden_pages_total = r.u32()?;
+    let len = r.u32()? as usize;
+    if len > MAX_REPORT_PAGES || len > hidden_pages_total as usize || len > r.remaining() / 4 {
+        return Err(ProtocolError::InvalidLength);
+    }
+    let mut hidden_pages = Vec::with_capacity(len);
+    for _ in 0..len {
+        hidden_pages.push(r.u32()?);
+    }
+    Ok(ScrubReport {
+        counts,
+        hidden_layers,
+        hidden_pages_total,
+        hidden_pages,
+    })
+}
+
 fn put_verdict(out: &mut Vec<u8>, verdict: &Verdict) {
     match verdict {
         Verdict::Clean => out.push(VERDICT_CLEAN),
@@ -661,6 +906,17 @@ impl RedactRequest {
                 put_u32(out, *doc);
                 put_spec(out, spec);
             }
+            RedactRequest::Survey { doc } => {
+                out.push(TAG_SURVEY);
+                put_u32(out, id);
+                put_u32(out, *doc);
+            }
+            RedactRequest::Scrub { doc, set } => {
+                out.push(TAG_SCRUB);
+                put_u32(out, id);
+                put_u32(out, *doc);
+                put_u32(out, set.bits());
+            }
         }
     }
 
@@ -670,6 +926,11 @@ impl RedactRequest {
             TAG_CHECK => RedactRequest::Check {
                 doc: r.u32()?,
                 spec: get_spec(r)?,
+            },
+            TAG_SURVEY => RedactRequest::Survey { doc: r.u32()? },
+            TAG_SCRUB => RedactRequest::Scrub {
+                doc: r.u32()?,
+                set: ScrubSet::from_bits(r.u32()?).ok_or(ProtocolError::InvalidLength)?,
             },
             other => return Err(ProtocolError::UnknownTag(other)),
         })
@@ -687,6 +948,8 @@ impl RedactRequest {
                     .sum();
                 1 + 4 + 4 + 4 + 4 + needles + 4 + spec.regions.len() * REGION_LEN
             }
+            RedactRequest::Survey { .. } => 1 + 4 + 4,
+            RedactRequest::Scrub { .. } => 1 + 4 + 4 + 4,
         }
     }
 
@@ -694,6 +957,7 @@ impl RedactRequest {
     pub fn carries_secrets(&self) -> bool {
         match self {
             RedactRequest::Check { spec, .. } => !spec.needles.is_empty(),
+            RedactRequest::Survey { .. } | RedactRequest::Scrub { .. } => false,
         }
     }
 }
@@ -706,12 +970,24 @@ impl RedactResponse {
                 put_u32(out, id);
                 put_verdict(out, verdict);
             }
+            RedactResponse::Surveyed(report) => {
+                out.push(TAG_SURVEYED);
+                put_u32(out, id);
+                put_report(out, report);
+            }
+            RedactResponse::Scrubbed(report) => {
+                out.push(TAG_SCRUBBED);
+                put_u32(out, id);
+                put_report(out, report);
+            }
         }
     }
 
     pub(crate) fn decode(tag: u8, r: &mut Reader<'_>) -> Result<RedactResponse, ProtocolError> {
         Ok(match tag {
             TAG_CHECKED => RedactResponse::Checked(get_verdict(r)?),
+            TAG_SURVEYED => RedactResponse::Surveyed(get_report(r)?),
+            TAG_SCRUBBED => RedactResponse::Scrubbed(get_report(r)?),
             other => return Err(ProtocolError::UnknownTag(other)),
         })
     }

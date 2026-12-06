@@ -17,6 +17,17 @@ describe("toAppError", () => {
   });
 });
 
+describe("describeError: removing hidden data", () => {
+  it("says for every refusal that nothing was removed", () => {
+    for (const code of ["scrub_encrypted", "scrub_unreadable", "scrub_unchecked"]) {
+      const d = describeError({ code, message: "x" }, "report.pdf");
+      expect(d.title).not.toBe("Something went wrong");
+      expect(d.detail).toMatch(/nothing was removed/i);
+      expect(d.detail).toMatch(/report\.pdf/);
+    }
+  });
+});
+
 describe("describeError: saving", () => {
   it("has words for every way a save can fail, and says the file was not changed", () => {
     const codes = [
