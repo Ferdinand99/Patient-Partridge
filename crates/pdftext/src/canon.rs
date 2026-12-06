@@ -72,6 +72,10 @@ const MAX_LISTED: usize = 12;
 /// The most bytes a stream may decode to for the profile.
 const MAX_DECODED: usize = 256 * 1024 * 1024;
 
+/// The most JPEG samples the profile decodes for one file, all images together (one image is
+/// held to its own size, at most 200 M samples, by the rules of images).
+pub const MAX_JPEG_SAMPLES: usize = 1 << 30;
+
 /// Keys that are outside the profile wherever they are, and what they are.
 const BANNED: [(&str, &str); 22] = [
     ("EmbeddedFiles", "attached files"),
@@ -123,6 +127,11 @@ struct Object {
 /// The ways in which `buf` is outside the canonical profile, one message each (at most
 /// [`MAX_LISTED`] and a count of the rest). Empty when the file is inside.
 pub fn problems(buf: &[u8]) -> Vec<String> {
+    problems_within(buf, MAX_JPEG_SAMPLES)
+}
+
+/// [`problems`], with `jpeg_budget` JPEG samples to decode for the whole file.
+fn problems_within(buf: &[u8], jpeg_budget: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut problems: Vec<String> = Vec::new();
     let mut lints: Vec<String> = Vec::new();
@@ -139,6 +148,7 @@ pub fn problems(buf: &[u8]) -> Vec<String> {
                 roles: BTreeMap::new(),
                 seen: HashSet::new(),
                 problems: Vec::new(),
+                jpeg_left: jpeg_budget,
             };
             c.scans_agree(xref_at);
             c.trailer(&trailer);
@@ -811,6 +821,8 @@ struct Checker<'a> {
     /// Objects already checked in a role.
     seen: HashSet<(u32, &'static str)>,
     problems: Vec<String>,
+    /// The samples of JPEG data that may still be decoded for this file.
+    jpeg_left: usize,
 }
 
 /// Keys of every stream dictionary.
@@ -1647,23 +1659,37 @@ impl Checker<'_> {
                 self.problem(format!("{at}: {why}"));
                 return;
             }
+            // The header first: a JPEG whose size or components are not those of the image is
+            // refused before any sample is decoded. Then the decode is held to what is left of the
+            // budget of the whole file, so that small JPEGs that declare huge images cannot make the
+            // check slow or large.
             let mut dec = jpeg_decoder::Decoder::new(data.as_slice());
-            match (dec.decode(), dec.info()) {
-                (Ok(_), Some(info)) => {
-                    let comps = match info.pixel_format {
-                        jpeg_decoder::PixelFormat::L8 => 1,
-                        jpeg_decoder::PixelFormat::RGB24 => 3,
-                        _ => 0,
-                    };
-                    if usize::from(info.width) != w
-                        || usize::from(info.height) != h
-                        || comps != ncomp
-                    {
+            let fits = |info: &jpeg_decoder::ImageInfo| {
+                let comps = match info.pixel_format {
+                    jpeg_decoder::PixelFormat::L8 => 1,
+                    jpeg_decoder::PixelFormat::RGB24 => 3,
+                    _ => 0,
+                };
+                usize::from(info.width) == w && usize::from(info.height) == h && comps == ncomp
+            };
+            match (dec.read_info(), dec.info()) {
+                (Ok(()), Some(info)) if fits(&info) => {
+                    let samples = w.saturating_mul(h).saturating_mul(ncomp);
+                    if samples > self.jpeg_left {
                         self.problem(format!(
-                            "{at}: its JPEG data is not an image of {w} x {h} samples of {ncomp} component(s) of 8 bits"
+                            "{at}: its JPEG data is more than the check decodes for one file (the JPEG images of a file have {MAX_JPEG_SAMPLES} samples in all at most)"
                         ));
+                        return;
+                    }
+                    self.jpeg_left -= samples;
+                    dec.set_max_decoding_buffer_size(samples);
+                    if dec.decode().is_err() {
+                        self.problem(format!("{at}: its JPEG data cannot be decoded"));
                     }
                 }
+                (Ok(()), Some(_)) => self.problem(format!(
+                    "{at}: its JPEG data is not an image of {w} x {h} samples of {ncomp} component(s) of 8 bits"
+                )),
                 _ => self.problem(format!("{at}: its JPEG data cannot be decoded")),
             }
             return;
@@ -3421,5 +3447,85 @@ mod tests {
         assert!(jpeg_segments(&exif).is_err());
         let tail = [0xFF, 0xD8, 0xFF, 0xD9, 0x00];
         assert!(jpeg_segments(&tail).is_err());
+    }
+    /// A JPEG of 150 bytes or so that declares `w` x `h` samples of `comps` components: one table,
+    /// one-bit Huffman codes, and the scan cut short by its end (a decoder fills the rest).
+    fn tiny_huge_jpeg(w: u16, h: u16, comps: u8) -> Vec<u8> {
+        let mut j = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+        j.extend([1u8; 64]);
+        j.extend([0xFF, 0xC0, 0x00, 8 + 3 * comps, 0x08]);
+        j.extend(h.to_be_bytes());
+        j.extend(w.to_be_bytes());
+        j.push(comps);
+        for c in 1..=comps {
+            j.extend([c, 0x11, 0x00]);
+        }
+        for class in [0x00u8, 0x10] {
+            j.extend([0xFF, 0xC4, 0x00, 0x14, class]);
+            let mut counts = [0u8; 16];
+            counts[0] = 1;
+            j.extend(counts);
+            j.push(0x00);
+        }
+        j.extend([0xFF, 0xDA, 0x00, 6 + 2 * comps, comps]);
+        for c in 1..=comps {
+            j.extend([c, 0x00]);
+        }
+        j.extend([0x00, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xD9]);
+        j
+    }
+
+    /// A page that draws two DCT images of `w` x `h` (as their dictionaries say) with this data.
+    fn jpeg_page(w: u32, h: u32, data: &[u8]) -> Vec<u8> {
+        let content = b"q 10 0 0 10 0 0 cm /Im1 Do Q q 10 0 0 10 20 0 cm /Im2 Do Q";
+        let mut c = format!("<</Length {}>>stream\r\n", content.len()).into_bytes();
+        c.extend_from_slice(content);
+        c.extend_from_slice(b"\r\nendstream");
+        let mut im = format!(
+            "<</BitsPerComponent 8/ColorSpace/DeviceGray/Filter/DCTDecode/Height {h}/Length {}/Subtype/Image/Type/XObject/Width {w}>>stream\r\n",
+            data.len()
+        )
+        .into_bytes();
+        im.extend_from_slice(data);
+        im.extend_from_slice(b"\r\nendstream");
+        build(
+            &[
+                (1, b"<</Pages 2 0 R /Type/Catalog>>".to_vec()),
+                (2, b"<</Count 1/Kids[ 3 0 R ]/Type/Pages>>".to_vec()),
+                (3, b"<</Contents 4 0 R /MediaBox[ 0 0 612 792]/Parent 2 0 R /Resources<</XObject<</Im1 5 0 R /Im2 6 0 R >>>>/Type/Page>>".to_vec()),
+                (4, c),
+                (5, im.clone()),
+                (6, im),
+            ],
+            "",
+            b"",
+        )
+    }
+
+    #[test]
+    fn a_jpeg_that_declares_a_huge_image_is_refused_before_it_is_decoded() {
+        // The header does not match the dictionary: refused from the header alone.
+        let t = std::time::Instant::now();
+        let p = problems(&jpeg_page(100, 100, &tiny_huge_jpeg(14_000, 14_000, 1)));
+        assert!(
+            p.iter().any(|p| p.contains("is not an image of 100 x 100")),
+            "{p:?}"
+        );
+        // Two images that match their dictionaries: within the budget both are decoded and
+        // pass; with room for one only, the second is refused without being decoded.
+        let file = jpeg_page(64, 64, &tiny_huge_jpeg(64, 64, 1));
+        let p = problems_within(&file, 2 * 64 * 64);
+        assert!(p.is_empty(), "{p:?}");
+        let p = problems_within(&file, 64 * 64 + 10);
+        assert!(
+            p.iter()
+                .any(|p| p.contains("more than the check decodes for one file")),
+            "{p:?}"
+        );
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
     }
 }

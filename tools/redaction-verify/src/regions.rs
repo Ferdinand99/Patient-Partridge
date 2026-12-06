@@ -367,12 +367,17 @@ fn decode_image(
     if let Some(stop) = &decoded.stopped_at {
         return match stop.as_str() {
             "DCTDecode" | "DCT" => {
+                // The header first, and the decode held to the size the image says it has (at
+                // most four components), so that a small JPEG that declares a huge image is
+                // refused before it is decoded.
                 let mut dec = jpeg_decoder::Decoder::new(decoded.data.as_slice());
-                let px = dec.decode().map_err(|e| format!("the JPEG data: {e}"))?;
+                dec.read_info().map_err(|e| format!("the JPEG data: {e}"))?;
                 let info = dec.info().ok_or("a JPEG without a header")?;
                 if usize::from(info.width) != w || usize::from(info.height) != h {
                     return Err("the JPEG size differs from the image size".to_owned());
                 }
+                dec.set_max_decoding_buffer_size(w.saturating_mul(h).saturating_mul(4));
+                let px = dec.decode().map_err(|e| format!("the JPEG data: {e}"))?;
                 let (ncomp, data) =
                     match info.pixel_format {
                         jpeg_decoder::PixelFormat::L8 => (1, px),
