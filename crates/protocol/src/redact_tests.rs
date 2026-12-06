@@ -136,7 +136,7 @@ fn unknown_values_are_refused() {
     }]))
     .encode();
     let place_at = found.len() - 6;
-    for (at, value) in [(place_at, 0u8), (place_at, 16), (place_at + 1, 8)] {
+    for (at, value) in [(place_at, 0u8), (place_at, 17), (place_at + 1, 8)] {
         let mut bad = found.clone();
         bad[at] = value;
         assert!(

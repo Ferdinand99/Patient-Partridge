@@ -5,11 +5,46 @@
 // program that starts without a console (or with a restricted token) fails in its start-up code.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::io::{self, BufReader, BufWriter};
+use std::fs::File;
+use std::io::{self, BufWriter, Read};
+use std::mem::ManuallyDrop;
 use std::process::ExitCode;
 
 use partridge_engine::{parse_args, startup};
 use partridge_protocol::{read_frame, wipe_bytes, write_response, Request, Response, ResponseBody};
+
+/// The standard input, read without the buffer of the standard library: a request may hold a
+/// password or the needles of a redaction, and a buffer that keeps the last bytes read would keep
+/// them. Frames are read straight into the buffers of `read_frame`, which overwrites them.
+struct RawInput(ManuallyDrop<File>);
+
+impl RawInput {
+    fn new() -> RawInput {
+        // SAFETY: the handle of the standard input stays open for the life of the process; the
+        // file is never dropped (`ManuallyDrop`), so it is never closed here.
+        #[cfg(unix)]
+        let file = {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            unsafe { File::from_raw_fd(io::stdin().as_raw_fd()) }
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle};
+            unsafe { File::from_raw_handle(io::stdin().as_raw_handle()) }
+        };
+        RawInput(ManuallyDrop::new(file))
+    }
+}
+
+impl Read for RawInput {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match (&*self.0).read(buf) {
+            // A pipe whose other end closed is the end of the input (Windows reports it so).
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+            other => other,
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args = match parse_args(std::env::args_os().skip(1)) {
@@ -21,7 +56,7 @@ fn main() -> ExitCode {
         protocol,
         ..
     } = startup::prepare(args);
-    let mut input = BufReader::new(io::stdin().lock());
+    let mut input = RawInput::new();
     let mut output = BufWriter::new(protocol);
 
     loop {

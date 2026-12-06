@@ -109,34 +109,35 @@ fn a_spec_of_nothing_is_never_clean() {
 
 #[test]
 fn the_raw_bytes_are_searched() {
-    // Only in the stored bytes of a JPEG: no layer decodes a picture or reads it as text.
-    let mut jpeg = b"\xff\xd8\xff\xfe\x00\x10".to_vec();
-    jpeg.extend_from_slice(SECRET.as_bytes());
-    jpeg.extend_from_slice(b"\xff\xd9");
-    let file = page_with(
-        plain_page(),
-        &[stream(
-            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /DCTDecode",
-            &jpeg,
-        )],
-        "",
-    );
+    // Only in bytes after the end of the file: no object, stream or string holds them.
+    let mut file = page_with(plain_page(), &[], "");
+    file.extend_from_slice(format!("% {SECRET}\n").as_bytes());
     only(scan(&file, &text_spec()), Place::Bytes);
 }
 
 #[test]
 fn the_raw_bytes_are_searched_in_utf_16() {
-    let mut data = b"\xff\xd8".to_vec();
-    data.extend_from_slice(&utf16le(SECRET));
+    let mut file = page_with(plain_page(), &[], "");
+    file.extend_from_slice(&utf16le(SECRET));
+    only(scan(&file, &text_spec()), Place::Bytes);
+}
+
+#[test]
+fn the_bytes_of_a_picture_are_searched() {
+    // A JPEG behind Flate whose comment segment holds the name: the bytes of the picture, once
+    // the filters ahead of DCT are undone.
+    let mut jpeg = b"\xff\xd8\xff\xfe\x00\x0e".to_vec();
+    jpeg.extend_from_slice(SECRET.as_bytes());
+    jpeg.extend_from_slice(b"\xff\xd9");
     let file = page_with(
         plain_page(),
         &[stream(
-            "/Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /DCTDecode",
-            &data,
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter [/FlateDecode /DCTDecode]",
+            &kit::flate(&jpeg),
         )],
         "",
     );
-    only(scan(&file, &text_spec()), Place::Bytes);
+    only(scan(&file, &text_spec()), Place::Stream);
 }
 
 #[test]
@@ -354,26 +355,22 @@ fn the_objects_of_an_object_stream_are_read() {
 
 #[test]
 fn the_strings_of_content_are_searched() {
-    let content = stream(
+    // In a stream that no page draws (so that only the reading of its strings sees it, and not the
+    // reading through fonts).
+    let file = attached(
         "/Filter /FlateDecode",
         &kit::flate(b"BT /F1 12 Tf (Ola N\\157rdmann) Tj ET"),
     );
-    only(
-        scan(&page_with(content, &[], ""), &text_spec()),
-        Place::Stream,
-    );
+    only(scan(&file, &text_spec()), Place::Stream);
 }
 
 #[test]
 fn the_pieces_of_content_are_joined() {
-    let content = stream(
+    let file = attached(
         "/Filter /FlateDecode",
         &kit::flate(b"BT /F1 12 Tf [(Ol) -20 (a No) 30 (rd)] TJ (mann) Tj ET"),
     );
-    only(
-        scan(&page_with(content, &[], ""), &text_spec()),
-        Place::Stream,
-    );
+    only(scan(&file, &text_spec()), Place::Stream);
 }
 
 #[test]
@@ -631,10 +628,276 @@ fn a_string_of_content_in_utf_16_is_read_as_such() {
         .join(" ");
     let octal: String = units.iter().map(|b| format!("\\{b:03o}")).collect();
     for shown in [format!("<{hex}>"), format!("({octal})")] {
-        let content = stream(
+        let file = attached(
             "/Filter /FlateDecode",
             &kit::flate(format!("BT /F1 12 Tf {shown} Tj ET").as_bytes()),
         );
-        only(scan(&page_with(content, &[], ""), &spec), Place::Stream);
+        only(scan(&file, &spec), Place::Stream);
     }
+}
+
+// The fixes of the review of the self-check, one test each. The probes of that review, run through
+// the whole check, are in tests/selfcheck_probes.rs.
+
+fn could_not_check(v: &Verdict) -> bool {
+    matches!(v, Verdict::CouldNotCheck(_))
+}
+
+#[test]
+fn a_scrubbed_place_in_an_object_stream_is_read() {
+    // The Info dictionary is object 6, inside the object stream 5: it holds a title, so the scrub
+    // of the document data finds it.
+    let objects = b"6 0 << /Title (x) >>";
+    let file = page_with(
+        plain_page(),
+        &[stream(
+            "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+            &kit::flate(objects),
+        )],
+        " /Info 6 0 R",
+    );
+    only(scan(&file, &scrub(ScrubSet::INFO)), Place::Scrub);
+    // An empty Info there is fine.
+    let empty = page_with(
+        plain_page(),
+        &[stream(
+            "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+            &kit::flate(b"6 0 << >>"),
+        )],
+        " /Info 6 0 R",
+    );
+    assert_eq!(scan(&empty, &scrub(ScrubSet::INFO)), Verdict::Clean);
+}
+
+#[test]
+fn a_reference_into_an_object_stream_that_cannot_be_read_is_not_empty() {
+    // The object stream does not decode: what object 6 holds is not known, so the scrub cannot call
+    // the Info empty.
+    let file = page_with(
+        plain_page(),
+        &[stream(
+            "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+            b"not zlib data",
+        )],
+        " /Info 6 0 R",
+    );
+    // The stream that does not decode stops the check, and the Info counts as not empty: a finding
+    // wins over a stop.
+    only(scan(&file, &scrub(ScrubSet::INFO)), Place::Scrub);
+}
+
+#[test]
+fn every_copy_of_an_object_number_is_checked() {
+    // Object 5 (the Info) twice: the copy the table names holds a title, a later copy (after the
+    // end of the file) is empty. Neither copy is picked: the one that holds something counts.
+    let mut file = page_with(
+        plain_page(),
+        &[b"<< /Title (x) >>".to_vec()],
+        " /Info 5 0 R",
+    );
+    file.extend_from_slice(b"5 0 obj\n<< >>\nendobj\n");
+    only(scan(&file, &scrub(ScrubSet::INFO)), Place::Scrub);
+    // And the other way round.
+    let mut file = page_with(plain_page(), &[b"<< >>".to_vec()], " /Info 5 0 R");
+    file.extend_from_slice(b"5 0 obj\n<< /Title (x) >>\nendobj\n");
+    only(scan(&file, &scrub(ScrubSet::INFO)), Place::Scrub);
+}
+
+#[test]
+fn filter_parameters_given_by_reference_are_resolved() {
+    // Flate with a PNG predictor (Up on every row) whose /DecodeParms is object 6: only undoing the
+    // predictor shows the needle.
+    let row = 4;
+    let mut plain = SECRET.as_bytes().to_vec();
+    while !plain.len().is_multiple_of(row) {
+        plain.push(b' ');
+    }
+    let mut predicted = Vec::new();
+    let mut previous = vec![0u8; row];
+    for chunk in plain.chunks(row) {
+        predicted.push(2u8);
+        predicted.extend(chunk.iter().zip(&previous).map(|(b, p)| b.wrapping_sub(*p)));
+        previous = chunk.to_vec();
+    }
+    let file = page_with(
+        plain_page(),
+        &[
+            stream(
+                "/Type /EmbeddedFile /Filter /FlateDecode /DecodeParms 6 0 R",
+                &kit::flate(&predicted),
+            ),
+            format!("<< /Predictor 12 /Columns {row} >>").into_bytes(),
+        ],
+        "",
+    );
+    assert!(places(&scan(&file, &text_spec())).contains(&Place::Stream));
+    // An entry of the parameters given by reference is resolved too (object 7 is the predictor).
+    let file = page_with(
+        plain_page(),
+        &[
+            stream(
+                "/Type /EmbeddedFile /Filter /FlateDecode /DecodeParms << /Predictor 7 0 R /Columns 4 >>",
+                &kit::flate(&predicted),
+            ),
+            b"<< >>".to_vec(),
+            b"12".to_vec(),
+        ],
+        "",
+    );
+    assert!(places(&scan(&file, &text_spec())).contains(&Place::Stream));
+}
+
+#[test]
+fn an_object_header_glued_to_endobj_is_read() {
+    // `endobj6 0 obj`: the object after it still holds the needle (escaped, so only its string
+    // finds it), and the check must read it or give up.
+    let mut file = page_with(plain_page(), &[], "");
+    file.extend_from_slice(
+        b"5 0 obj\n<< >>\nendobj6 0 obj\n<< /Title (Ola N\\157rdmann) >>\nendobj\n",
+    );
+    let v = scan(&file, &text_spec());
+    assert!(
+        places(&v).contains(&Place::String) || could_not_check(&v),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn a_length_that_swallows_the_next_object_could_not_be_checked() {
+    // Stream 5's /Length runs over object 6 up to object 6's own endstream.
+    let inner = stream(
+        "/Type /EmbeddedFile /Filter /FlateDecode",
+        &kit::flate(SECRET.as_bytes()),
+    );
+    let mut body = b"x".to_vec();
+    body.extend_from_slice(b"\nendstream\nendobj\n6 0 obj\n");
+    body.extend_from_slice(&inner[..inner.len() - b"\nendstream".len()]);
+    let file = page_with(plain_page(), &[stream("/Type /EmbeddedFile", &body)], "");
+    assert_eq!(
+        scan(&file, &text_spec()),
+        Verdict::CouldNotCheck(Unchecked::BadStream)
+    );
+}
+
+#[test]
+fn data_after_the_end_of_compressed_data_could_not_be_checked() {
+    let mut data = kit::flate(b"nothing here");
+    data.extend_from_slice(b"more data that no reader looks at");
+    let file = attached("/Filter /FlateDecode", &data);
+    assert_eq!(
+        scan(&file, &text_spec()),
+        Verdict::CouldNotCheck(Unchecked::BadStream)
+    );
+}
+
+#[test]
+fn rich_text_is_read_with_its_tags_out() {
+    let file = page_with(
+        plain_page(),
+        &[b"<< /Type /Annot /Subtype /Text /RC (<p>Ola <b>Nord</b>mann</p>) >>".to_vec()],
+        "",
+    );
+    only(scan(&file, &text_spec()), Place::String);
+}
+
+#[test]
+fn xfa_and_utf_16_xml_are_read_with_their_markup_out() {
+    let xfa = b"<?xml version=\"1.0\"?><xfa:datasets><name>Ola&#32;Nordmann</name></xfa:datasets>";
+    let file = page_with(plain_page(), &[stream("", xfa)], "");
+    assert!(places(&scan(&file, &text_spec())).contains(&Place::Stream));
+    let mut utf16 = vec![0xFF, 0xFE];
+    utf16.extend(utf16le(
+        "<x:xmpmeta><dc:creator>Ola <b/>Nordmann</dc:creator></x:xmpmeta>",
+    ));
+    let file = page_with(
+        plain_page(),
+        &[stream("/Type /Metadata /Subtype /XML", &utf16)],
+        "",
+    );
+    assert!(places(&scan(&file, &text_spec())).contains(&Place::Stream));
+}
+
+#[test]
+fn the_scrub_also_covers_launch_actions_attachment_annotations_and_widgets() {
+    for (dict, set) in [
+        ("<< /S /Launch /F (cmd.exe) >>", ScrubSet::SCRIPTS),
+        (
+            "<< /Type /Annot /Subtype /FileAttachment /Contents () >>",
+            ScrubSet::ATTACHMENTS,
+        ),
+        ("<< /Subtype /Widget /V (x) >>", ScrubSet::FIELD_VALUES),
+        ("<< /T (a) /V (x) >>", ScrubSet::FIELD_VALUES),
+    ] {
+        let file = page_with(plain_page(), &[dict.as_bytes().to_vec()], "");
+        only(scan(&file, &scrub(set)), Place::Scrub);
+    }
+}
+
+#[test]
+fn a_text_needle_that_is_not_text_refuses_the_spec() {
+    let spec = CheckSpec {
+        needles: vec![Needle {
+            kind: NeedleKind::Text,
+            bytes: vec![0xFF, 0xFE, b'a'],
+        }],
+        ..CheckSpec::default()
+    };
+    assert_eq!(
+        scan(&page_with(plain_page(), &[], ""), &spec),
+        Verdict::CouldNotCheck(Unchecked::BadStructure)
+    );
+}
+
+/// The cases of the corpus for the places the first self-check did not read through fonts: the
+/// bytes and structure layers alone find each.
+#[test]
+fn text_outside_the_page_text_is_read_through_its_fonts() {
+    for (name, place) in [
+        ("font-differences-unused.plain", Place::Name),
+        ("annot-appearance-glyph-codes.plain", Place::FontText),
+        ("form-winansi-undrawn.plain", Place::FontText),
+        ("text-compatibility.plain", Place::String),
+    ] {
+        let case = kit::redact::corpus_cases()
+            .into_iter()
+            .find(|c| c.name == name)
+            .expect("the corpus has the case");
+        let v = scan(&case.pdf, &case.marks.check_spec());
+        assert!(places(&v).contains(&place), "{name}: {v:?}");
+    }
+}
+
+#[test]
+fn a_literal_string_of_content_that_does_not_end_could_not_be_checked() {
+    // What follows the open string cannot be read as content, so it is not called clean.
+    let file = page_with(stream("", b"BT (no end to this"), &[], "");
+    assert_eq!(
+        scan(&file, &text_spec()),
+        Verdict::CouldNotCheck(Unchecked::BadStream)
+    );
+}
+
+#[test]
+fn texts_are_compared_in_nfkc() {
+    // The needle in mathematical sans-serif letters (compatibility forms that NFKC folds to the
+    // plain letters), in a UTF-16 string.
+    let math: String = SECRET
+        .chars()
+        .map(|c| match c {
+            'A'..='Z' => char::from_u32(0x1D5A0 + (c as u32 - 'A' as u32)).unwrap(),
+            'a'..='z' => char::from_u32(0x1D5BA + (c as u32 - 'a' as u32)).unwrap(),
+            c => c,
+        })
+        .collect();
+    let hex: String = [0xFEu8, 0xFF]
+        .into_iter()
+        .chain(math.encode_utf16().flat_map(|u| u.to_be_bytes()))
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let file = page_with(
+        plain_page(),
+        &[format!("<< /Title <{hex}> >>").into_bytes()],
+        "",
+    );
+    only(scan(&file, &text_spec()), Place::String);
 }

@@ -93,21 +93,26 @@ fn scan_into(
     file: &[u8],
     spec: &CheckSpec,
     report: &mut Report,
-) -> (bytes::Needles, Option<structure::Facts>) {
-    let needles = bytes::Needles::prepare(spec);
+) -> Option<(bytes::Needles, structure::Facts)> {
     if spec.is_empty() {
         // A check that looks for nothing would call anything clean.
         report.stop(Unchecked::BadStructure);
-        return (needles, None);
+        return None;
     }
+    let needles = match bytes::Needles::prepare(spec) {
+        Ok(n) => n,
+        Err(why) => {
+            report.stop(why);
+            return None;
+        }
+    };
     if file.len() > MAX_CHECKED_BYTES {
         report.stop(Unchecked::TooLarge);
-        return (needles, None);
+        return None;
     }
     let mut budget = bytes::Budget::for_file(file.len());
     let facts = structure::read(file, &needles, spec, report, &mut budget);
-    let readable = !facts.encrypted;
-    (needles, readable.then_some(facts))
+    (!facts.encrypted).then_some((needles, facts))
 }
 
 /// The whole check: [`scan`], then the file as PDFium reads it. `progress` is told the number of
@@ -119,8 +124,7 @@ pub fn check(
     progress: &mut dyn FnMut(u32),
 ) -> Verdict {
     let mut report = Report::default();
-    let (needles, facts) = scan_into(file, spec, &mut report);
-    if let Some(facts) = facts {
+    if let Some((needles, facts)) = scan_into(file, spec, &mut report) {
         objects::check(pdfium, file, &needles, spec, &facts, &mut report, progress);
     }
     report.verdict()

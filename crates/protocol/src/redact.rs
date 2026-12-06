@@ -314,10 +314,13 @@ pub enum Place {
     Scrub = 14,
     /// The file has more than one revision, where the scrub asked for one.
     Revision = 15,
+    /// Text that a content stream shows, read through its fonts (ToUnicode, the simple encodings,
+    /// `/Differences`), outside what PDFium reads as page text: appearances, forms, unused fonts.
+    FontText = 16,
 }
 
 impl Place {
-    pub const ALL: [Place; 15] = [
+    pub const ALL: [Place; 16] = [
         Place::Bytes,
         Place::Stream,
         Place::String,
@@ -333,6 +336,7 @@ impl Place {
         Place::RegionNotCovered,
         Place::Scrub,
         Place::Revision,
+        Place::FontText,
     ];
 
     pub fn from_u8(v: u8) -> Result<Place, ProtocolError> {
@@ -359,6 +363,7 @@ impl Place {
             Place::RegionNotCovered => "region_not_covered",
             Place::Scrub => "scrub",
             Place::Revision => "revision",
+            Place::FontText => "font_text",
         }
     }
 }
@@ -402,10 +407,13 @@ pub enum Unchecked {
     Region = 11,
     /// The work had no end within the limits of the check.
     TooMuchWork = 12,
+    /// Text in a font that cannot be read (no ToUnicode and an encoding that is not known, or codes
+    /// a font cannot map where the needle could be).
+    Font = 13,
 }
 
 impl Unchecked {
-    pub const ALL: [Unchecked; 12] = [
+    pub const ALL: [Unchecked; 13] = [
         Unchecked::Encrypted,
         Unchecked::UnknownFilter,
         Unchecked::BadStream,
@@ -418,6 +426,7 @@ impl Unchecked {
         Unchecked::Image,
         Unchecked::Region,
         Unchecked::TooMuchWork,
+        Unchecked::Font,
     ];
 
     pub fn from_u8(v: u8) -> Result<Unchecked, ProtocolError> {
@@ -441,6 +450,7 @@ impl Unchecked {
             Unchecked::Image => "image",
             Unchecked::Region => "region",
             Unchecked::TooMuchWork => "too_much_work",
+            Unchecked::Font => "font",
         }
     }
 }

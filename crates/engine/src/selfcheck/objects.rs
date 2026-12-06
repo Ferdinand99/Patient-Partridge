@@ -338,13 +338,19 @@ fn annotations(
         // SAFETY: the index is below the count; the handle is closed below.
         let annot = unsafe { b.FPDFPage_GetAnnot(page, i) };
         if annot.is_null() {
+            // An entry PDFium does not hand out could hold text a viewer shows.
+            report.stop(Unchecked::Pdfium);
             continue;
         }
         if !needles.texts.is_empty() {
             for (key, place) in ANNOT_KEYS {
                 // SAFETY: a first call with no buffer asks for the length in bytes.
                 let len = unsafe { b.FPDFAnnot_GetStringValue(annot, key, ptr::null_mut(), 0) };
-                if len <= 2 || len > 64 * 1024 * 1024 {
+                if len <= 2 {
+                    continue;
+                }
+                if len > 64 * 1024 * 1024 {
+                    report.stop(Unchecked::Pdfium);
                     continue;
                 }
                 let mut units = vec![0u16; (len as usize).div_ceil(2)];
@@ -353,6 +359,7 @@ fn annotations(
                     b.FPDFAnnot_GetStringValue(annot, key, units.as_mut_ptr(), len as c_ulong)
                 };
                 if got != len {
+                    report.stop(Unchecked::Pdfium);
                     continue;
                 }
                 units.pop();
@@ -620,7 +627,8 @@ fn image(
         report.stop(Unchecked::Image);
         return;
     }
-    // An image with a mask: PDFium's samples leave the mask out. It is known by its stored data.
+    // PDFium's samples leave a mask out, so only an image that is known to have none (by its
+    // stored data, see `Facts::unmasked`) is compared by its samples; any other is not checked.
     let len = unsafe { b.FPDFImageObj_GetImageDataRaw(object, ptr::null_mut(), 0) } as usize;
     let mut raw = vec![0u8; len];
     if len > 0 {
@@ -633,7 +641,7 @@ fn image(
         }
     }
     let digest = ring::digest::digest(&ring::digest::SHA256, &raw);
-    if facts.masked.contains(digest.as_ref()) {
+    if !facts.unmasked.contains(digest.as_ref()) {
         report.stop(Unchecked::Image);
         return;
     }

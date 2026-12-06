@@ -77,6 +77,7 @@ pub fn describe_unchecked(why: Unchecked) -> &'static str {
         Unchecked::Image => "an image in a redacted region could not be compared",
         Unchecked::Region => "a redacted region could not be checked",
         Unchecked::TooMuchWork => "the check would take too long",
+        Unchecked::Font => "text in a font that cannot be read could hold what was to be removed",
     }
 }
 

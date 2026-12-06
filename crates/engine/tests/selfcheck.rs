@@ -60,7 +60,8 @@ fn the_text_of_a_page_is_read_through_its_fonts() {
             ..CheckSpec::default()
         },
     );
-    assert_eq!(places(&v), vec![Place::PageText], "{v:?}");
+    // PDFium reads it as page text (the reading through fonts of the structure layer finds it too).
+    assert!(places(&v).contains(&Place::PageText), "{v:?}");
 }
 
 #[test]

@@ -1936,18 +1936,53 @@ pub fn read_frame_limited<R: Read>(
     // Do not trust the announced length for the allocation. Room is made for one chunk at a time,
     // and only after the chunk before it has arrived in full, so a peer that announces 128 MiB
     // and sends nothing costs one chunk, and memory use follows the bytes that really came.
+    // A frame may hold a secret (a password, the needles of a redaction): when the buffer has to
+    // grow, the bytes are copied into the new room by hand and the old room is overwritten, so
+    // that no copy of the frame stays behind in memory that was let go of. The room doubles, so the
+    // copies cost no more than the bytes once more.
     let mut payload: Vec<u8> = Vec::new();
     let mut left = len;
     while left > 0 {
         let chunk = left.min(READ_CHUNK);
-        payload.reserve(chunk);
-        let read = r.by_ref().take(chunk as u64).read_to_end(&mut payload)?;
-        if read != chunk {
+        let need = payload.len() + chunk;
+        if need > payload.capacity() {
+            let room = need.max(payload.capacity() * 2).min(len);
+            let mut bigger = Vec::with_capacity(room);
+            bigger.extend_from_slice(&payload);
+            wipe_bytes(&mut payload);
+            payload = bigger;
+        }
+        let start = payload.len();
+        payload.resize(need, 0);
+        let filled = match read_full(r, &mut payload[start..]) {
+            Ok(n) => n,
+            Err(e) => {
+                wipe_bytes(&mut payload);
+                return Err(e);
+            }
+        };
+        if filled != chunk {
+            payload.truncate(start);
+            wipe_bytes(&mut payload);
             return Err(ProtocolError::Truncated);
         }
         left -= chunk;
     }
     Ok(Some(payload))
+}
+
+/// Reads until `buf` is full or the reader ends; how many bytes were read.
+fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize, ProtocolError> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(got)
 }
 
 /// How much room `read_frame` makes at a time while a frame arrives.

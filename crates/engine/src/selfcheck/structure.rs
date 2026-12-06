@@ -2,17 +2,22 @@
 //! be carved out of the bytes and every object of an object stream, their strings, names and keys,
 //! the decoded data of their streams (and the strings shown in content streams), the hashes of
 //! images (also inline images), the trailers and the revisions, and the places a scrub empties.
+//! Then the text that content streams show is read through their fonts (with the reader of
+//! `partridge_pdftext`, shared with the verifier), also where PDFium's page text does not look:
+//! appearances, forms that are listed and not drawn, forms that nothing uses.
 //!
 //! What cannot be read is "could not check" and the reading goes on where it can: a finding is
 //! never lost because another part of the file could not be read.
 
 use std::collections::{HashMap, HashSet};
 
+use partridge_pdftext::fold::{could_match, strip_markup};
+use partridge_pdftext::{fonts, pdfobj, textdec};
 use partridge_protocol::{CheckSpec, Place, ScrubSet, Unchecked};
 
 use super::bytes::{
-    carve, decode, find, fold, literal_string, parse_value, pdfdoc_decode, Budget, Carved, Decoded,
-    Dict, Needles, Obj,
+    carve, decode, find, fold, fold_gaps, literal_string, parse_value, pdfdoc_decode, Budget,
+    Carved, Decoded, Dict, Needles, Obj, GAP_MARK,
 };
 use super::Report;
 use crate::metadata::{is_space, skip_space, token};
@@ -20,16 +25,24 @@ use crate::metadata::{is_space, skip_space, token};
 /// How deep files inside files are followed (an attached PDF inside an attached PDF...).
 const MAX_NESTING: usize = 3;
 
+/// The most candidates for the end of one inline image whose end the check cannot tell.
+const MAX_INLINE_ENDS: usize = 16;
+
 /// What the reading found out about the file, for the other layers.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Facts {
     /// A trailer names an `/Encrypt` dictionary: strings and streams are not readable here.
     pub encrypted: bool,
-    /// The SHA-256 of the stored data of every image that has a mask (`/SMask`, `/Mask`,
-    /// `/SMaskInData`) or is one (`/ImageMask`): PDFium hands out the samples of an image without
-    /// its mask, so the regions cannot compare such an image with a colour.
-    pub masked: HashSet<Vec<u8>>,
+    /// The SHA-256 of the stored data of every image that is known to have no mask (no `/SMask`,
+    /// `/Mask`, `/SMaskInData`, and not a stencil). Only such an image may be compared with the
+    /// fill colour by its samples (PDFium hands out the samples without the mask); any other image
+    /// in a region could not be checked.
+    pub unmasked: HashSet<Vec<u8>>,
 }
+
+/// Every object by its number: all the copies the file holds (in its body and in its object
+/// streams), so that a rule holds for every copy and none is picked.
+type Index = HashMap<u32, Vec<Obj>>;
 
 /// Reads `file` and reports what it finds into `report`.
 pub(crate) fn read(
@@ -61,30 +74,50 @@ pub(crate) fn read(
         spec,
         report,
         budget,
-        index: HashMap::new(),
-        masked: HashSet::new(),
+        index: Index::new(),
+        objstm_failed: false,
+        unmasked: HashSet::new(),
     };
-    // Every object, also those inside object streams, by number (the last one read wins, as in
-    // a file that was updated). The index resolves references of the scrub's rules.
-    let mut inner: Vec<Obj> = Vec::new();
+    // Every object of the body by its number, first; the object streams are decoded with that
+    // index (their filters and parameters may be references), and their objects are added to it.
+    for object in &carving.objects {
+        reader
+            .index
+            .entry(object.num)
+            .or_default()
+            .push(object.value.clone());
+    }
+    let mut inner: Vec<(u32, Obj)> = Vec::new();
     for object in &carving.objects {
         if let (Some((s, e)), Obj::Dict(dict)) = (object.data, &object.value) {
             if dict.is_name(b"Type", b"ObjStm") {
-                match decode(dict, &file[s..e], reader.budget) {
+                let decoded = reader
+                    .resolved_filters(dict, 0)
+                    .and_then(|d| decode(&d, &file[s..e], reader.budget));
+                match decoded {
                     Ok(Decoded::Data(data)) => match object_stream(dict, &data, reader.budget) {
                         Ok(objects) => inner.extend(objects),
-                        Err(why) => reader.report.stop(why),
+                        Err(why) => {
+                            reader.objstm_failed = true;
+                            reader.report.stop(why);
+                        }
                     },
-                    Ok(Decoded::Picture(_)) => reader.report.stop(Unchecked::BadStructure),
-                    Err(why) => reader.report.stop(why),
+                    Ok(Decoded::Picture(_)) => {
+                        reader.objstm_failed = true;
+                        reader.report.stop(Unchecked::BadStructure);
+                    }
+                    Err(why) => {
+                        reader.objstm_failed = true;
+                        reader.report.stop(why);
+                    }
                 }
             }
         }
     }
-    for object in &carving.objects {
-        reader.index.insert(object.num, object.value.clone());
+    for (num, value) in &inner {
+        reader.index.entry(*num).or_default().push(value.clone());
     }
-    for value in &inner {
+    for (_, value) in &inner {
         reader.walk(value, 0);
     }
     for object in &carving.objects {
@@ -133,7 +166,7 @@ pub(crate) fn read(
     if facts.encrypted {
         reader.report.stop(Unchecked::Encrypted);
     }
-    facts.masked = std::mem::take(&mut reader.masked);
+    facts.unmasked = std::mem::take(&mut reader.unmasked);
     if spec.scrub.contains(ScrubSet::ONE_REVISION) {
         let outside = |word: &[u8]| {
             let mut n = 0;
@@ -149,15 +182,101 @@ pub(crate) fn read(
         let startxrefs = outside(b"startxref");
         let ends = outside(b"%%EOF");
         let prev = all_trailers.iter().any(|t| t.get(b"Prev").is_some());
-        if startxrefs > 1 || ends > 1 || all_trailers.len() > 1 || prev {
+        // An object number that the body holds twice is an earlier version of the object.
+        let mut seen = HashSet::new();
+        let twice = carving.objects.iter().any(|o| !seen.insert(o.num));
+        if startxrefs > 1 || ends > 1 || all_trailers.len() > 1 || prev || twice {
             reader.report.found(Place::Revision, None);
         }
+    }
+    if !facts.encrypted && !needles.texts.is_empty() {
+        through_fonts(file, &mut reader);
     }
     facts
 }
 
-/// The objects of an object stream, in its order.
-fn object_stream(dict: &Dict, data: &[u8], budget: &mut Budget) -> Result<Vec<Obj>, Unchecked> {
+/// The text that content streams show, read through their fonts: page contents, forms (drawn or
+/// not, appearances among them), tiling patterns and the glyph procedures of Type 3 fonts. The
+/// verifier reads text the same way (`partridge_pdftext::textdec`). A font that cannot be read, or
+/// codes a font cannot map where the needle could be, is "could not check".
+fn through_fonts(file: &[u8], reader: &mut Reader<'_>) {
+    let doc = pdfobj::Doc::scan(file);
+    let resolver = textdec::Resolver::new(&doc);
+    let mut content: HashSet<u32> = HashSet::new();
+    for (page, _) in doc.pages() {
+        match doc.dget(&page.value, "Contents") {
+            pdfobj::Obj::Array(items) => {
+                for i in items {
+                    if let pdfobj::Obj::Ref(n) = i {
+                        content.insert(*n);
+                    }
+                }
+            }
+            _ => {
+                if let Some(pdfobj::Obj::Ref(n)) = page.value.get("Contents") {
+                    content.insert(*n);
+                }
+            }
+        }
+    }
+    for e in doc.entries() {
+        if let Some(pdfobj::Obj::Dict(procs)) = Some(doc.dget(&e.value, "CharProcs")) {
+            for (_, v) in procs {
+                if let pdfobj::Obj::Ref(n) = v {
+                    content.insert(*n);
+                }
+            }
+        }
+    }
+    for e in doc.entries() {
+        if e.stream.is_none() {
+            continue;
+        }
+        let form = e.value.get("Subtype").and_then(pdfobj::Obj::name) == Some("Form");
+        let pattern = e.value.get("PatternType").and_then(pdfobj::Obj::int) == Some(1);
+        if !(form || pattern || content.contains(&e.num)) {
+            continue;
+        }
+        if reader.budget.spend(1).is_err() {
+            reader.report.stop(Unchecked::TooMuchWork);
+            return;
+        }
+        let Some(decoded) = doc.stream_data(e) else {
+            continue;
+        };
+        if decoded.problem.is_some() || decoded.stopped_at.is_some() {
+            // The check's own reader of streams reports why it could not be decoded.
+            continue;
+        }
+        let pieces = textdec::pieces(&decoded.data);
+        if !pieces
+            .iter()
+            .any(|p| matches!(p, textdec::Piece::Show { .. }))
+        {
+            continue;
+        }
+        let read = textdec::decode(&doc, &resolver, Some(e), &pieces);
+        if !read.problems.is_empty() {
+            reader.report.stop(Unchecked::Font);
+        }
+        for variant in &read.variants {
+            let mut texts: Vec<&[char]> = vec![&variant.text];
+            if let Some(o) = &variant.ordered {
+                texts.push(o);
+            }
+            for text in texts {
+                reader.search_gapped(text, variant.cleared);
+            }
+        }
+    }
+}
+
+/// The objects of an object stream, by their numbers, in its order.
+fn object_stream(
+    dict: &Dict,
+    data: &[u8],
+    budget: &mut Budget,
+) -> Result<Vec<(u32, Obj)>, Unchecked> {
     let n = dict.int(b"N").ok_or(Unchecked::BadStructure)?;
     let first = dict.int(b"First").ok_or(Unchecked::BadStructure)?;
     let (Ok(n), Ok(first)) = (usize::try_from(n), usize::try_from(first)) else {
@@ -167,21 +286,26 @@ fn object_stream(dict: &Dict, data: &[u8], budget: &mut Budget) -> Result<Vec<Ob
         return Err(Unchecked::BadStructure);
     }
     let mut pos = 0;
-    let mut offsets = Vec::with_capacity(n);
+    let mut heads = Vec::with_capacity(n);
+    let number = |t: Option<&[u8]>| -> Option<u64> { std::str::from_utf8(t?).ok()?.parse().ok() };
     for _ in 0..n {
-        let _num = token(data, &mut pos).ok_or(Unchecked::BadStructure)?;
-        let off: usize = token(data, &mut pos)
-            .and_then(|t| std::str::from_utf8(t).ok()?.parse().ok())
-            .ok_or(Unchecked::BadStructure)?;
-        offsets.push(off);
+        let num = number(token(data, &mut pos)).ok_or(Unchecked::BadStructure)?;
+        let off = number(token(data, &mut pos)).ok_or(Unchecked::BadStructure)?;
+        let (Ok(num), Ok(off)) = (u32::try_from(num), usize::try_from(off)) else {
+            return Err(Unchecked::BadStructure);
+        };
+        heads.push((num, off));
     }
     let mut out = Vec::with_capacity(n);
-    for off in offsets {
+    for (num, off) in heads {
         let mut pos = first.checked_add(off).ok_or(Unchecked::BadStructure)?;
         if pos > data.len() {
             return Err(Unchecked::BadStructure);
         }
-        out.push(parse_value(data, &mut pos, budget).ok_or(Unchecked::BadStructure)?);
+        out.push((
+            num,
+            parse_value(data, &mut pos, budget).ok_or(Unchecked::BadStructure)?,
+        ));
     }
     Ok(out)
 }
@@ -191,8 +315,10 @@ struct Reader<'a> {
     spec: &'a CheckSpec,
     report: &'a mut Report,
     budget: &'a mut Budget,
-    index: HashMap<u32, Obj>,
-    masked: HashSet<Vec<u8>>,
+    index: Index,
+    /// An object stream could not be read: an object that is not in the index may be in it.
+    objstm_failed: bool,
+    unmasked: HashSet<Vec<u8>>,
 }
 
 /// True for the dictionary of an image that has a mask or is one.
@@ -212,7 +338,7 @@ fn sha256(data: &[u8]) -> Vec<u8> {
 
 /// The keys a scrub empties, and the part of the scrub each belongs to. `/V` and `/DV` count in
 /// form fields only (see [`is_field`]).
-const SCRUB_KEYS: [(&[u8], ScrubSet); 13] = [
+const SCRUB_KEYS: [(&[u8], ScrubSet); 15] = [
     (b"Metadata", ScrubSet::METADATA),
     (b"Outlines", ScrubSet::OUTLINES),
     (b"StructTreeRoot", ScrubSet::STRUCTURE),
@@ -220,39 +346,125 @@ const SCRUB_KEYS: [(&[u8], ScrubSet); 13] = [
     (b"PieceInfo", ScrubSet::PIECE_INFO),
     (b"EmbeddedFiles", ScrubSet::ATTACHMENTS),
     (b"AF", ScrubSet::ATTACHMENTS),
+    (b"EF", ScrubSet::ATTACHMENTS),
     (b"JavaScript", ScrubSet::SCRIPTS),
     (b"JS", ScrubSet::SCRIPTS),
     (b"AA", ScrubSet::SCRIPTS),
     (b"OpenAction", ScrubSet::SCRIPTS),
     (b"RC", ScrubSet::RICH_TEXT),
     (b"V", ScrubSet::FIELD_VALUES),
+    (b"DV", ScrubSet::FIELD_VALUES),
 ];
 
-/// A dictionary of a form field: it has a field type, a parent, or a name and kids.
+/// The keys whose string is markup (rich text): compared with the tags taken out and the
+/// references undone too.
+const MARKUP_KEYS: [&[u8]; 3] = [b"RC", b"RV", b"DS"];
+
+/// A dictionary of a form field or of a widget: a field type, a parent, the subtype of a widget, or
+/// a name with kids or a value (a field and its widget merged at the top of the form).
 fn is_field(dict: &Dict) -> bool {
     dict.get(b"FT").is_some()
         || dict.get(b"Parent").is_some()
-        || (dict.get(b"T").is_some() && dict.get(b"Kids").is_some())
+        || dict.is_name(b"Subtype", b"Widget")
+        || (dict.get(b"T").is_some()
+            && (dict.get(b"Kids").is_some()
+                || dict.get(b"V").is_some()
+                || dict.get(b"DV").is_some()))
+}
+
+/// The scrub that a dictionary itself is a place of: an action that launches a program or runs a
+/// script, an attachment (a file attachment annotation, an embedded file).
+fn scrubbed_kind(dict: &Dict) -> Option<ScrubSet> {
+    if dict.is_name(b"S", b"Launch") || dict.is_name(b"S", b"JavaScript") {
+        return Some(ScrubSet::SCRIPTS);
+    }
+    if dict.is_name(b"Subtype", b"FileAttachment") || dict.is_name(b"Type", b"EmbeddedFile") {
+        return Some(ScrubSet::ATTACHMENTS);
+    }
+    None
+}
+
+fn is_empty_direct(value: &Obj) -> bool {
+    match value {
+        Obj::Null => true,
+        Obj::Str(s) => s.is_empty(),
+        Obj::Array(a) => a.is_empty(),
+        Obj::Dict(d) => d.0.is_empty(),
+        _ => false,
+    }
 }
 
 impl Reader<'_> {
-    /// True for a value that holds nothing: null, an empty string, array or dictionary, a
-    /// reference to one of them or to an object the file does not have.
+    /// True for a value that holds nothing: null, an empty string, array or dictionary, or a
+    /// reference whose every copy is one of them. A reference to an object the file does not have
+    /// is null; one the check cannot tell (an object stream could not be read) is not empty.
     fn is_empty(&self, value: &Obj) -> bool {
-        let resolved = match value {
+        match value {
             Obj::Ref(n, _) => match self.index.get(n) {
-                Some(v) => v,
-                None => return true,
+                Some(copies) => copies.iter().all(is_empty_direct),
+                None => !self.objstm_failed,
             },
-            v => v,
-        };
-        match resolved {
-            Obj::Null => true,
-            Obj::Str(s) => s.is_empty(),
-            Obj::Array(a) => a.is_empty(),
-            Obj::Dict(d) => d.0.is_empty(),
-            _ => false,
+            v => is_empty_direct(v),
         }
+    }
+
+    /// The value a reference stands for in the filters of a stream: the one copy of the object, or
+    /// null when the file has none. Copies that differ, or an object stream that could not be
+    /// read, are a filter the check does not know. In a file inside a stream (`nested` > 0) the
+    /// references are not this file's: they are not known either.
+    fn resolve_for_filters(&self, value: &Obj, nested: usize) -> Result<Obj, Unchecked> {
+        let Obj::Ref(n, _) = value else {
+            return Ok(value.clone());
+        };
+        if nested > 0 {
+            return Err(Unchecked::UnknownFilter);
+        }
+        match self.index.get(n) {
+            None if self.objstm_failed => Err(Unchecked::UnknownFilter),
+            None => Ok(Obj::Null),
+            Some(copies) if copies.windows(2).all(|w| w[0] == w[1]) => {
+                let v = copies[0].clone();
+                if matches!(v, Obj::Ref(..)) {
+                    // A reference to a reference: no reader follows that for a filter.
+                    Err(Unchecked::UnknownFilter)
+                } else {
+                    Ok(v)
+                }
+            }
+            Some(_) => Err(Unchecked::UnknownFilter),
+        }
+    }
+
+    /// The dictionary of a stream with its `/Filter` and `/DecodeParms` (and their entries, and the
+    /// entries of the parameter dictionaries) resolved.
+    fn resolved_filters(&self, dict: &Dict, nested: usize) -> Result<Dict, Unchecked> {
+        let mut out = dict.clone();
+        for (key, value) in out.0.iter_mut() {
+            if !matches!(key.as_slice(), b"Filter" | b"F" | b"DecodeParms" | b"DP") {
+                continue;
+            }
+            let mut v = self.resolve_for_filters(value, nested)?;
+            match &mut v {
+                Obj::Array(items) => {
+                    for item in items.iter_mut() {
+                        *item = self.resolve_for_filters(item, nested)?;
+                        if let Obj::Dict(d) = item {
+                            for (_, pv) in d.0.iter_mut() {
+                                *pv = self.resolve_for_filters(pv, nested)?;
+                            }
+                        }
+                    }
+                }
+                Obj::Dict(d) => {
+                    for (_, pv) in d.0.iter_mut() {
+                        *pv = self.resolve_for_filters(pv, nested)?;
+                    }
+                }
+                _ => {}
+            }
+            *value = v;
+        }
+        Ok(out)
     }
 
     fn object(&mut self, file: &[u8], object: &Carved, depth: usize) {
@@ -263,12 +475,15 @@ impl Reader<'_> {
         let stored = &file[s..e];
         let image = dict.is_name(b"Subtype", b"Image");
         if image {
-            if has_mask(dict) {
-                self.masked.insert(sha256(stored));
+            if !has_mask(dict) {
+                self.unmasked.insert(sha256(stored));
             }
             self.image(stored, None);
         }
-        let decoded = match decode(dict, stored, self.budget) {
+        let decoded = self
+            .resolved_filters(dict, depth)
+            .and_then(|d| decode(&d, stored, self.budget));
+        let decoded = match decoded {
             Ok(d) => d,
             Err(why) => {
                 self.report.stop(why);
@@ -277,6 +492,14 @@ impl Reader<'_> {
         };
         match decoded {
             Decoded::Picture(before) => {
+                // The bytes of the picture (a JPEG behind the filters ahead of it) hold its comment,
+                // EXIF and XMP segments as they are.
+                self.search_bytes(&before, Place::Stream);
+                if let Some(at) =
+                    find(&before, b"<x:xmpmeta", 0).or_else(|| find(&before, b"<?xpacket", 0))
+                {
+                    self.xml(&before[at..]);
+                }
                 if image {
                     self.picture(stored, &before);
                 } else {
@@ -375,6 +598,41 @@ impl Reader<'_> {
         }
     }
 
+    /// Text read through fonts, whose codes a font could not map are gaps: a needle found as it is
+    /// is a finding; one that could be there behind gaps is "could not check", unless another
+    /// reading of the same fonts mapped every code (`cleared`).
+    fn search_gapped(&mut self, text: &[char], cleared: bool) {
+        let folded = fold_gaps(text);
+        if self.budget.spend(folded.len() as u64).is_err() {
+            self.report.stop(Unchecked::TooMuchWork);
+            return;
+        }
+        let plain: String = folded.iter().filter(|c| **c != GAP_MARK).collect();
+        let exact: String = folded.iter().collect();
+        let mut found_any = Vec::new();
+        for i in self.needles.find_folded(&exact) {
+            found_any.push(i);
+            self.report
+                .found(Place::FontText, Some(self.needles.texts[i].kind));
+        }
+        if cleared || !folded.contains(&GAP_MARK) {
+            return;
+        }
+        let gapped: Vec<char> = folded
+            .iter()
+            .map(|c| if *c == GAP_MARK { fonts::GAP } else { *c })
+            .collect();
+        for (i, needle) in self.needles.texts.iter().enumerate() {
+            if found_any.contains(&i) || needle.folded.0.is_empty() {
+                continue;
+            }
+            let pat: Vec<char> = needle.folded.0.chars().collect();
+            if could_match(&gapped, &pat) || plain.contains(needle.folded.0.as_str()) {
+                self.report.stop(Unchecked::Font);
+            }
+        }
+    }
+
     /// The bytes of a string or a name, as text in every way a reader may take them.
     fn search_forms(&mut self, bytes: &[u8], place: Place) {
         self.search_bytes(bytes, place);
@@ -384,6 +642,14 @@ impl Reader<'_> {
                 let undone = percent_decode(&text);
                 self.search_text(&undone, place);
             }
+        }
+    }
+
+    /// A string that is markup (rich text): also with its tags out and its references undone.
+    fn search_markup(&mut self, bytes: &[u8]) {
+        for text in text_forms(bytes) {
+            let bare = strip_markup(&text, "");
+            self.search_text(&bare, Place::String);
         }
     }
 
@@ -416,6 +682,11 @@ impl Reader<'_> {
 
     fn walk_dict(&mut self, dict: &Dict, depth: usize) {
         let field = is_field(dict);
+        if let Some(part) = scrubbed_kind(dict) {
+            if self.spec.scrub.contains(part) {
+                self.report.found(Place::Scrub, None);
+            }
+        }
         for (key, value) in &dict.0 {
             self.search_forms(key, Place::Name);
             for (name, part) in SCRUB_KEYS {
@@ -427,33 +698,59 @@ impl Reader<'_> {
                     self.report.found(Place::Scrub, None);
                 }
             }
-            if key.as_slice() == b"DV"
-                && field
-                && self.spec.scrub.contains(ScrubSet::FIELD_VALUES)
-                && !self.is_empty(value)
-            {
-                self.report.found(Place::Scrub, None);
+            if MARKUP_KEYS.contains(&key.as_slice()) {
+                if let Obj::Str(s) = value {
+                    self.search_markup(s);
+                }
+            }
+            if key.as_slice() == b"Differences" {
+                self.differences(value);
             }
             self.walk(value, depth);
         }
     }
 
-    /// XMP and other XML: the text with character references undone, with and without the tags.
-    fn xml(&mut self, data: &[u8]) {
-        let text = String::from_utf8_lossy(data);
-        let undone = xml_entities(&text);
-        self.search_text(&undone, Place::Stream);
-        let mut bare = String::with_capacity(undone.len());
-        let mut in_tag = false;
-        for c in undone.chars() {
-            match c {
-                '<' => in_tag = true,
-                '>' => in_tag = false,
-                c if !in_tag => bare.push(c),
-                _ => {}
-            }
+    /// The glyph names of a `/Differences` array, read as the characters they stand for and joined
+    /// in their order: a font that nothing draws with still names them.
+    fn differences(&mut self, value: &Obj) {
+        let Obj::Array(items) = value else {
+            return;
+        };
+        let text: String = items
+            .iter()
+            .filter_map(|i| match i {
+                Obj::Name(n) => std::str::from_utf8(n).ok().and_then(fonts::glyph_char),
+                _ => None,
+            })
+            .collect();
+        if !text.is_empty() {
+            self.search_text(&text, Place::Name);
         }
-        self.search_text(&bare, Place::Stream);
+    }
+
+    /// XMP, XFA and other XML (in UTF-8 or, by its byte order mark, UTF-16): the text as it is,
+    /// and with its tags out and its references undone.
+    fn xml(&mut self, data: &[u8]) {
+        let text = match data {
+            [0xFE, 0xFF, rest @ ..] | [0xFF, 0xFE, rest @ ..] => {
+                let be = data[0] == 0xFE;
+                let units: Vec<u16> = rest
+                    .chunks(2)
+                    .map(|c| {
+                        let pair = [c[0], *c.get(1).unwrap_or(&0)];
+                        if be {
+                            u16::from_be_bytes(pair)
+                        } else {
+                            u16::from_le_bytes(pair)
+                        }
+                    })
+                    .collect();
+                String::from_utf16_lossy(&units)
+            }
+            _ => String::from_utf8_lossy(data).into_owned(),
+        };
+        self.search_text(&text, Place::Stream);
+        self.search_text(&strip_markup(&text, ""), Place::Stream);
     }
 
     /// A content stream (or any other data that is not an image or XML): the strings it shows,
@@ -477,7 +774,11 @@ impl Reader<'_> {
                         joined.push_str(&pdfdoc_decode(&s));
                         self.search_forms(&s, Place::Stream);
                     }
-                    None => break,
+                    None => {
+                        // A string that does not end: what follows cannot be read as content.
+                        self.report.stop(Unchecked::BadStream);
+                        break;
+                    }
                 },
                 b'<' | b'[' | b'/' => match parse_value(data, &mut pos, self.budget) {
                     Some(value) => self.content_value(&value, &mut joined, 0),
@@ -534,7 +835,8 @@ impl Reader<'_> {
     }
 
     /// An inline image after `BI`: its dictionary up to `ID`, its data up to `EI`. False when its
-    /// end cannot be told.
+    /// end cannot be told. When the end is in doubt (a filtered image without a length), every
+    /// place where it could end is hashed, so that an image needle is found whichever it is.
     fn inline_image(&mut self, data: &[u8], pos: &mut usize) -> bool {
         let mut dict = Dict::default();
         loop {
@@ -556,35 +858,56 @@ impl Reader<'_> {
             *pos += 1;
         }
         let start = *pos;
-        let end = match inline_length(&dict) {
+        let given = dict
+            .int(b"L")
+            .or_else(|| dict.int(b"Length"))
+            .and_then(|l| usize::try_from(l).ok())
+            .or_else(|| inline_length(&dict));
+        let ends: Vec<usize> = match given {
             Some(len) if start + len <= data.len() && ends_with_ei(data, start + len) => {
-                start + len
+                vec![start + len]
             }
             _ => {
-                // The first `EI` that white space comes before and after.
+                // Every `EI` that white space comes before and after.
+                let mut ends = Vec::new();
                 let mut from = start;
-                loop {
-                    let Some(at) = find(data, b"EI", from) else {
-                        return false;
-                    };
+                while let Some(at) = find(data, b"EI", from) {
                     let before = at > start && is_space(data[at - 1]);
                     let after = data.get(at + 2).is_none_or(|b| is_space(*b));
                     if before && after {
-                        break at - 1;
+                        ends.push(at - 1);
+                        if ends.len() >= MAX_INLINE_ENDS {
+                            break;
+                        }
                     }
                     from = at + 2;
                 }
+                ends
             }
         };
+        let Some(&end) = ends.first() else {
+            return false;
+        };
         let stored = &data[start..end];
-        if has_mask(&dict) {
-            self.masked.insert(sha256(stored));
+        if !has_mask(&dict) {
+            self.unmasked.insert(sha256(stored));
         }
         self.search_bytes(stored, Place::Stream);
-        match decode(&dict, stored, self.budget) {
-            Ok(Decoded::Data(samples)) => self.image(stored, Some(&samples)),
-            Ok(Decoded::Picture(before)) => self.picture(stored, &before),
-            Err(why) => self.report.stop(why),
+        for (i, &candidate) in ends.iter().enumerate() {
+            let stored = &data[start..candidate];
+            match decode(&dict, stored, self.budget) {
+                Ok(Decoded::Data(samples)) => self.image(stored, Some(&samples)),
+                Ok(Decoded::Picture(before)) => {
+                    if i == 0 {
+                        self.picture(stored, &before);
+                    } else {
+                        self.image(stored, Some(&before));
+                    }
+                }
+                // Only the first end must decode; the others are guesses.
+                Err(why) if i == 0 => self.report.stop(why),
+                Err(_) => self.image(stored, None),
+            }
         }
         *pos = end;
         skip_space(data, pos);
@@ -643,10 +966,16 @@ fn ends_with_ei(data: &[u8], at: usize) -> bool {
     data[k..].starts_with(b"EI") && data.get(k + 2).is_none_or(|b| is_space(*b))
 }
 
+/// Data that starts like markup: `<` after white space or a byte order mark (UTF-8, and UTF-16 in
+/// either order). XMP, XFA and other XML are read as text with their tags and references.
 fn looks_like_xml(data: &[u8]) -> bool {
+    let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    if let [0xFE, 0xFF, 0, b'<', ..] | [0xFF, 0xFE, b'<', 0, ..] = data {
+        return true;
+    }
     let mut k = 0;
     skip_space(data, &mut k);
-    data[k..].starts_with(b"<?xpacket") || data[k..].starts_with(b"<x:xmpmeta")
+    data.get(k) == Some(&b'<') && data.get(k + 1) != Some(&b'<')
 }
 
 /// The ways a reader may take the bytes of a string or a name as text: by its byte order mark as
@@ -719,51 +1048,6 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The character references and the five named entities of XML undone.
-fn xml_entities(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find('&') {
-        out.push_str(&rest[..at]);
-        rest = &rest[at..];
-        // The `;` is looked for in the bytes: a cut of the text at a fixed length could fall inside
-        // a character.
-        let Some(end) = rest.as_bytes()[..rest.len().min(12)]
-            .iter()
-            .position(|b| *b == b';')
-        else {
-            out.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let entity = &rest[1..end];
-        let ch = match entity {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            e if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16)
-                .ok()
-                .and_then(char::from_u32),
-            e if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
-            _ => None,
-        };
-        match ch {
-            Some(c) => {
-                out.push(c);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,16 +1066,20 @@ mod tests {
         assert!(text_forms(&tagged).contains(&"Ol".to_string()));
         assert!(text_forms(b"\x80 x").contains(&"\u{2022} x".to_string()));
         assert_eq!(percent_decode("Ola%20Nord+mann%zz"), "Ola Nord mann%zz");
-        assert_eq!(xml_entities("O&#108;a &amp; &#x4E;ord"), "Ola & Nord");
+        assert_eq!(strip_markup("O&#108;a &amp; &#x4E;ord", ""), "Ola & Nord");
         // A character of several bytes after an `&` (found by the corpus: PDFium's XMP without its
         // filter, read as text) is no place to cut the text.
         assert_eq!(
-            xml_entities("a&bc\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}d"),
+            strip_markup("a&bc\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}d", ""),
             "a&bc\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}d"
         );
         assert_eq!(
-            xml_entities("&\u{e6}\u{e6}\u{e6}\u{e6}\u{e6}\u{e6};"),
+            strip_markup("&\u{e6}\u{e6}\u{e6}\u{e6}\u{e6}\u{e6};", ""),
             "&\u{e6}\u{e6}\u{e6}\u{e6}\u{e6}\u{e6};"
         );
+        assert!(looks_like_xml(b"  <?xml version='1.0'?>"));
+        assert!(looks_like_xml(&[0xFE, 0xFF, 0, b'<', 0, b'x']));
+        assert!(!looks_like_xml(b"<< /A 1 >>"));
+        assert!(!looks_like_xml(b"BT ET"));
     }
 }

@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
 use partridge_protocol::{wipe_bytes, CheckSpec, NeedleKind, Unchecked};
 
 use crate::metadata::{is_delimiter, is_space, name, skip_space, token};
+use partridge_pdftext::fold::strip_norm;
 
 /// Bytes that are overwritten with zeros when they are dropped.
 pub(crate) struct Secret(pub Vec<u8>);
@@ -57,10 +58,16 @@ pub(crate) struct Needles {
 }
 
 impl Needles {
-    pub fn prepare(spec: &CheckSpec) -> Needles {
+    /// The needles of `spec`, ready to be looked for. A needle that is not one the protocol carries
+    /// (empty, too long, text that is not UTF-8, a digest of another length) refuses the spec: a
+    /// needle that is left out would make the check say clean of a file that holds it.
+    pub fn prepare(spec: &CheckSpec) -> Result<Needles, Unchecked> {
         let mut texts = Vec::new();
         let mut images = Vec::new();
         for needle in &spec.needles {
+            if !needle.is_valid() {
+                return Err(Unchecked::BadStructure);
+            }
             if needle.kind == NeedleKind::ImageSha256 {
                 images.push(ImageNeedle {
                     kind: needle.kind,
@@ -69,7 +76,7 @@ impl Needles {
                 continue;
             }
             let Some(text) = needle.as_text() else {
-                continue;
+                return Err(Unchecked::BadStructure);
             };
             texts.push(TextNeedle {
                 kind: needle.kind,
@@ -85,11 +92,11 @@ impl Needles {
                 }
             }
         }
-        Needles {
+        Ok(Needles {
             texts,
             images,
             first,
-        }
+        })
     }
 
     /// The text needles that occur in `hay` in one of their encodings, by index. The work is
@@ -172,43 +179,57 @@ impl Budget {
 /// Latin-1 and PDFDocEncoding (where every character has a byte there), and each of these as hex
 /// digits in either case (a hex string, or hex text in a stream). Duplicates are dropped.
 fn encodings(text: &str) -> Vec<Secret> {
-    let mut plain: Vec<Vec<u8>> = vec![text.as_bytes().to_vec()];
-    let mut units: Vec<u16> = text.encode_utf16().collect();
-    plain.push(units.iter().flat_map(|u| u.to_be_bytes()).collect());
-    plain.push(units.iter().flat_map(|u| u.to_le_bytes()).collect());
-    for u in units.iter_mut() {
-        // SAFETY: `u` is a valid, aligned, exclusive reference to a `u16`.
-        unsafe { std::ptr::write_volatile(u, 0) };
+    // Every buffer is made with the room it needs, so that no growing buffer leaves a copy of the
+    // needle behind in memory it let go of.
+    let chars = text.chars().count();
+    let units = text.encode_utf16().count();
+    let mut utf8 = Vec::with_capacity(text.len());
+    utf8.extend_from_slice(text.as_bytes());
+    let mut be = Vec::with_capacity(units * 2);
+    let mut le = Vec::with_capacity(units * 2);
+    for u in text.encode_utf16() {
+        be.extend_from_slice(&u.to_be_bytes());
+        le.extend_from_slice(&u.to_le_bytes());
     }
-    if let Some(l) = latin1(text) {
-        plain.push(l);
+    let mut plain: Vec<Secret> = Vec::with_capacity(5);
+    plain.push(Secret(utf8));
+    plain.push(Secret(be));
+    plain.push(Secret(le));
+    if let Some(l) = latin1(text, chars) {
+        plain.push(Secret(l));
     }
-    if let Some(p) = pdfdoc_encode(text) {
-        plain.push(p);
+    if let Some(p) = pdfdoc_encode(text, chars) {
+        plain.push(Secret(p));
     }
-    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut out: Vec<Secret> = Vec::with_capacity(plain.len() * 3);
     for p in &plain {
         for upper in [false, true] {
-            out.push(hex(p, upper));
+            let form = hex(&p.0, upper);
+            if !out.iter().any(|s| s.0 == form) {
+                out.push(Secret(form));
+            }
         }
     }
-    out.extend(plain);
-    let mut seen: Vec<Secret> = Vec::new();
-    for form in out {
-        if form.is_empty() || seen.iter().any(|s| s.0 == form) {
-            let mut form = form;
-            wipe_bytes(&mut form);
-            continue;
+    for p in plain {
+        if !p.0.is_empty() && !out.iter().any(|s| s.0 == p.0) {
+            out.push(p);
         }
-        seen.push(Secret(form));
     }
-    seen
+    out
 }
 
-fn latin1(text: &str) -> Option<Vec<u8>> {
-    text.chars()
-        .map(|c| u8::try_from(u32::from(c)).ok())
-        .collect()
+fn latin1(text: &str, chars: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(chars);
+    for c in text.chars() {
+        match u8::try_from(u32::from(c)) {
+            Ok(b) => out.push(b),
+            Err(_) => {
+                wipe_bytes(&mut out);
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
 fn hex(bytes: &[u8], upper: bool) -> Vec<u8> {
@@ -289,54 +310,62 @@ pub(crate) fn pdfdoc_decode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| pdfdoc_char(*b)).collect()
 }
 
-fn pdfdoc_encode(text: &str) -> Option<Vec<u8>> {
-    text.chars()
-        .map(|c| {
-            if let Some((code, _)) = PDFDOC_HIGH.iter().find(|(_, ch)| *ch == c) {
-                return Some(*code);
-            }
-            let v = u32::from(c);
-            let byte = u8::try_from(v).ok()?;
+fn pdfdoc_encode(text: &str, chars: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(chars);
+    for c in text.chars() {
+        let byte = match PDFDOC_HIGH.iter().find(|(_, ch)| *ch == c) {
+            Some((code, _)) => Some(*code),
             // A Latin-1 byte that PDFDocEncoding gives to another character is not this one.
-            (pdfdoc_char(byte) == c).then_some(byte)
-        })
-        .collect()
+            None => u8::try_from(u32::from(c))
+                .ok()
+                .filter(|b| pdfdoc_char(*b) == c),
+        };
+        match byte {
+            Some(b) => out.push(b),
+            None => {
+                wipe_bytes(&mut out);
+                return None;
+            }
+        }
+    }
+    Some(out)
 }
 
 // ---- the folded form of text -----------------------------------------------------------------
 
-/// Text in the form in which the check compares it: compatibility forms of letters (ligatures,
-/// full-width letters) as their letters, lower case, with white space, hyphens, marks that combine
-/// with a letter, and characters that draw nothing (soft hyphen, zero-width characters, direction
-/// marks, the byte order mark, variation selectors, controls) taken out. Folding drops more than
-/// it keeps, so a needle is found in more places, never in fewer.
+/// Text in the form in which the check compares it: the form of the shared folding
+/// (`partridge_pdftext::fold::strip_norm`: invisible characters out, NFKC, case folded, white space
+/// and the hyphens inside words out), the form in which the verifier compares texts too, with more
+/// taken out of it: every hyphen, the marks that combine with a letter, controls and replacement
+/// characters. Taking the same characters out of the needle and of the text can only find more,
+/// never less: whatever the verifier finds in the shared form is found here.
 pub(crate) fn fold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let mut one = [0u8; 4];
-        let expanded: &str = match c {
-            '\u{FB00}' => "ff",
-            '\u{FB01}' => "fi",
-            '\u{FB02}' => "fl",
-            '\u{FB03}' => "ffi",
-            '\u{FB04}' => "ffl",
-            '\u{FB05}' | '\u{FB06}' => "st",
-            '\u{FF01}'..='\u{FF5E}' => {
-                let ascii = char::from_u32(u32::from(c) - 0xFF01 + 0x21).unwrap_or(c);
-                ascii.encode_utf8(&mut one)
+    strip_norm(text)
+        .chars()
+        .filter(|c| !drops_out(*c))
+        .collect()
+}
+
+/// The marker that stands for a gap (a code a font cannot map) while a text is folded.
+pub(crate) const GAP_MARK: char = '\u{FDD0}';
+
+/// [`fold`] of a text read through fonts, whose gaps (`partridge_pdftext::fonts::GAP`) are kept as
+/// [`GAP_MARK`].
+pub(crate) fn fold_gaps(text: &[char]) -> Vec<char> {
+    let joined: String = text
+        .iter()
+        .map(|c| {
+            if *c == partridge_pdftext::fonts::GAP {
+                GAP_MARK
+            } else {
+                *c
             }
-            _ => c.encode_utf8(&mut one),
-        };
-        for c in expanded.chars() {
-            if drops_out(c) {
-                continue;
-            }
-            for lower in c.to_lowercase() {
-                out.push(lower);
-            }
-        }
-    }
-    out
+        })
+        .collect();
+    strip_norm(&joined)
+        .chars()
+        .filter(|c| !drops_out(*c))
+        .collect()
 }
 
 fn drops_out(c: char) -> bool {
@@ -625,8 +654,19 @@ pub(crate) fn carve(bytes: &[u8], budget: &mut Budget) -> Result<Carving, Unchec
         {
             continue;
         }
-        let Some((num, _generation, start)) = header_before(bytes, at) else {
+        // The end of an object (`endobj`) is no header.
+        if at >= 3 && &bytes[at - 3..at] == b"end" {
             continue;
+        }
+        let inside = spans.last().is_some_and(|(_, end)| at < *end);
+        let Some((num, _generation, start)) = header_before(bytes, at) else {
+            if inside {
+                continue;
+            }
+            // An `obj` outside every object whose header cannot be read (glued to the `endobj`
+            // before it, a number of too many digits): a reader that finds the object by the offset
+            // of a table reads it, so it cannot be skipped.
+            return Err(Unchecked::BadStructure);
         };
         if spans.last().is_some_and(|(_, end)| start < *end) {
             continue;
@@ -650,6 +690,12 @@ pub(crate) fn carve(bytes: &[u8], budget: &mut Budget) -> Result<Carving, Unchec
                     d += 1;
                 }
                 let stop = stream_end(bytes, d, dict.int(b"Length"))?;
+                // Data that holds the end of a stream and of an object runs over the object after
+                // it (a length that swallows it): what the swallowed object holds would not be read
+                // as an object of its own.
+                if swallows_an_object(&bytes[d..stop]) {
+                    return Err(Unchecked::BadStream);
+                }
                 data = Some((d, stop));
                 end = stop;
             }
@@ -675,6 +721,20 @@ pub(crate) fn carve(bytes: &[u8], budget: &mut Budget) -> Result<Carving, Unchec
         }
     }
     Ok(Carving { objects, spans })
+}
+
+/// True when `data` holds `endstream` followed by `endobj` (with white space between).
+fn swallows_an_object(data: &[u8]) -> bool {
+    let mut from = 0;
+    while let Some(at) = find(data, b"endstream", from) {
+        let mut k = at + 9;
+        skip_space(data, &mut k);
+        if data[k..].starts_with(b"endobj") {
+            return true;
+        }
+        from = at + 9;
+    }
+    false
 }
 
 /// The `N G` before the `obj` at `at`, and where `N` starts.
@@ -795,17 +855,41 @@ pub(crate) fn decode(dict: &Dict, data: &[u8], budget: &mut Budget) -> Result<De
     if list.len() > 8 {
         return Err(Unchecked::UnknownFilter);
     }
+    // A filter or a parameter given by reference is resolved by the caller (see
+    // `structure::Reader::resolved_filters`); one that is still a reference here is not known, and
+    // is never replaced by a default.
     let parms: Vec<Option<&Dict>> = match parms {
         Some(Obj::Array(items)) => items
             .iter()
             .map(|p| match p {
-                Obj::Dict(d) => Some(d),
-                _ => None,
+                Obj::Dict(d) => Ok(Some(d)),
+                Obj::Null => Ok(None),
+                _ => Err(Unchecked::UnknownFilter),
             })
-            .collect(),
+            .collect::<Result<_, _>>()?,
         Some(Obj::Dict(d)) => vec![Some(d)],
-        _ => Vec::new(),
+        None | Some(Obj::Null) => Vec::new(),
+        Some(_) => return Err(Unchecked::UnknownFilter),
     };
+    if list.is_empty() {
+        // No filter, and data that starts like zlib data: PDFium writes a compressed XMP stream
+        // without its `/Filter` (see `metadata`), and other writers leave such streams too. A
+        // reader that tries it reads it, so it is read here as well (with the predictor of
+        // `/DecodeParms`, when there is one). Parameters with no filter that do not decode so are
+        // not known.
+        let guessed = looks_like_zlib(data)
+            .then(|| inflate(data).ok())
+            .flatten()
+            .map(|d| match parms.first().copied().flatten() {
+                Some(p) => predicted(d, p),
+                None => Ok(d),
+            });
+        return match guessed {
+            Some(Ok(d)) => Ok(Decoded::Data(d)),
+            _ if !parms.is_empty() => Err(Unchecked::UnknownFilter),
+            _ => Ok(Decoded::Data(data.to_vec())),
+        };
+    }
     let mut current = data.to_vec();
     for (i, f) in list.iter().enumerate() {
         let Obj::Name(n) = f else {
@@ -826,12 +910,10 @@ pub(crate) fn decode(dict: &Dict, data: &[u8], budget: &mut Budget) -> Result<De
             Filter::AsciiHex => ascii_hex(&current)?,
             Filter::Ascii85 => ascii_85(&current)?,
             Filter::Lzw => {
-                let early = parms
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .and_then(|p| p.int(b"EarlyChange"))
-                    .unwrap_or(1);
+                let early = match parms.get(i).copied().flatten() {
+                    Some(p) => int_or(p, b"EarlyChange", 1)?,
+                    None => 1,
+                };
                 lzw(&current, early != 0)?
             }
             Filter::RunLength => run_length(&current)?,
@@ -846,6 +928,28 @@ pub(crate) fn decode(dict: &Dict, data: &[u8], budget: &mut Budget) -> Result<De
     Ok(Decoded::Data(current))
 }
 
+/// True when `data` starts with a zlib header (deflate, a window the format allows, a check that
+/// holds).
+fn looks_like_zlib(data: &[u8]) -> bool {
+    match data {
+        [cmf, flg, ..] => {
+            cmf & 0x0F == 8 && cmf >> 4 <= 7 && (u16::from(*cmf) * 256 + u16::from(*flg)) % 31 == 0
+        }
+        _ => false,
+    }
+}
+
+/// The whole number of `key` in a dictionary of filter parameters, `default` when it is not
+/// there; anything else (a reference that was not resolved, a number that is not whole) is a
+/// parameter the check does not know.
+fn int_or(dict: &Dict, key: &[u8], default: i64) -> Result<i64, Unchecked> {
+    match dict.get(key) {
+        None | Some(Obj::Null) => Ok(default),
+        Some(Obj::Int(v)) => Ok(*v),
+        Some(_) => Err(Unchecked::UnknownFilter),
+    }
+}
+
 fn too_big(len: usize) -> Result<(), Unchecked> {
     if len > MAX_DECODED {
         Err(Unchecked::TooLarge)
@@ -857,12 +961,17 @@ fn too_big(len: usize) -> Result<(), Unchecked> {
 fn inflate(data: &[u8]) -> Result<Vec<u8>, Unchecked> {
     use std::io::Read;
     let mut out = Vec::new();
-    let reader = flate2::read::ZlibDecoder::new(data);
-    let read = reader
+    let mut decoder = flate2::bufread::ZlibDecoder::new(data);
+    let read = (&mut decoder)
         .take(MAX_DECODED as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|_| Unchecked::BadStream)?;
     too_big(read)?;
+    // Data after the end of the compressed data is no part of what a reader decodes, and may hold
+    // anything (another object a length swallowed): only white space may follow.
+    if decoder.into_inner().iter().any(|b| !is_space(*b)) {
+        return Err(Unchecked::BadStream);
+    }
     Ok(out)
 }
 
@@ -1060,13 +1169,13 @@ fn run_length(data: &[u8]) -> Result<Vec<u8>, Unchecked> {
 /// Undoes a predictor of `/DecodeParms`: none (1), TIFF 2 for 8 bits, and the PNG predictors
 /// (10 to 15, one filter byte a row).
 fn predicted(data: Vec<u8>, parms: &Dict) -> Result<Vec<u8>, Unchecked> {
-    let predictor = parms.int(b"Predictor").unwrap_or(1);
+    let predictor = int_or(parms, b"Predictor", 1)?;
     if predictor <= 1 {
         return Ok(data);
     }
-    let colors = parms.int(b"Colors").unwrap_or(1);
-    let bpc = parms.int(b"BitsPerComponent").unwrap_or(8);
-    let columns = parms.int(b"Columns").unwrap_or(1);
+    let colors = int_or(parms, b"Colors", 1)?;
+    let bpc = int_or(parms, b"BitsPerComponent", 8)?;
+    let columns = int_or(parms, b"Columns", 1)?;
     if !(1..=32).contains(&colors)
         || ![1, 2, 4, 8, 16].contains(&bpc)
         || !(1..=1 << 20).contains(&columns)
@@ -1145,6 +1254,7 @@ mod tests {
                 .collect(),
             ..CheckSpec::default()
         })
+        .unwrap()
     }
 
     fn found(n: &Needles, hay: &[u8]) -> bool {
@@ -1189,7 +1299,9 @@ mod tests {
         assert_eq!(fold("Ola\u{00AD} Nord-\nmann"), "olanordmann");
         assert_eq!(fold("\u{FB01}ne \u{FF2F}la"), "fineola");
         assert_eq!(fold("Ola\u{200B}Nordmann\u{FEFF}"), "olanordmann");
-        assert_eq!(fold("ÅSE"), "åse");
+        // Marks that combine with a letter are taken out (after NFKC and decomposition).
+        assert_eq!(fold("ÅSE"), "ase");
+        assert_eq!(fold("A\u{30A}se"), "ase");
         assert_eq!(fold(" - "), "");
     }
 
