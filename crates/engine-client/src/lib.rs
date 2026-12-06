@@ -53,11 +53,17 @@ pub use partridge_protocol::{
 mod author;
 mod pages;
 pub use pages::{ExportError, Exported, PagesChanged, PagesCropped};
+mod redact;
+pub use redact::{describe as describe_findings, describe_unchecked, spec_ok as check_spec_ok};
+pub use partridge_protocol::{
+    CheckRegion, CheckSpec, Finding, Needle, NeedleKind, Place, ScrubSet, Unchecked, Verdict,
+};
 mod pool;
 pub use pool::{Cancelled, EnginePool, ExtractOptions, InsertOptions, InsertOutcome, PageProgress};
 mod save;
 pub use save::{
-    file_holds_signature, scan_for_signature, verify_written, DocInfo, FileScan, Fingerprint,
+    file_holds_signature, scan_for_signature, verify_written, verify_written_checked, DocInfo,
+    FileScan, Fingerprint,
     SaveError, SaveOptions, SaveOutcome,
 };
 mod sign;
@@ -1237,7 +1243,9 @@ impl EngineClient {
             | RequestBody::SaveBegin { .. }
             | RequestBody::Sign(_)
             | RequestBody::Pages(_)
-            | RequestBody::Author(_) => self.config.save_stall,
+            | RequestBody::Author(_)
+            // The self-check reads the whole file and every page.
+            | RequestBody::Redact(_) => self.config.save_stall,
             // The first change of a document reads the whole file into the engine's memory (it
             // pins it), which takes as long as a save does on a slow drive, with signs of life.
             ref edit if is_edit(edit) => self.config.save_stall,
