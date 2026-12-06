@@ -11,3 +11,4 @@ src/lib/formrules.cases.txt text eol=lf
 assets/fonts/signature/*.txt text eol=lf
 *.p12 binary
 tools/redaction-verify/tests/fixtures/**/*.pdf binary
+crates/engine/tests/fixtures/**/*.pdf binary
