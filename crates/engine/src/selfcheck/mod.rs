@@ -23,6 +23,14 @@
 //! [`scan`] is the first two layers alone: a pure function of the bytes and the spec, which the
 //! fuzz target `selfcheck` runs. If a needle stands in the file as it is, `scan` never says clean.
 //!
+//! The check only ever judges files the engine wrote itself with one full rewrite, and those have
+//! one shape: the canonical profile of the verifier (`partridge_pdftext::canon`, the same code). A
+//! file outside the profile is "could not check" whatever else the layers say (a finding still
+//! wins): the layers read what such a file holds, but no reader of objects understands every trick
+//! a file outside it can play (objects inside strings or stream data, entries of the
+//! cross-reference table that point where no object was carved, a `/Length` given by reference,
+//! two copies of one object, a `stream` keyword with odd white space).
+//!
 //! The needles are secrets: they are never written to a log or an error, the answer names only
 //! kinds and counts, and every copy the check makes of them is overwritten when it is let go of.
 
@@ -83,8 +91,23 @@ pub const MAX_CHECKED_BYTES: usize = partridge_protocol::MAX_SAVE_BYTES;
 /// `spec`.
 pub fn scan(file: &[u8], spec: &CheckSpec) -> Verdict {
     let mut report = Report::default();
-    scan_into(file, spec, &mut report);
+    scan_into(file, spec, &mut report, true);
     report.verdict()
+}
+
+/// [`scan`] without the canonical profile: the layers alone, for the tests of each way they read.
+#[cfg(test)]
+pub(crate) fn scan_layers(file: &[u8], spec: &CheckSpec) -> Verdict {
+    let mut report = Report::default();
+    scan_into(file, spec, &mut report, false);
+    report.verdict()
+}
+
+/// Holds the file to the canonical profile: a file outside it is "could not check".
+fn profile(file: &[u8], report: &mut Report) {
+    if !partridge_pdftext::canon::problems(file).is_empty() {
+        report.stop(Unchecked::Profile);
+    }
 }
 
 /// The first two layers. The facts are `None` when the file is not to be read further (it is
@@ -93,6 +116,7 @@ fn scan_into(
     file: &[u8],
     spec: &CheckSpec,
     report: &mut Report,
+    canonical: bool,
 ) -> Option<(bytes::Needles, structure::Facts)> {
     if spec.is_empty() {
         // A check that looks for nothing would call anything clean.
@@ -112,6 +136,10 @@ fn scan_into(
     }
     let mut budget = bytes::Budget::for_file(file.len());
     let facts = structure::read(file, &needles, spec, report, &mut budget);
+    // Last, so that a reason a layer gave comes first.
+    if canonical {
+        profile(file, report);
+    }
     (!facts.encrypted).then_some((needles, facts))
 }
 
@@ -124,7 +152,7 @@ pub fn check(
     progress: &mut dyn FnMut(u32),
 ) -> Verdict {
     let mut report = Report::default();
-    if let Some((needles, facts)) = scan_into(file, spec, &mut report) {
+    if let Some((needles, facts)) = scan_into(file, spec, &mut report, true) {
         objects::check(pdfium, file, &needles, spec, &facts, &mut report, progress);
     }
     report.verdict()

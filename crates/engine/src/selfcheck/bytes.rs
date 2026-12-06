@@ -34,13 +34,24 @@ impl Drop for SecretText {
     }
 }
 
+/// Characters that are overwritten with zeros when they are dropped.
+pub(crate) struct SecretChars(pub Vec<char>);
+
+impl Drop for SecretChars {
+    fn drop(&mut self) {
+        partridge_pdftext::fold::wipe_chars(std::mem::take(&mut self.0));
+    }
+}
+
 /// A text needle, ready to be looked for.
 pub(crate) struct TextNeedle {
     pub kind: NeedleKind,
     /// The bytes of the text in each encoding a PDF may store it in.
     pub forms: Vec<Secret>,
-    /// The text in the folded form of [`fold`]; empty when nothing is left of it.
+    /// The text in the folded form of [`fold`]; never empty (such a needle refuses the spec).
     pub folded: SecretText,
+    /// The same, as characters (for the search with gaps), made once.
+    pub folded_chars: SecretChars,
 }
 
 /// An image needle: the SHA-256 of the data or the samples of an image.
@@ -78,10 +89,19 @@ impl Needles {
             let Some(text) = needle.as_text() else {
                 return Err(Unchecked::BadStructure);
             };
+            let folded = SecretText(fold_secret(text));
+            if folded.0.is_empty() {
+                // Nothing of it is left to compare as text (hyphens, marks, invisible characters):
+                // it would only be looked for as bytes.
+                return Err(Unchecked::BadStructure);
+            }
+            let mut chars = Vec::with_capacity(folded.0.len());
+            chars.extend(folded.0.chars());
             texts.push(TextNeedle {
                 kind: needle.kind,
                 forms: encodings(text),
-                folded: SecretText(fold(text)),
+                folded,
+                folded_chars: SecretChars(chars),
             });
         }
         let mut first = vec![Vec::new(); 256];
@@ -344,6 +364,16 @@ pub(crate) fn fold(text: &str) -> String {
         .chars()
         .filter(|c| !drops_out(*c))
         .collect()
+}
+
+/// [`fold`] of a needle: the same result, with every buffer on the way overwritten before it is let
+/// go of (see `partridge_pdftext::fold::strip_norm_secret`).
+fn fold_secret(text: &str) -> String {
+    let stripped = partridge_pdftext::fold::strip_norm_secret(text);
+    let mut out = String::with_capacity(stripped.len());
+    out.extend(stripped.chars().filter(|c| !drops_out(*c)));
+    partridge_pdftext::fold::wipe_string(stripped);
+    out
 }
 
 /// The marker that stands for a gap (a code a font cannot map) while a text is folded.

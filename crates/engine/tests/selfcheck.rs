@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{ask, engine, open};
+use common::{ask, engine, open, save_all};
 use partridge_protocol::{
     CheckRegion, CheckSpec, Needle, NeedleKind, Place, RedactRequest, RedactResponse, Request,
     RequestBody, Response, ResponseBody, ScrubSet, Unchecked, Verdict,
@@ -19,7 +19,23 @@ fn case(name: &str) -> Case {
         .unwrap_or_else(|| panic!("no case {name}"))
 }
 
+/// The check of a file as the engine writes it: the file is saved once through the engine (the full
+/// rewrite of every save), and that copy is checked, as a save that redacted is. Only such a file
+/// is inside the canonical profile, which the check holds every file to.
 fn check(bytes: &[u8], spec: CheckSpec) -> Verdict {
+    let saved = {
+        let mut guard = engine();
+        let engine = &mut guard.0;
+        let first = open(engine, bytes, None).expect("the file opens");
+        let saved = save_all(engine, first);
+        let _ = ask(engine, RequestBody::Close { doc: first });
+        saved
+    };
+    check_as_is(&saved, spec)
+}
+
+/// The check of the bytes as they are (most files built by hand are outside the profile).
+fn check_as_is(bytes: &[u8], spec: CheckSpec) -> Verdict {
     let mut guard = engine();
     let engine = &mut guard.0;
     let doc = open(engine, bytes, None).expect("the file opens");
@@ -390,7 +406,7 @@ fn every_hiding_place_of_the_corpus_is_seen_in_its_input() {
         if c.name == "encrypted.plain" || c.name.starts_with("linearized") {
             continue;
         }
-        let v = check(&c.pdf, c.marks.check_spec());
+        let v = check_as_is(&c.pdf, c.marks.check_spec());
         if v.is_clean() {
             clean.push(c.name.clone());
         }

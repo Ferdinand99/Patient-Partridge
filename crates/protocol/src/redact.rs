@@ -410,10 +410,13 @@ pub enum Unchecked {
     /// Text in a font that cannot be read (no ToUnicode and an encoding that is not known, or codes
     /// a font cannot map where the needle could be).
     Font = 13,
+    /// The file is not in the shape that the engine writes (the canonical profile that the
+    /// verifier holds files to): the check does not try to understand such a file in full.
+    Profile = 14,
 }
 
 impl Unchecked {
-    pub const ALL: [Unchecked; 13] = [
+    pub const ALL: [Unchecked; 14] = [
         Unchecked::Encrypted,
         Unchecked::UnknownFilter,
         Unchecked::BadStream,
@@ -427,6 +430,7 @@ impl Unchecked {
         Unchecked::Region,
         Unchecked::TooMuchWork,
         Unchecked::Font,
+        Unchecked::Profile,
     ];
 
     pub fn from_u8(v: u8) -> Result<Unchecked, ProtocolError> {
@@ -451,6 +455,7 @@ impl Unchecked {
             Unchecked::Region => "region",
             Unchecked::TooMuchWork => "too_much_work",
             Unchecked::Font => "font",
+            Unchecked::Profile => "profile",
         }
     }
 }

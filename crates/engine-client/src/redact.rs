@@ -78,6 +78,7 @@ pub fn describe_unchecked(why: Unchecked) -> &'static str {
         Unchecked::Region => "a redacted region could not be checked",
         Unchecked::TooMuchWork => "the check would take too long",
         Unchecked::Font => "text in a font that cannot be read could hold what was to be removed",
+        Unchecked::Profile => "the file is not in the shape that the engine writes",
     }
 }
 

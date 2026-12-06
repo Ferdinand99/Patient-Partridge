@@ -3,16 +3,18 @@
 //! the decoded data of their streams (and the strings shown in content streams), the hashes of
 //! images (also inline images), the trailers and the revisions, and the places a scrub empties.
 //! Then the text that content streams show is read through their fonts (with the reader of
-//! `partridge_pdftext`, shared with the verifier), also where PDFium's page text does not look:
-//! appearances, forms that are listed and not drawn, forms that nothing uses.
+//! `partridge_pdftext`, shared with the verifier, and the roles it gives every stream), also where
+//! PDFium's page text does not look: appearances in every state, forms that are listed and not
+//! drawn, streams that nothing uses, files inside streams.
 //!
 //! What cannot be read is "could not check" and the reading goes on where it can: a finding is
 //! never lost because another part of the file could not be read.
 
 use std::collections::{HashMap, HashSet};
 
+use partridge_pdftext::carve as pcarve;
 use partridge_pdftext::fold::{could_match, strip_markup};
-use partridge_pdftext::{fonts, pdfobj, textdec};
+use partridge_pdftext::{content, fonts, pdfobj, roles, textdec};
 use partridge_protocol::{CheckSpec, Place, ScrubSet, Unchecked};
 
 use super::bytes::{
@@ -190,74 +192,143 @@ pub(crate) fn read(
         }
     }
     if !facts.encrypted && !needles.texts.is_empty() {
-        through_fonts(file, &mut reader);
+        let streams: HashSet<u32> = carving
+            .objects
+            .iter()
+            .filter(|o| o.data.is_some())
+            .map(|o| o.num)
+            .collect();
+        through_fonts(file, &streams, &mut reader);
     }
     facts
 }
 
-/// The text that content streams show, read through their fonts: page contents, forms (drawn or
-/// not, appearances among them), tiling patterns and the glyph procedures of Type 3 fonts. The
-/// verifier reads text the same way (`partridge_pdftext::textdec`). A font that cannot be read, or
-/// codes a font cannot map where the needle could be, is "could not check".
-fn through_fonts(file: &[u8], reader: &mut Reader<'_>) {
-    let doc = pdfobj::Doc::scan(file);
-    let resolver = textdec::Resolver::new(&doc);
-    let mut content: HashSet<u32> = HashSet::new();
-    for (page, _) in doc.pages() {
-        match doc.dget(&page.value, "Contents") {
-            pdfobj::Obj::Array(items) => {
-                for i in items {
-                    if let pdfobj::Obj::Ref(n) = i {
-                        content.insert(*n);
-                    }
-                }
-            }
-            _ => {
-                if let Some(pdfobj::Obj::Ref(n)) = page.value.get("Contents") {
-                    content.insert(*n);
-                }
-            }
-        }
+/// The text that content streams show, read through their fonts, with the reader the verifier
+/// uses (`partridge_pdftext`): every stream of the file (and of the files inside it) is given its
+/// role by the structure (`roles`: page contents, forms, appearances in every state with or without
+/// `/Subtype`, the icons of widgets, tiling patterns, the glyph procedures of Type 3 fonts), and a
+/// stream that nothing points to is read as content when it parses as content. A content stream
+/// whose data cannot be read, a stream that may be content and does not parse as content, a font
+/// that cannot be read, and codes a font cannot map where the needle could be are "could not
+/// check": nothing is passed over in silence. The streams the check's own reader carved
+/// (`carved`) must all be streams that this reader found too: where the two readers disagree on
+/// what is a stream, the check could not check.
+fn through_fonts(file: &[u8], carved: &HashSet<u32>, reader: &mut Reader<'_>) {
+    let mut pass = FontPass {
+        reader,
+        resolvers: Vec::new(),
+        roles: Vec::new(),
+        seen: HashSet::new(),
+        out_of_work: false,
+    };
+    pcarve::carve(file, &mut pass);
+    if carved.iter().any(|n| !pass.seen.contains(n)) {
+        pass.reader.report.stop(Unchecked::BadStream);
     }
-    for e in doc.entries() {
-        if let Some(pdfobj::Obj::Dict(procs)) = Some(doc.dget(&e.value, "CharProcs")) {
-            for (_, v) in procs {
-                if let pdfobj::Obj::Ref(n) = v {
-                    content.insert(*n);
-                }
+}
+
+/// The reading of [`through_fonts`], stream by stream.
+struct FontPass<'p, 'r> {
+    reader: &'p mut Reader<'r>,
+    /// The fonts of each buffer being read (the file, a file inside one of its streams).
+    resolvers: Vec<textdec::Resolver>,
+    /// What the structure of each buffer says its streams are.
+    roles: Vec<roles::Roles>,
+    /// The object numbers of the streams of the file itself that were visited.
+    seen: HashSet<u32>,
+    out_of_work: bool,
+}
+
+impl pcarve::Visitor for FontPass<'_, '_> {
+    fn begin(&mut self, doc: &pdfobj::Doc, _within: &str) {
+        self.resolvers.push(textdec::Resolver::new(doc));
+        self.roles.push(roles::of(doc));
+    }
+
+    fn stream(&mut self, c: &pcarve::Carved) {
+        if c.within.is_empty() {
+            if let Some((n, _)) = c.obj {
+                self.seen.insert(n);
             }
         }
-    }
-    for e in doc.entries() {
-        if e.stream.is_none() {
-            continue;
-        }
-        let form = e.value.get("Subtype").and_then(pdfobj::Obj::name) == Some("Form");
-        let pattern = e.value.get("PatternType").and_then(pdfobj::Obj::int) == Some(1);
-        if !(form || pattern || content.contains(&e.num)) {
-            continue;
-        }
-        if reader.budget.spend(1).is_err() {
-            reader.report.stop(Unchecked::TooMuchWork);
+        if c.is_image || self.out_of_work {
             return;
         }
-        let Some(decoded) = doc.stream_data(e) else {
-            continue;
-        };
-        if decoded.problem.is_some() || decoded.stopped_at.is_some() {
-            // The check's own reader of streams reports why it could not be decoded.
-            continue;
+        if self.reader.budget.spend(1).is_err() {
+            self.reader.report.stop(Unchecked::TooMuchWork);
+            self.out_of_work = true;
+            return;
         }
-        let pieces = textdec::pieces(&decoded.data);
+        let none = roles::Roles::default();
+        match roles::classify(c, self.roles.last().unwrap_or(&none)) {
+            // Samples, font programs, character maps, metadata and other data, and streams that
+            // show no string: the check's own reader searched their bytes.
+            roles::Kind::Image | roles::Kind::Data | roles::Kind::Other => {}
+            // It shows strings and does not parse as content: its text was not read.
+            roles::Kind::Unsure(_) => self.reader.report.stop(Unchecked::Font),
+            roles::Kind::Content => {
+                if c.decoded.problem.is_some() || c.decoded.stopped_at.is_some() {
+                    self.reader.report.stop(Unchecked::Font);
+                    return;
+                }
+                self.read(c.doc, c.entry, &c.decoded.data);
+            }
+        }
+    }
+
+    fn end(&mut self, doc: &pdfobj::Doc, _within: &str) {
+        // A page whose contents are several streams: a text object may run over them.
+        if !self.out_of_work {
+            for (page, _) in doc.pages() {
+                let pdfobj::Obj::Array(parts) = doc.dget(&page.value, "Contents") else {
+                    continue;
+                };
+                if parts.len() < 2 {
+                    continue;
+                }
+                let mut data = Vec::new();
+                for part in parts {
+                    let pdfobj::Obj::Ref(n) = part else {
+                        continue;
+                    };
+                    match doc.latest(*n).and_then(|e| doc.stream_data(e)) {
+                        Some(d) if d.problem.is_none() && d.stopped_at.is_none() => {
+                            data.extend_from_slice(&d.data);
+                            data.push(b'\n');
+                        }
+                        _ => self.reader.report.stop(Unchecked::Font),
+                    }
+                }
+                self.read(doc, Some(page), &data);
+            }
+        }
+        self.resolvers.pop();
+        self.roles.pop();
+    }
+}
+
+impl FontPass<'_, '_> {
+    /// Reads the text of one content stream through its fonts.
+    fn read(&mut self, doc: &pdfobj::Doc, entry: Option<&pdfobj::Entry>, data: &[u8]) {
+        // Content that readers may read in more than one way (an inline image whose end is not
+        // certain, an operand that is not a clean token): what is drawn may not be what was read.
+        if content::has_unsure_inline_image(data) || content::has_bad_operand(data) {
+            self.reader.report.stop(Unchecked::BadStream);
+        }
+        let pieces = textdec::pieces(data);
         if !pieces
             .iter()
             .any(|p| matches!(p, textdec::Piece::Show { .. }))
         {
-            continue;
+            return;
         }
-        let read = textdec::decode(&doc, &resolver, Some(e), &pieces);
+        let Some(resolver) = self.resolvers.last() else {
+            self.reader.report.stop(Unchecked::Font);
+            return;
+        };
+        let read = textdec::decode(doc, resolver, entry, &pieces);
         if !read.problems.is_empty() {
-            reader.report.stop(Unchecked::Font);
+            self.reader.report.stop(Unchecked::Font);
         }
         for variant in &read.variants {
             let mut texts: Vec<&[char]> = vec![&variant.text];
@@ -265,7 +336,7 @@ fn through_fonts(file: &[u8], reader: &mut Reader<'_>) {
                 texts.push(o);
             }
             for text in texts {
-                reader.search_gapped(text, variant.cleared);
+                self.reader.search_gapped(text, variant.cleared);
             }
         }
     }
@@ -623,11 +694,12 @@ impl Reader<'_> {
             .map(|c| if *c == GAP_MARK { fonts::GAP } else { *c })
             .collect();
         for (i, needle) in self.needles.texts.iter().enumerate() {
-            if found_any.contains(&i) || needle.folded.0.is_empty() {
+            if found_any.contains(&i) {
                 continue;
             }
-            let pat: Vec<char> = needle.folded.0.chars().collect();
-            if could_match(&gapped, &pat) || plain.contains(needle.folded.0.as_str()) {
+            if could_match(&gapped, &needle.folded_chars.0)
+                || plain.contains(needle.folded.0.as_str())
+            {
                 self.report.stop(Unchecked::Font);
             }
         }

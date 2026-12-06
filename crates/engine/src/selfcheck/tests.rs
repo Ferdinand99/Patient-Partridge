@@ -7,6 +7,13 @@ use partridge_testkit as kit;
 
 const SECRET: &str = "Ola Nordmann";
 
+/// The layers without the canonical profile: the files of these tests are built by hand to put
+/// one thing in one place, and most are outside the profile. The profile has tests of its own
+/// (below, and in `partridge_pdftext::canon`).
+fn scan(file: &[u8], spec: &CheckSpec) -> Verdict {
+    super::scan_layers(file, spec)
+}
+
 /// A PDF with these objects (numbered from 1) and a classic cross-reference table. Object 1 is the
 /// catalog, which the caller writes.
 fn pdf(objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
@@ -399,7 +406,11 @@ fn a_file_inside_a_stream_is_read() {
         "",
     );
     let file = attached("/Filter /FlateDecode", &kit::flate(&inner));
-    only(scan(&file, &text_spec()), Place::Stream);
+    // The check's own reader finds the string, and the reader through fonts reads the inner
+    // file's text as well.
+    let v = scan(&file, &text_spec());
+    assert!(places(&v).contains(&Place::Stream), "{v:?}");
+    assert!(places(&v).contains(&Place::FontText), "{v:?}");
 }
 
 #[test]
@@ -834,6 +845,19 @@ fn the_scrub_also_covers_launch_actions_attachment_annotations_and_widgets() {
 }
 
 #[test]
+fn a_needle_of_which_nothing_is_left_once_folded_refuses_the_spec() {
+    // Hyphens and a soft hyphen: valid text for the protocol, but nothing to compare as text.
+    let spec = CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Text, "--\u{AD}")],
+        ..CheckSpec::default()
+    };
+    assert_eq!(
+        scan(&page_with(plain_page(), &[], ""), &spec),
+        Verdict::CouldNotCheck(Unchecked::BadStructure)
+    );
+}
+
+#[test]
 fn a_text_needle_that_is_not_text_refuses_the_spec() {
     let spec = CheckSpec {
         needles: vec![Needle {
@@ -900,4 +924,128 @@ fn texts_are_compared_in_nfkc() {
         "",
     );
     only(scan(&file, &text_spec()), Place::String);
+}
+
+// ---- the canonical profile --------------------------------------------------------------------
+
+/// A file in the shape PDFium's full rewrite gives: one page whose content is `content`.
+fn canonical(content: &[u8]) -> Vec<u8> {
+    let mut stream = format!("<</Length {}>>stream\r\n", content.len()).into_bytes();
+    stream.extend_from_slice(content);
+    stream.extend_from_slice(b"\r\nendstream");
+    let objects: [&[u8]; 4] = [
+        b"<</Pages 2 0 R /Type/Catalog>>",
+        b"<</Count 1/Kids[ 3 0 R ]/Type/Pages>>",
+        b"<</Contents 4 0 R /MediaBox[ 0 0 612 792]/Parent 2 0 R /Resources<<>>/Type/Page>>",
+        &stream,
+    ];
+    let mut out = b"%PDF-1.7\r\n%\xA1\xB3\xC5\xD7\r\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend(format!("{} 0 obj\r\n", i + 1).into_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\r\nendobj\r\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(b"xref\r\n0 5\r\n0000000000 65535 f\r\n");
+    for o in offsets {
+        out.extend(format!("{o:010} 00000 n\r\n").into_bytes());
+    }
+    out.extend(
+        format!(
+            "trailer\r\n<</Root 1 0 R /Size 5/ID[<01><01>]>>\r\nstartxref\r\n{xref}\r\n%%EOF\r\n"
+        )
+        .into_bytes(),
+    );
+    out
+}
+
+#[test]
+fn a_file_in_the_canonical_profile_can_be_clean() {
+    let file = canonical(b"0 g 72 400 50 50 re f");
+    assert!(partridge_pdftext::canon::problems(&file).is_empty());
+    assert_eq!(super::scan(&file, &text_spec()), Verdict::Clean);
+}
+
+#[test]
+fn a_file_outside_the_canonical_profile_could_not_be_checked() {
+    // The same file with a comment after the end of the file, and with an object nothing uses.
+    let mut tail = canonical(b"0 g 72 400 50 50 re f");
+    tail.extend_from_slice(b"% a comment\r\n");
+    assert_eq!(
+        super::scan(&tail, &text_spec()),
+        Verdict::CouldNotCheck(Unchecked::Profile)
+    );
+    let orphan = page_with(plain_page(), &[b"<< /Producer (x) >>".to_vec()], "");
+    assert_eq!(
+        super::scan(&orphan, &text_spec()),
+        Verdict::CouldNotCheck(Unchecked::Profile)
+    );
+    // A finding still wins.
+    let found = page_with(plain_page(), &[b"<< /Title (Ola Nordmann) >>".to_vec()], "");
+    assert!(matches!(
+        super::scan(&found, &text_spec()),
+        Verdict::Found(_)
+    ));
+}
+
+// ---- the reading through fonts: nothing is passed over in silence ------------------------------
+
+#[test]
+fn a_stream_that_shows_strings_and_is_not_content_could_not_be_checked() {
+    // Nothing points to it, it shows a string, and most of its words are not operators: it may be
+    // content that a reader reads, so its text is not known.
+    let file = page_with(
+        plain_page(),
+        &[stream(
+            "",
+            b"alpha beta gamma delta epsilon zeta (x) Tj eta theta iota",
+        )],
+        "",
+    );
+    assert_eq!(
+        scan(&file, &text_spec()),
+        Verdict::CouldNotCheck(Unchecked::Font)
+    );
+}
+
+#[test]
+fn a_stream_the_two_readers_do_not_agree_on_could_not_be_checked() {
+    // A `stream` keyword with a space before its end of line: the check's own reader takes it as
+    // a stream, the reader of fonts does not.
+    let mut file = page_with(plain_page(), &[], "");
+    let at = file
+        .windows(8)
+        .position(|w| w == b"stream\nB" || w == b"stream\n0")
+        .unwrap();
+    file.insert(at + 6, b' ');
+    let v = scan(&file, &text_spec());
+    assert_eq!(v, Verdict::CouldNotCheck(Unchecked::BadStream));
+}
+
+#[test]
+fn a_font_whose_codes_cannot_be_read_could_not_be_checked() {
+    // A composite font with a predefined CMap whose code lengths are not known.
+    // One code: too short to hide the name behind it, so only the font itself is in doubt.
+    let content = stream("", b"BT /F1 12 Tf <81> Tj ET");
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+        content,
+    ];
+    objects.push(
+        b"<< /Type /Font /Subtype /Type0 /BaseFont /MS-Mincho /Encoding /90ms-RKSJ-H /DescendantFonts [6 0 R] >>"
+            .to_vec(),
+    );
+    objects.push(
+        b"<< /Type /Font /Subtype /CIDFontType2 /BaseFont /MS-Mincho /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> >>"
+            .to_vec(),
+    );
+    let file = pdf(&objects, "");
+    assert_eq!(
+        scan(&file, &text_spec()),
+        Verdict::CouldNotCheck(Unchecked::Font)
+    );
 }
