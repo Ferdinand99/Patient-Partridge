@@ -489,6 +489,11 @@ fn places() -> Vec<Place> {
         place!("annot-rich-text-tags", "a note whose /RC splits the name with tags, and no /Contents", TWO, annot_rich_text_tags),
         place!("font-differences-unused", "a font the page lists and does not use, whose /Differences glyph names spell the name", TWO, font_differences_unused),
         place!("annot-appearance-glyph-codes", "a stamp whose appearance draws the name in glyph codes of a subset font (codes in glyph order)", TWO, annot_appearance_glyph_codes),
+        // The places of the second review: appearances whose text only a reading through fonts
+        // that cuts codes as the font does finds.
+        place!("annot-appearance-without-subtype", "a stamp whose appearance stream has no /Subtype /Form, in glyph codes of a subset font", TWO, annot_appearance_without_subtype),
+        place!("annot-appearance-simple-font-map", "a stamp in a simple font whose ToUnicode map declares two-byte codes (its one-byte entries spell the name)", TWO, annot_appearance_simple_font_map),
+        place!("annot-appearance-identity-map", "a stamp in Identity-H whose ToUnicode map declares one-byte codes (its two-byte entries spell the name)", TWO, annot_appearance_identity_map),
         place!("form-winansi-undrawn", "a form the page lists and does not draw, with a WinAnsi apostrophe in the name", TWO, form_winansi_undrawn),
         place!("field-widget-without-ft", "a widget with a name and a value and no /FT or /Parent", TWO, field_widget_without_ft),
         place!("doc-xfa-reference", "XFA data whose name has a character reference between its words", ONE, doc_xfa_reference),
@@ -1662,6 +1667,126 @@ fn annot_appearance_glyph_codes() -> Doc {
         &format!(" /Annots [{stamp} 0 R]"),
     );
     d.marks = Marks::default().text(NAME);
+    d
+}
+
+/// A ToUnicode map with these code space ranges and character entries (code, destination), in
+/// hex.
+fn code_space_map(spaces: &[(&str, &str)], chars: &[(String, String)]) -> String {
+    let mut s = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Probe def\n",
+    );
+    let _ = writeln!(s, "{} begincodespacerange", spaces.len());
+    for (lo, hi) in spaces {
+        let _ = writeln!(s, "<{lo}> <{hi}>");
+    }
+    let _ = writeln!(s, "endcodespacerange\n{} beginbfchar", chars.len());
+    for (src, dst) in chars {
+        let _ = writeln!(s, "<{src}> <{dst}>");
+    }
+    s.push_str("endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    s
+}
+
+/// A page with a stamp whose appearance (with `ap_dict`) shows `shown` with the font `font`.
+fn stamp_page(d: &mut Doc, ap_dict: &str, font: u32, shown: &str) {
+    let ap = d.stream(
+        &format!("{ap_dict} /BBox [0 0 180 24] /Resources << /Font << /F9 {font} 0 R >> >>"),
+        format!("BT /F9 12 Tf 2 6 Td <{shown}> Tj ET\n").as_bytes(),
+    );
+    let page = d.reserve();
+    let stamp = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Stamp /Rect [72 200 252 224] /P {page} 0 R /F 4 /AP << /N {ap} 0 R >> >>"
+    ));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{stamp} 0 R]"),
+    );
+    d.marks = Marks::default().text(NAME);
+}
+
+/// A stamp whose appearance stream says no `/Subtype /Form`: a viewer draws it all the same.
+fn annot_appearance_without_subtype() -> Doc {
+    let mut d = Doc::new();
+    let mut glyphs = distinct(NAME);
+    glyphs.sort_unstable();
+    let chars: Vec<(String, String)> = glyphs
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (format!("{:04X}", i + 1), format!("{:04X}", u32::from(*c))))
+        .collect();
+    let font = d.type0_with_map(
+        "ABCDEF+Subset",
+        &code_space_map(&[("0000", "FFFF")], &chars),
+        false,
+    );
+    stamp_page(&mut d, "/Type /XObject", font, &subset_codes());
+    d
+}
+
+/// The one-byte codes of the name, 1 to 12.
+fn one_byte_codes() -> Vec<u8> {
+    (1..=NAME.chars().count() as u8).collect()
+}
+
+/// A stamp in a simple TrueType font (one-byte codes) whose ToUnicode map declares a two-byte code
+/// space: its one-byte entries spell the name, its two-byte entries for the same bytes read in
+/// pairs spell "x".
+fn annot_appearance_simple_font_map() -> Doc {
+    let mut d = Doc::new();
+    let codes = one_byte_codes();
+    let mut chars: Vec<(String, String)> = NAME
+        .chars()
+        .zip(&codes)
+        .map(|(c, code)| (format!("{code:02X}"), format!("{:04X}", u32::from(c))))
+        .collect();
+    // In the order of the characters, so that the map itself does not spell the name.
+    chars.sort_by(|a, b| a.1.cmp(&b.1));
+    for pair in codes.chunks(2) {
+        chars.push((format!("{:02X}{:02X}", pair[0], pair[1]), "0078".into()));
+    }
+    let map = d.stream("", code_space_map(&[("0000", "FFFF")], &chars).as_bytes());
+    let font = d.dict(&format!(
+        "<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FirstChar 1 /LastChar 12 \
+         /Widths [600 600 600 600 600 600 600 600 600 600 600 600] /ToUnicode {map} 0 R >>"
+    ));
+    let shown: String = codes.iter().map(|b| format!("{b:02X}")).collect();
+    stamp_page(&mut d, "/Type /XObject /Subtype /Form", font, &shown);
+    d
+}
+
+/// The two-byte codes of the name, 0101 on.
+fn two_byte_codes() -> Vec<u16> {
+    (0..NAME.chars().count() as u16)
+        .map(|i| 0x0101 + i)
+        .collect()
+}
+
+/// A stamp in an Identity-H font (two-byte codes) whose ToUnicode map declares a one-byte code
+/// space: its two-byte entries spell the name, its one-byte entries spell "x".
+fn annot_appearance_identity_map() -> Doc {
+    let mut d = Doc::new();
+    let codes = two_byte_codes();
+    let mut chars: Vec<(String, String)> = NAME
+        .chars()
+        .zip(&codes)
+        .map(|(c, code)| (format!("{code:04X}"), format!("{:04X}", u32::from(c))))
+        .collect();
+    chars.sort_by(|a, b| a.1.cmp(&b.1));
+    for b in [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 0x0A, 0x0B, 0x0C] {
+        chars.push((format!("{b:02X}"), "0078".into()));
+    }
+    let font = d.type0_with_map(
+        "ABCDEF+Subset",
+        &code_space_map(&[("00", "FF")], &chars),
+        false,
+    );
+    let shown: String = codes.iter().map(|c| format!("{c:04X}")).collect();
+    stamp_page(&mut d, "/Type /XObject /Subtype /Form", font, &shown);
     d
 }
 
@@ -3428,7 +3553,19 @@ mod tests {
             "image-jpeg-comment" => crate::flate(&jpeg_with_comment()),
             "annot-rich-text-tags" => b"Ola <b>Nord</b>mann".to_vec(),
             "font-differences-unused" => b"/O /l /a /space /N /o /r /d /m /a /n /n".to_vec(),
-            "annot-appearance-glyph-codes" => subset_codes().into_bytes(),
+            "annot-appearance-glyph-codes" | "annot-appearance-without-subtype" => {
+                subset_codes().into_bytes()
+            }
+            "annot-appearance-simple-font-map" => one_byte_codes()
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<String>()
+                .into_bytes(),
+            "annot-appearance-identity-map" => two_byte_codes()
+                .iter()
+                .map(|c| format!("{c:04X}"))
+                .collect::<String>()
+                .into_bytes(),
             "form-winansi-undrawn" => b"(Ola O\\222Brien)".to_vec(),
             "doc-xfa-reference" => b"Ola&#32;Nordmann".to_vec(),
             "filter-parms-by-reference" => b"/Predictor 12".to_vec(),
