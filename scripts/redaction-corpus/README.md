@@ -119,9 +119,11 @@ sandboxed engine, and writes its verdict into the sixth column of `results.tsv` 
 with the kinds and counts, `unchecked` with the reason, or `failed`). The check holds it to the
 differential rule of the plan: the self-check never says `clean` where the verifier gives exit 1. A
 saved file without a verdict, and a self-check that failed, fail the run. The table counts the
-verdicts against the exits of the verifier; on Linux in passthrough (193 cases) it is
-`clean/0: 12, clean/2: 1, found/1: 177, found/2: 3`: the self-check is clean exactly on the app's
-own files and the four whose secret the rewrite removes, and finds every leak the verifier finds.
+verdicts against the exits of the verifier; on Linux in passthrough (199 cases) it is
+`clean/0: 12, found/1: 183, found/2: 3, unchecked/2: 1`: the self-check is clean exactly on the
+app's own files and the four whose secret the rewrite removes, finds every leak the verifier finds,
+and holds every file to the same canonical profile as the verifier (`own-features`, which has an
+attachment and a Launch action, is outside it for both).
 
 Ten cases hold the places that the first version of the self-check did not read (the probes of its
 review): a JPEG comment behind Flate (`image-jpeg-comment`), rich text split by tags
@@ -131,11 +133,18 @@ review): a JPEG comment behind Flate (`image-jpeg-comment`), rich text split by 
 widget value without `/FT` (`field-widget-without-ft`), XFA data with a character reference
 (`doc-xfa-reference`), XMP with filter parameters by reference (`filter-parms-by-reference`), the
 name in compatibility forms that NFKC folds (`text-compatibility`), and a Launch action with a file
-attachment annotation under a scrub (`doc-launch-attachment`). The structural probes (objects in
-object streams, duplicate object numbers, a length that swallows an object, a header glued to
-`endobj`) cannot be corpus cases: the full rewrite of the passthrough chain writes every file anew,
-so the saved file no longer has them. They are tests of the engine
-(`crates/engine/tests/selfcheck_probes.rs` and the unit tests of the self-check).
+attachment annotation under a scrub (`doc-launch-attachment`). Three more come from the second
+review: an appearance stream without `/Subtype` (`annot-appearance-without-subtype`), and
+ToUnicode maps whose code space is not the one of their font, in a simple font
+(`annot-appearance-simple-font-map`) and in Identity-H (`annot-appearance-identity-map`).
+
+The structural probes (objects in object streams, duplicate object numbers, a length that swallows
+an object, a header glued to `endobj`, objects inside strings or stream data, an indirect
+`/Length`, a `stream` keyword with odd white space) cannot be corpus cases: the full rewrite of the
+passthrough chain writes every file anew, so the saved file no longer has them. They are tests of
+the engine (`crates/engine/tests/selfcheck_probes.rs`, `selfcheck_rereview_probes.rs` and the unit
+tests of the self-check), and the canonical profile keeps every such file from being called
+clean.
 
 CI runs the chain in passthrough on every system and asks the check for that run
 (`--require-mode passthrough`): a folder of each system in that mode must be there, or the run

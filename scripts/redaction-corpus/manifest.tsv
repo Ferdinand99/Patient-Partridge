@@ -223,3 +223,9 @@ filter-parms-by-reference.plain	corpus	outside	clean	valid	ok	problem:it has /De
 text-compatibility.plain	corpus	leak	clean	valid	ok	metadata#0@/Title;metadata#1@/Subject
 text-compatibility.compressed	corpus	leak	clean	valid	ok	metadata#0@/Title;metadata#1@/Subject
 doc-launch-attachment.plain	corpus	outside	clean	valid	ok	problem:an action of the type Launch;problem:an annotation of the subtype FileAttachment;problem:has /EF (an attached file);problem:a stream that no structure of the profile explains
+annot-appearance-without-subtype.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-without-subtype.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-simple-font-map.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-simple-font-map.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-identity-map.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-identity-map.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
