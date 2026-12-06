@@ -109,10 +109,27 @@ macOS `seatbelt`. A missing tool, or a tool of another version than the image pi
 (`REDACTION_TOOL_VERSIONS`), fails the run before anything is checked; so does a missing folder of
 outputs, and a folder whose `run.txt` names another system than its name.
 
-When the redaction engine can redact, the `redact` run holds the outputs to the `redact` column;
-its step adds the differential rule of the plan then (the
-self-check of the engine never says clean where the verifier gives exit 1), because the self-check
-does not exist before it. The other cross-checks of the plan (`pdfimages -list` and `-all`,
+An exit 2 must name its problems: an exit 2 without a `PROBLEM` line (a crash or a usage error of
+the verifier) fails the run, and for an `outside` case every `problem:` of the manifest must appear
+among them.
+
+**The self-check of the engine.** The chain gives every saved file to the engine's own self-check
+(`Redact(Check)`, see `crates/engine/src/selfcheck`) with the marks of the case, in a fresh
+sandboxed engine, and writes its verdict into the sixth column of `results.tsv` (`clean`, `found`
+with the kinds and counts, `unchecked` with the reason, or `failed`). The check holds it to the
+differential rule of the plan: the self-check never says `clean` where the verifier gives exit 1. A
+saved file without a verdict, and a self-check that failed, fail the run. The table counts the
+verdicts against the exits of the verifier; on Linux in passthrough (177 cases) it is
+`clean/0: 12, clean/2: 1, found/1: 164`: the self-check is clean exactly on the app's own files
+and the four whose secret the rewrite removes, and finds every leak the verifier finds.
+
+CI runs the chain in passthrough on every system and asks the check for that run
+(`--require-mode passthrough`): a folder of each system in that mode must be there, or the run
+fails before anything is checked. `proofs.sh` checks that CI does both.
+
+When the redaction engine can redact, the `redact` run holds the outputs to the `redact` column
+and saves through the self-check of the save itself (`save_as_checked`), which refuses a file it
+does not call clean. The other cross-checks of the plan (`pdfimages -list` and `-all`,
 `pdffonts`, `qpdf --json` and `--qdf` as checks of their own, and the damage outside the regions
 measured as a difference of the drawing) come with the redaction request too: before it there is
 nothing redacted to compare.

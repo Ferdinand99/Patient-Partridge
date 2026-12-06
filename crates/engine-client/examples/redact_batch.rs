@@ -14,7 +14,14 @@
 //! - `--out`: where the results go: `<name>.pdf` (the saved file), `<name>.json` (the spec),
 //!   `<name>.keep.tsv` (texts that must stay, when the case has any), `inputs/<name>.pdf` (what
 //!   went in), `results.tsv` (one line per case: name, class, mode,
-//!   status, detail) and `run.txt` (the platform, the mode, the engine and its sandbox).
+//!   status, detail, self-check) and `run.txt` (the platform, the mode, the engine and its sandbox).
+//!
+//! Every saved file is then opened by a fresh sandboxed engine and given to the engine's own
+//! self-check (`Redact(Check)`) with the marks of the case. Its verdict goes into the last column:
+//! `clean`, `found` and the places, `unchecked` and the reason, or `failed` and the error. The
+//! corpus check holds it against the verifier (the differential rule: the self-check never says
+//! clean where the verifier finds a leak). In passthrough the file is saved as it is and checked
+//! after, because the self-check of the save (`save_as_checked`) would rightly refuse to write it.
 //! - `--only`: only the cases whose name contains the text.
 //!
 //! The status of a case is `saved`, `refused` (the chain declined the file; the detail says why)
@@ -38,9 +45,28 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use partridge_engine_client::{
-    sandbox_in_force, ClientError, EngineConfig, EnginePool, SandboxPolicy, SaveOptions,
+    describe_findings, describe_unchecked, sandbox_in_force, ClientError, EngineConfig, EnginePool,
+    SandboxPolicy, SaveOptions, Verdict,
 };
 use partridge_testkit::redact::{redaction_cases, Case, Marks};
+
+/// The engine's self-check of the saved file `output` against the marks of the case, in a fresh
+/// engine, as one word and its details for the last column of `results.tsv`.
+fn self_check(pool: &EnginePool, marks: &Marks, output: &Path) -> String {
+    let (handle, _) = match pool.open(&output.to_string_lossy(), None) {
+        Ok(opened) => opened,
+        Err(e) => return format!("failed open: {}", error_text(&e)),
+    };
+    let verdict = pool.self_check(handle, marks.check_spec());
+    pool.close(handle);
+    match verdict {
+        Ok(Verdict::Clean) => "clean".into(),
+        Ok(Verdict::Found(findings)) => format!("found {}", describe_findings(&findings)),
+        Ok(Verdict::CouldNotCheck(why)) => format!("unchecked {}", describe_unchecked(why)),
+        Err(e) => format!("failed {}", error_text(&e)),
+    }
+    .replace(['\t', '\n', '\r'], " ")
+}
 
 /// What the chain does between opening the file and saving it. See the module documentation.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -223,14 +249,21 @@ fn main() -> ExitCode {
             Err(Outcome::Refused(why)) => ("refused", why),
             Err(Outcome::Failed(why)) => ("failed", why),
         };
-        if status != "saved" {
+        let checked = if status == "saved" {
+            self_check(&pool, &case.marks, &output)
+        } else {
             // No stale output of an earlier run may pass for this one.
             let _ = fs::remove_file(&output);
-        }
-        println!("{:<44} {status} {detail}", case.name);
+            String::new()
+        };
+        println!(
+            "{:<44} {status} {detail} {}",
+            case.name,
+            checked.split(' ').next().unwrap_or("")
+        );
         let _ = writeln!(
             results,
-            "{}\t{}\t{}\t{status}\t{detail}",
+            "{}\t{}\t{}\t{status}\t{detail}\t{checked}",
             case.name,
             case.class.name(),
             args.mode.name()

@@ -16,7 +16,14 @@ manifest.tsv must be there. It checks:
 - every saved file with qpdf --check, which must pass without a warning;
 - pdfminer.six (pdf2txt.py) and Poppler's pdftotext (-layout and -raw) as readers of the text, each
   searched for the texts of the spec;
-- the texts that must stay (<name>.keep.tsv), on their pages, with pdftotext.
+- the texts that must stay (<name>.keep.tsv), on their pages, with pdftotext;
+- the verdict of the engine's own self-check of the saved file (the sixth column of results.tsv):
+  it must be there for every saved file, and it must never call a file clean in which the verifier
+  finds a leak (exit 1), the differential rule of the plan. The table counts the self-check's
+  verdicts against the verifier's exits.
+
+With --require-mode MODE (repeatable), every system among the folders must have a folder of that
+mode: CI asks for passthrough, the one run that shows that the verifier sees each hiding place.
 
 What each verdict means depends on what manifest.tsv expects of the case in the mode the chain ran
 in (run.txt): see README.md. The run fails (exit status 1) when a result is not what the case must
@@ -219,11 +226,12 @@ def missing_findings(out, spec, finding):
     return lacking
 
 
-def check_case(d, name, m, mode, status, detail, verifier, logs):
+def check_case(d, name, m, mode, status, detail, selfcheck, verifier, logs):
     """Returns a row: the facts and the verdict (ok, counted, red) with a note."""
     cls, expect = m["class"], m[mode]
     row = {"name": name, "class": cls, "expect": expect, "status": status, "input": "",
-           "verifier": "", "qpdf": "", "readers": "", "verdict": "ok", "note": ""}
+           "verifier": "", "qpdf": "", "readers": "", "selfcheck": selfcheck.split(" ", 1)[0] or "-",
+           "verdict": "ok", "note": ""}
 
     def red(note):
         row["verdict"], row["note"] = "red", note
@@ -304,6 +312,17 @@ def check_case(d, name, m, mode, status, detail, verifier, logs):
 
     if rc not in (0, 1, 2):
         return red(f"the verifier did not finish (exit {rc}): {reason}")
+    # The engine's self-check of the same file: it must have run, and it must never call clean a
+    # file in which the verifier finds a leak.
+    if not selfcheck:
+        return red("the self-check of the engine did not run on the saved file")
+    if row["selfcheck"] not in ("clean", "found", "unchecked"):
+        return red(f"the self-check of the engine failed: {selfcheck[:200]}")
+    if row["selfcheck"] == "clean" and rc == 1:
+        return red("the self-check of the engine calls clean a file in which the verifier finds a leak")
+    # An exit 2 must say why: a crash or a usage error of the verifier is no verdict.
+    if rc == 2 and not problems:
+        return red(f"the verifier gave exit 2 without a PROBLEM line: {reason}")
     if not ok:
         return red("qpdf --check does not pass without warnings")
     if gone_texts:
@@ -330,6 +349,9 @@ def check_case(d, name, m, mode, status, detail, verifier, logs):
         others = [p for p in problems if not any(t in p for t in named)]
         if others:
             return red(f"a problem the manifest does not name: {others[0][:200]}")
+        absent = [t for t in named if not any(t in p for p in problems)]
+        if rc == 2 and absent:
+            return red(f"a problem the manifest names did not appear: {absent[0][:200]}")
         if rc == 2:
             return counted(f"could not check, as the manifest expects: {reason}")
         return row
@@ -371,6 +393,8 @@ def main():
     ap.add_argument("--manifest", type=Path, default=HERE / "manifest.tsv")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
     ap.add_argument("--table", type=Path, help="write the result table (Markdown) here as well")
+    ap.add_argument("--require-mode", action="append", default=[], choices=MODES,
+                    help="every system among the folders must have a folder of this mode")
     a = ap.parse_args()
 
     missing = [t for t in TOOLS if shutil.which(t) is None]
@@ -386,6 +410,12 @@ def main():
             fail(f"{tool} is {versions.get(tool)}, the pinned version is {want}; nothing was checked")
     manifest = read_manifest(a.manifest)
     runs = {d: read_run(d) for d in a.dirs}
+    # The runs that must be there: each required mode on each system that has a folder.
+    have = {(r.get("platform", "?").split("-")[0], r.get("mode")) for r in runs.values()}
+    for mode in a.require_mode:
+        for system in sorted({s for s, _ in have}):
+            if (system, mode) not in have:
+                fail(f"no folder of the mode {mode} for {system}: that run must always be there", code=1)
 
     lines = ["# Redaction corpus", "",
              "Tools: " + ", ".join(f"{k} {v}" for k, v in versions.items()), ""]
@@ -396,36 +426,45 @@ def main():
             fail(f"{d}: unknown mode {mode!r}")
         rows = []
         system = platform.split("-")[0]
+
+        def run_red(note):
+            rows.append({"name": "(run)", "class": "-", "expect": "-", "status": "-", "input": "",
+                         "verifier": "", "qpdf": "", "readers": "", "selfcheck": "", "verdict": "red",
+                         "note": note})
+
         folder = re.fullmatch(r"redaction-outputs-(\w+)", d.name)
         if folder and folder.group(1) != system:
-            rows.append({"name": "(run)", "class": "-", "expect": "-", "status": "-", "input": "",
-                         "verifier": "", "qpdf": "", "readers": "", "verdict": "red",
-                         "note": f"the folder is of {folder.group(1)}, but the run says {platform}"})
-        if "platform" not in run_txt or "sandbox" not in run_txt or SANDBOX.get(system) != run_txt.get("sandbox"):
-            rows.append({"name": "(run)", "class": "-", "expect": "-", "status": "-", "input": "",
-                         "verifier": "", "qpdf": "", "readers": "", "verdict": "red",
-                         "note": f"the engine reported the sandbox {run_txt.get('sandbox')!r}, "
-                                 f"{system} must give {SANDBOX.get(system)!r}"})
+            run_red(f"the folder is of {folder.group(1)}, but the run says {platform}")
+        if "platform" not in run_txt:
+            run_red("run.txt does not name the platform")
+        elif "sandbox" not in run_txt:
+            run_red("run.txt does not name the sandbox")
+        elif SANDBOX.get(system) != run_txt.get("sandbox"):
+            run_red(f"the engine reported the sandbox {run_txt.get('sandbox')!r}, "
+                    f"{system} must give {SANDBOX.get(system)!r}")
         results = {}
         for l in (d / "results.tsv").read_text(encoding="utf-8").splitlines():
             parts = l.split("\t")
             if len(parts) >= 4:
-                results[parts[0]] = (parts[3], parts[4] if len(parts) > 4 else "")
+                results[parts[0]] = (parts[3], parts[4] if len(parts) > 4 else "",
+                                     parts[5] if len(parts) > 5 else "")
         logs = d / "check"
         logs.mkdir(exist_ok=True)
         for name in sorted(set(results) - set(manifest)):
             rows.append({"name": name, "class": "?", "expect": "?", "status": results[name][0], "input": "",
-                         "verifier": "", "qpdf": "", "readers": "", "verdict": "red", "note": "not in manifest.tsv"})
+                         "verifier": "", "qpdf": "", "readers": "", "selfcheck": "", "verdict": "red",
+                         "note": "not in manifest.tsv"})
         jobs = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
             for name, m in manifest.items():
                 if name not in results:
                     rows.append({"name": name, "class": m["class"], "expect": m[mode], "status": "absent",
-                                 "input": "", "verifier": "", "qpdf": "", "readers": "", "verdict": "red",
-                                 "note": "the chain did not run it"})
+                                 "input": "", "verifier": "", "qpdf": "", "readers": "", "selfcheck": "",
+                                 "verdict": "red", "note": "the chain did not run it"})
                     continue
-                status, detail = results[name]
-                jobs[pool.submit(check_case, d, name, m, mode, status, detail, a.verifier, logs)] = name
+                status, detail, selfcheck = results[name]
+                jobs[pool.submit(check_case, d, name, m, mode, status, detail, selfcheck, a.verifier,
+                                 logs)] = name
             for f in concurrent.futures.as_completed(jobs):
                 rows.append(f.result())
         rows.sort(key=lambda r: (r["class"] != "own", r["name"]))
@@ -435,11 +474,20 @@ def main():
         exits = {}
         for r in rows:
             exits[r["verifier"] or r["status"]] = exits.get(r["verifier"] or r["status"], 0) + 1
+        # The self-check of the engine against the verifier: never clean where the verifier gives 1.
+        matrix = {}
+        for r in rows:
+            if r["verifier"] in ("0", "1", "2") and r["selfcheck"] not in ("", "-"):
+                key = (r["selfcheck"], r["verifier"])
+                matrix[key] = matrix.get(key, 0) + 1
         red_total += len(red)
         summary = (f"{platform} ({mode}): {len(rows)} cases, {len(red)} failed, {len(counted)} could not be "
                    f"checked (counted), {len(chain_failed)} chain failures the manifest allows, verifier exits "
                    + ", ".join(f"{k}: {v}" for k, v in sorted(exits.items())))
+        differential = ("self-check against verifier exit: "
+                        + ", ".join(f"{s}/{v}: {n}" for (s, v), n in sorted(matrix.items())))
         print(summary)
+        print(differential)
         for r in red:
             print(f"  FAIL {r['name']}: {r['note']}")
         for r in counted:
@@ -447,17 +495,21 @@ def main():
         for r in chain_failed:
             print(f"  chain failed {r['name']}: {r['note']}")
         lines += [f"## {platform}, mode {mode}", "", summary, "",
-                  "| case | class | expect | input | chain | verifier | qpdf | readers that see a text | verdict | note |",
-                  "|---|---|---|---|---|---|---|---|---|---|"]
+                  "| self-check / verifier exit | 0 | 1 | 2 |", "|---|---|---|---|"]
+        for verdict in ("clean", "found", "unchecked"):
+            lines.append(f"| {verdict} | " + " | ".join(str(matrix.get((verdict, v), 0)) for v in "012") + " |")
+        lines += ["",
+                  "| case | class | expect | input | chain | verifier | self-check | qpdf | readers that see a text | verdict | note |",
+                  "|---|---|---|---|---|---|---|---|---|---|---|"]
         for r in rows:
             note = r["note"].replace("|", "/")
             lines.append(f"| {r['name']} | {r['class']} | {r['expect']} | {r['input']} | {r['status']} | "
-                         f"{r['verifier']} | {r['qpdf']} | {r['readers']} | {r['verdict']} | {note} |")
+                         f"{r['verifier']} | {r['selfcheck']} | {r['qpdf']} | {r['readers']} | {r['verdict']} | {note} |")
         lines.append("")
         with open(d / "check.tsv", "w", encoding="utf-8") as f:
             for r in rows:
                 f.write("\t".join(r[k] for k in ("name", "class", "expect", "input", "status", "verifier",
-                                                 "qpdf", "readers", "verdict", "note")) + "\n")
+                                                 "selfcheck", "qpdf", "readers", "verdict", "note")) + "\n")
     if a.table:
         a.table.write_text("\n".join(lines), encoding="utf-8")
     if red_total:
