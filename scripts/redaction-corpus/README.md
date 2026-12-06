@@ -88,7 +88,7 @@ The chain runs in a mode (`redact_batch --mode`), which `run.txt` names:
 | `clean` | the verifier gives exit 1 or 2, a reader other than the verifier still finds a text of the spec, a reader fails, or the chain did not save the file | |
 | `leak` | the verifier gives exit 0 (a clean verdict on a file that still holds its secret), or exit 1 without the findings that the column `finding` names | exit 2, with the reason the verifier gives |
 | `gone` | the verifier gives exit 1, another reader still finds the text, or a reader fails | exit 2 |
-| `outside` | the verifier gives exit 1, another reader finds a text of the spec, or the verifier reports a problem that the case does not name (`problem:` in the column `finding`) | exit 2 with only the named problems: the file holds what the canonical profile leaves out (own-features in passthrough, a requirement of the scrub), or what the verifier cannot draw (page-giant: a page too large to render) or follow (image-in-pattern: an image drawn through a tiling pattern), where failing closed is right |
+| `outside` | the verifier gives exit 1 or exit 0, another reader finds a text of the spec, the verifier reports a problem that the case does not name (`problem:` in the column `finding`), or a named problem is missing | exit 2 with only the named problems: the file holds what the canonical profile leaves out (own-features in passthrough, a requirement of the scrub), or what the verifier cannot draw (page-giant: a page too large to render) or follow (image-in-pattern: an image drawn through a tiling pattern), where failing closed is right |
 | `refuse` | the chain saved the file | |
 
 The column `finding` pins what the verifier must report while a case leaks: each needle of the
@@ -119,9 +119,23 @@ sandboxed engine, and writes its verdict into the sixth column of `results.tsv` 
 with the kinds and counts, `unchecked` with the reason, or `failed`). The check holds it to the
 differential rule of the plan: the self-check never says `clean` where the verifier gives exit 1. A
 saved file without a verdict, and a self-check that failed, fail the run. The table counts the
-verdicts against the exits of the verifier; on Linux in passthrough (177 cases) it is
-`clean/0: 12, clean/2: 1, found/1: 164`: the self-check is clean exactly on the app's own files
-and the four whose secret the rewrite removes, and finds every leak the verifier finds.
+verdicts against the exits of the verifier; on Linux in passthrough (193 cases) it is
+`clean/0: 12, clean/2: 1, found/1: 177, found/2: 3`: the self-check is clean exactly on the app's
+own files and the four whose secret the rewrite removes, and finds every leak the verifier finds.
+
+Ten cases hold the places that the first version of the self-check did not read (the probes of its
+review): a JPEG comment behind Flate (`image-jpeg-comment`), rich text split by tags
+(`annot-rich-text-tags`), the glyph names of `/Differences` in a font nothing uses
+(`font-differences-unused`), an appearance in glyph codes of a subset font
+(`annot-appearance-glyph-codes`), WinAnsi text in a form nothing draws (`form-winansi-undrawn`), a
+widget value without `/FT` (`field-widget-without-ft`), XFA data with a character reference
+(`doc-xfa-reference`), XMP with filter parameters by reference (`filter-parms-by-reference`), the
+name in compatibility forms that NFKC folds (`text-compatibility`), and a Launch action with a file
+attachment annotation under a scrub (`doc-launch-attachment`). The structural probes (objects in
+object streams, duplicate object numbers, a length that swallows an object, a header glued to
+`endobj`) cannot be corpus cases: the full rewrite of the passthrough chain writes every file anew,
+so the saved file no longer has them. They are tests of the engine
+(`crates/engine/tests/selfcheck_probes.rs` and the unit tests of the self-check).
 
 CI runs the chain in passthrough on every system and asks the check for that run
 (`--require-mode passthrough`): a folder of each system in that mode must be there, or the run

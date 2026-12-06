@@ -22,7 +22,7 @@
 #  16. a self-check of the engine that calls clean a file in which the verifier finds a leak (the
 #      differential rule), and a saved file without a self-check, fail the run;
 #  17. an exit 2 of the verifier without a PROBLEM line, and an `outside` case whose named problems
-#      do not all appear, fail the run;
+#      do not all appear (with exit 2 or exit 0), fail the run;
 #  18. a run without the passthrough folder of a system fails with --require-mode passthrough, and
 #      CI runs the chain in passthrough and asks for it.
 #
@@ -163,6 +163,7 @@ for last; do :; done
 case "\$last" in
   */text-type3.plain.pdf) echo "spoiled on purpose" >&2; exit 2 ;;
   */no-platform/own-features.pdf) echo "PROBLEM canonical profile: an action of the type Launch"; exit 2 ;;
+  */no-sandbox/own-features.pdf) exit 0 ;;
 esac
 exec "$verifier" "\$@"
 EOF
@@ -233,6 +234,7 @@ grep -q "FAIL text-inside-run.plain: the self-check of the engine did not run" <
 echo "ok: the differential rule holds, and a self-check must be there"
 grep -q "FAIL text-type3.plain: the verifier gave exit 2 without a PROBLEM line" <<<"$out" ||
   fail "an exit 2 without a PROBLEM line was counted"
-grep -q "FAIL own-features: a problem the manifest names did not appear" <<<"$out2" ||
-  fail "an outside case whose named problems did not appear passed"
-echo "ok: an exit 2 must name its problems, all of those the manifest pins"
+# Both extra folders: one gives exit 2 with only one of the pinned problems, the other exit 0.
+[ "$(grep -c "FAIL own-features: a problem the manifest names did not appear" <<<"$out2")" -eq 2 ] ||
+  fail "an outside case whose named problems did not appear passed (with exit 2 or exit 0)"
+echo "ok: an exit 2 must name its problems, and an outside case must show all of those the manifest pins, whatever the exit"

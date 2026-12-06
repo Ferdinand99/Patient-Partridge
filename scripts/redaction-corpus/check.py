@@ -350,7 +350,7 @@ def check_case(d, name, m, mode, status, detail, selfcheck, verifier, logs):
         if others:
             return red(f"a problem the manifest does not name: {others[0][:200]}")
         absent = [t for t in named if not any(t in p for p in problems)]
-        if rc == 2 and absent:
+        if absent:
             return red(f"a problem the manifest names did not appear: {absent[0][:200]}")
         if rc == 2:
             return counted(f"could not check, as the manifest expects: {reason}")
