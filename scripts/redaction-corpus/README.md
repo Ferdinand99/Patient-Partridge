@@ -119,8 +119,8 @@ sandboxed engine, and writes its verdict into the sixth column of `results.tsv` 
 with the kinds and counts, `unchecked` with the reason, or `failed`). The check holds it to the
 differential rule of the plan: the self-check never says `clean` where the verifier gives exit 1. A
 saved file without a verdict, and a self-check that failed, fail the run. The table counts the
-verdicts against the exits of the verifier; on Linux in passthrough (199 cases) it is
-`clean/0: 12, found/1: 183, found/2: 3, unchecked/2: 1`: the self-check is clean exactly on the
+verdicts against the exits of the verifier; on Linux in passthrough (205 cases) it is
+`clean/0: 12, found/1: 189, found/2: 3, unchecked/2: 1`: the self-check is clean exactly on the
 app's own files and the four whose secret the rewrite removes, finds every leak the verifier finds,
 and holds every file to the same canonical profile as the verifier (`own-features`, which has an
 attachment and a Launch action, is outside it for both).
@@ -136,7 +136,11 @@ name in compatibility forms that NFKC folds (`text-compatibility`), and a Launch
 attachment annotation under a scrub (`doc-launch-attachment`). Three more come from the second
 review: an appearance stream without `/Subtype` (`annot-appearance-without-subtype`), and
 ToUnicode maps whose code space is not the one of their font, in a simple font
-(`annot-appearance-simple-font-map`) and in Identity-H (`annot-appearance-identity-map`).
+(`annot-appearance-simple-font-map`) and in Identity-H (`annot-appearance-identity-map`). Three
+come from the third review: a ToUnicode map that has the first letter only
+(`annot-appearance-partial-map`) or empty destinations for the other codes
+(`annot-appearance-empty-map-entries`), whose text readers take from the encoding code by code,
+and letters drawn right to left by the offsets of one TJ (`text-tj-reversed`).
 
 The structural probes (objects in object streams, duplicate object numbers, a length that swallows
 an object, a header glued to `endobj`, objects inside strings or stream data, an indirect

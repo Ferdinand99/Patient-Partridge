@@ -494,6 +494,11 @@ fn places() -> Vec<Place> {
         place!("annot-appearance-without-subtype", "a stamp whose appearance stream has no /Subtype /Form, in glyph codes of a subset font", TWO, annot_appearance_without_subtype),
         place!("annot-appearance-simple-font-map", "a stamp in a simple font whose ToUnicode map declares two-byte codes (its one-byte entries spell the name)", TWO, annot_appearance_simple_font_map),
         place!("annot-appearance-identity-map", "a stamp in Identity-H whose ToUnicode map declares one-byte codes (its two-byte entries spell the name)", TWO, annot_appearance_identity_map),
+        // The places of the third review: a ToUnicode map read together with the encoding, code
+        // by code, and letters drawn right to left.
+        place!("annot-appearance-partial-map", "a stamp in Helvetica whose ToUnicode map has the first letter only (the rest come from WinAnsi)", TWO, annot_appearance_partial_map),
+        place!("annot-appearance-empty-map-entries", "a stamp whose ToUnicode map gives every other code an empty destination (PDFium reads those from WinAnsi)", TWO, annot_appearance_empty_map_entries),
+        place!("text-tj-reversed", "the letters of the name in reverse order in one TJ, each kerned back past the one before", TWO, text_tj_reversed),
         place!("form-winansi-undrawn", "a form the page lists and does not draw, with a WinAnsi apostrophe in the name", TWO, form_winansi_undrawn),
         place!("field-widget-without-ft", "a widget with a name and a value and no /FT or /Parent", TWO, field_widget_without_ft),
         place!("doc-xfa-reference", "XFA data whose name has a character reference between its words", ONE, doc_xfa_reference),
@@ -1787,6 +1792,98 @@ fn annot_appearance_identity_map() -> Doc {
     );
     let shown: String = codes.iter().map(|c| format!("{c:04X}")).collect();
     stamp_page(&mut d, "/Type /XObject /Subtype /Form", font, &shown);
+    d
+}
+
+/// The bytes of the name with its first letter as code 01 (the rest are WinAnsi letters).
+fn first_letter_coded() -> Vec<u8> {
+    let mut bytes = vec![0x01u8];
+    bytes.extend_from_slice(&NAME.as_bytes()[1..]);
+    bytes
+}
+
+/// A one-byte ToUnicode map with these entries (code, destination; an empty destination is
+/// written `<>`).
+fn one_byte_map(chars: &[(u8, String)]) -> String {
+    let mut s = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CMapName /Probe def\n\
+         1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
+    );
+    let _ = writeln!(s, "{} beginbfchar", chars.len());
+    for (code, dst) in chars {
+        let _ = writeln!(s, "<{code:02X}> <{dst}>");
+    }
+    s.push_str("endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    s
+}
+
+/// Helvetica with WinAnsi and this ToUnicode map.
+fn helvetica_with_map(d: &mut Doc, map: &str) -> u32 {
+    let map = d.stream("", map.as_bytes());
+    d.dict(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode {map} 0 R >>"
+    ))
+}
+
+/// A stamp whose ToUnicode map has the first letter only: readers take the other codes from the
+/// encoding, code by code.
+fn annot_appearance_partial_map() -> Doc {
+    let mut d = Doc::new();
+    let font = helvetica_with_map(&mut d, &one_byte_map(&[(1, "004F".into())]));
+    let shown: String = first_letter_coded()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    stamp_page(&mut d, "/Type /XObject /Subtype /Form", font, &shown);
+    d
+}
+
+/// As [`annot_appearance_partial_map`], and the map gives every other code an empty destination:
+/// PDFium reads those codes from the encoding.
+fn annot_appearance_empty_map_entries() -> Doc {
+    let mut d = Doc::new();
+    let mut chars = vec![(1u8, "004F".to_owned())];
+    for b in &NAME.as_bytes()[1..] {
+        if !chars.iter().any(|(c, _)| c == b) {
+            chars.push((*b, String::new()));
+        }
+    }
+    let font = helvetica_with_map(&mut d, &one_byte_map(&chars));
+    let shown: String = first_letter_coded()
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    stamp_page(&mut d, "/Type /XObject /Subtype /Form", font, &shown);
+    d
+}
+
+/// The TJ of [`text_tj_reversed`]: the letters of the name in reverse order, each kerned back
+/// past the one before.
+fn reversed_tj() -> String {
+    let items: Vec<String> = NAME
+        .chars()
+        .filter(|c| *c != ' ')
+        .rev()
+        .map(|c| format!("<{:02X}>", u32::from(c)))
+        .collect();
+    format!("[{}] TJ", items.join(" 400 "))
+}
+
+/// The letters of the name in reverse order in one TJ, with narrow glyphs (/Widths 200) and a kern
+/// back of 400 each: every letter is drawn to the left of the one before, so the line reads the
+/// name from the left.
+fn text_tj_reversed() -> Doc {
+    let mut d = Doc::new();
+    let widths = vec!["200"; 91].join(" ");
+    let font = d.dict(&format!(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 122 /Widths [{widths}] >>"
+    ));
+    d.page(
+        &three_lines(&format!("BT /F7 14 Tf 300 300 Td {} ET\n", reversed_tj())),
+        &format!("/F7 {font} 0 R"),
+        "",
+    );
+    d.marks = Marks::default().text(NAME);
     d
 }
 
@@ -3561,6 +3658,14 @@ mod tests {
                 .map(|b| format!("{b:02X}"))
                 .collect::<String>()
                 .into_bytes(),
+            "annot-appearance-partial-map" | "annot-appearance-empty-map-entries" => {
+                first_letter_coded()
+                    .iter()
+                    .map(|b| format!("{b:02X}"))
+                    .collect::<String>()
+                    .into_bytes()
+            }
+            "text-tj-reversed" => reversed_tj().into_bytes(),
             "annot-appearance-identity-map" => two_byte_codes()
                 .iter()
                 .map(|c| format!("{c:04X}"))

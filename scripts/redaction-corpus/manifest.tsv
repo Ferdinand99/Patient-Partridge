@@ -229,3 +229,9 @@ annot-appearance-simple-font-map.plain	corpus	leak	clean	valid	ok	text#0@read th
 annot-appearance-simple-font-map.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
 annot-appearance-identity-map.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
 annot-appearance-identity-map.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-partial-map.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-partial-map.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-empty-map-entries.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+annot-appearance-empty-map-entries.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
+text-tj-reversed.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
+text-tj-reversed.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts
