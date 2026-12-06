@@ -236,11 +236,18 @@ pub const GAP_SPAN: usize = 8;
 /// A run or a line of text read through fonts, folded as the needles are (a [`GAP`] for a code the
 /// font cannot map), the number of the line of the page it is on, and whether it ended with a
 /// hyphen before it was folded (a word broken at the end of a line).
+///
+/// A segment may be kept in part only ([`Segment::trim`]): its start and its end, which is all a
+/// search over breaks reads of a segment that is too long to be the middle of a needle.
 #[derive(Debug, Clone, Default)]
 pub struct Segment {
     pub chars: Vec<char>,
     pub line: usize,
     pub hyphen: bool,
+    /// The segment was trimmed: `chars` is its start (`chars[..head]`) and its end
+    /// (`chars[head..]`), which are not next to each other in the text.
+    long: bool,
+    head: usize,
 }
 
 impl Segment {
@@ -260,8 +267,64 @@ impl Segment {
             chars,
             line,
             hyphen,
+            long: false,
+            head: 0,
         }
     }
+
+    /// Keeps only what a search over breaks for needles of at most `p` characters reads: the
+    /// start of the segment up to its `p`-th character that is not a [`GAP`], and its end from
+    /// the `p`-th such character from the end. (A head or a tail of such a needle holds fewer than
+    /// `p` characters that are not gaps, so it lies inside those parts; a segment that long is
+    /// never the middle of a needle.) The segment is left whole when the two parts would meet.
+    pub fn trim(&mut self, p: usize) {
+        let p = p.max(1);
+        let real = self.chars.iter().filter(|c| **c != GAP).count();
+        if self.long || real <= 2 * p + 2 {
+            return;
+        }
+        let head_end = nth_real(self.chars.iter(), p).map_or(self.chars.len(), |i| i + 1);
+        let tail_start = self.chars.len()
+            - nth_real(self.chars.iter().rev(), p).map_or(self.chars.len(), |i| i + 1);
+        let mut kept = Vec::with_capacity(head_end + self.chars.len() - tail_start);
+        kept.extend_from_slice(&self.chars[..head_end]);
+        kept.extend_from_slice(&self.chars[tail_start..]);
+        self.chars = kept;
+        self.head = head_end;
+        self.long = true;
+    }
+
+    /// The start of the segment (all of it, or the kept start of a trimmed one).
+    fn start(&self) -> &[char] {
+        if self.long {
+            &self.chars[..self.head]
+        } else {
+            &self.chars
+        }
+    }
+
+    /// The end of the segment (all of it, or the kept end of a trimmed one).
+    fn end(&self) -> &[char] {
+        if self.long {
+            &self.chars[self.head..]
+        } else {
+            &self.chars
+        }
+    }
+}
+
+/// The index (in the order of `it`) of the `n`-th character that is not a [`GAP`].
+fn nth_real<'a>(it: impl Iterator<Item = &'a char>, n: usize) -> Option<usize> {
+    let mut seen = 0;
+    for (i, c) in it.enumerate() {
+        if *c != GAP {
+            seen += 1;
+            if seen == n {
+                return Some(i);
+            }
+        }
+    }
+    None
 }
 
 /// Characters of scripts that are written without spaces between words: a line may break between
@@ -305,79 +368,495 @@ pub fn cuts(text: &str, folded_len: usize, fold: &dyn Fn(&str) -> usize) -> Vec<
     out
 }
 
-/// How a needle compares with segments of text: (found, possible). Found when one segment ends with
-/// the first `k` characters of `pat` and a segment on another line starts with the rest, for a `k`
-/// in `cuts` (or for any `k` when the segment of the head ended with a hyphen): the needle runs over
-/// a line or a column break, as a reader that joins the lines reads it. (Two parts of one line are
-/// read together in the order of the page already, and the end of a line is not read before its
-/// own start.) Possible when that holds once each [`GAP`] of a segment may be any one character.
-/// Only the ends of the segments are compared, at most `pat.len()` characters of each, so the work
-/// is linear in the number of segments.
+/// A set of states `0..=p` of the matcher of a needle of `p` characters: state `j` is "the first
+/// `j` characters of the needle are matched".
+#[derive(Clone, PartialEq, Eq)]
+struct Bits(Vec<u64>);
+
+impl Bits {
+    fn new(p: usize) -> Bits {
+        Bits(vec![0; p / 64 + 1])
+    }
+
+    fn set(&mut self, i: usize) {
+        self.0[i / 64] |= 1 << (i % 64);
+    }
+
+    fn get(&self, i: usize) -> bool {
+        self.0[i / 64] >> (i % 64) & 1 == 1
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(|w| *w == 0)
+    }
+
+    fn or_shifted(&mut self, other: &Bits, by: usize) {
+        let (words, bits) = (by / 64, by % 64);
+        for i in (words..self.0.len()).rev() {
+            let lo = other.0[i - words];
+            let mut v = lo << bits;
+            if bits > 0 && i > words {
+                v |= other.0[i - words - 1] >> (64 - bits);
+            }
+            self.0[i] |= v;
+        }
+    }
+
+    fn and(&mut self, other: &Bits) {
+        for (a, b) in self.0.iter_mut().zip(&other.0) {
+            *a &= *b;
+        }
+    }
+}
+
+/// The matcher of a needle: a set of states moved character by character. A character of the
+/// text matches the needle's character; a [`GAP`] (a code a font cannot map) may stand for none
+/// to [`GAP_SPAN`] characters of it (`wild`), or for none (as it is).
+struct Matcher {
+    p: usize,
+    masks: std::collections::HashMap<char, Bits>,
+    /// The states `0..=p`, to cut off what moves past the end.
+    all: Bits,
+}
+
+impl Matcher {
+    fn new(pat: &[char]) -> Matcher {
+        let p = pat.len();
+        let mut masks: std::collections::HashMap<char, Bits> = std::collections::HashMap::new();
+        for (j, c) in pat.iter().enumerate() {
+            masks.entry(*c).or_insert_with(|| Bits::new(p)).set(j);
+        }
+        let mut all = Bits::new(p);
+        (0..=p).for_each(|i| all.set(i));
+        Matcher { p, masks, all }
+    }
+
+    fn step(&self, state: &Bits, c: char, wild: bool) -> Bits {
+        let mut next = Bits::new(self.p);
+        if c == GAP {
+            if wild {
+                for by in 0..=GAP_SPAN {
+                    next.or_shifted(state, by);
+                }
+            }
+        } else if let Some(mask) = self.masks.get(&c) {
+            let mut on = state.clone();
+            on.and(mask);
+            next.or_shifted(&on, 1);
+        }
+        next.and(&self.all);
+        next
+    }
+
+    /// The `k` such that some end of `text` matches the first `k` characters of the needle.
+    fn ends(&self, text: &[char], wild: bool) -> Bits {
+        let mut state = Bits::new(self.p);
+        for c in text {
+            state.set(0);
+            state = self.step(&state, *c, wild);
+        }
+        state
+    }
+
+    /// The states reached from `start` by the whole of `text`.
+    fn through(&self, start: &Bits, text: &[char], wild: bool) -> Bits {
+        let mut state = start.clone();
+        for c in text {
+            if state.is_empty() {
+                break;
+            }
+            state = self.step(&state, *c, wild);
+        }
+        state
+    }
+}
+
+/// How a needle compares with segments of text: (found, possible). Found when the needle runs over
+/// breaks between segments, as a reader that joins the lines and columns reads it: one segment
+/// ends with its first `k` characters, whole segments hold the next parts, and a segment starts with
+/// the rest, each part on another line than the part before it (two parts of one line are read
+/// together in the order of the page already, and the end of a line is not read before its own
+/// start). Every cut is at a place of `cuts`, or anywhere after a segment that ended with a hyphen.
+/// Possible when that holds once each [`GAP`] may stand for none to [`GAP_SPAN`] characters (a code
+/// a font cannot map, at a cut or anywhere in a part).
+///
+/// Only the start and the end of each segment are read (at most `pat.len()` characters that are not
+/// gaps), and a segment is the middle of a needle only when it is shorter than the needle, so the
+/// work is linear in the number of segments for each step of a chain.
 pub fn split_over(segments: &[Segment], pat: &[char], cuts: &[usize]) -> (bool, bool) {
     let p = pat.len();
-    if p < 2 {
+    if p < 2 || segments.len() < 2 {
         return (false, false);
     }
-    // 0: no, 1: with gaps, 2: as it is.
-    let cmp = |text: &[char], want: &[char]| -> u8 {
-        if text == want {
+    let fwd = Matcher::new(pat);
+    let reversed: Vec<char> = pat.iter().rev().copied().collect();
+    let bwd = Matcher::new(&reversed);
+    let mut at_cut = vec![false; p + 1];
+    for k in cuts {
+        if *k < p {
+            at_cut[*k] = true;
+        }
+    }
+    // For each k, up to two lines of segments that end a chain of the first k characters:
+    // [as it is, with gaps]. (Two lines are enough: whatever the line of the next part, one of
+    // them is another line.)
+    type Lines = [Option<usize>; 2];
+    fn add(slot: &mut Lines, line: usize) -> bool {
+        if slot[0].is_none() {
+            slot[0] = Some(line);
+            true
+        } else if slot[0] != Some(line) && slot[1].is_none() {
+            slot[1] = Some(line);
+            true
+        } else {
+            false
+        }
+    }
+    let other = |slot: &Lines, line: usize| slot.iter().flatten().any(|l| *l != line);
+    let mut reach: Vec<[Lines; 2]> = vec![[[None; 2]; 2]; p + 1];
+    let window = |text: &[char], from_end: bool| -> Vec<char> {
+        // The part a head or a tail of the needle can lie in (see `Segment::trim`).
+        if from_end {
+            let start = nth_real(text.iter().rev(), p).map_or(0, |i| text.len() - 1 - i);
+            text[start..].to_vec()
+        } else {
+            let end = nth_real(text.iter(), p).map_or(text.len(), |i| i + 1);
+            text[..end].iter().rev().copied().collect()
+        }
+    };
+    // Heads: the end of a segment.
+    for s in segments {
+        if s.chars.is_empty() {
+            continue;
+        }
+        let tail = window(s.end(), true);
+        let gaps = tail.contains(&GAP);
+        let exact = fwd.ends(&tail, false);
+        let wild = if gaps {
+            fwd.ends(&tail, true)
+        } else {
+            exact.clone()
+        };
+        for k in 1..p {
+            if !(at_cut[k] || s.hyphen) {
+                continue;
+            }
+            if exact.get(k) {
+                add(&mut reach[k][0], s.line);
+            }
+            if wild.get(k) {
+                add(&mut reach[k][1], s.line);
+            }
+        }
+    }
+    // Middles: whole segments shorter than the needle, chained until nothing new is reached.
+    let middles: Vec<&Segment> = segments
+        .iter()
+        .filter(|s| {
+            !s.long && !s.chars.is_empty() && s.chars.iter().filter(|c| **c != GAP).count() + 2 <= p
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for m in &middles {
+            for mode in 0..2 {
+                let wild = mode == 1;
+                let mut start = Bits::new(p);
+                let mut any = false;
+                for (k, r) in reach.iter().enumerate().take(p).skip(1) {
+                    if other(&r[mode], m.line) {
+                        start.set(k);
+                        any = true;
+                    }
+                }
+                if !any {
+                    continue;
+                }
+                let end = fwd.through(&start, &m.chars, wild);
+                for k2 in 1..p {
+                    if end.get(k2) && (at_cut[k2] || m.hyphen) {
+                        changed |= add(&mut reach[k2][mode], m.line);
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Tails: the start of a segment holds the rest of the needle.
+    let (mut found, mut possible) = (false, false);
+    for s in segments {
+        if s.chars.is_empty() {
+            continue;
+        }
+        let head = window(s.start(), false);
+        let gaps = head.contains(&GAP);
+        let exact = bwd.ends(&head, false);
+        let wild = if gaps {
+            bwd.ends(&head, true)
+        } else {
+            exact.clone()
+        };
+        for m in 1..p {
+            let k = p - m;
+            if exact.get(m) && other(&reach[k][0], s.line) {
+                found = true;
+            }
+            if wild.get(m) && other(&reach[k][1], s.line) {
+                possible = true;
+            }
+        }
+        if found {
+            break;
+        }
+    }
+    (found, possible || found)
+}
+
+/// The combining mark of a spacing accent (a glyph of its own that a producer draws over or under a
+/// letter, as TeX's OT1 encoding and old producers build accented letters), as Poppler turns an
+/// accent over a letter into the combining mark of that letter.
+pub fn spacing_accent(c: char) -> Option<char> {
+    let m = match c {
+        '`' | '\u{2CB}' => '\u{300}',
+        '\u{B4}' | '\u{2CA}' => '\u{301}',
+        '^' | '\u{2C6}' => '\u{302}',
+        '~' | '\u{2DC}' => '\u{303}',
+        '\u{AF}' | '\u{2C9}' => '\u{304}',
+        '\u{2D8}' => '\u{306}',
+        '\u{2D9}' => '\u{307}',
+        '\u{A8}' => '\u{308}',
+        '\u{2DA}' => '\u{30A}',
+        '\u{2DD}' => '\u{30B}',
+        '\u{2C7}' => '\u{30C}',
+        '\u{B8}' => '\u{327}',
+        '\u{2DB}' => '\u{328}',
+        _ => return None,
+    };
+    Some(m)
+}
+
+/// A combining mark (the diacritics blocks of Unicode).
+pub fn is_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x300..=0x36F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
+}
+
+/// The readings of a text whose accents are drawn as glyphs of their own: each spacing accent (and
+/// each combining mark that does not follow a letter) joined as the combining mark to the letter
+/// before it, and, in a second reading, to the letter after it (the order of the stream does not
+/// say which letter it sits over; TeX draws the accent first). White space between the accent and
+/// the letter is taken out. Empty when the text has no such accent.
+pub fn accent_readings(text: &[char]) -> Vec<Vec<char>> {
+    let stray = |i: usize| -> bool {
+        let c = text[i];
+        spacing_accent(c).is_some()
+            || is_mark(c) && !(i > 0 && (text[i - 1].is_alphanumeric() || is_mark(text[i - 1])))
+    };
+    if !(0..text.len()).any(stray) {
+        return Vec::new();
+    }
+    let mark = |c: char| spacing_accent(c).unwrap_or(c);
+    // Joined to the letter before.
+    let mut before: Vec<char> = Vec::with_capacity(text.len());
+    for (i, c) in text.iter().enumerate() {
+        if stray(i) {
+            let mut j = before.len();
+            while j > 0 && before[j - 1].is_whitespace() {
+                j -= 1;
+            }
+            if j > 0 && (before[j - 1].is_alphanumeric() || is_mark(before[j - 1])) {
+                before.truncate(j);
+                before.push(mark(*c));
+                continue;
+            }
+        }
+        before.push(*c);
+    }
+    // Joined to the letter after.
+    let mut after: Vec<char> = Vec::with_capacity(text.len());
+    let mut pending: Vec<char> = Vec::new();
+    let mut skipped: Vec<char> = Vec::new();
+    for (i, c) in text.iter().enumerate() {
+        if stray(i) {
+            pending.push(*c);
+            continue;
+        }
+        if !pending.is_empty() && c.is_whitespace() {
+            skipped.push(*c);
+            continue;
+        }
+        if !pending.is_empty() && c.is_alphanumeric() {
+            after.push(*c);
+            after.extend(pending.drain(..).map(mark));
+            skipped.clear();
+            continue;
+        }
+        after.append(&mut pending);
+        after.append(&mut skipped);
+        after.push(*c);
+    }
+    after.append(&mut pending);
+    after.append(&mut skipped);
+    let mut out = vec![before];
+    if after != out[0] {
+        out.push(after);
+    }
+    out
+}
+
+/// A character of a script written from right to left (Hebrew, Arabic, Syriac, Thaana, N'Ko and
+/// the others of those blocks), not a digit or a mark.
+pub fn is_rtl(c: char) -> bool {
+    let u = c as u32;
+    let block = matches!(
+        u,
+        0x590..=0x8FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
+    );
+    block && !c.is_numeric() && !is_mark(c) && !matches!(u, 0x610..=0x61A | 0x64B..=0x65F | 0x670)
+}
+
+/// The text with each stretch of right-to-left writing turned around, unit by unit (`starts[i]`:
+/// character `i` starts a unit, the characters of one glyph), with the numbers in it kept left to
+/// right: the logical order of text drawn in visual order, as Poppler and pdfminer reorder a
+/// right-to-left line. A stretch runs from a right-to-left character to the last one before a
+/// letter of a left-to-right script. `None` when the text has no right-to-left character.
+pub fn rtl_reversed(text: &[char], starts: &[bool]) -> Option<Vec<char>> {
+    turn_rtl(text, starts, false)
+}
+
+/// [`rtl_reversed`] word by word: each right-to-left word turned around on its own, the words left
+/// in place. (A reader that put the words of a line in logical order but kept the glyphs of each
+/// word in the order they are drawn, as PDFium does with some producers.)
+pub fn rtl_words_reversed(text: &[char], starts: &[bool]) -> Option<Vec<char>> {
+    turn_rtl(text, starts, true)
+}
+
+fn turn_rtl(text: &[char], starts: &[bool], words: bool) -> Option<Vec<char>> {
+    if !text.iter().any(|c| is_rtl(*c)) {
+        return None;
+    }
+    // The units: (from, to) ranges of characters.
+    let mut units: Vec<(usize, usize)> = Vec::new();
+    for i in 0..text.len() {
+        if i == 0 || starts.get(i).copied().unwrap_or(true) || units.is_empty() {
+            units.push((i, i + 1));
+        } else if let Some(u) = units.last_mut() {
+            u.1 = i + 1;
+        }
+    }
+    let kind = |u: &(usize, usize)| -> u8 {
+        let cs = &text[u.0..u.1];
+        if cs.iter().any(|c| is_rtl(*c)) {
             2
-        } else if text.iter().zip(want).all(|(t, w)| t == w || *t == GAP) {
+        } else if cs.iter().any(|c| c.is_alphabetic() && !is_mark(*c)) {
             1
         } else {
             0
         }
     };
-    // For each cut, up to two lines whose segments end with the head: [as it is, with gaps].
-    // (Two lines are enough: whatever the line of a tail, one of them is another line.)
-    type Lines = [Option<usize>; 2];
-    let add = |slot: &mut Lines, line: usize| {
-        if slot[0].is_none() {
-            slot[0] = Some(line);
-        } else if slot[0] != Some(line) && slot[1].is_none() {
-            slot[1] = Some(line);
+    let kinds: Vec<u8> = units.iter().map(kind).collect();
+    let digit = |u: &(usize, usize)| text[u.0..u.1].iter().all(|c| c.is_numeric());
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    let mut i = 0;
+    while i < units.len() {
+        if kinds[i] != 2 {
+            i += 1;
+            continue;
         }
-    };
-    let other = |slot: &Lines, line: usize| slot.iter().flatten().any(|l| *l != line);
-    let mut heads: Vec<[Lines; 2]> = vec![[[None; 2]; 2]; p];
-    for s in segments {
-        let n = s.chars.len();
-        let mut try_k = |k: usize| {
-            if k >= 1 && k < p && n >= k {
-                match cmp(&s.chars[n - k..], &pat[..k]) {
-                    2 => {
-                        add(&mut heads[k][0], s.line);
-                        add(&mut heads[k][1], s.line);
-                    }
-                    1 => add(&mut heads[k][1], s.line),
-                    _ => {}
+        // The stretch: up to the last RTL unit before a left-to-right letter.
+        let mut last = i;
+        let mut j = i + 1;
+        while j < units.len()
+            && kinds[j] != 1
+            && !(words
+                && text[units[j].0..units[j].1]
+                    .iter()
+                    .any(|c| c.is_whitespace()))
+        {
+            if kinds[j] == 2 {
+                last = j;
+            }
+            j += 1;
+        }
+        order[i..=last].reverse();
+        // Numbers read left to right again.
+        let mut a = i;
+        while a <= last {
+            if digit(&units[order[a]]) {
+                let mut b = a;
+                while b < last && digit(&units[order[b + 1]]) {
+                    b += 1;
                 }
-            }
-        };
-        if s.hyphen {
-            (1..p).for_each(&mut try_k);
-        } else {
-            cuts.iter().copied().for_each(&mut try_k);
-        }
-    }
-    let wanted: Vec<usize> = (1..p).filter(|k| heads[*k][1][0].is_some()).collect();
-    let (mut found, mut possible) = (false, false);
-    for s in segments {
-        for &k in &wanted {
-            if s.chars.len() < p - k {
-                continue;
-            }
-            match cmp(&s.chars[..p - k], &pat[k..]) {
-                2 => {
-                    found |= other(&heads[k][0], s.line);
-                    possible |= other(&heads[k][1], s.line);
-                }
-                1 => possible |= other(&heads[k][1], s.line),
-                _ => {}
+                order[a..=b].reverse();
+                a = b + 1;
+            } else {
+                a += 1;
             }
         }
+        i = last + 1;
     }
-    (found, possible)
+    let mut out = Vec::with_capacity(text.len());
+    for u in order {
+        out.extend_from_slice(&text[units[u].0..units[u].1]);
+    }
+    Some(out)
+}
+
+/// A letter with a stroke or without its dot, as the letter (diacritics that Unicode does not
+/// decompose).
+fn unstroked(c: char) -> Option<char> {
+    Some(match c {
+        'ø' => 'o',
+        'Ø' => 'O',
+        'ł' => 'l',
+        'Ł' => 'L',
+        'đ' => 'd',
+        'Đ' => 'D',
+        'ħ' => 'h',
+        'Ħ' => 'H',
+        'ı' => 'i',
+        'ȷ' => 'j',
+        'ŧ' => 't',
+        'Ŧ' => 'T',
+        'ƀ' => 'b',
+        'ɨ' => 'i',
+        'ʉ' => 'u',
+        'ǥ' => 'g',
+        'ƶ' => 'z',
+        _ => return None,
+    })
+}
+
+/// The text with its diacritics taken out: combining marks, spacing accents and the other spacing
+/// modifier symbols dropped, and letters with a stroke as the plain letter. Meant for text that is
+/// folded already (NFKD), for both the needle and the text: an extra reading, so that an accent a
+/// producer drew as a glyph of its own, wherever it sits, cannot hide a name.
+pub fn bare(text: &[char]) -> Vec<char> {
+    text.iter()
+        .filter(|c| {
+            !(is_mark(**c)
+                || spacing_accent(**c).is_some()
+                || matches!(**c as u32, 0x2C2..=0x2DF | 0x2E5..=0x2FF))
+        })
+        .map(|c| unstroked(*c).unwrap_or(*c))
+        .collect()
+}
+
+/// Whether [`bare`] changes the text.
+pub fn has_diacritics(text: &[char]) -> bool {
+    text.iter().any(|c| is_diacritic(*c))
+}
+
+/// Whether [`bare`] takes out or changes the character.
+pub fn is_diacritic(c: char) -> bool {
+    is_mark(c)
+        || spacing_accent(c).is_some()
+        || matches!(c as u32, 0x2C2..=0x2DF | 0x2E5..=0x2FF)
+        || unstroked(c).is_some()
 }
 
 /// Whether `pat` could be in `hay`, if every [`GAP`] stood for 0 to [`GAP_SPAN`]
@@ -623,6 +1102,185 @@ mod tests {
         );
         // A needle whose words do not fold to its folded form is cut anywhere.
         assert_eq!(cuts("a b", 5, &|_| 1), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_needle_may_run_over_any_number_of_breaks() {
+        let (pat, c) = needle("Ola Nordmann Hansen");
+        let found = |texts: &[&str]| split_over(&segs(texts), &pat, &c);
+        // Three lines of a narrow cell, drawn line by line across the table: the middle line is
+        // a segment of its own, whole.
+        assert_eq!(
+            found(&[
+                "Ola",
+                "Alpha beta gamma",
+                "Nordmann",
+                "delta epsilon",
+                "Hansen",
+                "zeta"
+            ]),
+            (true, true)
+        );
+        // In any order of the stream.
+        assert_eq!(
+            found(&["Hansen went", "Nordmann", "said to be Ola"]),
+            (true, true)
+        );
+        // The middle must be the whole segment.
+        assert_eq!(
+            found(&["said to be Ola", "Nordmann x", "Hansen went"]),
+            (false, false)
+        );
+        // Each part on another line than the part before it.
+        let mut same = segs(&["Ola", "Nordmann", "Hansen"]);
+        same[1].line = 0;
+        assert_eq!(split_over(&same, &pat, &c), (false, false));
+        // A middle broken with a hyphen may be cut anywhere.
+        assert_eq!(
+            found(&["said to be Ola", "Nord-", "mann Hansen"]),
+            (true, true)
+        );
+        // Four parts.
+        let (pat4, c4) = needle("Ola Nordmann Hansen Berg");
+        assert_eq!(
+            split_over(
+                &segs(&["x Ola", "Nordmann", "Hansen", "Berg y"]),
+                &pat4,
+                &c4
+            ),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn a_gap_at_a_cut_may_stand_for_several_characters() {
+        let (pat, c) = needle("Bijl Nordmann");
+        // "ij" is one glyph the font cannot map: a gap at the end of the head stands for two
+        // letters. Possible, never found.
+        assert_eq!(
+            split_over(
+                &segs(&["said to be B\u{FFFD}l", "Nordmann went home"]),
+                &pat,
+                &c
+            ),
+            (false, true)
+        );
+        // At the start of the tail, and in a middle.
+        let (pat3, c3) = needle("Ola Nordmann Hansen");
+        assert_eq!(
+            split_over(&segs(&["x Ola", "\u{FFFD}rdmann", "Hansen y"]), &pat3, &c3),
+            (false, true)
+        );
+        assert_eq!(
+            split_over(&segs(&["x Ola", "Nordmann", "\u{FFFD}en y"]), &pat3, &c3),
+            (false, true)
+        );
+        // Nine letters behind one gap: no.
+        assert_eq!(
+            split_over(
+                &segs(&["said to be \u{FFFD}", "Nordmann went home"]),
+                &needle("Abcdefghij Nordmann").0,
+                &needle("Abcdefghij Nordmann").1
+            ),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn a_trimmed_segment_keeps_what_a_search_over_breaks_reads() {
+        let (pat, c) = needle("Ola Nordmann");
+        let long = format!("{} Ola", "word ".repeat(200));
+        let mut s = segs(&[long.as_str(), "Nordmann went home"]);
+        let before = split_over(&s, &pat, &c);
+        s.iter_mut().for_each(|x| x.trim(pat.len()));
+        assert!(s[0].chars.len() < 40, "{}", s[0].chars.len());
+        assert_eq!(split_over(&s, &pat, &c), before);
+        assert_eq!(before, (true, true));
+        // A trimmed segment is never a middle, and its start and end do not join.
+        let (pat3, c3) = needle("Ola Nordmann Hansen");
+        let mid = format!("Nordmann {} Hansen", "word ".repeat(200));
+        let mut t = segs(&["x Ola", mid.as_str(), "y"]);
+        t.iter_mut().for_each(|x| x.trim(pat3.len()));
+        assert_eq!(split_over(&t, &pat3, &c3), (false, false));
+    }
+
+    #[test]
+    fn spacing_accents_are_joined_to_the_letter_before_or_after() {
+        let readings = |t: &str| -> Vec<String> {
+            accent_readings(&t.chars().collect::<Vec<_>>())
+                .into_iter()
+                .map(|r| r.into_iter().collect())
+                .collect()
+        };
+        // A grave after the e it sits over (q3a), a circumflex after the i.
+        assert!(readings("Gise`le").contains(&"Gise\u{300}le".to_owned()));
+        assert!(readings("Benoi\u{2C6}t").contains(&"Benoi\u{302}t".to_owned()));
+        // TeX draws the accent first: J´erˆome.
+        assert!(readings("J\u{B4}er\u{2C6}ome").contains(&"Je\u{301}ro\u{302}me".to_owned()));
+        // A combining mark before its letter, and one after a space.
+        assert!(readings("x \u{301}erome").contains(&"x e\u{301}rome".to_owned()));
+        assert!(readings("Gise \u{300}le").contains(&"Gise\u{300}le".to_owned()));
+        // Under the key, both match the needle.
+        let k = |t: &str| strip_norm(t);
+        assert!(readings("J\u{B4}er\u{2C6}ome")
+            .iter()
+            .any(|r| k(r) == k("Jérôme")));
+        // Nothing to join: no reading.
+        assert!(readings("Gisèle Berg").is_empty());
+        assert!(readings("Ge\u{301}rard").is_empty());
+    }
+
+    #[test]
+    fn right_to_left_text_drawn_in_visual_order_is_read_in_logical_order() {
+        let arabic: Vec<char> = "محمد الأحمد".chars().collect();
+        let visual: Vec<char> = arabic.iter().rev().copied().collect();
+        let all = vec![true; visual.len()];
+        assert_eq!(rtl_reversed(&visual, &all), Some(arabic.clone()));
+        // A glyph of two characters (a ligature) stays as it is.
+        let lam_alef = ['\u{644}', '\u{627}'];
+        let visual = ['\u{62F}', lam_alef[0], lam_alef[1], '\u{628}'];
+        let starts = [true, true, false, true];
+        assert_eq!(
+            rtl_reversed(&visual, &starts),
+            Some(vec!['\u{628}', lam_alef[0], lam_alef[1], '\u{62F}'])
+        );
+        // Numbers keep their order, and left-to-right text around it stays in place.
+        let t: Vec<char> = "Ref 12 \u{62F}\u{628} 34 \u{627} end".chars().collect();
+        let r: String = rtl_reversed(&t, &vec![true; t.len()])
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(r, "Ref 12 \u{627} 34 \u{628}\u{62F} end");
+        // No right-to-left letter: nothing.
+        assert_eq!(rtl_reversed(&['a', 'b'], &[true, true]), None);
+        // Word by word: the words stay where they are, each turned around.
+        let words: Vec<char> = "\u{62F}\u{645} \u{62D}\u{628}".chars().collect();
+        let r: String = rtl_words_reversed(&words, &vec![true; words.len()])
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(r, "\u{645}\u{62F} \u{628}\u{62D}");
+        let r: String = rtl_reversed(&words, &vec![true; words.len()])
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(r, "\u{628}\u{62D} \u{645}\u{62F}");
+    }
+
+    #[test]
+    fn the_bare_reading_takes_every_diacritic_out() {
+        let b = |t: &str| -> String {
+            bare(&strip_norm(t).chars().collect::<Vec<_>>())
+                .into_iter()
+                .collect()
+        };
+        assert_eq!(b("Jérôme"), "jerome");
+        assert_eq!(b("Jer\u{2C6}ome"), "jerome");
+        assert_eq!(b("Gise`le"), "gisele");
+        assert_eq!(b("Bjørn Sæther"), "bjornsæther");
+        assert_eq!(b("Łódź"), "lodz");
+        assert!(has_diacritics(&['o', '\u{2C7}']));
+        assert!(!has_diacritics(&['o', 'l', 'a']));
     }
 
     #[test]

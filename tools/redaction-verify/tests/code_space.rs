@@ -277,6 +277,52 @@ fn a_name_over_a_column_break_is_read_from_the_end_of_one_run_to_the_start_of_an
 }
 
 #[test]
+fn a_name_over_three_rows_of_a_table_drawn_row_by_row_is_read() {
+    // Each row is one TJ whose big kern jumps to the second cell, the letters one at a time: the
+    // cells are runs of their own, and the name runs from the end of the first cell of one row
+    // through the first cell of the next to the start of the one after.
+    let spaced = |t: &str| -> String {
+        let items: Vec<String> = t.chars().map(|c| format!("({c})")).collect();
+        items.join(" 0 ")
+    };
+    let shown = format!(
+        "BT /F1 12 Tf 72 700 Td [{} -16000 (Merknad: sokte)] TJ 0 -14 Td [{} -19800 (til ombygging)] TJ 0 -14 Td [{} -21000 (i fjor)] TJ ET",
+        spaced("Navn: Ola"),
+        spaced("Nordmann"),
+        spaced("Hansen")
+    );
+    let file = page_file(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "",
+        &shown,
+    );
+    let r = cli(
+        &file,
+        Some(r#"{"text":["Ola Nordmann Hansen"]}"#),
+        &["--only", "decode"],
+        &[],
+    );
+    assert_eq!(r.code, 1, "{}", r.out);
+}
+
+#[test]
+fn an_accent_drawn_as_a_glyph_of_its_own_is_joined_to_its_letter() {
+    // A grave (U+0060) drawn after the a it sits over, as Poppler joins it: "Nordmànn".
+    let file = page_file(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "",
+        "BT /F1 14 Tf 4 12 Td [(O) 0 (l) 0 (a) 0 ( ) 0 (N) 0 (o) 0 (r) 0 (d) 0 (m) 0 (a) 444.5 (\\140) -111.5 (n) 0 (n)] TJ ET",
+    );
+    let r = cli(
+        &file,
+        Some(r#"{"text":["Ola Nordmànn"]}"#),
+        &["--only", "decode"],
+        &[],
+    );
+    assert_eq!(r.code, 1, "{}", r.out);
+}
+
+#[test]
 fn glyph_names_of_several_characters_are_read_whole() {
     for (d1, d2) in [
         ("uni004F006C0061", "uni004E006F00720064006D0061006E006E"),

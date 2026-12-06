@@ -431,6 +431,243 @@ fn ascii(code: u8) -> Option<char> {
     (0x20..=0x7E).contains(&code).then(|| char::from(code))
 }
 
+/// The codes of the Symbol font's built-in encoding that are not ASCII as they are (Adobe's
+/// `symbol.txt`), as (code, Unicode). Codes of glyph parts map to the private use area, which reads
+/// as a gap.
+const SYMBOL_CODES: [(u8, u32); 156] = [
+    (0x22, 0x2200),
+    (0x24, 0x2203),
+    (0x27, 0x220B),
+    (0x2A, 0x2217),
+    (0x2D, 0x2212),
+    (0x40, 0x2245),
+    (0x41, 0x391),
+    (0x42, 0x392),
+    (0x43, 0x3A7),
+    (0x44, 0x394),
+    (0x45, 0x395),
+    (0x46, 0x3A6),
+    (0x47, 0x393),
+    (0x48, 0x397),
+    (0x49, 0x399),
+    (0x4A, 0x3D1),
+    (0x4B, 0x39A),
+    (0x4C, 0x39B),
+    (0x4D, 0x39C),
+    (0x4E, 0x39D),
+    (0x4F, 0x39F),
+    (0x50, 0x3A0),
+    (0x51, 0x398),
+    (0x52, 0x3A1),
+    (0x53, 0x3A3),
+    (0x54, 0x3A4),
+    (0x55, 0x3A5),
+    (0x56, 0x3C2),
+    (0x57, 0x3A9),
+    (0x58, 0x39E),
+    (0x59, 0x3A8),
+    (0x5A, 0x396),
+    (0x5C, 0x2234),
+    (0x5E, 0x22A5),
+    (0x60, 0xF8E5),
+    (0x61, 0x3B1),
+    (0x62, 0x3B2),
+    (0x63, 0x3C7),
+    (0x64, 0x3B4),
+    (0x65, 0x3B5),
+    (0x66, 0x3C6),
+    (0x67, 0x3B3),
+    (0x68, 0x3B7),
+    (0x69, 0x3B9),
+    (0x6A, 0x3D5),
+    (0x6B, 0x3BA),
+    (0x6C, 0x3BB),
+    (0x6D, 0x3BC),
+    (0x6E, 0x3BD),
+    (0x6F, 0x3BF),
+    (0x70, 0x3C0),
+    (0x71, 0x3B8),
+    (0x72, 0x3C1),
+    (0x73, 0x3C3),
+    (0x74, 0x3C4),
+    (0x75, 0x3C5),
+    (0x76, 0x3D6),
+    (0x77, 0x3C9),
+    (0x78, 0x3BE),
+    (0x79, 0x3C8),
+    (0x7A, 0x3B6),
+    (0x7E, 0x223C),
+    (0xA0, 0x20AC),
+    (0xA1, 0x3D2),
+    (0xA2, 0x2032),
+    (0xA3, 0x2264),
+    (0xA4, 0x2044),
+    (0xA5, 0x221E),
+    (0xA6, 0x192),
+    (0xA7, 0x2663),
+    (0xA8, 0x2666),
+    (0xA9, 0x2665),
+    (0xAA, 0x2660),
+    (0xAB, 0x2194),
+    (0xAC, 0x2190),
+    (0xAD, 0x2191),
+    (0xAE, 0x2192),
+    (0xAF, 0x2193),
+    (0xB0, 0xB0),
+    (0xB1, 0xB1),
+    (0xB2, 0x2033),
+    (0xB3, 0x2265),
+    (0xB4, 0xD7),
+    (0xB5, 0x221D),
+    (0xB6, 0x2202),
+    (0xB7, 0x2022),
+    (0xB8, 0xF7),
+    (0xB9, 0x2260),
+    (0xBA, 0x2261),
+    (0xBB, 0x2248),
+    (0xBC, 0x2026),
+    (0xBD, 0xF8E6),
+    (0xBE, 0xF8E7),
+    (0xBF, 0x21B5),
+    (0xC0, 0x2135),
+    (0xC1, 0x2111),
+    (0xC2, 0x211C),
+    (0xC3, 0x2118),
+    (0xC4, 0x2297),
+    (0xC5, 0x2295),
+    (0xC6, 0x2205),
+    (0xC7, 0x2229),
+    (0xC8, 0x222A),
+    (0xC9, 0x2283),
+    (0xCA, 0x2287),
+    (0xCB, 0x2284),
+    (0xCC, 0x2282),
+    (0xCD, 0x2286),
+    (0xCE, 0x2208),
+    (0xCF, 0x2209),
+    (0xD0, 0x2220),
+    (0xD1, 0x2207),
+    (0xD2, 0xF6DA),
+    (0xD3, 0xF6D9),
+    (0xD4, 0xF6DB),
+    (0xD5, 0x220F),
+    (0xD6, 0x221A),
+    (0xD7, 0x22C5),
+    (0xD8, 0xAC),
+    (0xD9, 0x2227),
+    (0xDA, 0x2228),
+    (0xDB, 0x21D4),
+    (0xDC, 0x21D0),
+    (0xDD, 0x21D1),
+    (0xDE, 0x21D2),
+    (0xDF, 0x21D3),
+    (0xE0, 0x25CA),
+    (0xE1, 0x2329),
+    (0xE2, 0xF8E8),
+    (0xE3, 0xF8E9),
+    (0xE4, 0xF8EA),
+    (0xE5, 0x2211),
+    (0xE6, 0xF8EB),
+    (0xE7, 0xF8EC),
+    (0xE8, 0xF8ED),
+    (0xE9, 0xF8EE),
+    (0xEA, 0xF8EF),
+    (0xEB, 0xF8F0),
+    (0xEC, 0xF8F1),
+    (0xED, 0xF8F2),
+    (0xEE, 0xF8F3),
+    (0xEF, 0xF8F4),
+    (0xF1, 0x232A),
+    (0xF2, 0x222B),
+    (0xF3, 0x2320),
+    (0xF4, 0xF8F5),
+    (0xF5, 0x2321),
+    (0xF6, 0xF8F6),
+    (0xF7, 0xF8F7),
+    (0xF8, 0xF8F8),
+    (0xF9, 0xF8F9),
+    (0xFA, 0xF8FA),
+    (0xFB, 0xF8FB),
+    (0xFC, 0xF8FC),
+    (0xFD, 0xF8FD),
+    (0xFE, 0xF8FE),
+];
+
+/// The built-in encoding of the Symbol font or of ZapfDingbats (Adobe's `symbol.txt` and
+/// `zdingbat.txt`), for a font of that name (a subset prefix, a style after a comma or a hyphen,
+/// and the `MT`/`ITC` endings aside). `None` for any other font.
+pub fn symbol_encoding(base_font: &str) -> Option<Vec<Option<char>>> {
+    let name =
+        base_font.split_once('+').map_or(
+            base_font,
+            |(tag, rest)| if tag.len() == 6 { rest } else { base_font },
+        );
+    let family = name.split([',', '-']).next().unwrap_or(name);
+    let mut t: Vec<Option<char>> = vec![None; 256];
+    match family {
+        "Symbol" | "SymbolMT" => {
+            for code in 0x20..=0x7Eu8 {
+                t[usize::from(code)] = Some(char::from(code));
+            }
+            for (code, u) in SYMBOL_CODES {
+                t[usize::from(code)] = char::from_u32(u);
+            }
+        }
+        "ZapfDingbats" | "ZapfDingbatsITC" | "Dingbats" => {
+            t[0x20] = Some(' ');
+            for code in 0x21..=0x7Eu32 {
+                let u = match code {
+                    0x25 => 0x260E,
+                    0x2A => 0x261B,
+                    0x2B => 0x261E,
+                    0x48 => 0x2605,
+                    0x6C => 0x25CF,
+                    0x6E => 0x25A0,
+                    0x73 => 0x25B2,
+                    0x74 => 0x25BC,
+                    0x75 => 0x25C6,
+                    0x77 => 0x25D7,
+                    c => 0x2700 + (c - 0x20),
+                };
+                t[code as usize] = char::from_u32(u);
+            }
+            for code in 0x80..=0x8Du32 {
+                t[code as usize] = char::from_u32(0x2768 + (code - 0x80));
+            }
+            let high: [(u32, u32, u32); 7] = [
+                (0xA1, 0xA7, 0x2761),
+                (0xAC, 0xB5, 0x2460),
+                (0xB6, 0xD3, 0x2776),
+                (0xD8, 0xDA, 0x2798),
+                (0xDB, 0xDF, 0x279B),
+                (0xE0, 0xEF, 0x27A0),
+                (0xF1, 0xFE, 0x27B1),
+            ];
+            for (lo, hi, base) in high {
+                for code in lo..=hi {
+                    t[code as usize] = char::from_u32(base + (code - lo));
+                }
+            }
+            for (code, u) in [
+                (0xA8u32, 0x2663u32),
+                (0xA9, 0x2666),
+                (0xAA, 0x2665),
+                (0xAB, 0x2660),
+                (0xD4, 0x2794),
+                (0xD5, 0x2192),
+                (0xD6, 0x2194),
+                (0xD7, 0x2195),
+                (0xD9, 0x2799),
+                (0xDA, 0x279A),
+            ] {
+                t[code as usize] = char::from_u32(u);
+            }
+        }
+        _ => return None,
+    }
+    Some(t)
+}
+
 pub fn table(base: Base) -> Vec<Option<char>> {
     let mut t: Vec<Option<char>> = (0..=255u8).map(ascii).collect();
     match base {
@@ -712,17 +949,31 @@ impl CMap {
     /// composite font), never by the code space of this map, and each code is looked up by its
     /// value (see [`CMap::lookup_value`]).
     pub fn decode(&self, bytes: &[u8], split: &CodeSplit, other_first: bool) -> Vec<char> {
-        let mut out = Vec::new();
+        let (mut out, mut starts) = (Vec::new(), Vec::new());
+        self.decode_into(bytes, split, other_first, &mut out, &mut starts);
+        out
+    }
+
+    /// [`CMap::decode`] into `out`, with `starts` marking the first character of each code.
+    fn decode_into(
+        &self,
+        bytes: &[u8],
+        split: &CodeSplit,
+        other_first: bool,
+        out: &mut Vec<char>,
+        starts: &mut Vec<bool>,
+    ) {
         let mut pos = 0;
         while pos < bytes.len() {
             let (l, code) = split.next(bytes, pos);
+            let at = out.len();
             match self.lookup_value(l, code, other_first) {
                 Some(u) => out.extend(char::decode_utf16(u).map(|r| r.map_or(GAP, trusted))),
                 None => out.push(GAP),
             }
+            mark_glyph(starts, at, out.len());
             pos += l;
         }
-        out
     }
 
     /// Every (code, character) the map defines, one character per code (the first of a
@@ -822,40 +1073,71 @@ pub struct Combine {
     pub encoding_first: bool,
 }
 
+/// Marks `out[at..end]` as the characters of one glyph in `starts` (kept as long as `out`).
+fn mark_glyph(starts: &mut Vec<bool>, at: usize, end: usize) {
+    starts.resize(at, true);
+    for i in at..end {
+        starts.push(i == at);
+    }
+}
+
 impl Mapper {
     pub fn decode(&self, bytes: &[u8]) -> Vec<char> {
+        let (mut out, mut starts) = (Vec::with_capacity(bytes.len()), Vec::new());
+        self.decode_into(bytes, &mut out, &mut starts);
+        out
+    }
+
+    /// [`Mapper::decode`] into `out`, with `starts` (as long as `out` afterwards) marking the first
+    /// character of each glyph: a glyph that stands for several characters (a ligature) is one
+    /// unit when the order of the glyphs is turned around (right-to-left text drawn in visual
+    /// order).
+    pub fn decode_into(&self, bytes: &[u8], out: &mut Vec<char>, starts: &mut Vec<bool>) {
         match self {
-            Mapper::Cmap(cm, split, other_first) => cm.decode(bytes, split, *other_first),
+            Mapper::Cmap(cm, split, other_first) => {
+                cm.decode_into(bytes, split, *other_first, out, starts)
+            }
             Mapper::Combined(cm, table, how) => {
-                let mut out = Vec::with_capacity(bytes.len());
                 for b in bytes {
+                    let at = out.len();
                     let slot = &table[usize::from(*b)];
                     if how.encoding_first && slot.is_some() {
-                        push_slot(&mut out, slot);
-                        continue;
-                    }
-                    match cm.lookup_value(1, u32::from(*b), how.other_first) {
-                        Some(u) if !u.is_empty() => {
-                            out.extend(char::decode_utf16(u).map(|r| r.map_or(GAP, trusted)));
+                        push_slot(out, slot);
+                    } else {
+                        match cm.lookup_value(1, u32::from(*b), how.other_first) {
+                            Some(u) if !u.is_empty() => {
+                                out.extend(char::decode_utf16(u).map(|r| r.map_or(GAP, trusted)));
+                            }
+                            Some(_) if !how.empty_falls_back => {}
+                            _ => push_slot(out, slot),
                         }
-                        Some(_) if !how.empty_falls_back => {}
-                        _ => push_slot(&mut out, slot),
                     }
+                    mark_glyph(starts, at, out.len());
                 }
-                out
             }
             Mapper::Table(t) => {
-                let mut out = Vec::with_capacity(bytes.len());
                 for b in bytes {
-                    push_slot(&mut out, &t[usize::from(*b)]);
+                    let at = out.len();
+                    push_slot(out, &t[usize::from(*b)]);
+                    mark_glyph(starts, at, out.len());
                 }
-                out
             }
-            Mapper::Ucs2 => char::decode_utf16(units(bytes))
-                .map(|r| r.map_or(GAP, trusted))
-                .collect(),
-            Mapper::Unknown(_) => vec![GAP; bytes.len()],
+            Mapper::Ucs2 => {
+                for r in char::decode_utf16(units(bytes)) {
+                    let at = out.len();
+                    out.push(r.map_or(GAP, trusted));
+                    mark_glyph(starts, at, out.len());
+                }
+            }
+            Mapper::Unknown(_) => {
+                for _ in bytes {
+                    let at = out.len();
+                    out.push(GAP);
+                    mark_glyph(starts, at, out.len());
+                }
+            }
         }
+        starts.resize(out.len(), true);
     }
 
     pub fn unknown(&self) -> Option<&str> {
@@ -1644,6 +1926,10 @@ pub fn mappers(doc: &Doc, font: &Obj) -> Vec<Mapper> {
                 tables.push(vec![None; 256]);
             }
         }
+    } else if let Some(t) = doc.dget(font, "BaseFont").name().and_then(symbol_encoding) {
+        // Symbol and ZapfDingbats have encodings of their own, which every reader uses for them
+        // when the font names no base encoding: Greek letters and signs, dingbats.
+        tables.push(slots(t));
     } else {
         let assumed = if subtype == "TrueType" {
             Base::WinAnsi
@@ -2228,6 +2514,42 @@ mod tests {
             .iter()
             .map(|m| m.decode(shown).into_iter().collect())
             .collect()
+    }
+
+    #[test]
+    fn symbol_and_zapf_dingbats_without_an_encoding_are_read_with_their_own() {
+        // "abg" in Symbol is alpha, beta, gamma; "4" in ZapfDingbats is a check mark (U+2714).
+        let r = readings(
+            &[(7, "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>")],
+            b"abg D",
+        );
+        assert_eq!(r, ["\u{3B1}\u{3B2}\u{3B3} \u{394}"]);
+        let r = readings(
+            &[(
+                7,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /ABCDEF+Symbol,Bold >>",
+            )],
+            b"p",
+        );
+        assert_eq!(r, ["\u{3C0}"]);
+        let r = readings(
+            &[(
+                7,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats >>",
+            )],
+            b"4\xAC\xD5",
+        );
+        assert_eq!(r, ["\u{2714}\u{2460}\u{2192}"]);
+        // A named base encoding is used as it is.
+        let r = readings(
+            &[(
+                7,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Symbol /Encoding /WinAnsiEncoding >>",
+            )],
+            b"abg",
+        );
+        assert_eq!(r, ["abg"]);
+        assert!(symbol_encoding("Helvetica").is_none());
     }
 
     fn map_stream(entries: &str) -> String {

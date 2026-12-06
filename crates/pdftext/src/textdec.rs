@@ -14,6 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::content::{for_each_op, mul, shown, Matrix, Op, ShownItem, IDENTITY, WORD_SPACE};
+use crate::fold;
 use crate::fonts::{self, Mapper, Metrics, GAP};
 use crate::pdfobj::{Doc, Entry, Obj};
 
@@ -64,6 +65,12 @@ struct TextState {
 /// What a glyph is at least wide, in em, where the widths of a font are not known (see
 /// [`fonts::GLYPH_MIN`]).
 const GLYPH_MIN: f64 = fonts::GLYPH_MIN;
+
+/// A `TJ` offset at or below this (a move forward of one em or more) ends a run: it is wider than
+/// any word space (pdfTeX and others space words with offsets of 0.1 to 0.5 em), the gap to the
+/// next cell of a table row drawn as one `TJ`. (Cutting at every word space would make each word a
+/// segment, and any two words on two lines a phrase.)
+pub const CELL_GAP: f64 = -1000.0;
 
 fn hundredths(v: f64) -> i64 {
     if v.is_finite() {
@@ -306,6 +313,17 @@ fn pieces_with(data: &[u8], metrics: &mut dyn FnMut(&str) -> Option<Metrics>) ->
                             if k <= WORD_SPACE {
                                 out.push(Piece::Sep);
                             }
+                            // A move forward of a cell's width or more (a table row drawn as one
+                            // `TJ`, its big kerns jumping to the next cell): what follows is a run
+                            // of its own, so that a phrase may run from the end of one cell to the
+                            // start of a cell on another line.
+                            if k <= CELL_GAP && gs.scale > 0.0 {
+                                adv -= k / 1000.0 * gs.size * gs.scale;
+                                out.push(Piece::Sep);
+                                out.push(at(&tm, adv, &gs));
+                                run = 0.0;
+                                continue;
+                            }
                             // A positive offset moves the text position back. Back by more than
                             // the run so far is wide: what follows is drawn before it, to the
                             // left, and is a run of its own.
@@ -342,6 +360,23 @@ struct Group {
     /// The direction of the text on the page (thousandths of a unit vector).
     dir: (i64, i64),
     text: Vec<char>,
+    /// `starts[i]`: `text[i]` is the first character of a glyph (or a space). As long as `text`, or
+    /// empty (every character a glyph of its own).
+    starts: Vec<bool>,
+}
+
+impl Group {
+    /// The place of the group, without its text.
+    fn place(&self) -> Group {
+        Group {
+            x: self.x,
+            y: self.y,
+            size: self.size,
+            dir: self.dir,
+            text: Vec::new(),
+            starts: Vec::new(),
+        }
+    }
 }
 
 fn push_space(text: &mut Vec<char>) {
@@ -350,16 +385,41 @@ fn push_space(text: &mut Vec<char>) {
     }
 }
 
-/// The order of the runs of text as a reader sees them: by line from the top (runs whose starts are
-/// less than a third of a line apart are on one line), and by position along the line. Runs that
-/// are turned the same way have lines of their own, along their own direction, so that text that is
-/// turned is read along its own lines. The groups of one direction come in the order of the first
-/// run of each.
-fn reading_order(groups: &[Group]) -> Vec<usize> {
-    lines(groups).concat()
+/// [`push_space`] with the starts of the glyphs kept alongside.
+fn push_space_marked(text: &mut Vec<char>, starts: &mut Vec<bool>) {
+    starts.resize(text.len(), true);
+    if text.last().is_some_and(|c| *c != ' ') {
+        text.push(' ');
+        starts.push(true);
+    }
 }
 
-/// The lines of [`reading_order`]: the runs of each line, along the line.
+/// What a reading does to a text (with the starts of its glyphs): the text as it is, its
+/// right-to-left stretches turned around, its spacing accents joined to a letter.
+type Post<'a> = &'a dyn Fn(&[char], &[bool]) -> Vec<char>;
+
+/// The text of the groups `idx` joined with a space, through `post`.
+fn joined(groups: &[&Group], idx: &[usize], post: Post) -> Vec<char> {
+    let (mut text, mut starts) = (Vec::new(), Vec::new());
+    for &i in idx {
+        push_space_marked(&mut text, &mut starts);
+        let g = groups[i];
+        text.extend(g.text.iter().copied());
+        starts.extend((0..g.text.len()).map(|j| g.starts.get(j).copied().unwrap_or(true)));
+    }
+    post(&text, &starts)
+}
+
+/// The text as it is.
+fn as_is(text: &[char], _: &[bool]) -> Vec<char> {
+    text.to_vec()
+}
+
+/// The runs of text in the order a reader sees them, line by line: by line from the top (runs whose
+/// starts are less than a third of a line apart are on one line), and by position along the line.
+/// Runs that are turned the same way have lines of their own, along their own direction, so that
+/// text that is turned is read along its own lines. The groups of one direction come in the order
+/// of the first run of each.
 fn lines(groups: &[Group]) -> Vec<Vec<usize>> {
     let mut buckets: Vec<((i64, i64), Vec<usize>)> = Vec::new();
     for (i, g) in groups.iter().enumerate() {
@@ -415,68 +475,47 @@ fn lines(groups: &[Group]) -> Vec<Vec<usize>> {
 /// The runs of text and the lines of the page, each with the number of its line: where a line or a
 /// column ends, a reader goes on with the start of another line, so a phrase may run from the end of
 /// one of these to the start of one on another line (see [`crate::fold::split_over`]).
-fn segments(groups: &[Group]) -> Vec<(usize, Vec<char>)> {
+fn segments(groups: &[Group], post: Post) -> Vec<(usize, Vec<char>)> {
     let live: Vec<&Group> = groups
         .iter()
         .filter(|g| g.text.iter().any(|c| *c != ' '))
         .collect();
-    let owned: Vec<Group> = live
-        .iter()
-        .map(|g| Group {
-            x: g.x,
-            y: g.y,
-            size: g.size,
-            dir: g.dir,
-            text: Vec::new(),
-        })
-        .collect();
+    let owned: Vec<Group> = live.iter().map(|g| g.place()).collect();
     let mut out: Vec<(usize, Vec<char>)> = Vec::new();
     for (n, line) in lines(&owned).into_iter().enumerate() {
         // Each run with the number of its line, and the line itself when it has more than one.
         for &i in &line {
-            out.push((n, live[i].text.clone()));
+            out.push((n, joined(&live, &[i], post)));
         }
         if line.len() < 2 {
             continue;
         }
-        let mut text: Vec<char> = Vec::new();
-        for i in line {
-            push_space(&mut text);
-            text.extend(live[i].text.iter().copied());
-        }
-        out.push((n, text));
+        out.push((n, joined(&live, &line, post)));
     }
     out
 }
 
-/// The runs of text in reading order, joined with a space; `None` when that is the order of the
-/// stream (the search of the stream order has read it already).
-fn ordered_text(groups: &[Group]) -> Option<Vec<char>> {
+/// The runs of text in reading order, joined with a space, each line through `post`. For the
+/// reading as it is (`base`), `None` when that is the order of the stream (the search of the stream
+/// order has read it already); another reading turns each line on its own, so its lines are always
+/// given.
+fn ordered_text(groups: &[Group], post: Post, base: bool) -> Option<Vec<char>> {
     let live: Vec<&Group> = groups
         .iter()
         .filter(|g| g.text.iter().any(|c| *c != ' '))
         .collect();
-    if live.len() < 2 {
+    if base && live.len() < 2 {
         return None;
     }
-    let owned: Vec<Group> = live
-        .iter()
-        .map(|g| Group {
-            x: g.x,
-            y: g.y,
-            size: g.size,
-            dir: g.dir,
-            text: Vec::new(),
-        })
-        .collect();
-    let order = reading_order(&owned);
-    if order.iter().enumerate().all(|(i, o)| i == *o) {
+    let owned: Vec<Group> = live.iter().map(|g| g.place()).collect();
+    let lines = lines(&owned);
+    if base && lines.concat().iter().enumerate().all(|(i, o)| i == *o) {
         return None;
     }
     let mut text: Vec<char> = Vec::new();
-    for i in order {
+    for line in &lines {
         push_space(&mut text);
-        text.extend(live[i].text.iter().copied());
+        text.extend(joined(&live, line, post));
     }
     Some(text)
 }
@@ -813,9 +852,7 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
     } else {
         combinations
     };
-    // (text, ordered text, runs and lines, gaps)
-    type Reading = (Vec<char>, Option<Vec<char>>, Vec<(usize, Vec<char>)>, usize);
-    let mut readings: Vec<Reading> = Vec::with_capacity(n);
+    let mut variants: Vec<Variant> = Vec::with_capacity(n);
     for k in 0..n {
         // The candidate of each font in this combination (a number system with one digit per font).
         let mut rest = k;
@@ -825,21 +862,22 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
             pick.insert(*name, chosen.map(|(_, m)| *m));
             rest /= c;
         }
-        let mut text: Vec<char> = Vec::new();
+        let (mut text, mut starts): (Vec<char>, Vec<bool>) = (Vec::new(), Vec::new());
         let mut groups = vec![Group {
             x: 0,
             y: 0,
             size: 0,
             dir: (1000, 0),
             text: Vec::new(),
+            starts: Vec::new(),
         }];
         let mut gaps = 0usize;
         for p in pieces {
             match p {
                 Piece::Sep => {
-                    push_space(&mut text);
+                    push_space_marked(&mut text, &mut starts);
                     if let Some(g) = groups.last_mut() {
-                        push_space(&mut g.text);
+                        push_space_marked(&mut g.text, &mut g.starts);
                     }
                 }
                 Piece::Pos { x, y, size, dx, dy } => groups.push(Group {
@@ -848,37 +886,78 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
                     size: *size,
                     dir: (*dx, *dy),
                     text: Vec::new(),
+                    starts: Vec::new(),
                 }),
                 Piece::Unordered { .. } => {}
                 Piece::Show { font, bytes } => {
-                    let chars = match pick.get(font.as_str()).copied().flatten() {
-                        Some(m) => m.decode(bytes),
-                        None => vec![GAP; bytes.len()],
-                    };
+                    let (mut chars, mut marks) = (Vec::new(), Vec::new());
+                    match pick.get(font.as_str()).copied().flatten() {
+                        Some(m) => m.decode_into(bytes, &mut chars, &mut marks),
+                        None => {
+                            chars = vec![GAP; bytes.len()];
+                            marks = vec![true; bytes.len()];
+                        }
+                    }
                     gaps += chars.iter().filter(|c| **c == GAP).count();
                     if let Some(g) = groups.last_mut() {
+                        g.starts.resize(g.text.len(), true);
                         g.text.extend(chars.iter().copied());
+                        g.starts.extend(marks.iter().copied());
                     }
+                    starts.resize(text.len(), true);
                     text.extend(chars);
+                    starts.extend(marks);
                 }
             }
         }
-        readings.push((text, ordered_text(&groups), segments(&groups), gaps));
-    }
-    // A gap of one reading is never cleared by another reading: the readings of a font are ways
-    // the codes may be meant, and a code that this way leaves unmapped may hide a phrase whatever
-    // another way says. (A reading without a gap has nothing to clear.)
-    let cleared: Vec<bool> = readings.iter().map(|r| r.3 == 0).collect();
-    let variants = readings
-        .into_iter()
-        .zip(cleared)
-        .map(|((text, ordered, segments, _), cleared)| Variant {
+        // A gap of one reading is never cleared by another reading: the readings of a font are
+        // ways the codes may be meant, and a code that this way leaves unmapped may hide a phrase
+        // whatever another way says. (A reading without a gap has nothing to clear.)
+        let cleared = gaps == 0;
+        // Further readings of the same glyphs, which can only find more: right-to-left stretches
+        // drawn in visual order, turned to their logical order (each line on its own); spacing
+        // accents joined to the letter before, or after, them.
+        let rtl = text.iter().any(|c| fold::is_rtl(*c));
+        let accents = !fold::accent_readings(&text).is_empty()
+            || groups
+                .iter()
+                .any(|g| !fold::accent_readings(&g.text).is_empty());
+        let turned =
+            |t: &[char], s: &[bool]| fold::rtl_reversed(t, s).unwrap_or_else(|| t.to_vec());
+        let accent = |i: usize| {
+            move |t: &[char], _: &[bool]| {
+                fold::accent_readings(t)
+                    .into_iter()
+                    .nth(i)
+                    .unwrap_or_else(|| t.to_vec())
+            }
+        };
+        let (before, after) = (accent(0), accent(1));
+        let mut extra: Vec<Post> = Vec::new();
+        if rtl {
+            extra.push(&turned);
+        }
+        if accents {
+            extra.push(&before);
+            extra.push(&after);
+        }
+        let more: Vec<Variant> = extra
+            .into_iter()
+            .map(|post| Variant {
+                text: post(&text, &starts),
+                ordered: ordered_text(&groups, post, false),
+                segments: segments(&groups, post),
+                cleared,
+            })
+            .collect();
+        variants.push(Variant {
+            ordered: ordered_text(&groups, &as_is, true),
+            segments: segments(&groups, &as_is),
             text,
-            ordered,
-            segments,
             cleared,
-        })
-        .collect();
+        });
+        variants.extend(more);
+    }
     Decoded { variants, problems }
 }
 
@@ -938,10 +1017,12 @@ mod tests {
                     size: 1200,
                     dir: (1000, 0),
                     text: t.chars().collect(),
+                    starts: Vec::new(),
                 })
                 .collect()
         };
-        let text = |g: &[Group]| ordered_text(g).map(|t| t.into_iter().collect::<String>());
+        let text =
+            |g: &[Group]| ordered_text(g, &as_is, true).map(|t| t.into_iter().collect::<String>());
         // The surname is drawn first, to the right of the first name.
         assert_eq!(
             text(&groups(&[(110, 600, "Nordmann"), (72, 600, "Ola")])),
@@ -984,9 +1065,123 @@ mod tests {
         // A small offset (a kern of a letter pair) starts nothing.
         let at = starts(b"BT /F1 12 Tf 110 600 Td [(Nord) 20 (mann)] TJ ET");
         assert_eq!(at.len(), 2);
-        // A move to the right starts nothing either.
-        let at = starts(b"BT /F1 12 Tf 110 600 Td [(Nord) -20000 (mann)] TJ ET");
+        // A move to the right of less than an em (a word space) starts nothing either.
+        let at = starts(b"BT /F1 12 Tf 110 600 Td [(Nord) -999 (mann)] TJ ET");
         assert_eq!(at.len(), 2);
+    }
+
+    #[test]
+    fn a_tj_offset_that_jumps_a_cell_forward_starts_a_run() {
+        // A move of an em or more (the gap to the next cell of a table row drawn as one TJ): the
+        // next string is a run of its own, to the right, on the same line.
+        let at = starts(b"BT /F1 12 Tf 110 600 Td [(Nord) -1000 (mann)] TJ ET");
+        assert_eq!(at.len(), 3);
+        assert!(at[2].0 >= at[1].0 + 1200, "{at:?}");
+        assert_eq!(at[2].1, at[1].1);
+        // The cells of a table row are runs of their own, and a name over two rows of the first
+        // cell runs from the end of one run to the start of another line.
+        let d = decoded(
+            &[(
+                7,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            )],
+            b"BT /F1 12 Tf 72 700 Td [(Navn: Ola) -16000 (Merknad: sokte om stotte)] TJ 0 -14 Td [(Nordmann) -19800 (til ombygging)] TJ ET",
+        );
+        let segs: Vec<(usize, String)> = d.variants[0]
+            .segments
+            .iter()
+            .map(|(l, s)| (*l, s.iter().collect::<String>().trim().to_owned()))
+            .collect();
+        assert!(segs.contains(&(0, "Navn: Ola".to_owned())), "{segs:?}");
+        assert!(segs.contains(&(1, "Nordmann".to_owned())), "{segs:?}");
+    }
+
+    #[test]
+    fn right_to_left_text_and_spacing_accents_have_readings_of_their_own() {
+        // Arabic in visual order through a ToUnicode map: one reading has it in logical order.
+        let arabic = "\u{645}\u{62D}\u{645}\u{62F}";
+        let visual: Vec<char> = arabic.chars().rev().collect();
+        let mut bf = String::from("4 beginbfchar\n");
+        for (i, c) in visual.iter().enumerate() {
+            bf.push_str(&format!("<{:02X}> <{:04X}>\n", 0x41 + i, *c as u32));
+        }
+        bf.push_str("endbfchar");
+        let map = format!("1 begincodespacerange <00> <FF> endcodespacerange\n{bf}");
+        let objects = [
+            (
+                7,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 8 0 R >>".to_owned(),
+            ),
+            (
+                8,
+                format!("<< /Length {} >>\nstream\n{map}\nendstream", map.len()),
+            ),
+        ];
+        let objects: Vec<(u32, &str)> = objects.iter().map(|(n, b)| (*n, b.as_str())).collect();
+        let d = decoded(&objects, b"BT /F1 12 Tf 300 700 Td <41424344> Tj ET");
+        let texts: Vec<String> = d
+            .variants
+            .iter()
+            .map(|v| v.text.iter().collect::<String>().trim().to_owned())
+            .collect();
+        assert!(texts.contains(&arabic.to_owned()), "{texts:?}");
+        assert!(
+            texts.contains(&visual.iter().collect::<String>()),
+            "{texts:?}"
+        );
+        // A glyph of two characters (a lam-alef ligature) stays whole when the order is turned.
+        let map = "1 begincodespacerange <00> <FF> endcodespacerange\n3 beginbfchar\n<41> <062F>\n<42> <06440627>\n<43> <0628>\nendbfchar";
+        let objects = [
+            (
+                7,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 8 0 R >>".to_owned(),
+            ),
+            (
+                8,
+                format!("<< /Length {} >>\nstream\n{map}\nendstream", map.len()),
+            ),
+        ];
+        let objects: Vec<(u32, &str)> = objects.iter().map(|(n, b)| (*n, b.as_str())).collect();
+        let d = decoded(&objects, b"BT /F1 12 Tf 300 700 Td <414243> Tj ET");
+        let texts: Vec<String> = d
+            .variants
+            .iter()
+            .map(|v| v.text.iter().collect::<String>().trim().to_owned())
+            .collect();
+        assert!(
+            texts.contains(&"\u{628}\u{644}\u{627}\u{62F}".to_owned()),
+            "{texts:?}"
+        );
+        // A grave drawn after the e it sits over: one reading joins it to the e.
+        let d = decoded(
+            &[(
+                7,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            )],
+            b"BT /F1 14 Tf 72 700 Td [(Gise) 444.5 (\\140) -111.5 (le Berg)] TJ ET",
+        );
+        assert!(
+            d.variants.iter().any(|v| v
+                .text
+                .iter()
+                .filter(|c| **c != ' ')
+                .collect::<String>()
+                .contains("Gise\u{300}le")),
+            "{:?}",
+            d.variants
+                .iter()
+                .map(|v| v.text.iter().collect::<String>())
+                .collect::<Vec<_>>()
+        );
+        // Plain text has one reading.
+        let d = decoded(
+            &[(
+                7,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            )],
+            b"BT /F1 14 Tf 72 700 Td (Ola Nordmann) Tj ET",
+        );
+        assert_eq!(d.variants.len(), 1);
     }
 
     #[test]
@@ -998,10 +1193,11 @@ mod tests {
             // Text that runs up the page.
             dir: (0, 1000),
             text: t.chars().collect(),
+            starts: Vec::new(),
         };
         let groups = [turned(300, 422, "Nordmann"), turned(300, 400, "Ola")];
         assert_eq!(
-            ordered_text(&groups).map(|t| t.into_iter().collect::<String>()),
+            ordered_text(&groups, &as_is, true).map(|t| t.into_iter().collect::<String>()),
             Some("Ola Nordmann".to_owned())
         );
         // The same runs as text that is not turned would be read from the top, which is the
@@ -1011,7 +1207,11 @@ mod tests {
             ..turned(x, y, t)
         };
         assert_eq!(
-            ordered_text(&[flat(300, 422, "Nordmann"), flat(300, 400, "Ola")]),
+            ordered_text(
+                &[flat(300, 422, "Nordmann"), flat(300, 400, "Ola")],
+                &as_is,
+                true
+            ),
             None
         );
     }
@@ -1024,6 +1224,7 @@ mod tests {
             size: 1200,
             dir,
             text: t.chars().collect(),
+            starts: Vec::new(),
         };
         // A line of ordinary text first, then two turned runs that were drawn out of order.
         let groups = [
@@ -1032,7 +1233,7 @@ mod tests {
             run(300, 400, (0, 1000), "Ola"),
         ];
         assert_eq!(
-            ordered_text(&groups).map(|t| t.into_iter().collect::<String>()),
+            ordered_text(&groups, &as_is, true).map(|t| t.into_iter().collect::<String>()),
             Some("Quarterly report Ola Nordmann".to_owned())
         );
     }
