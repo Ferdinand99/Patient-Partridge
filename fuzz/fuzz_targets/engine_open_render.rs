@@ -1230,6 +1230,9 @@ impl State {
                 FormFieldKind::Checkbox | FormFieldKind::Radio => FormValue::Checked(true),
                 FormFieldKind::Combo | FormFieldKind::List => FormValue::Choice(vec![0]),
             };
+            // What a reader sees of the document before the fill, to hold a fill that was taken
+            // back to it.
+            let before = self.print_and_marks(doc);
             match self.ask(RequestBody::SetFormField {
                 doc,
                 page,
@@ -1248,10 +1251,21 @@ impl State {
                 // that without any action of its own: PDFium numbers a new object (a font, an
                 // appearance) after the last object it read, and a reference of the file to that
                 // number, which pointed at nothing, now points at the new object.
+                // Taken back means the document is as it was: the same fingerprint (where every page
+                // could be read both times), the same number of pages, and no mark.
                 ResponseBody::Error {
                     code: ErrorCode::EditUnexpected,
                     ..
-                } => {}
+                } => {
+                    // A document that cannot be described (a damaged one) is not held to it.
+                    if let (Some(before), Some(after)) = (before, self.print_and_marks(doc)) {
+                        assert_eq!(after.0, before.0, "a fill taken back changed the pages");
+                        if before.1 == 0 && after.1 == 0 {
+                            assert_eq!(after.2, before.2, "a fill taken back left a change");
+                        }
+                        assert!(!after.3, "a fill taken back marked the document");
+                    }
+                }
                 // The same, when it could not be taken back: the document must say so, so that
                 // the app writes it to a new file and not over its own.
                 ResponseBody::Error {
@@ -1266,6 +1280,24 @@ impl State {
                 other => panic!("unexpected answer to SetFormField: {other:?}"),
             }
         }
+    }
+
+    /// The fingerprint of a document (pages, pages that failed, digest) and whether `DocInfo` marks
+    /// it as holding a change nobody asked for; `None` when either cannot be had.
+    fn print_and_marks(&mut self, doc: u32) -> Option<(u32, u32, u64, bool)> {
+        let ResponseBody::Fingerprint {
+            pages,
+            failed,
+            digest,
+        } = self.ask(RequestBody::Fingerprint { doc })
+        else {
+            return None;
+        };
+        let ResponseBody::DocInfo { unexpected, .. } = self.ask(RequestBody::DocInfo { doc })
+        else {
+            return None;
+        };
+        Some((pages, failed, digest, unexpected))
     }
 
     /// A page that exists may fail to read or draw, but only with these errors.

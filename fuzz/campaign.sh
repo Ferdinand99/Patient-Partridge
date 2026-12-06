@@ -31,6 +31,13 @@
 # lane is through, its container stays up and idle so that its status can be read; `stop` ends it.
 # A finding is the file libFuzzer leaves (crash-, oom-, timeout-, leak-, slow-unit-) in
 # OUT/artifacts/<target>/, with the log of its run in OUT/logs/; OUT/findings.txt lists them all.
+# The same input found again rewrites the same file: it counts as a finding again ("again" in
+# findings.txt), never as a failed run.
+#
+# What the hours mean: the time of each run from its start to its end, including the load of the
+# corpus at each restart (minutes for a big corpus of the engine target). One libFuzzer process
+# runs per lane, so it uses one of the lane's CPUs; the second is room for the build and for
+# PDFium's own threads.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -97,8 +104,9 @@ run_target() {
       "$(awk "BEGIN{print $done/3600}")" "$runs" "$findings" "run $runs since $(date -u +%FT%TZ)" \
       >"$out/state/$target"
     write_status "$out"
-    local log="$out/logs/$target-run$runs.log" start rc new
+    local log="$out/logs/$target-run$runs.log" start rc new mark="$out/state/.$target.mark"
     find "$artifacts" -type f | sort >"$out/state/.$target.before"
+    touch "$mark"
     start=$(date +%s)
     set +e
     # shellcheck disable=SC2086
@@ -108,11 +116,15 @@ run_target() {
     set -e
     local took=$(($(date +%s) - start))
     done=$((done + took))
-    new=$(find "$artifacts" -type f | sort | comm -13 "$out/state/.$target.before" -)
+    # Written during this run: new files, and files of the same name written again (the same
+    # input found once more), whose time is after the mark.
+    new=$(find "$artifacts" -type f -newer "$mark" | sort)
     if [ -n "$new" ]; then
       while read -r a; do
         findings=$((findings + 1))
-        printf '%s\t%s\t%s\trc=%s\t%s\n' "$(date -u +%FT%TZ)" "$target" "$a" "$rc" "$log" >>"$out/findings.txt"
+        local again=""
+        grep -qxF "$a" "$out/state/.$target.before" && again=" again"
+        printf '%s\t%s\t%s%s\trc=%s\t%s\n' "$(date -u +%FT%TZ)" "$target" "$a" "$again" "$rc" "$log" >>"$out/findings.txt"
       done <<<"$new"
       failures=0
     elif [ "$rc" -ne 0 ]; then
@@ -165,7 +177,8 @@ settings() {
   channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$here/rust-toolchain.toml")
   volume=${CAMPAIGN_VOLUME:-partridge-fuzz-campaign}
   prefix=${CAMPAIGN_PREFIX:-partridge-fuzz}
-  image="partridge-fuzz:$channel"
+  # The tag names the Dockerfile it was built from, so a changed Dockerfile builds a new image.
+  image="partridge-fuzz:$channel-$(sha256sum "$here/Dockerfile" | cut -c1-12)"
   labels=(--label "fuzz.campaign=$volume")
   for l in ${CAMPAIGN_LABELS:-}; do labels+=(--label "$l"); done
   # shellcheck disable=SC2206
@@ -223,10 +236,22 @@ start() {
   echo "commit $commit; check with: fuzz/campaign.sh status"
 }
 
+# The image to read the volume with: the one the lanes run (the Dockerfile may have changed since),
+# or the one of this checkout.
+helper_image() {
+  local id
+  id=$(docker_cmd ps -aq --filter "label=fuzz.campaign=$volume" | head -n 1)
+  if [ -n "$id" ]; then
+    docker_cmd inspect --format '{{.Config.Image}}' "$id"
+  else
+    echo "$image"
+  fi
+}
+
 status() {
   settings
   docker_cmd ps -a --filter "label=fuzz.campaign=$volume" --format '{{.Names}}\t{{.Status}}\t{{.Label "fuzz.lane"}}'
-  docker_cmd run --rm "${labels[@]}" --name "$prefix-status-$$" -v "$volume:/data" "$image" \
+  docker_cmd run --rm "${labels[@]}" --name "$prefix-status-$$" -v "$volume:/data" "$(helper_image)" \
     sh -c 'cat /data/out/commit.txt 2>/dev/null; cat /data/out/status.txt 2>/dev/null; echo; echo findings:; cat /data/out/findings.txt 2>/dev/null || echo none'
 }
 
@@ -234,7 +259,7 @@ collect() {
   settings
   local dest=${1:?usage: campaign.sh collect DIR}
   mkdir -p "$dest"
-  docker_cmd run --rm "${labels[@]}" --name "$prefix-collect-$$" -v "$volume:/data" "$image" \
+  docker_cmd run --rm "${labels[@]}" --name "$prefix-collect-$$" -v "$volume:/data" "$(helper_image)" \
     sh -c 'cd /data/out && touch findings.txt && mkdir -p artifacts counters && tar -cf - commit.txt status.txt findings.txt artifacts counters $(cut -f5 findings.txt | sed "s#^/data/out/##" | sort -u)' |
     tar -C "$dest" -xf -
   echo "collected into $dest"
