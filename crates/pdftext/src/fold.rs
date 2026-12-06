@@ -228,9 +228,157 @@ pub fn find_wild(hay: &[char], pat: &[char]) -> Vec<usize> {
     out
 }
 
-/// How many characters one code that a font cannot map may stand for, at most (a ligature such as
-/// "ffi" is one code and three characters; a code that draws nothing is none).
-pub const GAP_SPAN: usize = 3;
+/// How many characters one code that a font cannot map may stand for, at most: a ligature such as
+/// "ffi" is one code and three characters, a code that draws nothing is none, and a glyph name may
+/// stand for up to eight characters in Poppler (`A_B_C...`, `uniXXXXYYYY...`).
+pub const GAP_SPAN: usize = 8;
+
+/// A run or a line of text read through fonts, folded as the needles are (a [`GAP`] for a code the
+/// font cannot map), the number of the line of the page it is on, and whether it ended with a
+/// hyphen before it was folded (a word broken at the end of a line).
+#[derive(Debug, Clone, Default)]
+pub struct Segment {
+    pub chars: Vec<char>,
+    pub line: usize,
+    pub hyphen: bool,
+}
+
+impl Segment {
+    /// The segment of `raw` (a run or line as the font reader gives it) on line `line`, folded
+    /// with `fold`: a hyphen at its end is noted and taken off.
+    pub fn of(raw: &[char], line: usize, fold: &dyn Fn(&[char]) -> Vec<char>) -> Segment {
+        let last = raw.iter().rev().find(|c| !c.is_whitespace());
+        let hyphen = matches!(last, Some('-' | '\u{2010}' | '\u{2011}' | '\u{AD}'));
+        let mut chars = fold(raw);
+        while chars
+            .last()
+            .is_some_and(|c| matches!(c, '-' | '\u{2010}' | '\u{2011}' | '\u{AD}'))
+        {
+            chars.pop();
+        }
+        Segment {
+            chars,
+            line,
+            hyphen,
+        }
+    }
+}
+
+/// Characters of scripts that are written without spaces between words: a line may break between
+/// any two of them.
+pub fn written_without_spaces(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0E00..=0x0EFF
+            | 0x1000..=0x109F
+            | 0x1780..=0x17FF
+            | 0x2E80..=0x2FDF
+            | 0x3040..=0x30FF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFF66..=0xFF9F
+            | 0x20000..=0x3FFFF
+    )
+}
+
+/// The places where a line or a column may cut a needle, as numbers of its folded characters
+/// before the cut: after each of its words (the words folded one by one with `fold`), and between
+/// any two characters of a needle in a script written without spaces. When the folded words do not
+/// add up to the folded needle, every place.
+pub fn cuts(text: &str, folded_len: usize, fold: &dyn Fn(&str) -> usize) -> Vec<usize> {
+    if text.chars().any(written_without_spaces) {
+        return (1..folded_len).collect();
+    }
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    for word in text.split_whitespace() {
+        at += fold(word);
+        out.push(at);
+    }
+    if at != folded_len {
+        return (1..folded_len).collect();
+    }
+    out.retain(|k| *k > 0 && *k < folded_len);
+    out.dedup();
+    out
+}
+
+/// How a needle compares with segments of text: (found, possible). Found when one segment ends with
+/// the first `k` characters of `pat` and a segment on another line starts with the rest, for a `k`
+/// in `cuts` (or for any `k` when the segment of the head ended with a hyphen): the needle runs over
+/// a line or a column break, as a reader that joins the lines reads it. (Two parts of one line are
+/// read together in the order of the page already, and the end of a line is not read before its
+/// own start.) Possible when that holds once each [`GAP`] of a segment may be any one character.
+/// Only the ends of the segments are compared, at most `pat.len()` characters of each, so the work
+/// is linear in the number of segments.
+pub fn split_over(segments: &[Segment], pat: &[char], cuts: &[usize]) -> (bool, bool) {
+    let p = pat.len();
+    if p < 2 {
+        return (false, false);
+    }
+    // 0: no, 1: with gaps, 2: as it is.
+    let cmp = |text: &[char], want: &[char]| -> u8 {
+        if text == want {
+            2
+        } else if text.iter().zip(want).all(|(t, w)| t == w || *t == GAP) {
+            1
+        } else {
+            0
+        }
+    };
+    // For each cut, up to two lines whose segments end with the head: [as it is, with gaps].
+    // (Two lines are enough: whatever the line of a tail, one of them is another line.)
+    type Lines = [Option<usize>; 2];
+    let add = |slot: &mut Lines, line: usize| {
+        if slot[0].is_none() {
+            slot[0] = Some(line);
+        } else if slot[0] != Some(line) && slot[1].is_none() {
+            slot[1] = Some(line);
+        }
+    };
+    let other = |slot: &Lines, line: usize| slot.iter().flatten().any(|l| *l != line);
+    let mut heads: Vec<[Lines; 2]> = vec![[[None; 2]; 2]; p];
+    for s in segments {
+        let n = s.chars.len();
+        let mut try_k = |k: usize| {
+            if k >= 1 && k < p && n >= k {
+                match cmp(&s.chars[n - k..], &pat[..k]) {
+                    2 => {
+                        add(&mut heads[k][0], s.line);
+                        add(&mut heads[k][1], s.line);
+                    }
+                    1 => add(&mut heads[k][1], s.line),
+                    _ => {}
+                }
+            }
+        };
+        if s.hyphen {
+            (1..p).for_each(&mut try_k);
+        } else {
+            cuts.iter().copied().for_each(&mut try_k);
+        }
+    }
+    let wanted: Vec<usize> = (1..p).filter(|k| heads[*k][1][0].is_some()).collect();
+    let (mut found, mut possible) = (false, false);
+    for s in segments {
+        for &k in &wanted {
+            if s.chars.len() < p - k {
+                continue;
+            }
+            match cmp(&s.chars[..p - k], &pat[k..]) {
+                2 => {
+                    found |= other(&heads[k][0], s.line);
+                    possible |= other(&heads[k][1], s.line);
+                }
+                1 => possible |= other(&heads[k][1], s.line),
+                _ => {}
+            }
+        }
+    }
+    (found, possible)
+}
 
 /// Whether `pat` could be in `hay`, if every [`GAP`] stood for 0 to [`GAP_SPAN`]
 /// characters of the pattern. It is false when there is no gap. This is what decides between
@@ -400,5 +548,91 @@ mod tests {
         ] {
             assert_eq!(strip_norm_secret(text), strip_norm(text), "{text:?}");
         }
+    }
+
+    fn segs(texts: &[&str]) -> Vec<Segment> {
+        let fold = |raw: &[char]| {
+            strip_norm(&raw.iter().collect::<String>())
+                .chars()
+                .collect()
+        };
+        texts
+            .iter()
+            .enumerate()
+            .map(|(line, t)| Segment::of(&t.chars().collect::<Vec<_>>(), line, &fold))
+            .collect()
+    }
+
+    fn needle(text: &str) -> (Vec<char>, Vec<usize>) {
+        let folded: Vec<char> = strip_norm(text).chars().collect();
+        let c = cuts(text, folded.len(), &|w| strip_norm(w).chars().count());
+        (folded, c)
+    }
+
+    #[test]
+    fn a_needle_cut_by_a_column_break_is_found_between_its_words() {
+        let (pat, c) = needle("Ola Nordmann");
+        assert_eq!(c, [3]);
+        let found = |texts: &[&str]| split_over(&segs(texts), &pat, &c);
+        // The end of one run and the start of another, in either order of the runs.
+        assert_eq!(
+            found(&["Nordmann went home", "x", "said to be Ola"]),
+            (true, true)
+        );
+        assert_eq!(
+            found(&["said to be Ola ", "Nordmann went home"]),
+            (true, true)
+        );
+        // Not at the right ends.
+        assert_eq!(found(&["Ola was here", "and Nordmann"]), (false, false));
+        // Inside a word, without a hyphen, a break is not a cut.
+        assert_eq!(
+            found(&["said to be Ola Nord", "mann went home"]),
+            (false, false)
+        );
+        // With a hyphen at the end of the line, any cut.
+        assert_eq!(
+            found(&["said to be Ola Nord-", "mann went home"]),
+            (true, true)
+        );
+        // A gap may be the missing letter: possible, not found.
+        assert_eq!(
+            found(&["said to be O\u{FFFD}a", "Nordmann went home"]),
+            (false, true)
+        );
+        // The end of a line is not read before its own start, nor before another part of it.
+        let (rev, rc) = needle("Nordmann Ola");
+        assert_eq!(
+            split_over(&segs(&["Ola Nordmann"]), &rev, &rc),
+            (false, false)
+        );
+        let mut same = segs(&["Ola", "Nordmann", "Ola Nordmann"]);
+        same.iter_mut().for_each(|s| s.line = 0);
+        assert_eq!(split_over(&same, &rev, &rc), (false, false));
+        same[1].line = 1;
+        assert_eq!(split_over(&same, &rev, &rc), (true, true));
+    }
+
+    #[test]
+    fn a_needle_in_a_script_without_spaces_may_be_cut_anywhere() {
+        let (pat, c) = needle("山田太郎");
+        assert_eq!(c, [1, 2, 3]);
+        assert_eq!(
+            split_over(&segs(&["山田", "太郎です"]), &pat, &c),
+            (true, true)
+        );
+        // A needle whose words do not fold to its folded form is cut anywhere.
+        assert_eq!(cuts("a b", 5, &|_| 1), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_gap_may_stand_for_a_glyph_name_of_up_to_eight_characters() {
+        let hay: Vec<char> = format!("said to be ola{GAP}n").chars().collect();
+        let pat: Vec<char> = "olanordmann".chars().collect();
+        // The gap stands for "nordman", seven characters (`n_o_r_d_m_a_n` read by no rule).
+        assert!(could_match(&hay, &pat));
+        // Nine characters behind one gap: no.
+        let hay: Vec<char> = format!("xx ol{GAP}x").chars().collect();
+        assert!(!could_match(&hay, &pat));
     }
 }

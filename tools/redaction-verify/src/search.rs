@@ -9,7 +9,7 @@ pub use partridge_pdftext::fold::{
     could_match, dehyphenate, find_wild, fold_norm, fold_space, is_invisible, key, lang_variants,
     markup_attributes, norm, strip_markup, strip_norm, GAP_SPAN,
 };
-use partridge_pdftext::fold::{is_blank, strip_key};
+use partridge_pdftext::fold::{is_blank, split_over, strip_key, Segment};
 
 /// Which switches of the search are on. A test turns one off to show that the hit disappears
 /// with it.
@@ -137,6 +137,8 @@ struct Entry {
     key_stripped: String,
     folded_chars: Vec<char>,
     stripped_chars: Vec<char>,
+    /// Where a line or a column break may cut the stripped text (see `fold::cuts`).
+    cuts: Vec<usize>,
 }
 
 pub fn patterns(text: &str, features: &Features) -> Vec<Pattern> {
@@ -384,6 +386,11 @@ impl NeedleSet {
                         key_stripped: strip_norm(text),
                         folded_chars: fold_norm(text).chars().collect(),
                         stripped_chars: strip_norm(text).chars().collect(),
+                        cuts: partridge_pdftext::fold::cuts(
+                            text,
+                            strip_norm(text).chars().count(),
+                            &|w| strip_norm(w).chars().count(),
+                        ),
                     }
                 })
                 .collect(),
@@ -602,6 +609,45 @@ impl NeedleSet {
         }
     }
 
+    /// Searches the runs and lines of text read through fonts (see `textdec::Variant::segments`)
+    /// for a phrase that runs from the end of one to the start of another: a line or a column
+    /// break between its words, or a word broken with a hyphen at the end of a line. Compared with
+    /// white space taken out. `possible` as in [`NeedleSet::search_decoded_wild`].
+    pub fn search_across_breaks(&self, segments: &[(usize, Vec<char>)]) -> DecodedSearch {
+        let marker = '\u{FDD0}';
+        let fold = |raw: &[char]| -> Vec<char> {
+            let joined: String = raw
+                .iter()
+                .map(|c| if *c == crate::fonts::GAP { marker } else { *c })
+                .collect();
+            strip_norm(&joined)
+                .chars()
+                .map(|c| if c == marker { crate::fonts::GAP } else { c })
+                .collect()
+        };
+        let segs: Vec<Segment> = segments
+            .iter()
+            .map(|(line, s)| Segment::of(s, *line, &fold))
+            .collect();
+        let mut hits = Vec::new();
+        let mut possible = Vec::new();
+        for e in &self.entries {
+            match split_over(&segs, &e.stripped_chars, &e.cuts) {
+                (true, _) => hits.push(BufHit {
+                    needle: e.index,
+                    offset: 0,
+                    form: Form {
+                        encoding: Encoding::Utf8,
+                        via: Via::Decoded,
+                    },
+                }),
+                (false, true) => possible.push(e.index),
+                _ => {}
+            }
+        }
+        DecodedSearch { hits, possible }
+    }
+
     /// Searches rich text or XML (`/RC`, XMP): the text with the markup taken out and the
     /// entities decoded, with a tag read as nothing and as a space.
     pub fn search_markup(&self, text: &str) -> Vec<BufHit> {
@@ -778,9 +824,10 @@ mod more_tests {
         let blind = vec![GAP; 12];
         assert!(set.search_decoded_wild(&blind).hits.is_empty());
         assert_eq!(set.search_decoded_wild(&blind).possible, [0]);
-        // Two unknown letters after text that does not agree: it cannot be there.
+        // One unknown code after text that does not agree: it cannot be there (a code stands for
+        // at most GAP_SPAN characters; two codes could be the whole phrase).
         assert!(set
-            .search_decoded_wild(&[text("Quarterly report "), vec![GAP, GAP]].concat())
+            .search_decoded_wild(&[text("Quarterly report "), vec![GAP]].concat())
             .possible
             .is_empty());
         // Letters that are known and agree, with gaps for the rest, fit the phrase. (Gaps for

@@ -677,6 +677,22 @@ impl Pass<'_, '_> {
                     maybe.extend(r.possible);
                 }
             }
+            // A phrase that runs from the end of one run or line to the start of another (a line
+            // or a column break, a word broken with a hyphen): a reader that joins the lines
+            // reads it.
+            let r = self.ctx.set.search_across_breaks(&variant.segments);
+            for h in r.hits {
+                found.insert(h.needle);
+                push(
+                    self.rep,
+                    Layer::Decode,
+                    &h,
+                    format!("{place}, read through its fonts (over a line or a column break)"),
+                );
+            }
+            if !variant.cleared {
+                maybe.extend(r.possible);
+            }
         }
         if on {
             for i in maybe.difference(&found) {

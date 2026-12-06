@@ -140,9 +140,49 @@ pub fn parse_hex(buf: &[u8], i: usize) -> Option<(Vec<u8>, usize)> {
     None
 }
 
+/// The offsets of the `(` in `buf` whose literal string ends (as [`parse_literal`] reads it) within
+/// [`MAX_STRING`] bytes, sorted. Found in one pass for every `(` at once, so that a buffer with many
+/// `(` that never close is not read again from each of them. A `(` or `)` after an odd run of
+/// backslashes is escaped, whichever `(` the string starts at (the run lies inside the string).
+fn closing_starts(buf: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    // The depth of every string that is still open is `1 + depth - depth at its start`.
+    let mut depth: i64 = 0;
+    let mut open: Vec<(i64, usize)> = Vec::new();
+    let mut backslashes = 0usize;
+    for (k, &c) in buf.iter().enumerate() {
+        let escaped = backslashes % 2 == 1;
+        match c {
+            b'(' => {
+                if !escaped {
+                    depth += 1;
+                }
+                open.push((depth, k));
+            }
+            b')' if !escaped => {
+                depth -= 1;
+                while let Some(&(at, s)) = open.last() {
+                    if at != depth + 1 {
+                        break;
+                    }
+                    open.pop();
+                    if k - s < MAX_STRING {
+                        out.push(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+        backslashes = if c == b'\\' { backslashes + 1 } else { 0 };
+    }
+    out.sort_unstable();
+    out
+}
+
 /// Every string in `buf`, except inside the `masked` byte ranges (sorted, not overlapping). The
 /// scan does not look inside a string it has read.
 pub fn extract(buf: &[u8], masked: &[(usize, usize)]) -> Vec<PdfString> {
+    let closing = closing_starts(buf);
     let mut out = Vec::new();
     let mut i = 0;
     let mut m = 0;
@@ -156,7 +196,10 @@ pub fn extract(buf: &[u8], masked: &[(usize, usize)]) -> Vec<PdfString> {
         }
         match buf[i] {
             b'(' => {
-                if let Some((bytes, end, escaped)) = parse_literal(buf, i) {
+                // Only a `(` whose string ends is read: one that never closes is not read again
+                // up to the limit from each `(` after it.
+                let ends = closing.binary_search(&i).is_ok();
+                if let Some((bytes, end, escaped)) = ends.then(|| parse_literal(buf, i)).flatten() {
                     out.push(PdfString {
                         start: i,
                         end,
@@ -221,5 +264,75 @@ mod tests {
         let masked = extract(buf, &[(0, 14)]);
         assert_eq!(masked.len(), 1);
         assert_eq!(masked[0].bytes, b"y");
+    }
+
+    /// The scan as it was: every `(` read up to the limit.
+    fn extract_from_each(buf: &[u8]) -> Vec<PdfString> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < buf.len() {
+            match buf[i] {
+                b'(' => match parse_literal(buf, i) {
+                    Some((bytes, end, escaped)) => {
+                        out.push(PdfString {
+                            start: i,
+                            end,
+                            bytes,
+                            kind: if escaped {
+                                StringKind::Escaped
+                            } else {
+                                StringKind::Literal
+                            },
+                        });
+                        i = end;
+                    }
+                    None => i += 1,
+                },
+                b'<' if buf.get(i + 1) == Some(&b'<') => i += 2,
+                b'<' => match parse_hex(buf, i) {
+                    Some((bytes, end)) => {
+                        out.push(PdfString {
+                            start: i,
+                            end,
+                            bytes,
+                            kind: StringKind::Hex,
+                        });
+                        i = end;
+                    }
+                    None => i += 1,
+                },
+                _ => i += 1,
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn strings_are_found_as_reading_from_each_parenthesis_finds_them() {
+        // Buffers of parentheses, backslashes, digits and letters, from a fixed generator.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet = b"(()\\\\a1\r\n<>";
+        for round in 0..3000 {
+            let len = (next() % 64) as usize;
+            let buf: Vec<u8> = (0..len)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect();
+            assert_eq!(
+                extract(&buf, &[]),
+                extract_from_each(&buf),
+                "{round}: {buf:?}"
+            );
+        }
+        // A buffer of nothing but open parentheses takes one pass, not one per parenthesis.
+        let buf = vec![b'('; 4 << 20];
+        let start = std::time::Instant::now();
+        assert!(extract(&buf, &[]).is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
     }
 }

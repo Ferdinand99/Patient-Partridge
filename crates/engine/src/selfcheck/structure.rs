@@ -791,9 +791,10 @@ impl Reader<'_> {
         let text: String = items
             .iter()
             .filter_map(|i| match i {
-                Obj::Name(n) => std::str::from_utf8(n).ok().and_then(fonts::glyph_char),
+                Obj::Name(n) => std::str::from_utf8(n).ok().and_then(fonts::glyph_chars),
                 _ => None,
             })
+            .flatten()
             .collect();
         if !text.is_empty() {
             self.search_text(&text, Place::Name);

@@ -269,15 +269,26 @@ fn pieces_with(data: &[u8], metrics: &mut dyn FnMut(&str) -> Option<Metrics>) ->
                                         adv += a;
                                         pos += g.len;
                                     }
+                                    // What comes next starts where the pen is now, which may
+                                    // be far to the left of the last glyph: a run of its own.
+                                    out.push(Piece::Sep);
+                                    out.push(at(&tm, adv, &gs));
                                     run = 0.0;
                                 }
                             }
                             None => {
-                                // The widths and the code lengths are not known. A kern back
-                                // starts a run at an estimated place (both orders are read); a
-                                // character spacing that may move the pen back past each glyph
-                                // leaves no order that can be trusted.
-                                if gs.char_space * gs.size.signum() < 0.0 {
+                                // The widths and the code lengths are not known, so the place
+                                // of each glyph is not known either. Anything that may move
+                                // the pen back or turn the order of the glyphs around leaves
+                                // no order that can be trusted: a negative character spacing,
+                                // a negative (or zero) horizontal scale, a negative word
+                                // spacing on a byte 32 (which may be a one-byte code 32,
+                                // the code `Tw` widens), and a kern back (below).
+                                let back = gs.char_space * gs.size.signum() < 0.0
+                                    || gs.scale <= 0.0
+                                    || gs.word_space * gs.size.signum() < 0.0
+                                        && bytes.contains(&b' ');
+                                if back {
                                     out.push(Piece::Unordered {
                                         font: gs.font.clone(),
                                     });
@@ -299,6 +310,13 @@ fn pieces_with(data: &[u8], metrics: &mut dyn FnMut(&str) -> Option<Metrics>) ->
                             // the run so far is wide: what follows is drawn before it, to the
                             // left, and is a run of its own.
                             let back = k / 1000.0 * gs.size * gs.scale;
+                            if font_metrics.is_none() && back * gs.size.signum() > 0.0 {
+                                // A kern back in a font whose widths are not known: whether
+                                // it puts the next glyph left of the last one is not known.
+                                out.push(Piece::Unordered {
+                                    font: gs.font.clone(),
+                                });
+                            }
                             adv -= back;
                             if back * gs.size.signum() > run {
                                 out.push(Piece::Sep);
@@ -338,6 +356,11 @@ fn push_space(text: &mut Vec<char>) {
 /// turned is read along its own lines. The groups of one direction come in the order of the first
 /// run of each.
 fn reading_order(groups: &[Group]) -> Vec<usize> {
+    lines(groups).concat()
+}
+
+/// The lines of [`reading_order`]: the runs of each line, along the line.
+fn lines(groups: &[Group]) -> Vec<Vec<usize>> {
     let mut buckets: Vec<((i64, i64), Vec<usize>)> = Vec::new();
     for (i, g) in groups.iter().enumerate() {
         // Directions within a tenth of a unit are the same.
@@ -384,9 +407,46 @@ fn reading_order(groups: &[Group]) -> Vec<usize> {
         for line in &mut lines {
             line.sort_by_key(|i| (along(&groups[*i]), *i));
         }
-        order.extend(lines.concat());
+        order.extend(lines);
     }
     order
+}
+
+/// The runs of text and the lines of the page, each with the number of its line: where a line or a
+/// column ends, a reader goes on with the start of another line, so a phrase may run from the end of
+/// one of these to the start of one on another line (see [`crate::fold::split_over`]).
+fn segments(groups: &[Group]) -> Vec<(usize, Vec<char>)> {
+    let live: Vec<&Group> = groups
+        .iter()
+        .filter(|g| g.text.iter().any(|c| *c != ' '))
+        .collect();
+    let owned: Vec<Group> = live
+        .iter()
+        .map(|g| Group {
+            x: g.x,
+            y: g.y,
+            size: g.size,
+            dir: g.dir,
+            text: Vec::new(),
+        })
+        .collect();
+    let mut out: Vec<(usize, Vec<char>)> = Vec::new();
+    for (n, line) in lines(&owned).into_iter().enumerate() {
+        // Each run with the number of its line, and the line itself when it has more than one.
+        for &i in &line {
+            out.push((n, live[i].text.clone()));
+        }
+        if line.len() < 2 {
+            continue;
+        }
+        let mut text: Vec<char> = Vec::new();
+        for i in line {
+            push_space(&mut text);
+            text.extend(live[i].text.iter().copied());
+        }
+        out.push((n, text));
+    }
+    out
 }
 
 /// The runs of text in reading order, joined with a space; `None` when that is the order of the
@@ -556,9 +616,9 @@ impl Resolver {
         if maps.is_empty() {
             // No font at all: one unknown font, read three ways.
             maps = vec![
-                Mapper::Table(Rc::new(fonts::table(fonts::Base::Standard))),
-                Mapper::Table(Rc::new(fonts::table(fonts::Base::WinAnsi))),
-                Mapper::Table(Rc::new(fonts::table(fonts::Base::MacRoman))),
+                Mapper::Table(Rc::new(fonts::slots(fonts::table(fonts::Base::Standard)))),
+                Mapper::Table(Rc::new(fonts::slots(fonts::table(fonts::Base::WinAnsi)))),
+                Mapper::Table(Rc::new(fonts::slots(fonts::table(fonts::Base::MacRoman)))),
             ]
             .into_iter()
             .map(|m| (0, m))
@@ -656,6 +716,9 @@ pub struct Variant {
     /// The same text with its runs sorted by position on the page (lines from the top, then from
     /// the left). `None` when that is the order of the stream.
     pub ordered: Option<Vec<char>>,
+    /// The runs of text and the lines of the page, each on its own (see [`segments`]): a phrase
+    /// may run from the end of one to the start of one on another line (a line or a column break).
+    pub segments: Vec<(usize, Vec<char>)>,
     /// The reading has no gap. (A gap is never cleared by another reading: a code that this way of
     /// reading leaves unmapped may hide a phrase, whatever another way says.)
     pub cleared: bool,
@@ -750,18 +813,16 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
     } else {
         combinations
     };
-    // (text, ordered text, font dictionaries read, gaps)
-    type Reading = (Vec<char>, Option<Vec<char>>, Vec<u64>, usize);
+    // (text, ordered text, runs and lines, gaps)
+    type Reading = (Vec<char>, Option<Vec<char>>, Vec<(usize, Vec<char>)>, usize);
     let mut readings: Vec<Reading> = Vec::with_capacity(n);
     for k in 0..n {
         // The candidate of each font in this combination (a number system with one digit per font).
         let mut rest = k;
         let mut pick: HashMap<&str, Option<&Mapper>> = HashMap::new();
-        let mut which: Vec<u64> = Vec::new();
         for ((name, ms), c) in usable.iter().zip(&counts) {
             let chosen = ms.get(rest % c);
             pick.insert(*name, chosen.map(|(_, m)| *m));
-            which.push(chosen.map_or(0, |(id, _)| *id));
             rest /= c;
         }
         let mut text: Vec<char> = Vec::new();
@@ -802,7 +863,7 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
                 }
             }
         }
-        readings.push((text, ordered_text(&groups), which, gaps));
+        readings.push((text, ordered_text(&groups), segments(&groups), gaps));
     }
     // A gap of one reading is never cleared by another reading: the readings of a font are ways
     // the codes may be meant, and a code that this way leaves unmapped may hide a phrase whatever
@@ -811,9 +872,10 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
     let variants = readings
         .into_iter()
         .zip(cleared)
-        .map(|((text, ordered, _, _), cleared)| Variant {
+        .map(|((text, ordered, segments, _), cleared)| Variant {
             text,
             ordered,
+            segments,
             cleared,
         })
         .collect();
@@ -1111,6 +1173,118 @@ mod tests {
             d.problems.iter().any(|p| p.contains("order of its glyphs")),
             "{:?}",
             d.problems
+        );
+    }
+
+    const WIDTHS_600: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 122 /Widths [600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600] >>";
+
+    #[test]
+    fn a_string_after_one_whose_pen_moved_back_is_placed_where_the_pen_is() {
+        // "Nordmann " ends with a space whose word spacing takes the pen back past "Nordmann":
+        // what follows ("Ola"), in a string, a second string of a TJ, or after a character spacing
+        // set for the space only, is drawn to the left of "Nordmann" and read first on the page.
+        for content in [
+            "BT /F1 14 Tf 200 12 Td -110 Tw (Nordmann ) Tj (Ola) Tj ET",
+            "BT /F1 14 Tf 200 12 Td -110 Tw [(Nordmann ) (Ola)] TJ ET",
+            "BT /F1 14 Tf 200 12 Td (Nordmann) Tj -110 Tc ( ) Tj 0 Tc (Ola) Tj ET",
+        ] {
+            let r = read_with(WIDTHS_600, content.as_bytes());
+            assert!(
+                r.iter().any(|(_, o)| o.as_deref() == Some("OlaNordmann")),
+                "{content}: {r:?}"
+            );
+        }
+    }
+
+    /// A composite font with an embedded one-byte CMap (codes 00-FF, CID = code): its widths are
+    /// not known to the reader. /F1 = object 7.
+    fn cmap_font_objects() -> Vec<(u32, String)> {
+        let cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /P-H def\n1 begincodespacerange\n<00> <FF>\nendcodespacerange\n1 begincidrange\n<00> <FF> 0\nendcidrange\nendcmap CMapName currentdict /CMap defineresource pop end end";
+        let map = "1 begincodespacerange <00> <FF> endcodespacerange\n1 beginbfrange <20> <7E> <0020> endbfrange";
+        vec![
+            (
+                7,
+                "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding 9 0 R /DescendantFonts [8 0 R] /ToUnicode 10 0 R >>".to_owned(),
+            ),
+            (
+                8,
+                "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X /W [32 126 100] >>".to_owned(),
+            ),
+            (
+                9,
+                format!("<< /Type /CMap /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()),
+            ),
+            (
+                10,
+                format!("<< /Length {} >>\nstream\n{map}\nendstream", map.len()),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_font_without_known_widths_whose_pen_may_move_back_is_not_read() {
+        let owned = cmap_font_objects();
+        let objects: Vec<(u32, &str)> = owned.iter().map(|(n, b)| (*n, b.as_str())).collect();
+        let unordered = |content: &str| {
+            decoded(&objects, content.as_bytes())
+                .problems
+                .iter()
+                .any(|p| p.contains("order of its glyphs"))
+        };
+        // Nothing moves the pen back: read.
+        assert!(!unordered("BT /F1 14 Tf 200 12 Td (Ola Nordmann) Tj ET"));
+        assert!(!unordered(
+            "BT /F1 14 Tf 200 12 Td 5 Tw (Ola Nordmann) Tj ET"
+        ));
+        assert!(!unordered(
+            "BT /F1 14 Tf 200 12 Td [(Ola) -250 (Nordmann)] TJ ET"
+        ));
+        // A negative word spacing on a byte 32, a negative horizontal scale, a kern back.
+        assert!(unordered(
+            "BT /F1 14 Tf 200 12 Td -110 Tw (Nordmann Ola) Tj ET"
+        ));
+        assert!(unordered(
+            "BT /F1 14 Tf 200 12 Td -100 Tz (nnamdroN alO) Tj ET"
+        ));
+        assert!(unordered(
+            "BT /F1 14 Tf 300 12 Td [(n) 200 (n) 200 (a)] TJ ET"
+        ));
+        // A negative word spacing with no byte 32 in the string does not move it.
+        assert!(!unordered(
+            "BT /F1 14 Tf 200 12 Td -110 Tw (Nordmann) Tj ET"
+        ));
+    }
+
+    #[test]
+    fn the_runs_and_the_lines_are_kept_for_a_phrase_over_a_column_break() {
+        // Two columns; the stream draws the right one first. "Ola" ends the left column, and
+        // "Nordmann" starts the right one: far apart in both orders, but the end of one run and
+        // the start of another.
+        let content = b"BT /F1 12 Tf 1 0 0 1 330 700 Tm (Nordmann went home after) Tj 1 0 0 1 330 686 Tm (the long day at work) Tj 1 0 0 1 72 700 Tm (This is a story about) Tj 1 0 0 1 72 686 Tm (said to be Ola) Tj ET";
+        let d = decoded(
+            &[(
+                7,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            )],
+            content,
+        );
+        let v = &d.variants[0];
+        let text = |c: &[char]| c.iter().collect::<String>();
+        assert!(!text(&v.text).replace(' ', "").contains("OlaNordmann"));
+        let segs: Vec<String> = v.segments.iter().map(|(_, s)| text(s)).collect();
+        assert!(
+            segs.iter().any(|s| s.trim_end().ends_with("Ola")),
+            "{segs:?}"
+        );
+        assert!(
+            segs.iter().any(|s| s.trim_start().starts_with("Nordmann")),
+            "{segs:?}"
+        );
+        // The lines of the page are segments too (two runs on one line).
+        assert!(
+            segs.iter()
+                .any(|s| s.contains("This is a story about") && s.contains("Nordmann")),
+            "{segs:?}"
         );
     }
 }

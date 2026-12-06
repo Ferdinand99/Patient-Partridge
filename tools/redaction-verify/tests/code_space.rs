@@ -254,3 +254,73 @@ fn glyphs_drawn_right_to_left_by_tj_kerns_are_read_in_the_order_of_the_page() {
     );
     found_by_decode(&file);
 }
+
+#[test]
+fn a_name_over_a_column_break_is_read_from_the_end_of_one_run_to_the_start_of_another() {
+    // Two columns, the right one drawn first: "Ola" ends the left column and "Nordmann" starts
+    // the right one. Shown one letter at a time, so that only the decode layer reads the words.
+    let spaced = |t: &str| -> String {
+        let items: Vec<String> = t.chars().map(|c| format!("({c})")).collect();
+        format!("[{}] TJ", items.join(" 0 "))
+    };
+    let shown = format!(
+        "BT /F1 12 Tf 1 0 0 1 330 700 Tm {} 1 0 0 1 330 686 Tm (the long day) Tj 1 0 0 1 72 700 Tm (This is a story) Tj 1 0 0 1 72 686 Tm {} ET",
+        spaced("Nordmann went"),
+        spaced("said to be Ola")
+    );
+    let file = page_file(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "",
+        &shown,
+    );
+    found_by_decode(&file);
+}
+
+#[test]
+fn glyph_names_of_several_characters_are_read_whole() {
+    for (d1, d2) in [
+        ("uni004F006C0061", "uni004E006F00720064006D0061006E006E"),
+        ("O_l_a", "N_o_r_d_m_a_n_n"),
+    ] {
+        let file = page_file(
+            &format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [1 /{d1} /{d2} /space] >> >>"),
+            "",
+            "BT /F1 14 Tf 4 12 Td [<01> 1 <03> 1 <02>] TJ ET",
+        );
+        found_by_decode(&file);
+    }
+}
+
+#[test]
+fn the_encoding_of_a_type1_program_is_not_taken_from_a_comment() {
+    // The program's real encoding maps 0x41.. to the letters of the name; a comment before it
+    // says StandardEncoding (which would read the codes as "ABC...").
+    let mut order: Vec<char> = NAME.chars().collect();
+    order.sort();
+    order.dedup();
+    let mut prog = String::from("%!PS-AdobeFont-1.0: P 001.000\n% /Encoding StandardEncoding def\n11 dict begin\n/FontName /P def\n/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\n");
+    for (i, c) in order.iter().enumerate() {
+        let name = if *c == ' ' {
+            "space".to_owned()
+        } else {
+            c.to_string()
+        };
+        prog.push_str(&format!("dup {} /{name} put\n", 0x41 + i));
+    }
+    prog.push_str("readonly def\ncurrentdict end\ncurrentfile eexec\n0000\n");
+    let codes: Vec<String> = NAME
+        .chars()
+        .map(|c| {
+            format!(
+                "<{:02X}>",
+                0x41 + order.iter().position(|o| *o == c).unwrap()
+            )
+        })
+        .collect();
+    let file = page_file(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /P /FontDescriptor << /Type /FontDescriptor /FontName /P /Flags 32 /FontFile 6 0 R >> >>",
+        &prog,
+        &format!("BT /F1 14 Tf 4 12 Td [{}] TJ ET", codes.join(" 1 ")),
+    );
+    found_by_decode(&file);
+}
