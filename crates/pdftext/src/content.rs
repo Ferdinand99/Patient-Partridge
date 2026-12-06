@@ -260,7 +260,7 @@ pub fn has_unsure_inline_image(buf: &[u8]) -> bool {
 pub fn has_bad_operand(buf: &[u8]) -> bool {
     let mut bad = false;
     for_each_op(buf, &mut |op| {
-        bad |= op.bad || crate::profile::operand_problem(op).is_some();
+        bad |= op.bad || crate::ops::operand_problem(op).is_some();
     });
     bad
 }
@@ -478,7 +478,7 @@ fn reads_as_content(buf: &[u8], mut i: usize) -> bool {
                     }
                 } else {
                     // The first operator decides.
-                    return crate::roles::is_operator(tok) && tok != b"EI";
+                    return crate::ops::is_operator(tok) && tok != b"EI";
                 }
                 i = e.max(i + 1);
             }

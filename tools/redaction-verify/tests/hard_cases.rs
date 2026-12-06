@@ -495,6 +495,27 @@ BT /F2 12 Tf 72 600 Td {} Tj ET
         format!(r#"{{"image_sha256":["{hg}"]}}"#),
         Leak(&["images"]),
     ));
+    // With a PNG predictor in `/DP`: each row of four samples has a filter byte (0, none) in front.
+    let mut rows = Vec::new();
+    for row in gray[..8].chunks(4) {
+        rows.push(0u8);
+        rows.extend_from_slice(row);
+    }
+    let predicted = flate(&rows);
+    let mut inline = BENIGN.to_vec();
+    inline.extend_from_slice(
+        b"q 72 0 0 36 72 400 cm BI /W 4 /H 2 /CS /G /BPC 8 /F /Fl /DP << /Predictor 12 /Columns 4 >> /L ",
+    );
+    inline.extend_from_slice(predicted.len().to_string().as_bytes());
+    inline.extend_from_slice(b" ID ");
+    inline.extend_from_slice(&predicted);
+    inline.extend_from_slice(b"\nEI Q\n");
+    v.push(case(
+        "a gray inline image with a predictor in /DP",
+        Fx::new(&inline).build(),
+        format!(r#"{{"image_sha256":["{hg}"]}}"#),
+        Leak(&["images"]),
+    ));
     // 4 x 4 gray: the left two columns are blank, the right two are not.
     let mut half = Vec::new();
     for row in 0..4u8 {

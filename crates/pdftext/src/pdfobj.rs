@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 
 use crate::carve::{self, Decoded, FilterSpec};
-use crate::search::find_all;
+use crate::find::find_all;
 use crate::strings::{is_delim, is_space, parse_hex, parse_literal};
 
 /// A PDF object. Names keep their bytes as Latin-1 characters, `#xx` escapes undone.

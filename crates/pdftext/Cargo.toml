@@ -1,0 +1,15 @@
+[package]
+name = "partridge-pdftext"
+# Not published and not versioned with the app: the redaction verifier, a workspace of its own,
+# uses it by path too, so it names its fields itself instead of taking them from the workspace.
+version = "0.0.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+repository = "https://github.com/Ferdinand99/Patient-Partridge"
+publish = false
+description = "Reads PDF objects, streams, content and text through fonts; shared by the redaction verifier and the engine's self-check"
+
+# Pure Rust, no I/O: the engine links it inside its sandbox.
+[dependencies]
+flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+unicode-normalization = "=0.1.26"

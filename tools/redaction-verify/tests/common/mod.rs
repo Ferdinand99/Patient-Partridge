@@ -15,7 +15,7 @@ use std::process::Command;
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use redaction_verify::carve::sha256_hex;
+use redaction_verify::sha256_hex;
 
 pub type Bytes = Vec<u8>;
 

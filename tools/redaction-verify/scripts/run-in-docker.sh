@@ -51,17 +51,17 @@ if [ -n "${CARGO_CACHE_VOLUME:-}" ]; then
 fi
 
 if [ "${args[0]}" = "lock" ]; then
-  tar -C "$here" --exclude=target -cf - . | MSYS_NO_PATHCONV=1 "${docker[@]}" run "${common[@]}" \
+  tar -C "$root" --exclude=target -cf - tools/redaction-verify crates/pdftext | MSYS_NO_PATHCONV=1 "${docker[@]}" run "${common[@]}" \
     --name "$prefix-lock-$$" --label "dev.title=redaction verifier lock file" \
-    "$image" sh -c 'mkdir -p /work/src && tar -xf - -C /work/src && cd /work/src && cargo fetch >&2 && tar -cf - Cargo.lock' \
+    "$image" sh -c 'mkdir -p /work/src && tar -xf - -C /work/src && cd /work/src/tools/redaction-verify && cargo fetch >&2 && tar -cf - Cargo.lock' \
     | tar -C "$here" -xf -
   exit 0
 fi
 
 if [ "${args[0]}" = "fmt" ]; then
-  tar -C "$here" --exclude=target -cf - . | MSYS_NO_PATHCONV=1 "${docker[@]}" run "${common[@]}" \
+  tar -C "$root" --exclude=target -cf - tools/redaction-verify crates/pdftext | MSYS_NO_PATHCONV=1 "${docker[@]}" run "${common[@]}" \
     --name "$prefix-fmt-$$" --label "dev.title=redaction verifier fmt" \
-    "$image" sh -c 'mkdir -p /work/src && tar -xf - -C /work/src && cd /work/src && cargo fmt >&2 && tar -cf - src tests' \
+    "$image" sh -c 'mkdir -p /work/src && tar -xf - -C /work/src && cd /work/src/tools/redaction-verify && cargo fmt >&2 && tar -cf - src tests' \
     | tar -C "$here" -xf -
   exit 0
 fi
@@ -76,7 +76,8 @@ esac
 node "$root/scripts/fetch-pdfium.mjs" "$pdfium" >&2
 common+=(-e "VERIFIER_PDFIUM_DIR=/work/src/$pdfium")
 
-tar -cf - -C "$here" --exclude=target . -C "$root/vendor/pdfium" "$pdfium" \
+# The verifier and the crate it shares with the engine (crates/pdftext), at their places.
+tar -cf - -C "$root" --exclude=target tools/redaction-verify crates/pdftext -C "$root/vendor/pdfium" "$pdfium" \
   | MSYS_NO_PATHCONV=1 "${docker[@]}" run "${common[@]}" \
   --name "$prefix-$step-$$" --label "dev.title=redaction verifier $step" \
-  "$image" sh -c 'mkdir -p /work/src && tar -xf - -C /work/src && cd /work/src && cargo "$@"' sh "${args[@]}"
+  "$image" sh -c 'mkdir -p /work/src && tar -xf - -C /work/src && cd /work/src/tools/redaction-verify && cargo "$@"' sh "${args[@]}"

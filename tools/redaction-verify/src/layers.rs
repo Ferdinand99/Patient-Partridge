@@ -544,7 +544,7 @@ impl Pass<'_, '_> {
     /// their filters undone are compared with the image needles like the data of an image stream.
     /// `pdfimages`, the other way an image is hashed, writes a gray inline image as RGB (and has
     /// been seen one sample off), so without this an image needle would miss an inline image.
-    fn inline_images(&mut self, data: &[u8], place: &str, offset: usize) {
+    fn inline_images(&mut self, doc: &Doc, data: &[u8], place: &str, offset: usize) {
         let mut images: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         crate::content::for_each_op(data, &mut |op| {
             if let Some((dict, image)) = op.inline {
@@ -553,25 +553,24 @@ impl Pass<'_, '_> {
         });
         for (n, (dict, image)) in images.iter().enumerate() {
             let text = [b"<< ".as_slice(), dict, b" >>"].concat();
-            let filters: Vec<String> = match crate::pdfobj::parse(&text, 0) {
-                Some((d @ Obj::Dict(_), _)) => match d.get("F").or_else(|| d.get("Filter")) {
-                    Some(Obj::Name(f)) => vec![f.clone()],
-                    Some(Obj::Array(a)) => {
-                        a.iter().filter_map(Obj::name).map(str::to_owned).collect()
-                    }
-                    _ => Vec::new(),
+            // The filters and their parameters (`/F`, `/DP` and the long names), as for a stream.
+            let spec = match crate::pdfobj::parse(&text, 0) {
+                Some((d @ Obj::Dict(_), _)) => carve::FilterSpec::from_obj(&d, doc),
+                _ => carve::FilterSpec {
+                    unreadable: true,
+                    ..carve::FilterSpec::default()
                 },
-                _ => Vec::new(),
-            };
-            let spec = carve::FilterSpec {
-                params: vec![carve::Params::default(); filters.len()],
-                names: filters,
-                unreadable: false,
             };
             let decoded = carve::decode_spec(image, &spec);
-            let stored = carve::sha256_hex(image);
+            let stored = crate::sha256_hex(image);
             let undone = (decoded.problem.is_none() && decoded.stopped_at.is_none())
-                .then(|| carve::sha256_hex(&decoded.data));
+                .then(|| crate::sha256_hex(&decoded.data));
+            if undone.is_none() && !self.image_needles.is_empty() {
+                self.rep.problem(format!(
+                    "images: inline image {} of {place} could not be decoded, so its samples were not compared with the image hashes",
+                    n + 1
+                ));
+            }
             for (i, want) in &self.image_needles {
                 let how = if *want == stored {
                     "as stored"
@@ -735,8 +734,8 @@ impl Visitor for Pass<'_, '_> {
             }
         }
         if ctx.on(Layer::Images) && c.is_image && !self.image_needles.is_empty() {
-            let stored = carve::sha256_hex(c.raw);
-            let decoded = carve::sha256_hex(&c.decoded.data);
+            let stored = crate::sha256_hex(c.raw);
+            let decoded = crate::sha256_hex(&c.decoded.data);
             for (i, want) in &self.image_needles {
                 let how = if *want == stored {
                     "as stored"
@@ -759,7 +758,7 @@ impl Visitor for Pass<'_, '_> {
             && !self.image_needles.is_empty()
             && c.decoded.stopped_at.is_none()
         {
-            self.inline_images(&c.decoded.data, &place, c.body_offset);
+            self.inline_images(c.doc, &c.decoded.data, &place, c.body_offset);
         }
         if (ctx.on(Layer::Decode) || ctx.on(Layer::Fonts))
             && !c.is_image
@@ -1091,7 +1090,7 @@ fn pdfimages(ctx: &Ctx, rep: &mut Report) -> Result<()> {
         let Some(payload) = pnm_payload(&bytes) else {
             continue;
         };
-        let hash = carve::sha256_hex(payload);
+        let hash = crate::sha256_hex(payload);
         for (i, want) in &wanted {
             if *want == hash {
                 rep.hits.push(Hit {

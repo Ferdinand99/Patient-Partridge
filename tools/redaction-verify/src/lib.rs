@@ -115,24 +115,35 @@ use std::path::Path;
 
 mod authority;
 pub mod canon;
-pub mod carve;
-pub mod content;
-pub mod fonts;
 mod layers;
-pub mod pdfobj;
 pub mod profile;
 mod regions;
 pub mod roles;
 pub mod search;
 pub mod stdfonts;
-pub mod strings;
 mod structure;
-pub mod textdec;
 pub mod tools;
 mod walk;
 pub mod xray;
 
+// The reading of PDF objects, streams, content and text through fonts is shared with the engine's
+// self-check (crates/pdftext), so that the two judges read text alike. The verifier stays a test
+// and CI tool; the crate is pure Rust with no I/O.
+pub use partridge_pdftext::{carve, content, fonts, pdfobj, strings, textdec};
+
 pub use search::{Encoding, Features, Form, Via};
+
+/// The SHA-256 of `data`, in lower case hex.
+pub fn sha256_hex(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    Sha256::digest(data)
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
 
 /// Why the check could not be done (a tool is missing, the file cannot be read). A leak is not
 /// an error: it is a hit in the [`Report`].
@@ -421,7 +432,7 @@ impl Spec {
         self.needles.get(i).map_or_else(
             || format!("needle {i}"),
             |n| {
-                let digest = carve::sha256_hex(n.value.as_bytes());
+                let digest = crate::sha256_hex(n.value.as_bytes());
                 format!("{} #{i} [sha256 {}]", n.kind.name(), &digest[..8])
             },
         )
@@ -618,7 +629,7 @@ impl Report {
                 Subject::Needle(i) => spec.needles.get(*i).map_or_else(
                     || format!("needle {i}"),
                     |n| {
-                        let digest = carve::sha256_hex(n.value.as_bytes());
+                        let digest = crate::sha256_hex(n.value.as_bytes());
                         if show_values {
                             format!("{} #{i} \"{}\"", n.kind.name(), n.value)
                         } else {

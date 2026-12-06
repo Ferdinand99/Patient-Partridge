@@ -7,7 +7,10 @@ drawn with Poppler, and with PDFium as an extra signal in a helper process. Exit
 Poppler.
 
 The tool runs only in tests, in CI and on corpus runs. It is not part of the app and does not ship
-with it.
+with it. Its reading of PDF objects, streams, content and text through fonts, and the folded form
+in which texts are compared (NFKC, case folding, invisible characters), live in `crates/pdftext`, a
+pure Rust crate with no I/O that the engine's self-check uses too, so that the two judges read and
+compare text alike.
 
 ```
 redaction-verify --spec spec.json file.pdf

@@ -12,10 +12,9 @@ use std::io::Read;
 use std::ops::Range;
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
-use sha2::{Digest, Sha256};
 
+use crate::find::find_all;
 use crate::pdfobj::{Doc, Entry, Obj};
-use crate::search::find_all;
 use crate::strings::{is_delim, is_space};
 
 /// The most bytes one stream may inflate to.
@@ -822,7 +821,7 @@ fn lzw(data: &[u8], early_change: bool) -> Vec<u8> {
     out
 }
 
-pub(crate) fn predict(data: Vec<u8>, p: &Params) -> Vec<u8> {
+pub fn predict(data: Vec<u8>, p: &Params) -> Vec<u8> {
     match p.predictor {
         2 if p.bits == 8 => {
             let row = p.colors * p.columns;
@@ -1022,16 +1021,6 @@ pub fn looks_like_image(dict: &[u8]) -> bool {
             && (key_pos(dict, "/BitsPerComponent").is_some()
                 || key_pos(dict, "/ColorSpace").is_some()
                 || key_pos(dict, "/ImageMask").is_some()))
-}
-
-pub fn sha256_hex(data: &[u8]) -> String {
-    use std::fmt::Write as _;
-    Sha256::digest(data)
-        .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
-            let _ = write!(s, "{b:02x}");
-            s
-        })
 }
 
 #[cfg(test)]
