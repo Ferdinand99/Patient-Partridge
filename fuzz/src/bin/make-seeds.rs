@@ -24,6 +24,10 @@ use partridge_protocol::{
     MAX_OUTLINE_TITLE, MAX_QUERY_LEN, MAX_SAVE_BYTES, MAX_SAVE_CHUNK, MAX_URI_LEN,
     PROTOCOL_VERSION,
 };
+use partridge_protocol::{
+    CheckRegion, CheckSpec, Finding, Needle, NeedleKind, Place, RedactRequest, RedactResponse,
+    ScrubSet, Unchecked, Verdict,
+};
 use partridge_testkit as kit;
 
 fn requests() -> Vec<(&'static str, Request)> {
@@ -91,6 +95,31 @@ fn requests() -> Vec<(&'static str, Request)> {
         ),
         ("doc_info", b(10, RequestBody::DocInfo { doc: 1 })),
         ("pin_state", b(10, RequestBody::PinState { doc: 1 })),
+        (
+            "redact_check",
+            b(
+                12,
+                RequestBody::Redact(RedactRequest::Check {
+                    doc: 1,
+                    spec: CheckSpec {
+                        scrub: ScrubSet::ALL,
+                        needles: vec![
+                            Needle::text(NeedleKind::Text, "Ola Nordmann"),
+                            Needle::text(NeedleKind::Field, "Kari æøå"),
+                            Needle {
+                                kind: NeedleKind::ImageSha256,
+                                bytes: vec![0xAB; 32],
+                            },
+                        ],
+                        regions: vec![CheckRegion {
+                            page: 0,
+                            rect: [72.0, 400.0, 122.0, 450.0],
+                            fill: [0, 0, 0],
+                        }],
+                    },
+                }),
+            ),
+        ),
         ("save_begin", b(11, RequestBody::SaveBegin { doc: 1 })),
         (
             "save_chunk",
@@ -750,6 +779,40 @@ fn responses() -> Vec<(&'static str, Response)> {
         ),
         ("pin_state", b(10, ResponseBody::PinState { pinned: true })),
         (
+            "redact_checked_clean",
+            b(
+                12,
+                ResponseBody::Redact(RedactResponse::Checked(Verdict::Clean)),
+            ),
+        ),
+        (
+            "redact_checked_found",
+            b(
+                12,
+                ResponseBody::Redact(RedactResponse::Checked(Verdict::Found(vec![
+                    Finding {
+                        place: Place::PageText,
+                        needle: Some(NeedleKind::Text),
+                        count: 2,
+                    },
+                    Finding {
+                        place: Place::Scrub,
+                        needle: None,
+                        count: 1,
+                    },
+                ]))),
+            ),
+        ),
+        (
+            "redact_checked_unchecked",
+            b(
+                12,
+                ResponseBody::Redact(RedactResponse::Checked(Verdict::CouldNotCheck(
+                    Unchecked::UnknownFilter,
+                ))),
+            ),
+        ),
+        (
             "save_ready",
             b(11, ResponseBody::SaveReady { size: 70_000 }),
         ),
@@ -1380,6 +1443,40 @@ fn main() {
             ),
         ),
     ];
+    // The self-check: the files of the redaction corpus with their first text needle, as they are
+    // (the needle is in most of them) and with it planted; and a file of every hiding place
+    // with a needle that is in none of them.
+    for case in partridge_testkit::redact::redaction_cases() {
+        let needle = case
+            .marks
+            .text
+            .first()
+            .or(case.marks.fields.first())
+            .or(case.marks.metadata.first())
+            .cloned()
+            .unwrap_or_else(|| "Ola Nordmann".into());
+        if case.pdf.len() > 60_000 || needle.len() > 64 {
+            continue;
+        }
+        let scrub = if case.marks.scrub {
+            ScrubSet::ALL
+        } else {
+            ScrubSet::NONE
+        };
+        let name = case.name.replace('.', "_");
+        let seed = partridge_fuzz::selfcheck_seed(&needle, false, scrub, &case.pdf);
+        write(&dir, "selfcheck", &name, &seed);
+    }
+    for (name, pdf) in [
+        ("planted_simple", kit::simple_pdf(1)),
+        ("planted_flate", kit::flate_streams_pdf()),
+        ("absent_xmp", kit::xmp_pdf_with(true, true, true)),
+    ] {
+        let planted = name.starts_with("planted");
+        let seed = partridge_fuzz::selfcheck_seed("Ola Nordmann", planted, ScrubSet::ALL, &pdf);
+        write(&dir, "selfcheck", name, &seed);
+    }
+
     for (name, bytes) in &metadata_seeds {
         write(&dir, "metadata_check", &format!("{name}.pdf"), bytes);
     }

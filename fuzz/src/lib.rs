@@ -9,6 +9,7 @@ mod author;
 mod caps;
 mod marks;
 mod pages;
+mod redact;
 mod sign;
 mod sign_seeds;
 mod signatures;
@@ -17,6 +18,7 @@ pub use author::*;
 pub use caps::*;
 pub use marks::*;
 pub use pages::*;
+pub use redact::*;
 pub use sign::*;
 pub use sign_seeds::write_sign_seeds;
 pub use signatures::*;
@@ -142,7 +144,7 @@ fn arb_strokes(u: &mut Unstructured) -> Result<Vec<Vec<[f32; 2]>>> {
 /// A request that the encoder writes without cutting anything.
 pub fn arb_request(u: &mut Unstructured) -> Result<Request> {
     let id: u32 = u.arbitrary()?;
-    let body = match u.int_in_range(0..=31u8)? {
+    let body = match u.int_in_range(0..=32u8)? {
         0 => RequestBody::Hello {
             protocol_version: u.arbitrary()?,
         },
@@ -326,6 +328,7 @@ pub fn arb_request(u: &mut Unstructured) -> Result<Request> {
         30 => RequestBody::PinState {
             doc: u.arbitrary()?,
         },
+        31 => RequestBody::Redact(arb_redact_request(u)?),
         _ => RequestBody::Author(arb_author_request(u)?),
     };
     Ok(Request { id, body })
@@ -371,7 +374,7 @@ fn arb_annot(u: &mut Unstructured) -> Result<(AnnotInfo, AnnotInfo)> {
 
 pub fn arb_response(u: &mut Unstructured) -> Result<GeneratedResponse> {
     let id: u32 = u.arbitrary()?;
-    let (sent, expected) = match u.int_in_range(0..=25u8)? {
+    let (sent, expected) = match u.int_in_range(0..=26u8)? {
         0 => {
             let b = ResponseBody::Hello {
                 protocol_version: u.arbitrary()?,
@@ -641,6 +644,10 @@ pub fn arb_response(u: &mut Unstructured) -> Result<GeneratedResponse> {
         }
         23 => {
             let b = ResponseBody::Sign(arb_sign_response(u)?);
+            (b.clone(), b)
+        }
+        25 => {
+            let b = ResponseBody::Redact(arb_redact_response(u)?);
             (b.clone(), b)
         }
         _ => {
