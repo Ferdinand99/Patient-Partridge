@@ -626,16 +626,16 @@ impl Pass<'_, '_> {
                 }
             }
         }
-        let pieces = textdec::pieces(data);
+        let Some(res) = self.resolvers.last() else {
+            return;
+        };
+        let pieces = textdec::pieces_in(doc, res, entry, data);
         if !pieces
             .iter()
             .any(|p| matches!(p, textdec::Piece::Show { .. }))
         {
             return;
         }
-        let Some(res) = self.resolvers.last() else {
-            return;
-        };
         let dec = textdec::decode(doc, res, entry, &pieces);
         let on = self.ctx.on(Layer::Decode);
         if on {

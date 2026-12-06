@@ -186,15 +186,17 @@ fn control_codes_of_a_latin_font_hide_nothing() {
 }
 
 #[test]
-fn another_reading_that_leaves_no_code_unmapped_makes_it_clean() {
+fn another_reading_that_leaves_no_code_unmapped_does_not_make_it_clean() {
     // Nine codes that StandardEncoding does not have and WinAnsi does, between two letters and
-    // the end of the phrase. A font without an encoding is read both ways.
+    // the end of the phrase. A font without an encoding is read both ways, and the gaps of the
+    // StandardEncoding reading are not cleared by the WinAnsi reading: either may be how the codes
+    // are meant, and a gap may hide the phrase.
     let mut string = b"xy".to_vec();
     string.extend(0x80..=0x88u8);
     string.extend(b"ann");
     let both = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
     let r = cli(&simple_font_page(both, &string), Some(&spec()), &[], &[]);
-    assert_eq!(r.code, 0, "{}", r.out);
+    assert_not_checked(&r, "may hold text #0");
     // With StandardEncoding named, there is no other reading: the codes may hide the phrase.
     let one = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /StandardEncoding >>";
     let r = cli(&simple_font_page(one, &string), Some(&spec()), &[], &[]);

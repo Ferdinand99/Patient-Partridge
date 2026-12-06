@@ -14,7 +14,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::content::{for_each_op, mul, shown, Matrix, Op, ShownItem, IDENTITY, WORD_SPACE};
-use crate::fonts::{self, Mapper, GAP};
+use crate::fonts::{self, Mapper, Metrics, GAP};
 use crate::pdfobj::{Doc, Entry, Obj};
 
 /// A piece of the text of a stream.
@@ -38,6 +38,13 @@ pub enum Piece {
         dx: i64,
         dy: i64,
     },
+    /// The glyphs of the string after this may be drawn in an order that is not known: a font
+    /// whose widths are not known (a vertical or non-Identity composite font), with a character
+    /// spacing that moves the pen back. Neither the order of the stream nor an estimated order of
+    /// the page can be trusted, so the text is "could not check".
+    Unordered {
+        font: String,
+    },
 }
 
 /// The graphics state that the text position depends on.
@@ -49,12 +56,14 @@ struct TextState {
     leading: f64,
     /// The horizontal scale (`Tz`), as a factor.
     scale: f64,
+    /// `Tc` and `Tw`, in text space.
+    char_space: f64,
+    word_space: f64,
 }
 
-/// What a glyph is at least wide, and what it is on average, in em: the fonts are not known where
-/// the text is cut into pieces, so where a run ends is an estimate.
-const GLYPH_MIN: f64 = 0.25;
-const GLYPH_MEAN: f64 = 0.5;
+/// What a glyph is at least wide, in em, where the widths of a font are not known (see
+/// [`fonts::GLYPH_MIN`]).
+const GLYPH_MIN: f64 = fonts::GLYPH_MIN;
 
 fn hundredths(v: f64) -> i64 {
     if v.is_finite() {
@@ -73,8 +82,27 @@ fn thousandths(v: f64) -> i64 {
 }
 
 /// The strings that a content stream shows, with the font that was selected for each, and where
-/// each run of text starts on the page.
+/// each run of text starts on the page. The widths of the fonts are not known here: see
+/// [`pieces_in`].
 pub fn pieces(data: &[u8]) -> Vec<Piece> {
+    pieces_with(data, &mut |_| None)
+}
+
+/// [`pieces`] of a stream of `doc` (whose object is `entry`), placed with the real advances of its
+/// fonts where they are known (`/Widths`, `/W`, `Tc`, `Tw`, `Tz`, the offsets of `TJ`), as
+/// Poppler places them: a glyph drawn to the left of the one before starts a run of its own, so
+/// that the order of the page is read as well as the order of the stream.
+pub fn pieces_in(doc: &Doc, res: &Resolver, entry: Option<&Entry>, data: &[u8]) -> Vec<Piece> {
+    let mut cache: HashMap<String, Option<Metrics>> = HashMap::new();
+    pieces_with(data, &mut |font| {
+        cache
+            .entry(font.to_owned())
+            .or_insert_with(|| res.metrics_for(doc, entry, font))
+            .clone()
+    })
+}
+
+fn pieces_with(data: &[u8], metrics: &mut dyn FnMut(&str) -> Option<Metrics>) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut gs = TextState {
         ctm: IDENTITY,
@@ -82,6 +110,8 @@ pub fn pieces(data: &[u8]) -> Vec<Piece> {
         size: 0.0,
         leading: 0.0,
         scale: 1.0,
+        char_space: 0.0,
+        word_space: 0.0,
     };
     let mut stack: Vec<TextState> = Vec::new();
     let (mut tm, mut tlm) = (IDENTITY, IDENTITY);
@@ -136,6 +166,16 @@ pub fn pieces(data: &[u8]) -> Vec<Piece> {
                 gs.scale = *z / 100.0;
             }
         }
+        b"Tc" => {
+            if let Some(c) = op.nums().last() {
+                gs.char_space = *c;
+            }
+        }
+        b"Tw" => {
+            if let Some(w) = op.nums().last() {
+                gs.word_space = *w;
+            }
+        }
         b"BT" => {
             tm = IDENTITY;
             tlm = IDENTITY;
@@ -172,7 +212,15 @@ pub fn pieces(data: &[u8]) -> Vec<Piece> {
         }
         _ => {
             if let Some(items) = shown(op) {
-                // `'` and `"` move to the next line first.
+                // `"` sets the word and the character spacing; `'` and `"` move to the next line
+                // first.
+                if op.name == b"\"" {
+                    let n = op.nums();
+                    if n.len() >= 2 {
+                        gs.word_space = n[0];
+                        gs.char_space = n[1];
+                    }
+                }
                 if matches!(op.name, b"'" | b"\"") {
                     tlm = mul(&[1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading], &tlm);
                     tm = tlm;
@@ -182,16 +230,67 @@ pub fn pieces(data: &[u8]) -> Vec<Piece> {
                 }
                 out.push(Piece::Sep);
                 let unit = gs.size.abs() * gs.scale;
+                let font_metrics = metrics(&gs.font);
                 for it in items {
                     match it {
-                        ShownItem::Str(bytes) => {
-                            adv += bytes.len() as f64 * GLYPH_MEAN * gs.size * gs.scale;
-                            run += bytes.len() as f64 * GLYPH_MIN * unit;
-                            out.push(Piece::Show {
-                                font: gs.font.clone(),
-                                bytes,
-                            });
-                        }
+                        ShownItem::Str(bytes) => match &font_metrics {
+                            Some(m) => {
+                                let glyphs = m.glyphs(&bytes);
+                                let advances: Vec<f64> = glyphs
+                                    .iter()
+                                    .map(|g| {
+                                        let word = if m.simple && g.len == 1 && g.code == 32 {
+                                            gs.word_space
+                                        } else {
+                                            0.0
+                                        };
+                                        (g.advance * gs.size + gs.char_space + word) * gs.scale
+                                    })
+                                    .collect();
+                                if advances.iter().all(|a| *a * gs.size.signum() >= 0.0) {
+                                    let total: f64 = advances.iter().sum();
+                                    adv += total;
+                                    run += total * gs.size.signum();
+                                    out.push(Piece::Show {
+                                        font: gs.font.clone(),
+                                        bytes,
+                                    });
+                                } else {
+                                    // The pen moves back inside the string: each glyph is a run
+                                    // of its own, at its own place.
+                                    let mut pos = 0;
+                                    for (g, a) in glyphs.iter().zip(&advances) {
+                                        out.push(Piece::Sep);
+                                        out.push(at(&tm, adv, &gs));
+                                        out.push(Piece::Show {
+                                            font: gs.font.clone(),
+                                            bytes: bytes[pos..pos + g.len].to_vec(),
+                                        });
+                                        adv += a;
+                                        pos += g.len;
+                                    }
+                                    run = 0.0;
+                                }
+                            }
+                            None => {
+                                // The widths and the code lengths are not known. A kern back
+                                // starts a run at an estimated place (both orders are read); a
+                                // character spacing that may move the pen back past each glyph
+                                // leaves no order that can be trusted.
+                                if gs.char_space * gs.size.signum() < 0.0 {
+                                    out.push(Piece::Unordered {
+                                        font: gs.font.clone(),
+                                    });
+                                }
+                                let n = bytes.len() as f64;
+                                adv += n * (GLYPH_MIN * gs.size + gs.char_space) * gs.scale;
+                                run += n * GLYPH_MIN * unit;
+                                out.push(Piece::Show {
+                                    font: gs.font.clone(),
+                                    bytes,
+                                });
+                            }
+                        },
                         ShownItem::Kern(k) => {
                             if k <= WORD_SPACE {
                                 out.push(Piece::Sep);
@@ -440,24 +539,7 @@ impl Resolver {
     /// with the identity of the font dictionary it reads. Readings with the same identity are
     /// readings of one font (the assumed encoding, read both ways).
     pub fn mappers_for(&self, doc: &Doc, entry: Option<&Entry>, name: &str) -> Vec<(u64, Mapper)> {
-        let mut dicts: Vec<Obj> = Vec::new();
-        if let Some(e) = entry {
-            if let Some(res) = e.value.get("Resources") {
-                dicts.push(doc.dget(doc.resolve(res), "Font").clone());
-            }
-            if let Some(o) = self.owner_fonts.get(&e.num) {
-                dicts.extend(o.iter().cloned());
-            }
-        }
-        let mut cands: Vec<Obj> = Vec::new();
-        for d in &dicts {
-            if let Some(v) = doc.resolve(d).get(name) {
-                cands.push(v.clone());
-            }
-        }
-        if cands.is_empty() {
-            cands = self.by_name.get(name).cloned().unwrap_or_default();
-        }
+        let cands = self.candidates(doc, entry, name);
         let tagged = |objs: &[Obj]| -> Vec<(u64, Mapper)> {
             objs.iter()
                 .flat_map(|c| {
@@ -483,6 +565,55 @@ impl Resolver {
             .collect();
         }
         maps
+    }
+}
+
+impl Resolver {
+    /// The font values a stream may mean by the resource name `name`: those of its own resources
+    /// and of the resources that reach it, else every font of that name in the buffer.
+    fn candidates(&self, doc: &Doc, entry: Option<&Entry>, name: &str) -> Vec<Obj> {
+        let mut dicts: Vec<Obj> = Vec::new();
+        if let Some(e) = entry {
+            if let Some(res) = e.value.get("Resources") {
+                dicts.push(doc.dget(doc.resolve(res), "Font").clone());
+            }
+            if let Some(o) = self.owner_fonts.get(&e.num) {
+                dicts.extend(o.iter().cloned());
+            }
+        }
+        let mut cands: Vec<Obj> = Vec::new();
+        for d in &dicts {
+            if let Some(v) = doc.resolve(d).get(name) {
+                cands.push(v.clone());
+            }
+        }
+        if cands.is_empty() {
+            cands = self.by_name.get(name).cloned().unwrap_or_default();
+        }
+        cands
+    }
+
+    /// The metrics of the font of resource name `name`, when every candidate (and every copy of
+    /// it) has the same known metrics; otherwise `None` (the advances are then estimated).
+    pub fn metrics_for(&self, doc: &Doc, entry: Option<&Entry>, name: &str) -> Option<Metrics> {
+        let mut found: Option<Metrics> = None;
+        for c in self.candidates(doc, entry, name) {
+            let values: Vec<&Obj> = match &c {
+                Obj::Ref(n) => doc.all(*n).iter().map(|e| &e.value).collect(),
+                other => vec![other],
+            };
+            if values.is_empty() {
+                return None;
+            }
+            for v in values {
+                let m = fonts::metrics(doc, v)?;
+                match &found {
+                    Some(f) if *f != m => return None,
+                    _ => found = Some(m),
+                }
+            }
+        }
+        found
     }
 }
 
@@ -525,9 +656,8 @@ pub struct Variant {
     /// The same text with its runs sorted by position on the page (lines from the top, then from
     /// the left). `None` when that is the order of the stream.
     pub ordered: Option<Vec<char>>,
-    /// Another reading of the same fonts leaves no code unmapped, so the gaps of this one are not
-    /// in doubt. A reading that uses another font dictionary does not count: when the font in use
-    /// is not known, a reading that could hold the phrase is the unsure case.
+    /// The reading has no gap. (A gap is never cleared by another reading: a code that this way of
+    /// reading leaves unmapped may hide a phrase, whatever another way says.)
     pub cleared: bool,
 }
 
@@ -548,6 +678,16 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
         }
     }
     let mut problems = Vec::new();
+    for p in pieces {
+        if let Piece::Unordered { font } = p {
+            let msg = format!(
+                "font /{font}: its widths are not known and the character spacing moves the pen back, so the order of its glyphs is not known"
+            );
+            if !problems.contains(&msg) {
+                problems.push(msg);
+            }
+        }
+    }
     let mut usable: Vec<(&str, Vec<(u64, &Mapper)>)> = Vec::new();
     for (name, ms) in &maps {
         for (_, m) in ms {
@@ -593,7 +733,7 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
         .iter()
         .map(|p| match p {
             Piece::Show { bytes, .. } => bytes.len() + 1,
-            Piece::Sep | Piece::Pos { .. } => 1,
+            Piece::Sep | Piece::Pos { .. } | Piece::Unordered { .. } => 1,
         })
         .sum();
     let allowed = (MAX_CHARS / 2 / size.max(1)).clamp(1, MAX_COMBINATIONS);
@@ -648,6 +788,7 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
                     dir: (*dx, *dy),
                     text: Vec::new(),
                 }),
+                Piece::Unordered { .. } => {}
                 Piece::Show { font, bytes } => {
                     let chars = match pick.get(font.as_str()).copied().flatten() {
                         Some(m) => m.decode(bytes),
@@ -663,16 +804,10 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
         }
         readings.push((text, ordered_text(&groups), which, gaps));
     }
-    let complete = |gaps: usize| gaps == 0 && problems.is_empty();
-    let complete_fonts: Vec<Vec<u64>> = readings
-        .iter()
-        .filter(|r| complete(r.3))
-        .map(|r| r.2.clone())
-        .collect();
-    let cleared: Vec<bool> = readings
-        .iter()
-        .map(|r| complete_fonts.contains(&r.2))
-        .collect();
+    // A gap of one reading is never cleared by another reading: the readings of a font are ways
+    // the codes may be meant, and a code that this way leaves unmapped may hide a phrase whatever
+    // another way says. (A reading without a gap has nothing to clear.)
+    let cleared: Vec<bool> = readings.iter().map(|r| r.3 == 0).collect();
     let variants = readings
         .into_iter()
         .zip(cleared)
@@ -707,7 +842,7 @@ mod tests {
                     Some(format!("{font}:{}", String::from_utf8_lossy(bytes)))
                 }
                 Piece::Sep => Some("_".into()),
-                Piece::Pos { .. } => None,
+                Piece::Pos { .. } | Piece::Unordered { .. } => None,
             })
             .collect();
         assert_eq!(
@@ -837,6 +972,145 @@ mod tests {
         assert_eq!(
             ordered_text(&groups).map(|t| t.into_iter().collect::<String>()),
             Some("Quarterly report Ola Nordmann".to_owned())
+        );
+    }
+    /// The readings of a content stream shown with font /F1 = object 7 of `font`.
+    fn read_with(font: &str, content: &[u8]) -> Vec<(String, Option<String>)> {
+        let buf = format!(
+            "%PDF-1.7\n3 0 obj\n<< /Type /Page /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R >>\nendobj\n7 0 obj\n{font}\nendobj\n"
+        );
+        let doc = Doc::scan(buf.as_bytes());
+        let res = Resolver::new(&doc);
+        let page = doc.latest(3);
+        let p = pieces_in(&doc, &res, page, content);
+        decode(&doc, &res, page, &p)
+            .variants
+            .into_iter()
+            .map(|v| {
+                (
+                    v.text.into_iter().filter(|c| *c != ' ').collect(),
+                    v.ordered
+                        .map(|o| o.into_iter().filter(|c| *c != ' ').collect()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn glyphs_kerned_back_past_their_real_width_are_read_in_the_order_of_the_page() {
+        // The letters of "OlaNordmann" in reverse order, each 0.2 em wide and kerned back 0.4 em:
+        // each is drawn to the left of the one before.
+        let letters: Vec<String> = "OlaNordmann"
+            .chars()
+            .rev()
+            .map(|c| format!("<{:02X}>", u32::from(c)))
+            .collect();
+        let content = format!("BT /F1 14 Tf 200 12 Td [{}] TJ ET", letters.join(" 400 "));
+        let widths = vec!["200"; 91].join(" ");
+        let font = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 122 /Widths [{widths}] >>"
+        );
+        let r = read_with(&font, content.as_bytes());
+        assert!(
+            r.iter().any(|(_, o)| o.as_deref() == Some("OlaNordmann")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_negative_character_spacing_that_moves_the_pen_back_is_read_in_the_order_of_the_page() {
+        // One string, in reverse, with Tc moving the pen back past each glyph.
+        let reversed: String = "OlaNordmann".chars().rev().collect();
+        let content = format!("BT /F1 10 Tf -5 Tc 200 12 Td ({reversed}) Tj ET");
+        let widths = vec!["200"; 91].join(" ");
+        let font = format!(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 122 /Widths [{widths}] >>"
+        );
+        let r = read_with(&font, content.as_bytes());
+        assert!(
+            r.iter().any(|(_, o)| o.as_deref() == Some("OlaNordmann")),
+            "{r:?}"
+        );
+    }
+
+    /// The decoded text of `content` on a page whose /F1 is object 7 of `objects`.
+    fn decoded(objects: &[(u32, &str)], content: &[u8]) -> Decoded {
+        let mut buf = String::from(
+            "%PDF-1.7\n3 0 obj\n<< /Type /Page /Resources << /Font << /F1 7 0 R >> >> /Contents 4 0 R >>\nendobj\n",
+        );
+        for (n, body) in objects {
+            buf.push_str(&format!("{n} 0 obj\n{body}\nendobj\n"));
+        }
+        let doc = Doc::scan(buf.as_bytes());
+        let res = Resolver::new(&doc);
+        let page = doc.latest(3);
+        let p = pieces_in(&doc, &res, page, content);
+        decode(&doc, &res, page, &p)
+    }
+
+    #[test]
+    fn a_gap_of_one_reading_is_not_cleared_by_another_reading() {
+        // A font without an encoding is read with StandardEncoding and with WinAnsiEncoding: code
+        // 80 is a letter in WinAnsi only. The Standard reading keeps its gap, unsure.
+        let d = decoded(
+            &[(7, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")],
+            b"BT /F1 12 Tf (Ola\x80) Tj ET",
+        );
+        assert!(
+            d.variants
+                .iter()
+                .any(|v| v.text.contains(&GAP) && !v.cleared),
+            "{:?}",
+            d.variants
+                .iter()
+                .map(|v| (v.text.iter().collect::<String>(), v.cleared))
+                .collect::<Vec<_>>()
+        );
+        assert!(d
+            .variants
+            .iter()
+            .all(|v| v.cleared != v.text.contains(&GAP)));
+    }
+
+    #[test]
+    fn a_standard_font_whose_character_spacing_moves_the_pen_back_is_read_in_the_order_of_the_page()
+    {
+        // No /Widths: every glyph is estimated at the minimum width, so a character spacing of
+        // minus half an em moves the pen back past each glyph.
+        let reversed: String = "OlaNordmann".chars().rev().collect();
+        let content = format!("BT /F1 10 Tf -5 Tc 200 12 Td ({reversed}) Tj ET");
+        let r = read_with(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            content.as_bytes(),
+        );
+        assert!(
+            r.iter().any(|(_, o)| o.as_deref() == Some("OlaNordmann")),
+            "{r:?}"
+        );
+    }
+
+    #[test]
+    fn a_composite_font_without_known_widths_whose_spacing_moves_the_pen_back_is_not_read() {
+        let map = "1 begincodespacerange <0000> <FFFF> endcodespacerange\n1 beginbfrange <0000> <00FF> <0000> endbfrange";
+        let objects = [
+            (
+                7,
+                "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-V /DescendantFonts [8 0 R] /ToUnicode 9 0 R >>".to_owned(),
+            ),
+            (8, "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /X >>".to_owned()),
+            (
+                9,
+                format!("<< /Length {} >>\nstream\n{map}\nendstream", map.len()),
+            ),
+        ];
+        let objects: Vec<(u32, &str)> = objects.iter().map(|(n, b)| (*n, b.as_str())).collect();
+        let d = decoded(&objects, b"BT /F1 10 Tf <004F006C0061> Tj ET");
+        assert!(d.problems.is_empty(), "{:?}", d.problems);
+        let d = decoded(&objects, b"BT /F1 10 Tf -5 Tc <004F006C0061> Tj ET");
+        assert!(
+            d.problems.iter().any(|p| p.contains("order of its glyphs")),
+            "{:?}",
+            d.problems
         );
     }
 }

@@ -732,6 +732,13 @@ pub enum Mapper {
     /// with the same value come first (a second reading when the map has entries of more than one
     /// length).
     Cmap(Rc<CMap>, CodeSplit, bool),
+    /// A simple font with a ToUnicode map, read code by code as PDFium and Poppler read it: the
+    /// map's entry for a code, and the encoding (the table) where the map has no entry. An entry
+    /// whose destination is empty falls back to the encoding as well when the flag is set (as
+    /// PDFium reads it), and gives nothing when it is not (as Poppler reads it). A code that
+    /// neither gives a character is a gap. The last flag: entries of other lengths with the same
+    /// value come first (a second reading when the map has entries of more than one length).
+    Combined(Rc<CMap>, Rc<Vec<Option<char>>>, bool, bool),
     Table(Rc<Vec<Option<char>>>),
     /// Two-byte codes that are UTF-16BE (the `Uni*-UCS2-*` and `Uni*-UTF16-*` CMaps).
     Ucs2,
@@ -743,6 +750,19 @@ impl Mapper {
     pub fn decode(&self, bytes: &[u8]) -> Vec<char> {
         match self {
             Mapper::Cmap(cm, split, other_first) => cm.decode(bytes, split, *other_first),
+            Mapper::Combined(cm, table, empty_falls_back, other_first) => {
+                let mut out = Vec::with_capacity(bytes.len());
+                for b in bytes {
+                    match cm.lookup_value(1, u32::from(*b), *other_first) {
+                        Some(u) if !u.is_empty() => {
+                            out.extend(char::decode_utf16(u).map(|r| r.map_or(GAP, trusted)));
+                        }
+                        Some(_) if !*empty_falls_back => {}
+                        _ => out.push(table[usize::from(*b)].map_or(GAP, trusted)),
+                    }
+                }
+                out
+            }
             Mapper::Table(t) => bytes
                 .iter()
                 .map(|b| t[usize::from(*b)].map_or(GAP, trusted))
@@ -799,6 +819,380 @@ fn to_unicode(doc: &Doc, font: &Obj, split: &CodeSplit) -> Vec<Mapper> {
         }
     }
     out
+}
+
+/// The maps of every copy of the ToUnicode stream of a simple font.
+fn simple_maps(doc: &Doc, font: &Obj) -> Vec<Rc<CMap>> {
+    let Some(tu) = font.get("ToUnicode") else {
+        return Vec::new();
+    };
+    stream_copies(doc, tu)
+        .iter()
+        .map(|d| CMap::parse(d))
+        .filter(|cm| !cm.is_empty())
+        .map(Rc::new)
+        .collect()
+}
+
+/// The built-in encoding of an embedded Type 1 or CFF font program, as a table of characters
+/// (`None` where the program names no glyph, or a glyph with no character), or why it cannot be
+/// read.
+fn builtin_encoding(doc: &Doc, desc: &Obj) -> Result<Vec<Option<char>>, String> {
+    if let Some(ff) = desc.get("FontFile") {
+        let data = stream_copies(doc, ff)
+            .pop()
+            .ok_or("its Type 1 font program cannot be read")?;
+        return type1_encoding(&data);
+    }
+    if let Some(ff) = desc.get("FontFile3") {
+        let sub = match ff {
+            Obj::Ref(n) => doc
+                .latest(*n)
+                .and_then(|e| e.value.get("Subtype"))
+                .and_then(Obj::name),
+            _ => None,
+        };
+        if sub != Some("Type1C") {
+            return Err(format!(
+                "its font program ({}) has a built-in encoding that is not read",
+                sub.unwrap_or("of no subtype")
+            ));
+        }
+        let data = stream_copies(doc, ff)
+            .pop()
+            .ok_or("its CFF font program cannot be read")?;
+        return cff_encoding(&data);
+    }
+    Err("its font program has a built-in encoding that is not read".into())
+}
+
+/// The `/Encoding` of the clear text of a Type 1 program: `StandardEncoding`, or an array that
+/// `dup code /name put` fills.
+fn type1_encoding(data: &[u8]) -> Result<Vec<Option<char>>, String> {
+    let clear = match find_bytes(data, b"eexec") {
+        Some(at) => &data[..at],
+        None => data,
+    };
+    let at = find_bytes(clear, b"/Encoding").ok_or("its Type 1 program has no /Encoding")?;
+    let rest = &clear[at + 9..];
+    let words: Vec<&[u8]> = rest
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.first() == Some(&b"StandardEncoding".as_slice()) {
+        return Ok(table(Base::Standard));
+    }
+    let mut out = vec![None; 256];
+    let mut seen = false;
+    let mut i = 0;
+    while i < words.len() {
+        if words[i] == b"def"
+            || words[i] == b"readonly" && words.get(i + 1) == Some(&b"def".as_slice())
+        {
+            break;
+        }
+        if words[i] == b"dup" && i + 3 < words.len() && words[i + 3] == b"put" {
+            let code = std::str::from_utf8(words[i + 1])
+                .ok()
+                .and_then(|c| c.parse::<usize>().ok());
+            let name = words[i + 2].strip_prefix(b"/");
+            match (code, name) {
+                (Some(c), Some(n)) if c < 256 => {
+                    let n = std::str::from_utf8(n).unwrap_or("");
+                    out[c] = if n == ".notdef" { None } else { glyph_char(n) };
+                    seen = true;
+                }
+                _ => return Err("its Type 1 /Encoding cannot be read".into()),
+            }
+            i += 4;
+            continue;
+        }
+        i += 1;
+    }
+    if seen {
+        Ok(out)
+    } else {
+        Err("its Type 1 /Encoding cannot be read".into())
+    }
+}
+
+fn find_bytes(hay: &[u8], what: &[u8]) -> Option<usize> {
+    hay.windows(what.len()).position(|w| w == what)
+}
+
+/// The built-in encoding of a CFF (Type 1C) program: the predefined StandardEncoding is read; the
+/// Expert encoding and an encoding of the program's own are not.
+fn cff_encoding(data: &[u8]) -> Result<Vec<Option<char>>, String> {
+    let bad = || "its CFF program cannot be read".to_owned();
+    let hdr = usize::from(*data.get(2).ok_or_else(bad)?);
+    // The Name INDEX, then the Top DICT INDEX.
+    let (_, after_names) = cff_index(data, hdr).ok_or_else(bad)?;
+    let (tops, _) = cff_index(data, after_names).ok_or_else(bad)?;
+    let top = tops.first().ok_or_else(bad)?;
+    let mut operands: Vec<i64> = Vec::new();
+    let mut encoding = 0i64;
+    let mut i = 0;
+    while i < top.len() {
+        let b0 = top[i];
+        match b0 {
+            0..=21 => {
+                let op = if b0 == 12 {
+                    i += 1;
+                    1200 + i64::from(*top.get(i).ok_or_else(bad)?)
+                } else {
+                    i64::from(b0)
+                };
+                if op == 16 {
+                    encoding = *operands.last().ok_or_else(bad)?;
+                }
+                if op == 1230 {
+                    return Err("its CFF program is CID-keyed".into());
+                }
+                operands.clear();
+                i += 1;
+            }
+            28 => {
+                let v = i16::from_be_bytes([
+                    *top.get(i + 1).ok_or_else(bad)?,
+                    *top.get(i + 2).ok_or_else(bad)?,
+                ]);
+                operands.push(i64::from(v));
+                i += 3;
+            }
+            29 => {
+                let b = top.get(i + 1..i + 5).ok_or_else(bad)?;
+                operands.push(i64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])));
+                i += 5;
+            }
+            30 => {
+                // A real number: nibbles up to 0xF.
+                i += 1;
+                loop {
+                    let b = *top.get(i).ok_or_else(bad)?;
+                    i += 1;
+                    if b & 0x0F == 0x0F || b >> 4 == 0x0F {
+                        break;
+                    }
+                }
+                operands.push(0);
+            }
+            32..=246 => {
+                operands.push(i64::from(b0) - 139);
+                i += 1;
+            }
+            247..=250 => {
+                let b1 = i64::from(*top.get(i + 1).ok_or_else(bad)?);
+                operands.push((i64::from(b0) - 247) * 256 + b1 + 108);
+                i += 2;
+            }
+            251..=254 => {
+                let b1 = i64::from(*top.get(i + 1).ok_or_else(bad)?);
+                operands.push(-(i64::from(b0) - 251) * 256 - b1 - 108);
+                i += 2;
+            }
+            _ => return Err(bad()),
+        }
+    }
+    match encoding {
+        0 => Ok(table(Base::Standard)),
+        1 => Err("its CFF program uses the Expert encoding, which is not read".into()),
+        _ => Err("its CFF program has an encoding of its own, which is not read".into()),
+    }
+}
+
+/// The items of a CFF INDEX at `at`, and where the data after it starts.
+fn cff_index(data: &[u8], at: usize) -> Option<(Vec<&[u8]>, usize)> {
+    let count = usize::from(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]));
+    if count == 0 {
+        return Some((Vec::new(), at + 2));
+    }
+    let size = usize::from(*data.get(at + 2)?);
+    if !(1..=4).contains(&size) {
+        return None;
+    }
+    let offset = |k: usize| -> Option<usize> {
+        let start = at + 3 + k * size;
+        let b = data.get(start..start + size)?;
+        Some(b.iter().fold(0usize, |v, x| (v << 8) | usize::from(*x)))
+    };
+    let base = at + 3 + (count + 1) * size - 1;
+    let mut items = Vec::with_capacity(count);
+    for k in 0..count {
+        let (a, b) = (offset(k)?, offset(k + 1)?);
+        if b < a {
+            return None;
+        }
+        items.push(data.get(base + a..base + b)?);
+    }
+    Some((items, base + offset(count)?))
+}
+
+/// The cmap subtable of an embedded TrueType (or OpenType) program that a reader looks codes up
+/// in: a Unicode one ((3,1), else (3,10) or (0,x)), else the Mac Roman one ((1,0)).
+struct TrueTypeCmap {
+    /// The subtable is (1,0), keyed by Mac Roman codes; else it is keyed by Unicode.
+    mac: bool,
+    sub: Vec<u8>,
+}
+
+impl TrueTypeCmap {
+    /// Whether the font draws a glyph (not glyph 0) for the character `ch`: the cmap is looked up
+    /// by the character (Unicode), or by its Mac Roman code. `Err` when the subtable cannot be
+    /// read.
+    fn draws(&self, ch: char) -> Result<bool, String> {
+        let key = if self.mac {
+            let mac = table(Base::MacRoman);
+            match mac.iter().position(|c| *c == Some(ch)) {
+                Some(code) => code as u32,
+                None => return Ok(false),
+            }
+        } else {
+            u32::from(ch)
+        };
+        cmap_lookup(&self.sub, key).map(|g| g != 0)
+    }
+}
+
+fn be16(d: &[u8], at: usize) -> Result<u16, String> {
+    d.get(at..at + 2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+        .ok_or_else(|| "its cmap cannot be read".to_owned())
+}
+
+fn be32(d: &[u8], at: usize) -> Result<u32, String> {
+    d.get(at..at + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or_else(|| "its cmap cannot be read".to_owned())
+}
+
+/// The cmap subtable of the embedded TrueType program of a font descriptor that the PDF rules use
+/// for a nonsymbolic font, or why it cannot be read.
+fn truetype_cmap(doc: &Doc, desc: &Obj) -> Result<TrueTypeCmap, String> {
+    let ff = desc
+        .get("FontFile2")
+        .or_else(|| desc.get("FontFile3"))
+        .ok_or("its program is not a TrueType program")?;
+    let mut copies = stream_copies(doc, ff);
+    if copies.len() != 1 {
+        return Err("its program cannot be read once".into());
+    }
+    let data = copies.pop().unwrap_or_default();
+    let bad = || "its cmap cannot be read".to_owned();
+    let tag = data.get(0..4).ok_or_else(bad)?;
+    if tag != [0, 1, 0, 0] && tag != b"true" && tag != b"OTTO" {
+        return Err("its program is not a TrueType program".into());
+    }
+    let tables = usize::from(be16(&data, 4)?);
+    let mut cmap: Option<&[u8]> = None;
+    for i in 0..tables {
+        let rec = 12 + 16 * i;
+        if data.get(rec..rec + 4) == Some(b"cmap".as_slice()) {
+            let off = be32(&data, rec + 8)? as usize;
+            let len = be32(&data, rec + 12)? as usize;
+            cmap = Some(
+                data.get(off..off.checked_add(len).ok_or_else(bad)?)
+                    .ok_or_else(bad)?,
+            );
+            break;
+        }
+    }
+    let cmap = cmap.ok_or("its program has no cmap")?;
+    let n = usize::from(be16(cmap, 2)?);
+    let mut found: [Option<usize>; 4] = [None; 4];
+    for i in 0..n {
+        let rec = 4 + 8 * i;
+        let (platform, encoding) = (be16(cmap, rec)?, be16(cmap, rec + 2)?);
+        let off = be32(cmap, rec + 4)? as usize;
+        let rank = match (platform, encoding) {
+            (3, 1) => 0,
+            (3, 10) => 1,
+            (0, _) => 2,
+            (1, 0) => 3,
+            _ => continue,
+        };
+        if found[rank].is_none() {
+            found[rank] = Some(off);
+        }
+    }
+    let (rank, off) = found
+        .iter()
+        .enumerate()
+        .find_map(|(r, o)| o.map(|o| (r, o)))
+        .ok_or("its cmap has neither a (3,1) nor a (1,0) subtable")?;
+    let sub = cmap.get(off..).ok_or_else(bad)?.to_vec();
+    // Read it once through, so that a subtable that cannot be read is known here.
+    cmap_lookup(&sub, 0x20)?;
+    Ok(TrueTypeCmap {
+        mac: rank == 3,
+        sub,
+    })
+}
+
+/// The glyph a cmap subtable (formats 0, 4, 6 and 12) gives a code, 0 for none.
+fn cmap_lookup(sub: &[u8], code: u32) -> Result<u16, String> {
+    let bad = || "its cmap cannot be read".to_owned();
+    match be16(sub, 0)? {
+        0 => {
+            if code > 0xFF {
+                return Ok(0);
+            }
+            sub.get(6 + code as usize)
+                .map(|g| u16::from(*g))
+                .ok_or_else(bad)
+        }
+        4 => {
+            let Ok(c) = u16::try_from(code) else {
+                return Ok(0);
+            };
+            let segs = usize::from(be16(sub, 6)? / 2);
+            let ends = 14;
+            let starts = ends + 2 * segs + 2;
+            let deltas = starts + 2 * segs;
+            let ranges = deltas + 2 * segs;
+            for i in 0..segs {
+                if be16(sub, ends + 2 * i)? < c {
+                    continue;
+                }
+                let start = be16(sub, starts + 2 * i)?;
+                if start > c {
+                    return Ok(0);
+                }
+                let delta = be16(sub, deltas + 2 * i)?;
+                let range = usize::from(be16(sub, ranges + 2 * i)?);
+                if range == 0 {
+                    return Ok(c.wrapping_add(delta));
+                }
+                let at = ranges + 2 * i + range + 2 * usize::from(c - start);
+                let g = be16(sub, at)?;
+                return Ok(if g == 0 { 0 } else { g.wrapping_add(delta) });
+            }
+            Ok(0)
+        }
+        6 => {
+            let first = u32::from(be16(sub, 6)?);
+            let count = u32::from(be16(sub, 8)?);
+            if code < first || code - first >= count {
+                return Ok(0);
+            }
+            be16(sub, 10 + 2 * (code - first) as usize)
+        }
+        12 => {
+            let groups = be32(sub, 12)? as usize;
+            for i in 0..groups {
+                let at = 16usize
+                    .checked_add(i.checked_mul(12).ok_or_else(bad)?)
+                    .ok_or_else(bad)?;
+                let (lo, hi, g) = (be32(sub, at)?, be32(sub, at + 4)?, be32(sub, at + 8)?);
+                if (lo..=hi).contains(&code) {
+                    return u16::try_from(g.saturating_add(code - lo)).map_err(|_| bad());
+                }
+            }
+            Ok(0)
+        }
+        f => Err(format!(
+            "its cmap subtable has format {f}, which is not read"
+        )),
+    }
 }
 
 /// How the encoding of a composite font cuts codes, or why that is not known.
@@ -872,7 +1266,6 @@ pub fn mappers(doc: &Doc, font: &Obj) -> Vec<Mapper> {
         }
         return out;
     }
-    out.extend(to_unicode(doc, font, &CodeSplit::Fixed(1)));
     // An encoding or its differences given by a reference to an object the file has more than
     // once: any copy may be the one a reader takes.
     if let Some(Obj::Ref(n)) = font.get("Encoding") {
@@ -891,30 +1284,28 @@ pub fn mappers(doc: &Doc, font: &Obj) -> Vec<Mapper> {
             return out;
         }
     }
+    let maps = simple_maps(doc, font);
     let desc = doc.dget(font, "FontDescriptor");
     let flags = doc.dget(desc, "Flags").int().unwrap_or(0);
     let symbolic = flags & 4 != 0 && flags & 32 == 0;
-    let embedded = desc.get("FontFile").is_some()
-        || desc.get("FontFile2").is_some()
-        || desc.get("FontFile3").is_some();
+    let type1_program = desc.get("FontFile").is_some() || desc.get("FontFile3").is_some();
+    let embedded = type1_program || desc.get("FontFile2").is_some();
     let enc = doc.dget(font, "Encoding");
     let mut base: Option<Base> = None;
-    let mut explicit = false;
     let mut diffs: Vec<(u8, String)> = Vec::new();
     match enc {
         Obj::Name(n) => {
             base = base_by_name(n);
-            explicit = true;
             if base.is_none() {
                 out.push(Mapper::Unknown(format!(
                     "encoding {n} is not one of the Latin encodings"
                 )));
+                return out;
             }
         }
         Obj::Dict(_) => {
             if let Obj::Name(n) = doc.dget(enc, "BaseEncoding") {
                 base = base_by_name(n);
-                explicit = base.is_some();
             }
             if let Obj::Array(a) = doc.dget(enc, "Differences") {
                 let mut code = 0i64;
@@ -934,43 +1325,78 @@ pub fn mappers(doc: &Doc, font: &Obj) -> Vec<Mapper> {
         }
         _ => {}
     }
-    let builtin = base.is_none() && symbolic && embedded;
-    if builtin && diffs.is_empty() && out.is_empty() {
-        out.push(Mapper::Unknown(
-            "an embedded symbolic font without an encoding uses the codes of its font program"
-                .into(),
-        ));
-        return out;
-    }
-    let assumed = if subtype == "TrueType" {
-        Base::WinAnsi
-    } else {
-        Base::Standard
-    };
-    let mut bases: Vec<Option<Base>> = Vec::new();
-    if builtin || subtype == "Type3" {
-        bases.push(None);
+    // The tables of the encoding the font may have: the base it names; else the built-in encoding
+    // of an embedded Type 1 or CFF program (whatever its flags say), which must be read or the
+    // font is not known; else, for a symbolic embedded TrueType font, no table (its codes are
+    // glyph numbers); else, for a nonsymbolic embedded TrueType font, the assumed Latin encodings
+    // as far as its cmap draws them (which must be read or the font is not known); else the
+    // assumed Latin encodings, both ways.
+    let mut tables: Vec<Vec<Option<char>>> = Vec::new();
+    let mut tt_cmap: Option<TrueTypeCmap> = None;
+    if subtype == "Type3" {
+        tables.push(vec![None; 256]);
     } else if let Some(b) = base {
-        bases.push(Some(b));
+        tables.push(table(b));
+    } else if type1_program && matches!(subtype, "Type1" | "MMType1") {
+        match builtin_encoding(doc, desc) {
+            Ok(t) => tables.push(t),
+            Err(why) => {
+                out.push(Mapper::Unknown(format!(
+                    "an embedded font without a base encoding uses the encoding of its program, and {why}"
+                )));
+                return out;
+            }
+        }
+    } else if symbolic && embedded {
+        if diffs.is_empty() && maps.is_empty() {
+            out.push(Mapper::Unknown(
+                "an embedded symbolic font without an encoding uses the codes of its font program"
+                    .into(),
+            ));
+            return out;
+        }
+        tables.push(vec![None; 256]);
+    } else if subtype == "TrueType" && embedded {
+        // A nonsymbolic embedded TrueType font without a base encoding: the codes are names of
+        // StandardEncoding (PDFium) or WinAnsiEncoding (Poppler), each looked up in the font's
+        // cmap as the PDF rules say, (3,1) first and else (1,0). A code whose character the cmap
+        // does not draw is a gap (the reader falls back to a glyph that is not known), and a cmap
+        // that cannot be read makes the font not known: the assumed encodings alone are never
+        // trusted for such a font.
+        match truetype_cmap(doc, desc) {
+            Ok(cmap) => {
+                tables.push(table(Base::Standard));
+                tables.push(table(Base::WinAnsi));
+                if cmap.mac {
+                    // With (1,0) only, a reader may also take the code as a Mac Roman code.
+                    tables.push(table(Base::MacRoman));
+                }
+                tt_cmap = Some(cmap);
+            }
+            Err(why) => {
+                out.push(Mapper::Unknown(format!(
+                    "an embedded TrueType font without a base encoding draws the glyphs its cmap gives, and {why}"
+                )));
+                return out;
+            }
+        }
     } else {
-        bases.push(Some(assumed));
+        let assumed = if subtype == "TrueType" {
+            Base::WinAnsi
+        } else {
+            Base::Standard
+        };
+        tables.push(table(assumed));
         // The assumption can be wrong: also read it the other way.
-        bases.push(Some(if assumed == Base::WinAnsi {
+        tables.push(table(if assumed == Base::WinAnsi {
             Base::Standard
         } else {
             Base::WinAnsi
         }));
     }
-    let _ = explicit;
-    for b in bases {
-        let mut t: Vec<Option<char>> = b.map_or_else(|| vec![None; 256], table);
-        if b.is_some() {
-            // The control codes of a Latin encoding draw nothing: they separate, they hide no
-            // letter. (A font that names its glyphs itself keeps them unmapped.)
-            for c in (0..0x20usize).chain(std::iter::once(0x7F)) {
-                t[c] = t[c].or(Some(' '));
-            }
-        }
+    for t in &mut tables {
+        // The differences over the base. The control codes of a Latin encoding stay unmapped:
+        // a code with no character is a gap, never a silent space.
         for (code, name) in &diffs {
             t[usize::from(*code)] = if name == ".notdef" {
                 Some(' ')
@@ -978,9 +1404,208 @@ pub fn mappers(doc: &Doc, font: &Obj) -> Vec<Mapper> {
                 glyph_char(name)
             };
         }
-        out.push(Mapper::Table(Rc::new(t)));
+        if let Some(cmap) = &tt_cmap {
+            for slot in t.iter_mut() {
+                if let Some(ch) = *slot {
+                    match cmap.draws(ch) {
+                        Ok(true) => {}
+                        Ok(false) => *slot = None,
+                        Err(why) => {
+                            out.push(Mapper::Unknown(format!(
+                                "an embedded TrueType font without a base encoding draws the glyphs its cmap gives, and {why}"
+                            )));
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let tables: Vec<Rc<Vec<Option<char>>>> = tables.into_iter().map(Rc::new).collect();
+    // With a ToUnicode map: code by code, the map first and the encoding where it has no entry
+    // (with an empty destination either way). Without: the encoding. The encoding alone is a
+    // further reading either way (more readings can only find more).
+    for cm in &maps {
+        let more = cm.lengths().len() > 1;
+        for t in &tables {
+            for other_first in [false, true] {
+                if other_first && !more {
+                    continue;
+                }
+                out.push(Mapper::Combined(cm.clone(), t.clone(), true, other_first));
+                out.push(Mapper::Combined(cm.clone(), t.clone(), false, other_first));
+            }
+        }
+    }
+    for t in tables {
+        out.push(Mapper::Table(t));
     }
     out
+}
+
+/// The advances of the glyphs of a font, in em (thousandths of text space for most fonts), as
+/// readers place them: `/Widths` from `/FirstChar` and `/MissingWidth` for a simple font, `/W` and
+/// `/DW` for a composite font with horizontal Identity codes, `/Widths` times the `/FontMatrix` for
+/// a Type 3 font.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Metrics {
+    split: CodeSplit,
+    /// A simple font: code 32 is the one `Tw` widens.
+    pub simple: bool,
+    widths: Widths,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Widths {
+    Simple {
+        first: i64,
+        widths: Vec<f64>,
+        missing: f64,
+    },
+    Cid {
+        default: f64,
+        ranges: Vec<(u32, u32, f64)>,
+    },
+    /// A simple font whose widths are not known (a standard font without `/Widths`): every glyph
+    /// is taken to be this wide.
+    Estimated(f64),
+}
+
+/// One glyph of a string: its code, how many bytes the code has, and its advance in em.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glyph {
+    pub code: u32,
+    pub len: usize,
+    pub advance: f64,
+}
+
+impl Metrics {
+    /// The glyphs of the bytes of a string.
+    pub fn glyphs(&self, bytes: &[u8]) -> Vec<Glyph> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            let (len, code) = self.split.next(bytes, pos);
+            let advance = match &self.widths {
+                Widths::Simple {
+                    first,
+                    widths,
+                    missing,
+                } => usize::try_from(i64::from(code) - first)
+                    .ok()
+                    .and_then(|i| widths.get(i).copied())
+                    .unwrap_or(*missing),
+                Widths::Cid { default, ranges } => ranges
+                    .iter()
+                    .rev()
+                    .find(|(a, b, _)| code >= *a && code <= *b)
+                    .map_or(*default, |r| r.2),
+                Widths::Estimated(w) => *w,
+            };
+            out.push(Glyph { code, len, advance });
+            pos += len;
+        }
+        out
+    }
+}
+
+fn number(doc: &Doc, o: &Obj) -> Option<f64> {
+    doc.resolve(o).num().filter(|v| v.is_finite())
+}
+
+/// What a glyph of a simple font whose widths are not known is taken to be wide, in em: less than
+/// most glyphs of the standard fonts, so that a kern back past the glyphs before it starts a run of
+/// its own (read in the order of the page as well as in the order of the stream).
+pub const GLYPH_MIN: f64 = 0.25;
+
+/// The metrics of a font dictionary, or `None` when they are not known (a vertical or non-Identity
+/// composite font). A simple font without `/Widths` (a standard font) has estimated metrics: every
+/// glyph [`GLYPH_MIN`] wide.
+pub fn metrics(doc: &Doc, font: &Obj) -> Option<Metrics> {
+    let subtype = doc.dget(font, "Subtype").name().unwrap_or("");
+    if subtype == "Type0" {
+        let split = composite_split(doc, font).ok()?;
+        match doc.dget(font, "Encoding") {
+            Obj::Name(n) if n == "Identity-H" => {}
+            _ => return None,
+        }
+        let desc = match doc.dget(font, "DescendantFonts") {
+            Obj::Array(a) if a.len() == 1 => doc.resolve(&a[0]),
+            _ => return None,
+        };
+        let default = match desc.get("DW") {
+            Some(v) => number(doc, v)?,
+            None => 1000.0,
+        } / 1000.0;
+        let mut ranges = Vec::new();
+        if let Some(w) = desc.get("W") {
+            let Obj::Array(items) = doc.resolve(w) else {
+                return None;
+            };
+            let mut i = 0;
+            while i < items.len() {
+                let first = u32::try_from(doc.resolve(&items[i]).int()?).ok()?;
+                match doc.resolve(items.get(i + 1)?) {
+                    Obj::Array(ws) => {
+                        for (k, w) in ws.iter().enumerate() {
+                            let c = first.checked_add(u32::try_from(k).ok()?)?;
+                            ranges.push((c, c, number(doc, w)? / 1000.0));
+                        }
+                        i += 2;
+                    }
+                    last => {
+                        let last = u32::try_from(last.int()?).ok()?;
+                        let w = number(doc, items.get(i + 2)?)? / 1000.0;
+                        ranges.push((first, last, w));
+                        i += 3;
+                    }
+                }
+            }
+        }
+        return Some(Metrics {
+            split,
+            simple: false,
+            widths: Widths::Cid { default, ranges },
+        });
+    }
+    let Obj::Array(ws) = doc.dget(font, "Widths") else {
+        if subtype == "Type3" {
+            return None;
+        }
+        return Some(Metrics {
+            split: CodeSplit::Fixed(1),
+            simple: true,
+            widths: Widths::Estimated(GLYPH_MIN),
+        });
+    };
+    let first = doc.dget(font, "FirstChar").int()?;
+    let scale = if subtype == "Type3" {
+        match doc.dget(font, "FontMatrix") {
+            Obj::Array(m) if m.len() == 6 => number(doc, &m[0])?,
+            _ => return None,
+        }
+    } else {
+        0.001
+    };
+    let widths: Option<Vec<f64>> = ws
+        .iter()
+        .map(|w| number(doc, w).map(|v| v * scale))
+        .collect();
+    let desc = doc.dget(font, "FontDescriptor");
+    let missing = desc
+        .get("MissingWidth")
+        .and_then(|v| number(doc, v))
+        .unwrap_or(0.0)
+        * scale;
+    Some(Metrics {
+        split: CodeSplit::Fixed(1),
+        simple: true,
+        widths: Widths::Simple {
+            first,
+            widths: widths?,
+            missing,
+        },
+    })
 }
 
 /// What a font dictionary keeps: the characters its `ToUnicode` map and `/Differences` can show,
@@ -1265,5 +1890,245 @@ mod tests {
         let m = mappers(&doc, &font);
         assert_eq!(m.len(), 1);
         assert!(m[0].unknown().is_some());
+    }
+    /// The readings of font object 7 of a small buffer that holds `objects` (bodies by number).
+    fn readings(objects: &[(u32, &str)], shown: &[u8]) -> Vec<String> {
+        let mut buf = String::from("%PDF-1.7\n");
+        for (n, body) in objects {
+            buf.push_str(&format!("{n} 0 obj\n{body}\nendobj\n"));
+        }
+        let doc = Doc::scan(buf.as_bytes());
+        let font = doc.latest(7).expect("the font").value.clone();
+        mappers(&doc, &font)
+            .iter()
+            .map(|m| m.decode(shown).into_iter().collect())
+            .collect()
+    }
+
+    fn map_stream(entries: &str) -> String {
+        let text = format!("1 begincodespacerange <00> <FF> endcodespacerange\n{entries}");
+        format!("<< /Length {} >>\nstream\n{text}\nendstream", text.len())
+    }
+
+    #[test]
+    fn a_partial_tounicode_map_falls_back_to_the_encoding_code_by_code() {
+        // The map has code 01 only ("O"); the other codes are WinAnsi letters.
+        let map = map_stream("1 beginbfchar <01> <004F> endbfchar");
+        let r = readings(
+            &[
+                (7, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 8 0 R >>"),
+                (8, &map),
+            ],
+            b"\x01la",
+        );
+        assert!(r.contains(&"Ola".to_owned()), "{r:?}");
+    }
+
+    #[test]
+    fn an_empty_destination_falls_back_to_the_encoding_as_pdfium_reads_it() {
+        let map = map_stream("3 beginbfchar <01> <004F> <6C> <> <61> <> endbfchar");
+        let r = readings(
+            &[
+                (7, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 8 0 R >>"),
+                (8, &map),
+            ],
+            b"\x01la",
+        );
+        // PDFium's reading, and Poppler's (an empty destination gives nothing).
+        assert!(r.contains(&"Ola".to_owned()), "{r:?}");
+        assert!(r.contains(&"O".to_owned()), "{r:?}");
+    }
+
+    #[test]
+    fn an_embedded_type1_font_without_a_base_encoding_uses_the_encoding_of_its_program() {
+        let program = "%!PS-AdobeFont-1.0: P\n/Encoding 256 array\n0 1 255 {1 index exch /.notdef put} for\ndup 1 /O put\ndup 2 /l put\ndup 3 /a put\nreadonly def\ncurrentfile eexec\n0000";
+        let font_file = format!(
+            "<< /Length {} >>\nstream\n{program}\nendstream",
+            program.len()
+        );
+        for flags in [32, 4] {
+            let r = readings(
+                &[
+                    (
+                        7,
+                        "<< /Type /Font /Subtype /Type1 /BaseFont /P /FontDescriptor 8 0 R >>",
+                    ),
+                    (
+                        8,
+                        &format!("<< /Type /FontDescriptor /Flags {flags} /FontFile 9 0 R >>"),
+                    ),
+                    (9, &font_file),
+                ],
+                b"\x01\x02\x03",
+            );
+            assert_eq!(r, ["Ola"], "flags {flags}");
+        }
+        // A program whose encoding cannot be read: the font is not known.
+        let bad = "<< /Length 4 >>\nstream\nxxxx\nendstream";
+        let buf = format!(
+            "%PDF-1.7\n7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /P /FontDescriptor 8 0 R >>\nendobj\n8 0 obj\n<< /Flags 32 /FontFile 9 0 R >>\nendobj\n9 0 obj\n{bad}\nendobj\n"
+        );
+        let doc = Doc::scan(buf.as_bytes());
+        let font = doc.latest(7).expect("the font").value.clone();
+        let m = mappers(&doc, &font);
+        assert!(m.iter().any(|m| m.unknown().is_some()), "{}", m.len());
+    }
+
+    #[test]
+    fn a_control_code_of_a_latin_encoding_is_a_gap() {
+        let r = readings(
+            &[(
+                7,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            )],
+            b"a\x01b",
+        );
+        assert_eq!(r, [format!("a{GAP}b")]);
+    }
+
+    #[test]
+    fn the_widths_of_a_font_give_its_advances() {
+        let buf = "%PDF-1.7\n7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /Widths [200 300] /FontDescriptor 8 0 R >>\nendobj\n8 0 obj\n<< /MissingWidth 100 >>\nendobj\n";
+        let doc = Doc::scan(buf.as_bytes());
+        let font = doc.latest(7).expect("the font").value.clone();
+        let m = metrics(&doc, &font).expect("known widths");
+        let a: Vec<f64> = m.glyphs(b"ABC").iter().map(|g| g.advance).collect();
+        assert_eq!(a, [0.2, 0.3, 0.1]);
+        // A standard font without widths: every glyph is estimated at the minimum width.
+        let buf =
+            "%PDF-1.7\n7 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n";
+        let doc = Doc::scan(buf.as_bytes());
+        let font = doc.latest(7).expect("the font").value.clone();
+        let m = metrics(&doc, &font).expect("estimated widths");
+        let a: Vec<f64> = m.glyphs(b"AB").iter().map(|g| g.advance).collect();
+        assert_eq!(a, [GLYPH_MIN, GLYPH_MIN]);
+        // A vertical composite font: not known.
+        let buf = "%PDF-1.7\n7 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-V /DescendantFonts [8 0 R] >>\nendobj\n8 0 obj\n<< /Type /Font /Subtype /CIDFontType2 >>\nendobj\n";
+        let doc = Doc::scan(buf.as_bytes());
+        let font = doc.latest(7).expect("the font").value.clone();
+        assert!(metrics(&doc, &font).is_none());
+    }
+
+    /// An sfnt program with one cmap subtable of `platform`/`encoding`, as an ASCIIHex stream.
+    fn truetype_program(platform: u16, encoding: u16, sub: &[u8]) -> String {
+        let mut cmap = Vec::new();
+        cmap.extend(0u16.to_be_bytes());
+        cmap.extend(1u16.to_be_bytes());
+        cmap.extend(platform.to_be_bytes());
+        cmap.extend(encoding.to_be_bytes());
+        cmap.extend(12u32.to_be_bytes());
+        cmap.extend_from_slice(sub);
+        let mut f = Vec::new();
+        f.extend(0x0001_0000u32.to_be_bytes());
+        f.extend(1u16.to_be_bytes());
+        f.extend([0u8; 6]);
+        f.extend(b"cmap");
+        f.extend(0u32.to_be_bytes());
+        f.extend(28u32.to_be_bytes());
+        f.extend(u32::try_from(cmap.len()).unwrap().to_be_bytes());
+        f.extend(cmap);
+        let hex: String = f.iter().map(|b| format!("{b:02X}")).collect::<String>() + ">";
+        format!(
+            "<< /Length {} /Filter /ASCIIHexDecode >>\nstream\n{hex}\nendstream",
+            hex.len()
+        )
+    }
+
+    /// A format 4 subtable that gives the codes `lo..=hi` glyphs 1 and up.
+    fn format4(lo: u16, hi: u16) -> Vec<u8> {
+        let mut s = Vec::new();
+        for v in [4u16, 32, 0, 4, 0, 0, 0, hi, 0xFFFF, 0, lo, 0xFFFF] {
+            s.extend(v.to_be_bytes());
+        }
+        s.extend(1u16.wrapping_sub(lo).to_be_bytes());
+        s.extend(1u16.to_be_bytes());
+        s.extend([0u8; 4]);
+        s
+    }
+
+    fn truetype_readings(program: &str, shown: &[u8]) -> Vec<String> {
+        readings(
+            &[
+                (
+                    7,
+                    "<< /Type /Font /Subtype /TrueType /BaseFont /T /FontDescriptor 8 0 R >>",
+                ),
+                (8, "<< /Type /FontDescriptor /Flags 32 /FontFile2 9 0 R >>"),
+                (9, program),
+            ],
+            shown,
+        )
+    }
+
+    #[test]
+    fn a_truetype_font_without_an_encoding_is_read_as_far_as_its_cmap_draws() {
+        // A (3,1) cmap that draws the small letters only: "O" is drawn with a glyph that is not
+        // known, so it is a gap in every reading, never a trusted "O".
+        let program = truetype_program(3, 1, &format4(u16::from(b'a'), u16::from(b'z')));
+        let r = truetype_readings(&program, b"Ola");
+        assert!(!r.is_empty());
+        for reading in &r {
+            assert_eq!(reading, &format!("{GAP}la"), "{r:?}");
+        }
+        // Every letter drawn: read as the encodings say.
+        let program = truetype_program(3, 1, &format4(0x20, 0x7E));
+        let r = truetype_readings(&program, b"Ola");
+        assert!(r.iter().all(|x| x == "Ola"), "{r:?}");
+        // Only a (1,0) cmap (format 0): the codes are also read as Mac Roman codes.
+        let mut f0 = Vec::new();
+        f0.extend(0u16.to_be_bytes());
+        f0.extend(262u16.to_be_bytes());
+        f0.extend(0u16.to_be_bytes());
+        f0.extend((0..=255u8).map(|c| if c >= 0x20 { 1 } else { 0 }));
+        let program = truetype_program(1, 0, &f0);
+        let r = truetype_readings(&program, b"\x8E");
+        assert!(r.contains(&"\u{E9}".to_owned()), "{r:?}");
+    }
+
+    #[test]
+    fn a_truetype_font_without_an_encoding_whose_cmap_cannot_be_read_is_not_known() {
+        for program in [
+            "<< /Length 4 >>\nstream\nxxxx\nendstream".to_owned(),
+            // A (3,0) symbol cmap only.
+            truetype_program(3, 0, &format4(0xF020, 0xF07E)),
+            // A subtable format that is not read.
+            truetype_program(3, 1, &[0, 2, 0, 0]),
+        ] {
+            let buf = format!(
+                "%PDF-1.7\n7 0 obj\n<< /Type /Font /Subtype /TrueType /BaseFont /T /FontDescriptor 8 0 R >>\nendobj\n8 0 obj\n<< /Flags 32 /FontFile2 9 0 R >>\nendobj\n9 0 obj\n{program}\nendobj\n"
+            );
+            let doc = Doc::scan(buf.as_bytes());
+            let font = doc.latest(7).expect("the font").value.clone();
+            let m = mappers(&doc, &font);
+            assert!(m.iter().any(|m| m.unknown().is_some()), "{program}");
+        }
+        // With a base encoding named, the cmap is not needed.
+        let r = readings(
+            &[
+                (
+                    7,
+                    "<< /Type /Font /Subtype /TrueType /BaseFont /T /Encoding /WinAnsiEncoding /FontDescriptor 8 0 R >>",
+                ),
+                (8, "<< /Flags 32 /FontFile2 9 0 R >>"),
+                (9, "<< /Length 4 >>\nstream\nxxxx\nendstream"),
+            ],
+            b"Ola",
+        );
+        assert_eq!(r, ["Ola"]);
+    }
+
+    #[test]
+    fn a_map_with_codes_of_two_lengths_is_also_read_with_the_other_length_first() {
+        // Code 01 is "O" as a one-byte entry and "Q" as a two-byte entry of the same value.
+        let map = map_stream("2 beginbfchar <01> <004F> <0001> <0051> endbfchar");
+        let r = readings(
+            &[
+                (7, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 8 0 R >>"),
+                (8, &map),
+            ],
+            b"\x01la",
+        );
+        assert!(r.contains(&"Ola".to_owned()), "{r:?}");
+        assert!(r.contains(&"Qla".to_owned()), "{r:?}");
     }
 }

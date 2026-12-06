@@ -173,3 +173,84 @@ fn every_copy_of_a_tounicode_map_is_read() {
     );
     found_by_decode(&file);
 }
+
+/// A file of one page whose content shows `shown` with font /F1 = object 5, whose ToUnicode map is
+/// object 6.
+fn page_file(font: &str, map: &str, shown: &str) -> Vec<u8> {
+    let stream = |data: &[u8]| {
+        let mut out = format!("<< /Length {} >>\nstream\n", data.len()).into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\nendstream");
+        out
+    };
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+        stream(shown.as_bytes()),
+        font.as_bytes().to_vec(),
+        stream(map.as_bytes()),
+    ];
+    let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+    );
+    for o in &offsets {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn a_tounicode_map_with_empty_destinations_is_read_with_the_encoding_code_by_code() {
+    // The map gives "O" for code 01 and an empty destination for every other code shown: PDFium
+    // reads those codes from WinAnsi, so the page shows the name.
+    let mut chars = vec![("01".to_owned(), "004F".to_owned())];
+    for b in &NAME.as_bytes()[1..] {
+        let code = format!("{b:02X}");
+        if !chars.iter().any(|(c, _)| *c == code) {
+            chars.push((code, String::new()));
+        }
+    }
+    let mut shown = vec![0x01u8];
+    shown.extend_from_slice(&NAME.as_bytes()[1..]);
+    let hex: String = shown.iter().map(|b| format!("{b:02X}")).collect();
+    let file = page_file(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode 6 0 R >>",
+        &map(&[("00", "FF")], &chars),
+        &format!("BT /F1 14 Tf 4 12 Td <{hex}> Tj ET"),
+    );
+    found_by_decode(&file);
+}
+
+#[test]
+fn glyphs_drawn_right_to_left_by_tj_kerns_are_read_in_the_order_of_the_page() {
+    let letters: Vec<String> = NAME
+        .chars()
+        .filter(|c| *c != ' ')
+        .rev()
+        .map(|c| format!("<{:02X}>", u32::from(c)))
+        .collect();
+    let widths = vec!["200"; 91].join(" ");
+    let file = page_file(
+        &format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FirstChar 32 /LastChar 122 /Widths [{widths}] >>"),
+        "",
+        &format!("BT /F1 14 Tf 200 12 Td [{}] TJ ET", letters.join(" 400 ")),
+    );
+    found_by_decode(&file);
+}

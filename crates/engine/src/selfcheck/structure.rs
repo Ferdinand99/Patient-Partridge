@@ -315,17 +315,17 @@ impl FontPass<'_, '_> {
         if content::has_unsure_inline_image(data) || content::has_bad_operand(data) {
             self.reader.report.stop(Unchecked::BadStream);
         }
-        let pieces = textdec::pieces(data);
+        let Some(resolver) = self.resolvers.last() else {
+            self.reader.report.stop(Unchecked::Font);
+            return;
+        };
+        let pieces = textdec::pieces_in(doc, resolver, entry, data);
         if !pieces
             .iter()
             .any(|p| matches!(p, textdec::Piece::Show { .. }))
         {
             return;
         }
-        let Some(resolver) = self.resolvers.last() else {
-            self.reader.report.stop(Unchecked::Font);
-            return;
-        };
         let read = textdec::decode(doc, resolver, entry, &pieces);
         if !read.problems.is_empty() {
             self.reader.report.stop(Unchecked::Font);
@@ -670,8 +670,8 @@ impl Reader<'_> {
     }
 
     /// Text read through fonts, whose codes a font could not map are gaps: a needle found as it is
-    /// is a finding; one that could be there behind gaps is "could not check", unless another
-    /// reading of the same fonts mapped every code (`cleared`).
+    /// is a finding; one that could be there behind gaps is "could not check". (`cleared` is a
+    /// reading without a gap; no reading clears the gaps of another.)
     fn search_gapped(&mut self, text: &[char], cleared: bool) {
         let folded = fold_gaps(text);
         if self.budget.spend(folded.len() as u64).is_err() {
