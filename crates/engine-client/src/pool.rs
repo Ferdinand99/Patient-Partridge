@@ -14,9 +14,9 @@ use std::sync::{Arc, Mutex};
 mod pages;
 pub use pages::{Cancelled, ExtractOptions, InsertOptions, InsertOutcome, PageProgress};
 
-use partridge_protocol::{ErrorCode, PageSize};
+use partridge_protocol::{CheckSpec, ErrorCode, PageSize};
 
-use crate::save::{save_document, verify_written, FileStamp};
+use crate::save::{save_document, verify_written_checked, FileStamp};
 use crate::{
     AnnotInfo, AnnotKind, Bitmap, ClientError, EngineClient, EngineConfig, EngineInfo, FontScript,
     FormField, FormKind, FormValue, OutlineItem, PageLink, PageText, SaveError, SaveOptions,
@@ -259,7 +259,19 @@ impl EnginePool {
     /// Saves the document to the file it was opened from, by way of a new file that replaces the
     /// old one in a single step (see the `save` module). The file is as it was if anything fails.
     pub fn save(&self, handle: u64, options: SaveOptions) -> Result<SaveOutcome, ClientError> {
-        self.save_to_path(handle, None, options)
+        self.save_to_path(handle, None, options, None)
+    }
+
+    /// As [`EnginePool::save`], with the self-check of the new file against `check` before it is
+    /// put in place (see [`EnginePool::save_as_checked`]).
+    pub fn save_checked(
+        &self,
+        handle: u64,
+        options: SaveOptions,
+        check: &CheckSpec,
+    ) -> Result<SaveOutcome, ClientError> {
+        crate::redact::spec_ok(check)?;
+        self.save_to_path(handle, None, options, Some(check))
     }
 
     /// Saves the document to `target`, a file that may exist already. When it works, the document
@@ -270,7 +282,21 @@ impl EnginePool {
         target: &Path,
         options: SaveOptions,
     ) -> Result<SaveOutcome, ClientError> {
-        self.save_to_path(handle, Some(target), options)
+        self.save_to_path(handle, Some(target), options, None)
+    }
+
+    /// As [`EnginePool::save_as`], for a document from which something was removed: the engine
+    /// that checks the new file also checks it against `check` (what must be gone), and the file is
+    /// put in place only when that check says it is clean (see the `save` module, step 4b).
+    pub fn save_as_checked(
+        &self,
+        handle: u64,
+        target: &Path,
+        options: SaveOptions,
+        check: &CheckSpec,
+    ) -> Result<SaveOutcome, ClientError> {
+        crate::redact::spec_ok(check)?;
+        self.save_to_path(handle, Some(target), options, Some(check))
     }
 
     fn save_to_path(
@@ -278,6 +304,7 @@ impl EnginePool {
         handle: u64,
         target: Option<&Path>,
         options: SaveOptions,
+        check: Option<&CheckSpec>,
     ) -> Result<SaveOutcome, ClientError> {
         let (client, doc, password, source, saving) = {
             let st = state(&self.state);
@@ -323,12 +350,13 @@ impl EnginePool {
             expected.as_ref(),
             options,
             &|file, info, print| {
-                verify_written(
+                verify_written_checked(
                     &self.config,
                     file,
                     password.as_ref().map(|p| p.0.as_str()),
                     info,
                     Some(print),
+                    check,
                 )
             },
             &|| state(&self.state).docs.contains_key(&handle),
@@ -563,6 +591,17 @@ impl EnginePool {
     pub fn pin_state(&self, handle: u64) -> Result<bool, ClientError> {
         let (client, doc) = self.entry(handle)?;
         client.pin_state(doc)
+    }
+
+    /// Checks the file the document was opened from against `spec` (see
+    /// `EngineClient::self_check`).
+    pub fn self_check(
+        &self,
+        handle: u64,
+        spec: CheckSpec,
+    ) -> Result<partridge_protocol::Verdict, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.self_check(doc, spec)
     }
 
     /// The scripts the engine of a document had no font for when PDFium asked.

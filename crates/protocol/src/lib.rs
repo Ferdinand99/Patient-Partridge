@@ -30,6 +30,8 @@ pub use marks::*;
 mod marks_tests;
 mod pages;
 pub use pages::*;
+mod redact;
+pub use redact::*;
 mod sign;
 pub use sign::*;
 #[cfg(test)]
@@ -40,7 +42,7 @@ pub use signatures::*;
 mod signatures_tests;
 
 /// Version of this protocol. Both sides check it in the `Hello` exchange.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// Largest frame (payload) either side accepts: 128 MiB, enough for the biggest allowed bitmap.
 pub const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
@@ -475,6 +477,8 @@ pub enum RequestBody {
     Sign(SignRequest),
     /// The form designer: make, change and take away form fields (see the `author` module).
     Author(AuthorRequest),
+    /// Redaction: the self-check of a file (see the `redact` module).
+    Redact(RedactRequest),
     /// The annotations of one page that the reader can show and change: markup (highlight,
     /// underline, strike-out), notes, drawings and stamps, and a few kinds that can only be removed.
     /// Links and form fields are not in the list.
@@ -706,6 +710,8 @@ pub enum ResponseBody {
     /// The answer to a request about signing.
     Sign(SignResponse),
     Author(AuthorResponse),
+    /// The answer to a request of redaction.
+    Redact(RedactResponse),
     /// Answer to `ListAnnots`, at most [`MAX_ANNOTS_PER_PAGE`] entries.
     Annots {
         items: Vec<AnnotInfo>,
@@ -787,8 +793,27 @@ fn put_opt_str(out: &mut Vec<u8>, s: Option<&str>) {
 }
 
 impl Request {
+    /// True when the encoded request holds a secret (a password, the needles of a redaction), so
+    /// that whoever holds its frame overwrites it when done.
+    pub fn carries_secrets(&self) -> bool {
+        match &self.body {
+            RequestBody::Open { password } => password.is_some(),
+            RequestBody::Redact(request) => request.carries_secrets(),
+            _ => false,
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(32);
+        // A request with a secret is written into room made for all of it at once, so that no
+        // copy of the secret is left behind in memory that a growing buffer let go of.
+        let room = match &self.body {
+            RequestBody::Redact(request) => request.encoded_len(),
+            RequestBody::Open {
+                password: Some(password),
+            } => 16 + password.len(),
+            _ => 32,
+        };
+        let mut out = Vec::with_capacity(room);
         match &self.body {
             RequestBody::Hello { protocol_version } => {
                 out.push(TAG_REQ_HELLO);
@@ -914,6 +939,7 @@ impl Request {
             RequestBody::Pages(request) => request.encode(self.id, &mut out),
             RequestBody::Sign(request) => request.encode(self.id, &mut out),
             RequestBody::Author(request) => request.encode(self.id, &mut out),
+            RequestBody::Redact(request) => request.encode(self.id, &mut out),
             RequestBody::ListAnnots { doc, page } => {
                 out.push(TAG_REQ_LIST_ANNOTS);
                 put_u32(&mut out, self.id);
@@ -1112,6 +1138,9 @@ impl Request {
             }
             t if (author::FIRST_REQUEST_TAG..=author::LAST_REQUEST_TAG).contains(&t) => {
                 RequestBody::Author(AuthorRequest::decode(t, &mut r)?)
+            }
+            t if (redact::FIRST_REQUEST_TAG..=redact::LAST_REQUEST_TAG).contains(&t) => {
+                RequestBody::Redact(RedactRequest::decode(t, &mut r)?)
             }
             TAG_REQ_FORM_INFO => RequestBody::FormInfo { doc: r.u32()? },
             TAG_REQ_LIST_FORM_FIELDS => RequestBody::ListFormFields {
@@ -1430,6 +1459,7 @@ impl Response {
             ResponseBody::Pages(response) => response.encode(self.id, &mut out),
             ResponseBody::Sign(response) => response.encode(self.id, &mut out),
             ResponseBody::Author(response) => response.encode(self.id, &mut out),
+            ResponseBody::Redact(response) => response.encode(self.id, &mut out),
             ResponseBody::Annots { items } => {
                 out.push(TAG_RES_ANNOTS);
                 put_u32(&mut out, self.id);
@@ -1699,6 +1729,9 @@ impl Response {
             t if (author::FIRST_RESPONSE_TAG..=author::LAST_RESPONSE_TAG).contains(&t) => {
                 ResponseBody::Author(AuthorResponse::decode(t, &mut r)?)
             }
+            t if (redact::FIRST_RESPONSE_TAG..=redact::LAST_RESPONSE_TAG).contains(&t) => {
+                ResponseBody::Redact(RedactResponse::decode(t, &mut r)?)
+            }
             TAG_RES_ANNOTS => {
                 let count = r.u32()? as usize;
                 if count > MAX_ANNOTS_PER_PAGE || count > r.remaining() / ANNOT_INFO_MIN {
@@ -1777,6 +1810,12 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    /// A colour as red, green and blue.
+    fn color3(&mut self) -> Result<[u8; 3], ProtocolError> {
+        let b = self.take(3)?;
+        Ok([b[0], b[1], b[2]])
+    }
+
     /// A colour as red, green, blue and alpha.
     fn color(&mut self) -> Result<[u8; 4], ProtocolError> {
         let b = self.take(4)?;
@@ -1838,7 +1877,13 @@ pub fn write_frame<W: Write>(w: &mut W, payload: &[u8]) -> Result<(), ProtocolEr
 
 /// Writes a request as one frame.
 pub fn write_request<W: Write>(w: &mut W, request: &Request) -> Result<(), ProtocolError> {
-    write_frame(w, &request.encode())
+    let mut frame = request.encode();
+    let result = write_frame(w, &frame);
+    // A frame that carries a password or the needles of a redaction is overwritten once it is out.
+    if request.carries_secrets() {
+        wipe_bytes(&mut frame);
+    }
+    result
 }
 
 /// Writes a response as one frame. A bitmap goes straight to the writer without being copied
@@ -1891,18 +1936,53 @@ pub fn read_frame_limited<R: Read>(
     // Do not trust the announced length for the allocation. Room is made for one chunk at a time,
     // and only after the chunk before it has arrived in full, so a peer that announces 128 MiB
     // and sends nothing costs one chunk, and memory use follows the bytes that really came.
+    // A frame may hold a secret (a password, the needles of a redaction): when the buffer has to
+    // grow, the bytes are copied into the new room by hand and the old room is overwritten, so
+    // that no copy of the frame stays behind in memory that was let go of. The room doubles, so the
+    // copies cost no more than the bytes once more.
     let mut payload: Vec<u8> = Vec::new();
     let mut left = len;
     while left > 0 {
         let chunk = left.min(READ_CHUNK);
-        payload.reserve(chunk);
-        let read = r.by_ref().take(chunk as u64).read_to_end(&mut payload)?;
-        if read != chunk {
+        let need = payload.len() + chunk;
+        if need > payload.capacity() {
+            let room = need.max(payload.capacity() * 2).min(len);
+            let mut bigger = Vec::with_capacity(room);
+            bigger.extend_from_slice(&payload);
+            wipe_bytes(&mut payload);
+            payload = bigger;
+        }
+        let start = payload.len();
+        payload.resize(need, 0);
+        let filled = match read_full(r, &mut payload[start..]) {
+            Ok(n) => n,
+            Err(e) => {
+                wipe_bytes(&mut payload);
+                return Err(e);
+            }
+        };
+        if filled != chunk {
+            payload.truncate(start);
+            wipe_bytes(&mut payload);
             return Err(ProtocolError::Truncated);
         }
         left -= chunk;
     }
     Ok(Some(payload))
+}
+
+/// Reads until `buf` is full or the reader ends; how many bytes were read.
+fn read_full<R: Read>(r: &mut R, buf: &mut [u8]) -> Result<usize, ProtocolError> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(got)
 }
 
 /// How much room `read_frame` makes at a time while a frame arrives.
@@ -3351,6 +3431,10 @@ mod tags {
                 !(sign::FIRST_REQUEST_TAG..=sign::LAST_REQUEST_TAG).contains(tag),
                 "request tag {tag} is in the range of signing"
             );
+            assert!(
+                !(redact::FIRST_REQUEST_TAG..=redact::LAST_REQUEST_TAG).contains(tag),
+                "request tag {tag} is in the range of redaction"
+            );
         }
         let mut seen = std::collections::HashSet::new();
         for tag in &responses {
@@ -3367,18 +3451,24 @@ mod tags {
                 !(sign::FIRST_RESPONSE_TAG..=sign::LAST_RESPONSE_TAG).contains(tag),
                 "answer tag {tag} is in the range of signing"
             );
+            assert!(
+                !(redact::FIRST_RESPONSE_TAG..=redact::LAST_RESPONSE_TAG).contains(tag),
+                "answer tag {tag} is in the range of redaction"
+            );
         }
-        // The three ranges (page tools, form designer, signing) do not touch one another, for
+        // The four ranges (page tools, form designer, signing, redaction) do not touch one another, for
         // requests or for answers, and none is empty or back to front.
         let requests = [
             (pages::FIRST_REQUEST_TAG, pages::LAST_REQUEST_TAG),
             (author::FIRST_REQUEST_TAG, author::LAST_REQUEST_TAG),
             (sign::FIRST_REQUEST_TAG, sign::LAST_REQUEST_TAG),
+            (redact::FIRST_REQUEST_TAG, redact::LAST_REQUEST_TAG),
         ];
         let answers = [
             (pages::FIRST_RESPONSE_TAG, pages::LAST_RESPONSE_TAG),
             (author::FIRST_RESPONSE_TAG, author::LAST_RESPONSE_TAG),
             (sign::FIRST_RESPONSE_TAG, sign::LAST_RESPONSE_TAG),
+            (redact::FIRST_RESPONSE_TAG, redact::LAST_RESPONSE_TAG),
         ];
         for ranges in [requests, answers] {
             for (i, (first, last)) in ranges.iter().enumerate() {
@@ -3399,6 +3489,15 @@ mod tags {
         assert_eq!(
             (sign::FIRST_RESPONSE_TAG, sign::LAST_RESPONSE_TAG),
             (220, 221)
+        );
+        // The redaction ranges are new in protocol 14: no tag of them was in use before.
+        assert_eq!(
+            (redact::FIRST_REQUEST_TAG, redact::LAST_REQUEST_TAG),
+            (120, 120)
+        );
+        assert_eq!(
+            (redact::FIRST_RESPONSE_TAG, redact::LAST_RESPONSE_TAG),
+            (230, 230)
         );
         // Every error code reads back as itself and has a name of its own.
         let mut names = std::collections::HashSet::new();
@@ -3422,6 +3521,6 @@ mod tags {
                 "error code {raw} is missing"
             );
         }
-        assert_eq!(PROTOCOL_VERSION, 13);
+        assert_eq!(PROTOCOL_VERSION, 14);
     }
 }

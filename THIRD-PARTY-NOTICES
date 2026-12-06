@@ -14,7 +14,7 @@ and Linux. A crate that only runs while the program is built (a build script) is
 A crate that is only used at build time through a procedural macro may be listed.
 
 ==============================================================================
-Rust crates (460 packages)
+Rust crates (463 packages)
 ==============================================================================
 
 --- Apache-2.0 ---
@@ -3320,6 +3320,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
   ctor 1.0.13 (https://github.com/mmastrac/linktime)
+  tinyvec 1.13.3 (https://github.com/Lokathor/tinyvec)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
@@ -4420,6 +4421,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
   heck 0.4.1 (https://github.com/withoutboats/heck)
   heck 0.5.0 (https://github.com/withoutboats/heck)
+  unicode-normalization 0.1.26 (https://github.com/unicode-rs/unicode-normalization)
   unicode-segmentation 1.13.3 (https://github.com/unicode-rs/unicode-segmentation)
 
 Copyright (c) 2015 The Rust Project Developers
@@ -4985,6 +4987,34 @@ Used by:
 The MIT License (MIT)
 
 Copyright (c) 2013-2017, The Gtk-rs Project Developers.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+--- MIT ---
+
+Used by:
+  jpeg-decoder 0.3.2 (https://github.com/image-rs/jpeg-decoder)
+
+MIT License
+
+Copyright (c) 2016 The jpeg-decoder Developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -9318,6 +9348,7 @@ ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation a
 
 Used by:
   unicode-ident 1.0.27 (https://github.com/dtolnay/unicode-ident)
+  unicode-normalization 0.1.26 (https://github.com/unicode-rs/unicode-normalization)
 
 UNICODE LICENSE V3
 

@@ -500,7 +500,7 @@ fn skip_string(bytes: &[u8], pos: &mut usize) -> Option<()> {
 }
 
 /// A name, as the bytes after the `/`, with the `#xx` escapes resolved.
-fn name<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<Cow<'a, [u8]>> {
+pub(crate) fn name<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<Cow<'a, [u8]>> {
     skip_space(bytes, pos);
     if *bytes.get(*pos)? != b'/' {
         return None;
@@ -543,25 +543,25 @@ fn number_of(word: &[u8]) -> Option<u32> {
     number(word)
 }
 
-fn is_space(b: u8) -> bool {
+pub(crate) fn is_space(b: u8) -> bool {
     matches!(b, b' ' | b'\r' | b'\n' | b'\t' | 0x0c | 0)
 }
 
-fn is_delimiter(b: u8) -> bool {
+pub(crate) fn is_delimiter(b: u8) -> bool {
     matches!(
         b,
         b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
     )
 }
 
-fn skip_space(bytes: &[u8], at: &mut usize) {
+pub(crate) fn skip_space(bytes: &[u8], at: &mut usize) {
     while bytes.get(*at).is_some_and(|b| is_space(*b)) {
         *at += 1;
     }
 }
 
 /// The next word of regular characters; `at` moves past it.
-fn token<'a>(bytes: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
+pub(crate) fn token<'a>(bytes: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
     skip_space(bytes, at);
     let start = *at;
     while bytes

@@ -15,7 +15,16 @@
 #  10. a case that must keep something, without its keep file, fails the run;
 #  11. a problem of the verifier that the manifest does not name for an `outside` case fails the run;
 #  12. a sandbox other than the one of the system fails the run;
-#  13. a manifest with an empty rule, or with no-needles and no rule, is refused.
+#  13. a manifest with an empty rule, or with no-needles and no rule, is refused, each with its
+#      own message;
+#  14. a run.txt that does not name the platform, or the sandbox, fails the run;
+#  15. a keep file that the manifest does not name, and a keep file with an empty text, fail the run;
+#  16. a self-check of the engine that calls clean a file in which the verifier finds a leak (the
+#      differential rule), and a saved file without a self-check, fail the run;
+#  17. an exit 2 of the verifier without a PROBLEM line, and an `outside` case whose named problems
+#      do not all appear (with exit 2 or exit 0), fail the run;
+#  18. a run without the passthrough folder of a system fails with --require-mode passthrough, and
+#      CI runs the chain in passthrough and asks for it.
 #
 # usage: scripts/redaction-corpus/proofs.sh DIR
 #
@@ -54,17 +63,39 @@ for hidden in qpdf pdftotext pdftoppm pdfimages pdfinfo pdffonts pdf2txt.py reda
   echo "ok: without $hidden the run fails ($(tail -n 1 <<<"$out"))"
 done
 
-# 13. Findings that would let any leak pass.
-for bad in "rule:" "no-needles"; do
-  sed "s/^\(text-run\.plain\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t\).*/\1$bad/" "$here/manifest.tsv" >"$work/manifest.tsv"
-  grep -q "^text-run.plain.*$bad\$" "$work/manifest.tsv" || fail "the manifest could not be spoiled"
+# 13. Findings that would let any leak pass, each refused with its own message (any other exit 2,
+# such as a wrong argument, would not do).
+for spoil in "text-run.plain|rule:|'rule:' names no text" \
+  "text-run.plain|no-needles|a case that must leak names what the verifier must find" \
+  "own-simple|no-needles|no-needles needs a rule that the verifier must report"; do
+  IFS='|' read -r case bad message <<<"$spoil"
+  pattern="${case//./\\.}"
+  sed "s/^\($pattern\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t\).*/\1$bad/" "$here/manifest.tsv" >"$work/manifest.tsv"
+  grep -q "^$case	.*$bad\$" "$work/manifest.tsv" || fail "the manifest could not be spoiled for $case"
   set +e
   out=$("$python" "$here/check.py" --manifest "$work/manifest.tsv" "$dir" 2>&1)
   rc=$?
   set -e
-  [ "$rc" -eq 2 ] || fail "check.py took the finding $bad (exit $rc): $out"
-  echo "ok: the finding $bad is refused ($(tail -n 1 <<<"$out"))"
+  [ "$rc" -eq 2 ] || fail "check.py took the finding $bad of $case (exit $rc): $out"
+  grep -qF "$message" <<<"$out" || fail "the finding $bad of $case was refused for another reason: $out"
+  echo "ok: the finding $bad of $case is refused ($(tail -n 1 <<<"$out"))"
 done
+
+# 18. The passthrough run must be there for each system, and CI runs and asks for it.
+modes="$work/modes"
+mkdir -p "$modes"
+sed 's/^mode\t.*/mode\tredact/' "$dir/run.txt" >"$modes/run.txt"
+: >"$modes/results.tsv"
+set +e
+out=$("$python" "$here/check.py" --require-mode passthrough "$modes" 2>&1)
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "a run without passthrough passed --require-mode passthrough (exit $rc): $out"
+grep -q "no folder of the mode passthrough for " <<<"$out" || fail "the missing mode was not named: $out"
+ci="$here/../../.github/workflows/ci.yml"
+grep -q -- "--mode passthrough" "$ci" || fail "CI does not run the chain in passthrough"
+grep -q -- "--require-mode passthrough" "$ci" || fail "CI does not ask the check for the passthrough run"
+echo "ok: the passthrough run must be there, and CI runs it and asks for it"
 
 # 5. A tool of another version.
 set +e
@@ -106,11 +137,47 @@ rm "$copy/form-reused.compressed.keep.tsv"
 printf '%% not part of the file\n' >>"$copy/own-features.pdf"
 # 12: the engine reported less of a sandbox.
 sed -i 's/^sandbox\t.*/sandbox\tseccomp/' "$copy/run.txt"
+# 15: a keep file that the manifest does not name, and one with an empty text.
+printf '1\tLine 0\n' >"$copy/own-rtl.keep.tsv"
+printf '1\t \n' >"$copy/form-reused.objstm.keep.tsv"
+# 16: the self-check says clean where the verifier finds a leak, and one saved file has no self-check.
+sed -i 's/^\(text-kerned\.plain\t\([^\t]*\t\)\{3\}[^\t]*\)\t.*/\1\tclean/' "$copy/results.tsv"
+grep -q "^text-kerned.plain.*	clean$" "$copy/results.tsv" || fail "the self-check could not be spoiled"
+sed -i 's/^\(text-inside-run\.plain\t\([^\t]*\t\)\{3\}[^\t]*\)\t.*/\1/' "$copy/results.tsv"
+# 14: two more folders of one case each, whose run.txt lacks the platform or the sandbox; their
+# other cases are absent (red, and quick).
+for what in platform sandbox; do
+  mkdir -p "$work/no-$what/inputs"
+  grep -v "^$what	" "$dir/run.txt" >"$work/no-$what/run.txt"
+  grep "^own-features	" "$dir/results.tsv" >"$work/no-$what/results.tsv"
+  cp "$dir/own-features.pdf" "$dir/own-features.json" "$work/no-$what/"
+  cp "$dir/inputs/own-features.pdf" "$work/no-$what/inputs/"
+done
+# 17: a verifier that gives exit 2 without a word on one hiding place, and on the outside case of
+# one of the extra folders names only one of the problems the manifest pins for it.
+wrapper="$work/bin-wrapper/redaction-verify"
+mkdir -p "$(dirname "$wrapper")"
+cat >"$wrapper" <<EOF
+#!/usr/bin/env bash
+for last; do :; done
+case "\$last" in
+  */text-type3.plain.pdf) echo "spoiled on purpose" >&2; exit 2 ;;
+  */no-platform/own-features.pdf) echo "PROBLEM canonical profile: an action of the type Launch"; exit 2 ;;
+  */no-sandbox/own-features.pdf) exit 0 ;;
+esac
+exec "$verifier" "\$@"
+EOF
+chmod +x "$wrapper"
 set +e
-out=$("$python" "$here/check.py" "$copy" 2>&1)
+# The two small folders in a run of their own: their absent cases are red, and must not mix with
+# the cases of the copy.
+out2=$(REDACTION_VERIFY="$wrapper" "$python" "$here/check.py" "$work/no-platform" "$work/no-sandbox" 2>&1)
+rc2=$?
+out=$(REDACTION_VERIFY="$wrapper" "$python" "$here/check.py" "$copy" 2>&1)
 rc=$?
 set -e
 echo "$out" | grep -E "FAIL|exit 2" || true
+[ "$rc2" -eq 1 ] || fail "check.py passed the folders without a platform or a sandbox (exit $rc2)"
 [ "$rc" -eq 1 ] || fail "check.py passed spoiled outputs (exit $rc)"
 grep -q "FAIL own-simple: the verifier could not check it" <<<"$out" ||
   fail "exit 2 on a file of the app's own did not fail the run"
@@ -150,3 +217,24 @@ echo "ok: a problem the manifest does not name fails an outside case"
 grep -q "FAIL (run): the engine reported the sandbox 'seccomp'" <<<"$out" ||
   fail "a weaker sandbox did not fail the run"
 echo "ok: a sandbox other than the one of the system fails the run"
+grep -q "FAIL (run): run.txt does not name the platform" <<<"$out2" ||
+  fail "a run.txt without the platform did not fail the run"
+grep -q "FAIL (run): run.txt does not name the sandbox" <<<"$out2" ||
+  fail "a run.txt without the sandbox did not fail the run"
+echo "ok: a run.txt that does not name the platform or the sandbox fails the run"
+grep -q "FAIL own-rtl: a keep file that the manifest does not name" <<<"$out" ||
+  fail "a keep file without the keep token did not fail the run"
+grep -q "FAIL form-reused.objstm: the keep file has an empty text" <<<"$out" ||
+  fail "a keep file with an empty text did not fail the run"
+echo "ok: a keep file the manifest does not name, and an empty keep text, fail the run"
+grep -q "FAIL text-kerned.plain: the self-check of the engine calls clean a file in which the verifier finds a leak" <<<"$out" ||
+  fail "a clean self-check of a file the verifier finds a leak in did not fail the run"
+grep -q "FAIL text-inside-run.plain: the self-check of the engine did not run" <<<"$out" ||
+  fail "a saved file without a self-check did not fail the run"
+echo "ok: the differential rule holds, and a self-check must be there"
+grep -q "FAIL text-type3.plain: the verifier gave exit 2 without a PROBLEM line" <<<"$out" ||
+  fail "an exit 2 without a PROBLEM line was counted"
+# Both extra folders: one gives exit 2 with only one of the pinned problems, the other exit 0.
+[ "$(grep -c "FAIL own-features: a problem the manifest names did not appear" <<<"$out2")" -eq 2 ] ||
+  fail "an outside case whose named problems did not appear passed (with exit 2 or exit 0)"
+echo "ok: an exit 2 must name its problems, and an outside case must show all of those the manifest pins, whatever the exit"

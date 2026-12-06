@@ -540,6 +540,56 @@ impl Pass<'_, '_> {
         format!("{}stream {}", self.prefix, c.describe())
     }
 
+    /// The inline images of a stream (`BI` ... `ID` data `EI`): their data as stored and with
+    /// their filters undone are compared with the image needles like the data of an image stream.
+    /// `pdfimages`, the other way an image is hashed, writes a gray inline image as RGB (and has
+    /// been seen one sample off), so without this an image needle would miss an inline image.
+    fn inline_images(&mut self, doc: &Doc, data: &[u8], place: &str, offset: usize) {
+        let mut images: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        crate::content::for_each_op(data, &mut |op| {
+            if let Some((dict, image)) = op.inline {
+                images.push((dict.to_vec(), image.to_vec()));
+            }
+        });
+        for (n, (dict, image)) in images.iter().enumerate() {
+            let text = [b"<< ".as_slice(), dict, b" >>"].concat();
+            // The filters and their parameters (`/F`, `/DP` and the long names), as for a stream.
+            let spec = match crate::pdfobj::parse(&text, 0) {
+                Some((d @ Obj::Dict(_), _)) => carve::FilterSpec::from_obj(&d, doc),
+                _ => carve::FilterSpec {
+                    unreadable: true,
+                    ..carve::FilterSpec::default()
+                },
+            };
+            let decoded = carve::decode_spec(image, &spec);
+            let stored = crate::sha256_hex(image);
+            let undone = (decoded.problem.is_none() && decoded.stopped_at.is_none())
+                .then(|| crate::sha256_hex(&decoded.data));
+            if undone.is_none() && !self.image_needles.is_empty() {
+                self.rep.problem(format!(
+                    "images: inline image {} of {place} could not be decoded, so its samples were not compared with the image hashes",
+                    n + 1
+                ));
+            }
+            for (i, want) in &self.image_needles {
+                let how = if *want == stored {
+                    "as stored"
+                } else if undone.as_deref() == Some(*want) {
+                    "with filters undone"
+                } else {
+                    continue;
+                };
+                self.rep.hits.push(Hit {
+                    layer: Layer::Images,
+                    subject: Subject::Needle(*i),
+                    offset: Some(offset),
+                    location: format!("inline image {} of {place} {how}", n + 1),
+                    form: None,
+                });
+            }
+        }
+    }
+
     fn decode_data(&mut self, doc: &Doc, entry: Option<&Entry>, data: &[u8], place: &str) {
         if self.ctx.on(Layer::Decode) && crate::content::has_unsure_inline_image(data) {
             self.rep.problem(format!(
@@ -576,16 +626,16 @@ impl Pass<'_, '_> {
                 }
             }
         }
-        let pieces = textdec::pieces(data);
+        let Some(res) = self.resolvers.last() else {
+            return;
+        };
+        let pieces = textdec::pieces_in(doc, res, entry, data);
         if !pieces
             .iter()
             .any(|p| matches!(p, textdec::Piece::Show { .. }))
         {
             return;
         }
-        let Some(res) = self.resolvers.last() else {
-            return;
-        };
         let dec = textdec::decode(doc, res, entry, &pieces);
         let on = self.ctx.on(Layer::Decode);
         if on {
@@ -626,6 +676,22 @@ impl Pass<'_, '_> {
                 if !variant.cleared {
                     maybe.extend(r.possible);
                 }
+            }
+            // A phrase that runs from the end of one run or line to the start of another (a line
+            // or a column break, a word broken with a hyphen): a reader that joins the lines
+            // reads it.
+            let r = self.ctx.set.search_across_breaks(&variant.segments);
+            for h in r.hits {
+                found.insert(h.needle);
+                push(
+                    self.rep,
+                    Layer::Decode,
+                    &h,
+                    format!("{place}, read through its fonts (over a line or a column break)"),
+                );
+            }
+            if !variant.cleared {
+                maybe.extend(r.possible);
             }
         }
         if on {
@@ -684,8 +750,8 @@ impl Visitor for Pass<'_, '_> {
             }
         }
         if ctx.on(Layer::Images) && c.is_image && !self.image_needles.is_empty() {
-            let stored = carve::sha256_hex(c.raw);
-            let decoded = carve::sha256_hex(&c.decoded.data);
+            let stored = crate::sha256_hex(c.raw);
+            let decoded = crate::sha256_hex(&c.decoded.data);
             for (i, want) in &self.image_needles {
                 let how = if *want == stored {
                     "as stored"
@@ -702,6 +768,13 @@ impl Visitor for Pass<'_, '_> {
                     form: None,
                 });
             }
+        }
+        if ctx.on(Layer::Images)
+            && !c.is_image
+            && !self.image_needles.is_empty()
+            && c.decoded.stopped_at.is_none()
+        {
+            self.inline_images(c.doc, &c.decoded.data, &place, c.body_offset);
         }
         if (ctx.on(Layer::Decode) || ctx.on(Layer::Fonts))
             && !c.is_image
@@ -1033,7 +1106,7 @@ fn pdfimages(ctx: &Ctx, rep: &mut Report) -> Result<()> {
         let Some(payload) = pnm_payload(&bytes) else {
             continue;
         };
-        let hash = carve::sha256_hex(payload);
+        let hash = crate::sha256_hex(payload);
         for (i, want) in &wanted {
             if *want == hash {
                 rep.hits.push(Hit {

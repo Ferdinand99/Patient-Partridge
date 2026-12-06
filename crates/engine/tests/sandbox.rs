@@ -141,14 +141,20 @@ fn refused_with_permission_error(l: &str) -> bool {
 
 /// A TCP listener and a UDP socket on the same loopback port, both without waiting: something to
 /// connect to and something to send to.
+///
+/// TCP is bound first, on a port the system picks: it never hands out a port of the ranges it keeps
+/// for TCP (Windows reserves blocks of them, for Hyper-V and NAT). UDP is then bound on that port.
+/// The listeners of tries that failed stay open until the end, so that each try gets a new port.
 fn listeners() -> (TcpListener, UdpSocket) {
-    for _ in 0..100 {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let port = udp.local_addr().unwrap().port();
-        if let Ok(tcp) = TcpListener::bind(("127.0.0.1", port)) {
+    let mut tried: Vec<TcpListener> = Vec::new();
+    for _ in 0..500 {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        if let Ok(udp) = UdpSocket::bind(("127.0.0.1", port)) {
             tcp.set_nonblocking(true).unwrap();
             return (tcp, udp);
         }
+        tried.push(tcp);
     }
     panic!("no port that is free for both TCP and UDP");
 }
@@ -202,15 +208,18 @@ fn v6_listeners() -> Option<(TcpListener, UdpSocket, u16)> {
     if !cfg!(windows) {
         return None;
     }
-    for _ in 0..100 {
-        let Ok(udp) = UdpSocket::bind("[::1]:0") else {
+    // TCP first, as in `listeners`, and the failed tries kept open until the end.
+    let mut tried: Vec<TcpListener> = Vec::new();
+    for _ in 0..500 {
+        let Ok(tcp) = TcpListener::bind("[::1]:0") else {
             break;
         };
-        let port = udp.local_addr().unwrap().port();
-        if let Ok(tcp) = TcpListener::bind(("::1", port)) {
+        let port = tcp.local_addr().unwrap().port();
+        if let Ok(udp) = UdpSocket::bind(("::1", port)) {
             tcp.set_nonblocking(true).unwrap();
             return Some((tcp, udp, port));
         }
+        tried.push(tcp);
     }
     assert!(
         std::env::var_os("GITHUB_ACTIONS").is_none(),

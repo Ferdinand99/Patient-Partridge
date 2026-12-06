@@ -7,7 +7,11 @@ drawn with Poppler, and with PDFium as an extra signal in a helper process. Exit
 Poppler.
 
 The tool runs only in tests, in CI and on corpus runs. It is not part of the app and does not ship
-with it.
+with it. Its reading of PDF objects, streams, content and text through fonts, the roles of streams, the
+canonical profile (below), and the folded form
+in which texts are compared (NFKC, case folding, invisible characters), live in `crates/pdftext`, a
+pure Rust crate with no I/O that the engine's self-check uses too, so that the two judges read and
+compare text alike.
 
 ```
 redaction-verify --spec spec.json file.pdf
@@ -28,9 +32,9 @@ whatever the layers find; see "The canonical profile" below.
 
 The tool judges the output of the redaction engine in tests, CI and corpus runs, not any PDF. The
 engine saves with PDFium's full rewrite (`FPDF_SaveAsCopy`, no flags), so its files have one shape,
-and the profile is an allowlist of that shape (`src/canon.rs`). Every structure of the file must be
-on it; anything else is a problem (exit status 2, or 1 when a leak is found as well), also when it
-is harmless. The tests make files with PDFium itself, with the calls of the engine's save path, and
+and the profile is an allowlist of that shape (`crates/pdftext/src/canon.rs`, shared with the
+engine's self-check). Every structure of the file must be on it; anything else is a problem (exit
+status 2, or 1 when a leak is found as well), also when it is harmless. The tests make files with PDFium itself, with the calls of the engine's save path, and
 hold them to the profile (`tests/canon.rs`).
 
 - **The file.** The header, then the objects one after the other with only white space between them

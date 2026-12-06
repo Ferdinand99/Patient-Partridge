@@ -86,7 +86,9 @@ fn the_same_font_with_a_character_map_is_read() {
 
 #[test]
 fn text_in_such_a_font_that_is_too_short_to_hold_the_phrase_is_clean() {
-    let (names, shown) = fonts::type3_for(65, "Ola", numbered);
+    // One code that a font cannot map stands for at most eight characters (GAP_SPAN), fewer than
+    // the phrase has.
+    let (names, shown) = fonts::type3_for(65, "O", numbered);
     let r = cli(
         &type3_page(&names, &shown, true, None),
         Some(&spec()),
@@ -94,9 +96,9 @@ fn text_in_such_a_font_that_is_too_short_to_hold_the_phrase_is_clean() {
         &[],
     );
     assert_eq!(r.code, 0, "{}", r.out);
-    // Letters that are known and disagree with the phrase.
+    // Letters that are known and disagree with the phrase, two between each unknown code.
     let (names, shown) = fonts::type3_for(65, "Quarterly", |i, c| {
-        if i % 2 == 0 {
+        if i % 3 != 2 {
             c.to_string()
         } else {
             numbered(i, c)
@@ -124,7 +126,8 @@ fn one_unknown_code_may_be_a_ligature() {
         "{}",
         r.out
     );
-    let r = cli(&bytes, Some(r#"{"text":["Zxqkw"]}"#), &[], &[]);
+    // A phrase longer than one code can stand for (GAP_SPAN) whose letters are not around it.
+    let r = cli(&bytes, Some(r#"{"text":["Zxqkw Pmvtr"]}"#), &[], &[]);
     assert_eq!(r.code, 0, "{}", r.out);
 }
 
@@ -186,15 +189,17 @@ fn control_codes_of_a_latin_font_hide_nothing() {
 }
 
 #[test]
-fn another_reading_that_leaves_no_code_unmapped_makes_it_clean() {
+fn another_reading_that_leaves_no_code_unmapped_does_not_make_it_clean() {
     // Nine codes that StandardEncoding does not have and WinAnsi does, between two letters and
-    // the end of the phrase. A font without an encoding is read both ways.
+    // the end of the phrase. A font without an encoding is read both ways, and the gaps of the
+    // StandardEncoding reading are not cleared by the WinAnsi reading: either may be how the codes
+    // are meant, and a gap may hide the phrase.
     let mut string = b"xy".to_vec();
     string.extend(0x80..=0x88u8);
     string.extend(b"ann");
     let both = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
     let r = cli(&simple_font_page(both, &string), Some(&spec()), &[], &[]);
-    assert_eq!(r.code, 0, "{}", r.out);
+    assert_not_checked(&r, "may hold text #0");
     // With StandardEncoding named, there is no other reading: the codes may hide the phrase.
     let one = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /StandardEncoding >>";
     let r = cli(&simple_font_page(one, &string), Some(&spec()), &[], &[]);
@@ -391,7 +396,8 @@ fn a_map_into_the_private_use_area_is_could_not_check() {
         );
         assert_not_checked(&r, "behind codes that its fonts cannot map");
     }
-    // Text that is too short to hold the phrase hides nothing.
-    let r = cli(&pua_page("Ola", true), Some(&spec()), &[], &[]);
+    // Text that is too short to hold the phrase hides nothing (one code stands for at most eight
+    // characters).
+    let r = cli(&pua_page("O", true), Some(&spec()), &[], &[]);
     assert_eq!(r.code, 0, "{}", r.out);
 }

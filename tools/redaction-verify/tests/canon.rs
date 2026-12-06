@@ -1,5 +1,5 @@
-//! The canonical profile (`src/canon.rs`): exit status 0 is only for a file in the shape that the
-//! redaction engine writes, a full rewrite by PDFium.
+//! The canonical profile (`partridge_pdftext::canon`): exit status 0 is only for a file in the
+//! shape that the redaction engine writes, a full rewrite by PDFium.
 //!
 //! The positive cases are made by PDFium itself, through `pdfium-render` with the PDFium build of
 //! the app, with the calls of the engine's save path (`save_to_writer`, which is `FPDF_SaveAsCopy`

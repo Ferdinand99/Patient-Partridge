@@ -1268,11 +1268,15 @@ impl State {
                         }
                         assert!(!after.3, "a fill taken back marked the document");
                     }
-                    if let (Some(before), Some(after)) =
-                        (fields_before, self.page_fields(doc, page))
-                    {
-                        assert_eq!(after, before, "a fill taken back left the fields changed");
-                    }
+                    // The fields were listed to choose this one, so they can be listed before and
+                    // after: a listing that fails here would hide what the fill left, and is a
+                    // finding, not a skip.
+                    let before = fields_before
+                        .expect("the fields of the page could not be listed before the fill");
+                    let after = self.page_fields(doc, page).expect(
+                        "the fields of the page could not be listed after a fill was taken back",
+                    );
+                    assert_eq!(after, before, "a fill taken back left the fields changed");
                 }
                 // The same, when it could not be taken back: the document must say so, so that
                 // the app writes it to a new file and not over its own.

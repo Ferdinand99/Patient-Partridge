@@ -819,3 +819,94 @@ fn a_file_changed_before_the_first_change_refuses_the_change_and_keeps_both_file
     }
     assert_eq!(fs::read(&path).unwrap(), theirs);
 }
+
+// ---- step 4b: the self-check of a save that removed something ----------------------------------
+
+fn needle_spec(text: &str) -> partridge_engine_client::CheckSpec {
+    partridge_engine_client::CheckSpec {
+        needles: vec![partridge_engine_client::Needle::text(
+            partridge_engine_client::NeedleKind::Text,
+            text,
+        )],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_checked_save_puts_a_clean_file_in_place() {
+    let dir = Dir::new("checked-clean");
+    let source = dir.write("in.pdf", &kit::simple_pdf(2));
+    let target = dir.0.join("out.pdf");
+    let pool = pool();
+    let (handle, _) = pool.open(&text(&source), None).unwrap();
+    pool.save_as_checked(
+        handle,
+        &target,
+        SaveOptions::default(),
+        &needle_spec("a phrase that is in no file"),
+    )
+    .unwrap();
+    assert!(target.exists());
+    pool.close(handle);
+}
+
+#[test]
+fn a_checked_save_that_finds_what_must_be_gone_writes_nothing() {
+    // The demo text of the kit is on the page: the check finds it, and the new file is not used.
+    let dir = Dir::new("checked-found");
+    let source = dir.write("in.pdf", &kit::simple_pdf(1));
+    let target = dir.0.join("out.pdf");
+    let pool = pool();
+    let (handle, _) = pool.open(&text(&source), None).unwrap();
+    let words = kit::demo_content(1, 612, 792);
+    let line = words
+        .split('(')
+        .nth(1)
+        .and_then(|s| s.split(')').next())
+        .expect("a line of text in the demo content")
+        .to_owned();
+    let err = save_error(pool.save_as_checked(
+        handle,
+        &target,
+        SaveOptions::default(),
+        &needle_spec(&line),
+    ));
+    match &err {
+        SaveError::RedactionLeft(findings) => assert!(!findings.is_empty()),
+        other => panic!("expected the self-check to refuse the file, got {other:?}"),
+    }
+    assert_eq!(err.code(), "save_redaction_left");
+    // Neither the message nor the code holds what was looked for.
+    assert!(!err.to_string().contains(&line));
+    assert!(!format!("{err:?}").contains(&line));
+    assert!(!target.exists());
+    assert_eq!(dir.names(), vec!["in.pdf".to_string()]);
+    pool.close(handle);
+}
+
+#[test]
+fn a_checked_save_that_could_not_be_checked_writes_nothing() {
+    // A region on a page the file does not have cannot be checked: the save fails closed.
+    let dir = Dir::new("checked-unchecked");
+    let source = dir.write("in.pdf", &kit::simple_pdf(1));
+    let target = dir.0.join("out.pdf");
+    let pool = pool();
+    let (handle, _) = pool.open(&text(&source), None).unwrap();
+    let spec = partridge_engine_client::CheckSpec {
+        regions: vec![partridge_engine_client::CheckRegion {
+            page: 7,
+            rect: [10.0, 10.0, 20.0, 20.0],
+            fill: [0, 0, 0],
+        }],
+        ..Default::default()
+    };
+    let err = save_error(pool.save_as_checked(handle, &target, SaveOptions::default(), &spec));
+    assert_eq!(
+        err,
+        SaveError::RedactionUnchecked(partridge_engine_client::Unchecked::Region)
+    );
+    assert_eq!(err.code(), "save_redaction_unchecked");
+    assert!(!target.exists());
+    assert_eq!(dir.names(), vec!["in.pdf".to_string()]);
+    pool.close(handle);
+}

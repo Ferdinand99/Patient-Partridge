@@ -266,7 +266,8 @@ impl Walk<'_> {
             .iter()
             .filter_map(Value::as_str)
             .filter_map(|s| s.strip_prefix('/').or_else(|| s.strip_prefix("n:/")))
-            .filter_map(crate::fonts::glyph_char)
+            .filter_map(crate::fonts::glyph_chars)
+            .flatten()
             .collect();
         if !text.is_empty() {
             self.text(&text, &format!("{here} (the glyph names, read as text)"));

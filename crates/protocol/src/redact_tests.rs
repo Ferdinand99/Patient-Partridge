@@ -1,0 +1,385 @@
+//! Tests of the redaction messages: round trips, every cap at the cap and one past it, and the
+//! needles that never show.
+
+use crate::redact::*;
+use crate::{ProtocolError, Request, RequestBody, Response, ResponseBody};
+
+fn spec() -> CheckSpec {
+    CheckSpec {
+        scrub: ScrubSet::INFO.union(ScrubSet::ONE_REVISION),
+        needles: vec![
+            Needle::text(NeedleKind::Text, "Ola Nordmann"),
+            Needle::text(NeedleKind::Field, "Kari \u{e6}\u{f8}\u{e5} 4471"),
+            Needle {
+                kind: NeedleKind::ImageSha256,
+                bytes: vec![7; IMAGE_HASH_LEN],
+            },
+        ],
+        regions: vec![CheckRegion {
+            page: 2,
+            rect: [72.0, 400.5, 122.0, 450.0],
+            fill: [0, 0, 0],
+        }],
+    }
+}
+
+fn check(spec: CheckSpec) -> Request {
+    Request {
+        id: 31,
+        body: RequestBody::Redact(RedactRequest::Check { doc: 4, spec }),
+    }
+}
+
+fn checked(verdict: Verdict) -> Response {
+    Response {
+        id: 32,
+        body: ResponseBody::Redact(RedactResponse::Checked(verdict)),
+    }
+}
+
+#[test]
+fn a_check_round_trips_and_has_one_encoding() {
+    let request = check(spec());
+    let bytes = request.encode();
+    let back = Request::decode(&bytes).unwrap();
+    assert_eq!(back, request);
+    assert_eq!(back.encode(), bytes);
+    // The room made for the frame is all it needs: it never grows (and leaves no copy behind).
+    let RequestBody::Redact(r) = &request.body else {
+        unreachable!()
+    };
+    assert!(bytes.len() <= r.encoded_len());
+}
+
+#[test]
+fn every_verdict_round_trips() {
+    let all_findings: Vec<Finding> = Place::ALL
+        .iter()
+        .map(|p| Finding {
+            place: *p,
+            needle: Some(NeedleKind::Text),
+            count: 3,
+        })
+        .chain([Finding {
+            place: Place::Scrub,
+            needle: None,
+            count: u32::MAX,
+        }])
+        .collect();
+    let mut verdicts = vec![Verdict::Clean, Verdict::Found(all_findings)];
+    verdicts.extend(Unchecked::ALL.iter().map(|u| Verdict::CouldNotCheck(*u)));
+    for kind in NeedleKind::ALL {
+        verdicts.push(Verdict::Found(vec![Finding {
+            place: Place::Bytes,
+            needle: Some(kind),
+            count: 1,
+        }]));
+    }
+    for verdict in verdicts {
+        let response = checked(verdict);
+        let bytes = response.encode();
+        let back = Response::decode(bytes.clone()).unwrap();
+        assert_eq!(back, response);
+        assert_eq!(back.encode(), bytes);
+    }
+}
+
+#[test]
+fn a_finding_of_nothing_is_never_read_as_clean() {
+    let bytes = checked(Verdict::Found(Vec::new())).encode();
+    assert_eq!(
+        Response::decode(bytes).unwrap().body,
+        ResponseBody::Redact(RedactResponse::Checked(Verdict::CouldNotCheck(
+            Unchecked::BadStructure
+        )))
+    );
+    // A peer that writes "found, none" is refused, and so is a finding seen no times.
+    let mut bytes = checked(Verdict::Found(vec![Finding {
+        place: Place::Bytes,
+        needle: None,
+        count: 1,
+    }]))
+    .encode();
+    let at = 1 + 4 + 1;
+    bytes[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        Response::decode(bytes[..at + 4].to_vec()),
+        Err(ProtocolError::InvalidLength)
+    ));
+    let mut once = checked(Verdict::Found(vec![Finding {
+        place: Place::Bytes,
+        needle: None,
+        count: 1,
+    }]))
+    .encode();
+    let end = once.len();
+    once[end - 4..].copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        Response::decode(once),
+        Err(ProtocolError::InvalidLength)
+    ));
+}
+
+#[test]
+fn unknown_values_are_refused() {
+    let clean = checked(Verdict::Clean).encode();
+    let mut bad = clean.clone();
+    *bad.last_mut().unwrap() = 9;
+    assert!(matches!(
+        Response::decode(bad),
+        Err(ProtocolError::UnknownValue(9))
+    ));
+    let found = checked(Verdict::Found(vec![Finding {
+        place: Place::Image,
+        needle: Some(NeedleKind::ImageSha256),
+        count: 2,
+    }]))
+    .encode();
+    let place_at = found.len() - 6;
+    for (at, value) in [(place_at, 0u8), (place_at, 18), (place_at + 1, 8)] {
+        let mut bad = found.clone();
+        bad[at] = value;
+        assert!(
+            matches!(Response::decode(bad), Err(ProtocolError::UnknownValue(v)) if v == value),
+            "{value} at {at}"
+        );
+    }
+    let mut unchecked = checked(Verdict::CouldNotCheck(Unchecked::Pdfium)).encode();
+    *unchecked.last_mut().unwrap() = 0;
+    assert!(matches!(
+        Response::decode(unchecked),
+        Err(ProtocolError::UnknownValue(0))
+    ));
+}
+
+#[test]
+fn the_caps_hold_at_the_cap_and_one_past_it() {
+    // Needles: as many as the cap, and of the longest length.
+    let long = "x".repeat(MAX_NEEDLE_LEN);
+    let at_cap = CheckSpec {
+        needles: (0..MAX_NEEDLES)
+            .map(|_| Needle::text(NeedleKind::Text, &long))
+            .collect(),
+        ..CheckSpec::default()
+    };
+    let request = check(at_cap);
+    assert_eq!(Request::decode(&request.encode()).unwrap(), request);
+
+    // One needle too many: the encoder writes the cap, a decoder refuses a count past it.
+    let mut over = request.clone();
+    if let RequestBody::Redact(RedactRequest::Check { spec, .. }) = &mut over.body {
+        spec.needles
+            .push(Needle::text(NeedleKind::Text, "one more"));
+    }
+    let bytes = over.encode();
+    let decoded = Request::decode(&bytes).unwrap();
+    assert_eq!(decoded, request);
+    let count_at = 1 + 4 + 4 + 4;
+    let mut forged = bytes.clone();
+    forged[count_at..count_at + 4].copy_from_slice(&(MAX_NEEDLES as u32 + 1).to_le_bytes());
+    assert!(matches!(
+        Request::decode(&forged),
+        Err(ProtocolError::InvalidLength)
+    ));
+
+    // A needle one byte too long, an empty needle, a needle of blanks, text that is not UTF-8 and
+    // a hash of the wrong length are refused by the decoder and left out by the encoder.
+    for bad in [
+        Needle::text(NeedleKind::Text, &"y".repeat(MAX_NEEDLE_LEN + 1)),
+        Needle::text(NeedleKind::Text, ""),
+        Needle::text(NeedleKind::Text, " \n "),
+        Needle {
+            kind: NeedleKind::Field,
+            bytes: vec![0xff, 0xfe],
+        },
+        Needle {
+            kind: NeedleKind::ImageSha256,
+            bytes: vec![1; IMAGE_HASH_LEN - 1],
+        },
+    ] {
+        assert!(!bad.is_valid());
+        let mut raw = vec![120u8];
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.push(bad.kind as u8);
+        raw.extend_from_slice(&(bad.bytes.len() as u32).to_le_bytes());
+        raw.extend_from_slice(&bad.bytes);
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        assert!(Request::decode(&raw).is_err(), "{bad:?} was read");
+        let left_out = check(CheckSpec {
+            needles: vec![bad, Needle::text(NeedleKind::Text, "kept")],
+            ..CheckSpec::default()
+        });
+        let RequestBody::Redact(RedactRequest::Check { spec, .. }) =
+            Request::decode(&left_out.encode()).unwrap().body
+        else {
+            unreachable!()
+        };
+        assert_eq!(spec.needles.len(), 1);
+    }
+
+    // Regions: the cap, and one past it.
+    let region = CheckRegion {
+        page: 0,
+        rect: [0.0, 0.0, 10.0, 10.0],
+        fill: [255, 255, 255],
+    };
+    let at_cap = check(CheckSpec {
+        regions: vec![region; MAX_CHECK_REGIONS],
+        ..CheckSpec::default()
+    });
+    assert_eq!(Request::decode(&at_cap.encode()).unwrap(), at_cap);
+    let over = check(CheckSpec {
+        regions: vec![region; MAX_CHECK_REGIONS + 1],
+        ..CheckSpec::default()
+    });
+    assert_eq!(Request::decode(&over.encode()).unwrap(), at_cap);
+    let mut forged = at_cap.encode();
+    let count_at = 1 + 4 + 4 + 4 + 4;
+    forged[count_at..count_at + 4].copy_from_slice(&(MAX_CHECK_REGIONS as u32 + 1).to_le_bytes());
+    assert!(matches!(
+        Request::decode(&forged),
+        Err(ProtocolError::InvalidLength)
+    ));
+
+    // Findings: the cap, and one past it.
+    let finding = Finding {
+        place: Place::Stream,
+        needle: Some(NeedleKind::Text),
+        count: 1,
+    };
+    let at_cap = checked(Verdict::Found(vec![finding; MAX_FINDINGS]));
+    assert_eq!(Response::decode(at_cap.encode()).unwrap(), at_cap);
+    let over = checked(Verdict::Found(vec![finding; MAX_FINDINGS + 1]));
+    assert_eq!(Response::decode(over.encode()).unwrap(), at_cap);
+    let mut forged = at_cap.encode();
+    forged[6..10].copy_from_slice(&(MAX_FINDINGS as u32 + 1).to_le_bytes());
+    assert!(matches!(
+        Response::decode(forged),
+        Err(ProtocolError::InvalidLength)
+    ));
+}
+
+#[test]
+fn a_region_that_is_not_a_box_is_refused() {
+    for rect in [
+        [10.0, 0.0, 10.0, 5.0],
+        [0.0, 5.0, 10.0, 5.0],
+        [10.0, 0.0, 0.0, 5.0],
+        [0.0, 0.0, f32::NAN, 5.0],
+        [0.0, 0.0, f32::INFINITY, 5.0],
+        [0.0, 0.0, 2.0e6, 5.0],
+    ] {
+        let region = CheckRegion {
+            page: 0,
+            rect,
+            fill: [0, 0, 0],
+        };
+        let mut raw = vec![120u8];
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&region.page.to_le_bytes());
+        for v in region.rect {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        raw.extend_from_slice(&region.fill);
+        assert!(Request::decode(&raw).is_err(), "{rect:?} was read");
+    }
+}
+
+#[test]
+fn a_spec_of_nothing_and_unknown_scrub_bits_are_refused() {
+    let nothing = check(CheckSpec::default()).encode();
+    assert!(matches!(
+        Request::decode(&nothing),
+        Err(ProtocolError::InvalidLength)
+    ));
+    assert_eq!(
+        ScrubSet::from_bits(ScrubSet::ALL.bits()),
+        Some(ScrubSet::ALL)
+    );
+    assert_eq!(ScrubSet::from_bits(ScrubSet::ALL.bits() + 1), None);
+    let mut forged = check(spec()).encode();
+    forged[9..13].copy_from_slice(&(ScrubSet::ALL.bits() + 1).to_le_bytes());
+    assert!(matches!(
+        Request::decode(&forged),
+        Err(ProtocolError::InvalidLength)
+    ));
+    // Each place of the scrub is a bit of its own, and the set of all is their union.
+    let places = [
+        ScrubSet::INFO,
+        ScrubSet::METADATA,
+        ScrubSet::OUTLINES,
+        ScrubSet::STRUCTURE,
+        ScrubSet::THUMBNAILS,
+        ScrubSet::PIECE_INFO,
+        ScrubSet::ATTACHMENTS,
+        ScrubSet::SCRIPTS,
+        ScrubSet::RICH_TEXT,
+        ScrubSet::FIELD_VALUES,
+        ScrubSet::ONE_REVISION,
+    ];
+    let mut all = ScrubSet::NONE;
+    for p in places {
+        assert_eq!(p.bits().count_ones(), 1);
+        assert!(!all.contains(p));
+        all = all.union(p);
+    }
+    assert_eq!(all, ScrubSet::ALL);
+}
+
+#[test]
+fn a_needle_never_shows_in_debug_and_its_frame_is_a_secret() {
+    let request = check(spec());
+    let shown = format!("{request:?} {:?}", spec().needles);
+    assert!(!shown.contains("Ola"));
+    assert!(!shown.contains("Kari"));
+    assert!(shown.contains("Needle(text, 12 bytes)"));
+    assert!(request.carries_secrets());
+    // A check of regions alone carries nothing secret.
+    let regions = check(CheckSpec {
+        regions: spec().regions,
+        ..CheckSpec::default()
+    });
+    assert!(!regions.carries_secrets());
+    // The names of the kinds, places and reasons are stable and distinct.
+    let mut names = std::collections::HashSet::new();
+    for n in NeedleKind::ALL.iter().map(|k| k.name()) {
+        assert!(names.insert(n));
+    }
+    let mut names = std::collections::HashSet::new();
+    for n in Place::ALL.iter().map(|k| k.name()) {
+        assert!(names.insert(n));
+    }
+    let mut names = std::collections::HashSet::new();
+    for n in Unchecked::ALL.iter().map(|k| k.name()) {
+        assert!(names.insert(n));
+    }
+}
+
+#[test]
+fn wiping_overwrites_every_byte() {
+    let mut bytes = b"Ola Nordmann".to_vec();
+    wipe_bytes(&mut bytes);
+    assert!(bytes.iter().all(|b| *b == 0));
+    assert_eq!(bytes.len(), 12);
+}
+
+#[test]
+fn a_truncated_check_is_refused_at_every_length() {
+    let bytes = check(spec()).encode();
+    for len in 0..bytes.len() {
+        assert!(Request::decode(&bytes[..len]).is_err(), "{len}");
+    }
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(matches!(
+        Request::decode(&longer),
+        Err(ProtocolError::TrailingBytes(1))
+    ));
+}

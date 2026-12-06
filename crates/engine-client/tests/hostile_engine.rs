@@ -345,3 +345,42 @@ fn the_time_of_the_check_is_held_to_what_the_protocol_takes() {
     assert!(client.signatures(doc.doc, -5).is_ok());
     assert!(client.signatures(doc.doc, i64::MAX).is_ok());
 }
+
+#[test]
+fn a_self_check_answer_is_passed_on_and_one_of_another_kind_stops_the_engine() {
+    use partridge_engine_client::{CheckSpec, Needle, NeedleKind, Unchecked, Verdict};
+    let spec = || CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Text, "Ola Nordmann")],
+        ..CheckSpec::default()
+    };
+    for (mode, want) in [
+        ("check-clean", Some(Verdict::Clean)),
+        (
+            "check-unchecked",
+            Some(Verdict::CouldNotCheck(Unchecked::UnknownFilter)),
+        ),
+    ] {
+        let client = client_with(mode, &[]);
+        let doc = client.open(&doc_path(), None).unwrap();
+        assert_eq!(client.self_check(doc.doc, spec()).ok(), want, "{mode}");
+    }
+    let client = client_with("check-found", &[]);
+    let doc = client.open(&doc_path(), None).unwrap();
+    assert!(matches!(
+        client.self_check(doc.doc, spec()),
+        Ok(Verdict::Found(f)) if f.len() == 1 && f[0].count == 3
+    ));
+    let client = client_with("check-wrong", &[]);
+    let doc = client.open(&doc_path(), None).unwrap();
+    assert_stopped(client.self_check(doc.doc, spec()), "self-check");
+    // A spec that looks for nothing is refused before anything is sent.
+    let client = client_with("check-clean", &[]);
+    let doc = client.open(&doc_path(), None).unwrap();
+    assert!(matches!(
+        client.self_check(doc.doc, CheckSpec::default()),
+        Err(ClientError::Engine {
+            code: ErrorCode::InvalidRequest,
+            ..
+        })
+    ));
+}

@@ -270,6 +270,11 @@ impl SourceGuard {
         }
     }
 
+    /// The whole file, once it is pinned (see [`SourceGuard::pin`]).
+    pub fn pinned_bytes(&self) -> Option<&[u8]> {
+        self.pinned.as_deref()
+    }
+
     /// The size of the file when the guard started to watch it.
     pub fn file_len(&self) -> u64 {
         self.len
