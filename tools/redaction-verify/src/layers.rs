@@ -540,6 +540,57 @@ impl Pass<'_, '_> {
         format!("{}stream {}", self.prefix, c.describe())
     }
 
+    /// The inline images of a stream (`BI` ... `ID` data `EI`): their data as stored and with
+    /// their filters undone are compared with the image needles like the data of an image stream.
+    /// `pdfimages`, the other way an image is hashed, writes a gray inline image as RGB (and has
+    /// been seen one sample off), so without this an image needle would miss an inline image.
+    fn inline_images(&mut self, data: &[u8], place: &str, offset: usize) {
+        let mut images: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        crate::content::for_each_op(data, &mut |op| {
+            if let Some((dict, image)) = op.inline {
+                images.push((dict.to_vec(), image.to_vec()));
+            }
+        });
+        for (n, (dict, image)) in images.iter().enumerate() {
+            let text = [b"<< ".as_slice(), dict, b" >>"].concat();
+            let filters: Vec<String> = match crate::pdfobj::parse(&text, 0) {
+                Some((d @ Obj::Dict(_), _)) => match d.get("F").or_else(|| d.get("Filter")) {
+                    Some(Obj::Name(f)) => vec![f.clone()],
+                    Some(Obj::Array(a)) => {
+                        a.iter().filter_map(Obj::name).map(str::to_owned).collect()
+                    }
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            let spec = carve::FilterSpec {
+                params: vec![carve::Params::default(); filters.len()],
+                names: filters,
+                unreadable: false,
+            };
+            let decoded = carve::decode_spec(image, &spec);
+            let stored = carve::sha256_hex(image);
+            let undone = (decoded.problem.is_none() && decoded.stopped_at.is_none())
+                .then(|| carve::sha256_hex(&decoded.data));
+            for (i, want) in &self.image_needles {
+                let how = if *want == stored {
+                    "as stored"
+                } else if undone.as_deref() == Some(*want) {
+                    "with filters undone"
+                } else {
+                    continue;
+                };
+                self.rep.hits.push(Hit {
+                    layer: Layer::Images,
+                    subject: Subject::Needle(*i),
+                    offset: Some(offset),
+                    location: format!("inline image {} of {place} {how}", n + 1),
+                    form: None,
+                });
+            }
+        }
+    }
+
     fn decode_data(&mut self, doc: &Doc, entry: Option<&Entry>, data: &[u8], place: &str) {
         if self.ctx.on(Layer::Decode) && crate::content::has_unsure_inline_image(data) {
             self.rep.problem(format!(
@@ -702,6 +753,13 @@ impl Visitor for Pass<'_, '_> {
                     form: None,
                 });
             }
+        }
+        if ctx.on(Layer::Images)
+            && !c.is_image
+            && !self.image_needles.is_empty()
+            && c.decoded.stopped_at.is_none()
+        {
+            self.inline_images(&c.decoded.data, &place, c.body_offset);
         }
         if (ctx.on(Layer::Decode) || ctx.on(Layer::Fonts))
             && !c.is_image

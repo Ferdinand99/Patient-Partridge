@@ -468,6 +468,33 @@ BT /F2 12 Tf 72 600 Td {} Tj ET
         format!(r#"{{"image_sha256":["{h}"]}}"#),
         Leak(&["images"]),
     ));
+    // An inline image is hashed from the content, as stored and with its filter undone: pdfimages
+    // writes a gray inline image as RGB, so its hash alone would miss the samples.
+    let gray = [20u8, 230, 230, 20, 120, 60, 60, 120, 9];
+    let hg = sha(&gray[..8]);
+    let mut inline = BENIGN.to_vec();
+    inline.extend_from_slice(b"q 72 0 0 36 72 400 cm BI /W 4 /H 2 /CS /G /BPC 8 ID ");
+    inline.extend_from_slice(&gray[..8]);
+    inline.extend_from_slice(b"\nEI Q\n");
+    v.push(case(
+        "a gray inline image",
+        Fx::new(&inline).build(),
+        format!(r#"{{"image_sha256":["{hg}"]}}"#),
+        Leak(&["images"]),
+    ));
+    let squeezed = flate(&gray[..8]);
+    let mut inline = BENIGN.to_vec();
+    inline.extend_from_slice(b"q 72 0 0 36 72 400 cm BI /W 4 /H 2 /CS /G /BPC 8 /F /Fl /L ");
+    inline.extend_from_slice(squeezed.len().to_string().as_bytes());
+    inline.extend_from_slice(b" ID ");
+    inline.extend_from_slice(&squeezed);
+    inline.extend_from_slice(b"\nEI Q\n");
+    v.push(case(
+        "a gray inline image compressed with Flate",
+        Fx::new(&inline).build(),
+        format!(r#"{{"image_sha256":["{hg}"]}}"#),
+        Leak(&["images"]),
+    ));
     // 4 x 4 gray: the left two columns are blank, the right two are not.
     let mut half = Vec::new();
     for row in 0..4u8 {
