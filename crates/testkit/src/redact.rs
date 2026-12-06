@@ -114,6 +114,9 @@ pub struct Marks {
     /// marked and must not be taken away with what was. Not part of the verifier's spec; the
     /// corpus check reads them (`<name>.keep.tsv`, see [`Marks::keep_tsv`]).
     pub keep: Vec<(u32, String)>,
+    /// Images (SHA-256 of their samples) that must stay in the file: drawn where they were not
+    /// marked.
+    pub keep_images: Vec<String>,
 }
 
 impl Marks {
@@ -142,16 +145,30 @@ impl Marks {
     }
 
     fn keep(mut self, page: u32, text: &str) -> Marks {
+        assert!(
+            !text.trim().is_empty(),
+            "a text that must stay is not empty"
+        );
         self.keep.push((page, text.to_owned()));
         self
     }
 
-    /// The texts that must stay, one line each: the page, a tab, the text. Empty when there are none.
+    /// An image (the SHA-256 of its samples) that was not marked everywhere and must stay where it
+    /// was not marked.
+    fn keep_image(mut self, samples: &[u8]) -> Marks {
+        self.keep_images.push(sha256_hex(samples));
+        self
+    }
+
+    /// What must stay, one line each: a page, a tab and a text, or `image`, a tab and the SHA-256
+    /// of an image's samples. Empty when nothing must.
     pub fn keep_tsv(&self) -> String {
-        self.keep
+        let texts = self
+            .keep
             .iter()
-            .map(|(page, text)| format!("{page}\t{text}\n"))
-            .collect()
+            .map(|(page, text)| format!("{page}\t{text}\n"));
+        let images = self.keep_images.iter().map(|hex| format!("image\t{hex}\n"));
+        texts.chain(images).collect()
     }
 
     /// The marks as a spec of the redaction verifier (`redaction-verify --spec`): the needles by
@@ -1937,8 +1954,11 @@ fn image_reused() -> Doc {
     );
     d.page(&three_lines("q 128 0 0 128 72 380 cm /Im1 Do Q\n"), "", &xo);
     // Only the first placement is marked: the image is no needle of the whole file, and the other
-    // placements must stay.
-    d.marks = Marks::default().region(1, [100.0, 408.0, 172.0, 480.0]);
+    // placements must stay, so the image itself stays in the file (the marked placement gets a
+    // copy of its own).
+    d.marks = Marks::default()
+        .region(1, [100.0, 408.0, 172.0, 480.0])
+        .keep_image(&cross(20, 230));
     d
 }
 
@@ -2090,6 +2110,7 @@ struct Doc {
     next: u32,
     pages: Vec<u32>,
     helvetica: Option<u32>,
+    font_program: Option<u32>,
     catalog_extra: String,
     info: Option<String>,
     /// An object of the document that is the Info dictionary (instead of `info`).
@@ -2112,6 +2133,7 @@ impl Doc {
             next: 3,
             pages: Vec::new(),
             helvetica: None,
+            font_program: None,
             catalog_extra: String::new(),
             info: None,
             info_object: None,
@@ -2198,11 +2220,18 @@ impl Doc {
     }
 
     /// As [`Doc::type0`], with the `ToUnicode` map given.
+    ///
+    /// The font carries a program, so that every reader can draw the page (a reader that has to
+    /// find a font of its own for glyph codes refuses, and the verifier could not check the page):
+    /// the signature font of the app ([`EMBEDDED_TTF`], SIL Open Font License 1.1). Its glyphs are
+    /// not the letters the codes stand for; the codes reach the text through `ToUnicode`, which is
+    /// all the hiding places of these cases need.
     fn type0_with_map(&mut self, base: &str, cmap: &str, vertical: bool) -> u32 {
         let map = self.stream("", cmap.as_bytes());
+        let program = self.font_program();
         let descriptor = self.dict(&format!(
             "<< /Type /FontDescriptor /FontName /{base} /Flags 4 /FontBBox [-100 -200 1000 900] \
-             /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >>"
+             /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 /FontFile2 {program} 0 R >>"
         ));
         let cid = self.dict(&format!(
             "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{base} \
@@ -2214,6 +2243,16 @@ impl Doc {
             "<< /Type /Font /Subtype /Type0 /BaseFont /{base} /Encoding /{enc} \
              /DescendantFonts [{cid} 0 R] /ToUnicode {map} 0 R >>"
         ))
+    }
+
+    /// The stream of [`EMBEDDED_TTF`], made once per document.
+    fn font_program(&mut self) -> u32 {
+        if let Some(n) = self.font_program {
+            return n;
+        }
+        let n = self.stream(&format!("/Length1 {}", EMBEDDED_TTF.len()), EMBEDDED_TTF);
+        self.font_program = Some(n);
+        n
     }
 
     /// A Letter page with `content`, Helvetica as `/F1`, more fonts and resources.

@@ -9,6 +9,9 @@
 #   gone    the full rewrite of the save takes the secret out by itself: exit 0, or exit 2
 #           (counted); exit 1 fails the run
 #   refuse  the chain must decline the file (status refused)
+#   outside the verifier cannot vouch for the file (outside the canonical profile, a page too large
+#           to draw): exit 2 is counted when every problem it reports is one of the problem:
+#           items of the column finding; any other problem, or exit 1, fails; exit 0 passes
 # input: valid (qpdf --check must pass the input without a warning) or damaged (made broken on
 #   purpose; qpdf --check must not pass it).
 # chain: ok (a failure of the chain fails the run), or `may-fail: <reason>` (a failure of the chain
@@ -18,8 +21,11 @@
 #                         image-sha256; numbered in the order the verifier reads the spec: its keys
 #                         sorted, attachments, bookmarks, fields, image_sha256, metadata, text)
 #   <needle>#<i>@<text>   a hit of needle i whose place contains the text (the hiding place itself)
-#   rule:<text>           a rule hit that contains the text
-#   no-needles            no hit of any needle (the secret must be gone, a rule still fires)
+#   rule:<text>           a rule hit whose rule (not its place) contains the text
+#   no-needles            no hit of any needle (the secret must be gone, a rule still fires);
+#                         needs a rule: item
+#   problem:<text>        a problem the verifier may report for an `outside` expectation
+#   keep                  the case has texts or images that must stay (<name>.keep.tsv)
 #   -                     nothing (cases that are not expected to leak)
 #   Every needle of the spec must be named, unless the case says no-needles.
 # name	class	passthrough	redact	input	chain	finding
@@ -30,7 +36,7 @@ own-fonts	own	clean	clean	valid	ok	-
 own-rtl	own	clean	clean	valid	ok	-
 own-forms	own	clean	clean	valid	ok	-
 own-annotated	own	clean	clean	valid	ok	-
-own-features	own	outside	clean	valid	ok	-
+own-features	own	outside	clean	valid	ok	problem:an action of the type Launch;problem:an annotation of the subtype FileAttachment;problem:has /EmbeddedFiles;problem:has /EF (an attached file);problem:a stream that no structure of the profile explains
 own-signed	own	clean	clean	valid	ok	-
 text-run.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
 text-run.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
@@ -70,12 +76,12 @@ text-hidden-layer.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts
 text-hidden-layer.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
 form-once.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
 form-once.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-form-reused.plain	corpus	leak	clean	valid	ok	rule:text inside a redaction region
-form-reused.compressed	corpus	leak	clean	valid	ok	rule:text inside a redaction region
-form-reused.objstm	corpus	leak	clean	valid	ok	rule:text inside a redaction region
-form-reused.updated	corpus	leak	clean	valid	ok	rule:text inside a redaction region
-text-ligature.plain	corpus	leak	clean	valid	ok	text#0;rule:text inside a redaction region
-text-ligature.compressed	corpus	leak	clean	valid	ok	text#0;rule:text inside a redaction region
+form-reused.plain	corpus	leak	clean	valid	ok	rule:text inside a redaction region;keep
+form-reused.compressed	corpus	leak	clean	valid	ok	rule:text inside a redaction region;keep
+form-reused.objstm	corpus	leak	clean	valid	ok	rule:text inside a redaction region;keep
+form-reused.updated	corpus	leak	clean	valid	ok	rule:text inside a redaction region;keep
+text-ligature.plain	corpus	leak	clean	valid	ok	text#0;rule:text inside a redaction region;keep
+text-ligature.compressed	corpus	leak	clean	valid	ok	text#0;rule:text inside a redaction region;keep
 form-bbox-clipped.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
 form-bbox-clipped.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
 type3-shared.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
@@ -86,7 +92,7 @@ page-cropbox.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule
 page-cropbox.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
 page-userunit.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
 page-userunit.compressed	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-page-giant.plain	corpus	leak	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+page-giant.plain	corpus	leak	outside	valid	ok	text#0@read through its fonts;rule:text inside a redaction region;problem:the page is too large to render
 annot-freetext.plain	corpus	leak	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
 annot-freetext.compressed	corpus	leak	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
 annot-freetext.objstm	corpus	leak	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
@@ -115,10 +121,10 @@ field-choice-options.plain	corpus	leak	clean	valid	ok	field#0@/Opt[0]
 field-choice-options.compressed	corpus	leak	clean	valid	ok	field#0@/Opt[0]
 field-choice-options.objstm	corpus	leak	clean	valid	ok	field#0@/Opt[0]
 field-choice-options.updated	corpus	leak	clean	valid	ok	field#0@/Opt[0]
-field-checkbox.plain	corpus	leak	clean	valid	ok	field#0@/V
-field-checkbox.compressed	corpus	leak	clean	valid	ok	field#0@/V
-field-radio.plain	corpus	leak	clean	valid	ok	field#0@/V
-field-radio.compressed	corpus	leak	clean	valid	ok	field#0@/V
+field-checkbox.plain	corpus	leak	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
+field-checkbox.compressed	corpus	leak	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
+field-radio.plain	corpus	leak	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
+field-radio.compressed	corpus	leak	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
 field-pushbutton.plain	corpus	leak	clean	valid	ok	field#0@/MK /CA
 field-pushbutton.compressed	corpus	leak	clean	valid	ok	field#0@/MK /CA
 field-signature.plain	corpus	leak	clean	valid	ok	field#0@/Name
@@ -192,10 +198,10 @@ image-mirrored.plain	corpus	leak	clean	valid	ok	image-sha256#0;rule:the image in
 image-mirrored.compressed	corpus	leak	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
 image-in-form.plain	corpus	leak	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
 image-in-form.compressed	corpus	leak	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-in-pattern.plain	corpus	leak	clean	valid	ok	image-sha256#0;rule:x-ray render
-image-in-pattern.compressed	corpus	leak	clean	valid	ok	image-sha256#0;rule:x-ray render
-image-reused.plain	corpus	leak	clean	valid	ok	rule:the image inside a redaction region is not blank
-image-reused.compressed	corpus	leak	clean	valid	ok	rule:the image inside a redaction region is not blank
+image-in-pattern.plain	corpus	leak	outside	valid	ok	image-sha256#0;rule:x-ray render;problem:an image is drawn through the tiling pattern
+image-in-pattern.compressed	corpus	leak	outside	valid	ok	image-sha256#0;rule:x-ray render;problem:an image is drawn through the tiling pattern
+image-reused.plain	corpus	leak	clean	valid	ok	rule:the image inside a redaction region is not blank;keep
+image-reused.compressed	corpus	leak	clean	valid	ok	rule:the image inside a redaction region is not blank;keep
 image-jpx.plain	corpus	leak	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
 image-jpx.compressed	corpus	leak	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
 image-jbig2.plain	corpus	leak	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region

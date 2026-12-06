@@ -394,8 +394,10 @@ jobs:
   # run the redaction corpus (the hiding places and the app's own files, crates/testkit/src/redact.rs)
   # through the real engine in its sandbox and the save path of the app
   # (crates/engine-client/examples/redact_batch.rs), and keep what they wrote as artifacts; the job
-  # "Redaction outputs" judges them on Linux. There is no redaction engine yet: the chain saves each
-  # file as it is (mode passthrough), so the verifier must still find every hiding place.
+  # "Redaction outputs" judges them on Linux. This run is the mode passthrough: the chain saves each
+  # file as it is, so the verifier must still find every hiding place where it is. It stays after
+  # the redaction engine exists; the step that adds the redaction request adds a run in the mode
+  # redact next to it.
   redaction-outputs-make:
     name: Redaction outputs, made on ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -443,7 +445,8 @@ jobs:
             root=$(cygpath -m "$root")
           fi
           pdfium=$(ls -d vendor/pdfium/*/ | head -n 1)
-          "target/debug/examples/redact_batch$exe" --engine "$root/target/debug/partridge-engine$exe" \
+          "target/debug/examples/redact_batch$exe" --mode passthrough \
+            --engine "$root/target/debug/partridge-engine$exe" \
             --pdfium-dir "$root/${pdfium%/}" --out "$RUNNER_TEMP/redaction-outputs"
           cat "$RUNNER_TEMP/redaction-outputs/run.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

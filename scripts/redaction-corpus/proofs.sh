@@ -9,9 +9,13 @@
 #      run;
 #   5. a tool of another version than the pinned one fails the run, before anything is checked;
 #   6. a leak that is not the one the manifest names for the case fails the run;
-#   7. a text that was not marked and must stay, and is gone, fails the run;
+#   7. a text or an image that was not marked and must stay, and is gone, fails the run;
 #   8. a failure of the chain that the manifest does not allow fails the run;
-#   9. an input that qpdf does not pass fails the run.
+#   9. an input that qpdf does not pass fails the run;
+#  10. a case that must keep something, without its keep file, fails the run;
+#  11. a problem of the verifier that the manifest does not name for an `outside` case fails the run;
+#  12. a sandbox other than the one of the system fails the run;
+#  13. a manifest with an empty rule, or with no-needles and no rule, is refused.
 #
 # usage: scripts/redaction-corpus/proofs.sh DIR
 #
@@ -50,6 +54,18 @@ for hidden in qpdf pdftotext pdftoppm pdfimages pdfinfo pdffonts pdf2txt.py reda
   echo "ok: without $hidden the run fails ($(tail -n 1 <<<"$out"))"
 done
 
+# 13. Findings that would let any leak pass.
+for bad in "rule:" "no-needles"; do
+  sed "s/^\(text-run\.plain\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t\).*/\1$bad/" "$here/manifest.tsv" >"$work/manifest.tsv"
+  grep -q "^text-run.plain.*$bad\$" "$work/manifest.tsv" || fail "the manifest could not be spoiled"
+  set +e
+  out=$("$python" "$here/check.py" --manifest "$work/manifest.tsv" "$dir" 2>&1)
+  rc=$?
+  set -e
+  [ "$rc" -eq 2 ] || fail "check.py took the finding $bad (exit $rc): $out"
+  echo "ok: the finding $bad is refused ($(tail -n 1 <<<"$out"))"
+done
+
 # 5. A tool of another version.
 set +e
 out=$(REDACTION_TOOL_VERSIONS="qpdf=0" "$python" "$here/check.py" "$dir" 2>&1)
@@ -77,11 +93,19 @@ cp "$dir/own-simple.json" "$copy/text-run.compressed.json"
 cp "$dir/text-run.plain.pdf" "$copy/annot-link-uri.plain.pdf"
 # 7: a file without the texts that must stay, in the place of the shared form.
 cp "$dir/own-simple.pdf" "$copy/form-reused.plain.pdf"
+#    and a file without the image that must stay, in the place of the shared image.
+cp "$dir/text-run.plain.pdf" "$copy/image-reused.plain.pdf"
 # 8: the chain failed on a case that must not fail.
 sed -i 's/^\(image-jpeg\.plain\t[^\t]*\t[^\t]*\t\)saved\t.*/\1failed\topen: spoiled on purpose/' "$copy/results.tsv"
 grep -q "^image-jpeg.plain.*failed" "$copy/results.tsv" || fail "the results could not be spoiled"
 # 9: a cut input.
 head -c 300 "$dir/inputs/text-white.plain.pdf" >"$copy/inputs/text-white.plain.pdf"
+# 10: the keep file of a case that must keep something is gone.
+rm "$copy/form-reused.compressed.keep.tsv"
+# 11: another problem in a file that may only be outside the profile for its known reasons.
+printf '%% not part of the file\n' >>"$copy/own-features.pdf"
+# 12: the engine reported less of a sandbox.
+sed -i 's/^sandbox\t.*/sandbox\tseccomp/' "$copy/run.txt"
 set +e
 out=$("$python" "$here/check.py" "$copy" 2>&1)
 rc=$?
@@ -94,7 +118,10 @@ echo "ok: exit 2 on a file of the app's own fails the run"
 grep -q "exit 2 text-run.plain: could not check: " <<<"$out" ||
   fail "exit 2 on a hiding place was not listed with its reason"
 ! grep -q "FAIL text-run.plain" <<<"$out" || fail "exit 2 on a hiding place failed the run"
-grep -q " $((counted + 1)) could not be checked (counted)" <<<"$out" ||
+# text-run.plain is counted now; own-features, counted in the folder as it is, fails here (11).
+expected=$((counted + 1))
+grep -q "exit 2 own-features" <<<"$base" && expected=$((expected - 1))
+grep -q " $expected could not be checked (counted)" <<<"$out" ||
   fail "exit 2 on a hiding place was not counted"
 echo "ok: exit 2 on a hiding place is counted and listed with its reason"
 grep -q "FAIL text-run.compressed: the verifier calls a file clean that still holds its secret" <<<"$out" ||
@@ -103,12 +130,23 @@ echo "ok: a clean verdict on a file that must still hold its secret fails the ru
 grep -q "FAIL annot-link-uri.plain: the verifier found a leak, but not the one of this case" <<<"$out" ||
   fail "a leak that is not the one of the case did not fail the run"
 echo "ok: a leak that is not the one the manifest names fails the run"
-grep -q "FAIL form-reused.plain: a text that was not marked and must stay is gone" <<<"$out" ||
+grep -q "FAIL form-reused.plain: what was not marked and must stay is gone: page 1, page 2" <<<"$out" ||
   fail "a text that must stay was gone and the run did not fail"
-echo "ok: a text that must stay and is gone fails the run"
+grep -q "FAIL image-reused.plain: what was not marked and must stay is gone: an image" <<<"$out" ||
+  fail "an image that must stay was gone and the run did not fail"
+echo "ok: a text or an image that must stay and is gone fails the run"
 grep -q "FAIL image-jpeg.plain: the chain failed: open: spoiled on purpose" <<<"$out" ||
   fail "a failure of the chain did not fail the run"
 echo "ok: a failure of the chain that the manifest does not allow fails the run"
 grep -q "FAIL text-white.plain: qpdf --check does not pass the input" <<<"$out" ||
   fail "a damaged input did not fail the run"
 echo "ok: an input that qpdf does not pass fails the run"
+grep -q "FAIL form-reused.compressed: the manifest says something must stay, but the keep file is missing" <<<"$out" ||
+  fail "a missing keep file did not fail the run"
+echo "ok: a missing keep file fails the run"
+grep -q "FAIL own-features: a problem the manifest does not name" <<<"$out" ||
+  fail "an unexpected problem of an outside case did not fail the run"
+echo "ok: a problem the manifest does not name fails an outside case"
+grep -q "FAIL (run): the engine reported the sandbox 'seccomp'" <<<"$out" ||
+  fail "a weaker sandbox did not fail the run"
+echo "ok: a sandbox other than the one of the system fails the run"

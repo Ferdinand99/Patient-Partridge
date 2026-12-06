@@ -65,16 +65,22 @@ def fail(msg, code=2):
 def parse_finding(text):
     """The requirements of the finding column: a list of (kind, a, b). Tokens are separated by
     `;`: `<needle>#<i>` (a hit of that needle), `<needle>#<i>@<text>` (a hit whose place contains
-    the text), `rule:<text>` (a rule hit that contains the text), `no-needles` (no needle hit at
-    all), `-` (nothing)."""
+    the text), `rule:<text>` (a rule hit whose rule contains the text), `no-needles` (no needle hit
+    at all), `problem:<text>` (a problem of the verifier that may be there), `keep` (the case has
+    texts or images that must stay), `-` (nothing)."""
     out = []
     for token in (t.strip() for t in text.split(";")):
         if token in ("", "-"):
             continue
         if token == "no-needles":
             out.append(("none", None, None))
-        elif token.startswith("rule:"):
-            out.append(("rule", token[5:], None))
+        elif token == "keep":
+            out.append(("keep", None, None))
+        elif token.startswith("rule:") or token.startswith("problem:"):
+            kind, _, value = token.partition(":")
+            if not value.strip():
+                raise ValueError(f"{token!r} names no text")
+            out.append((kind, value, None))
         else:
             m = re.fullmatch(r"([a-z0-9-]+)#(\d+)(?:@(.+))?", token)
             if not m:
@@ -105,8 +111,13 @@ def read_manifest(path):
             finding = parse_finding(finding)
         except ValueError as e:
             fail(f"{path}:{n}: {e}")
-        if passthrough == "leak" and not finding:
+        kinds = {k for k, _, _ in finding}
+        if passthrough == "leak" and not kinds & {"needle", "rule"}:
             fail(f"{path}:{n}: a case that must leak names what the verifier must find")
+        if "none" in kinds and "rule" not in kinds:
+            fail(f"{path}:{n}: no-needles needs a rule that the verifier must report")
+        if "outside" in (passthrough, redact) and "problem" not in kinds:
+            fail(f"{path}:{n}: a case that may be outside the profile names the problems it may have")
         if name in cases:
             fail(f"{path}:{n}: {name} twice")
         cases[name] = {"class": cls, "passthrough": passthrough, "redact": redact, "input": inp,
@@ -178,11 +189,15 @@ def missing_findings(out, spec, finding):
     needle_hits = [l for l in leaks if re.search(r" (\S+ #\d+) \[sha256 [0-9a-f]+\] at ", l)]
     lacking = []
     for kind, a, b in finding:
+        if kind in ("problem", "keep"):
+            continue
         if kind == "none":
             if needle_hits:
                 lacking.append("no needle hit (the verifier found one)")
         elif kind == "rule":
-            if not any("rule: " in l and a in l for l in leaks):
+            # The rule itself, not where it was found.
+            rules = [l.split("rule: ", 1)[1].split(" at ", 1)[0] for l in leaks if "rule: " in l]
+            if not any(a in r for r in rules):
                 lacking.append(f"rule {a!r}")
         else:
             hits = [l for l in needle_hits if f" {a} [sha256 " in l]
@@ -264,19 +279,35 @@ def check_case(d, name, m, mode, status, detail, verifier, logs):
 
     gone_texts = []
     keep_path = d / f"{name}.keep.tsv"
+    wants_keep = any(k == "keep" for k, _, _ in m["finding"])
+    if wants_keep and not keep_path.is_file():
+        return red("the manifest says something must stay, but the keep file is missing")
+    if keep_path.is_file() and not wants_keep:
+        return red("a keep file that the manifest does not name (add keep to its finding)")
     if keep_path.is_file():
-        for line in keep_path.read_text(encoding="utf-8").splitlines():
-            page, _, text = line.partition("\t")
-            krc, kout, _ = run(["pdftotext", "-raw", "-q", "-f", page, "-l", page, str(pdf), "-"])
-            if krc != 0 or fold(text) not in fold(kout):
-                gone_texts.append(f"page {page}")
+        lines = keep_path.read_text(encoding="utf-8").splitlines()
+        if not lines:
+            return red("the keep file is empty")
+        for line in lines:
+            where, _, what = line.partition("\t")
+            if not fold(what):
+                return red("the keep file has an empty text")
+            if where == "image":
+                # The image must still be in the file, where it was not marked.
+                krc, kout, _ = run([verifier, "--only", "carve,images", "--image-sha256", what, str(pdf)])
+                if not re.search(r"^LEAK .* image-sha256 #0 \[sha256 ", kout, re.M):
+                    gone_texts.append("an image")
+                continue
+            krc, kout, _ = run(["pdftotext", "-raw", "-q", "-f", where, "-l", where, str(pdf), "-"])
+            if krc != 0 or fold(what) not in fold(kout):
+                gone_texts.append(f"page {where}")
 
     if rc not in (0, 1, 2):
         return red(f"the verifier did not finish (exit {rc}): {reason}")
     if not ok:
         return red("qpdf --check does not pass without warnings")
     if gone_texts:
-        return red("a text that was not marked and must stay is gone: " + ", ".join(gone_texts))
+        return red("what was not marked and must stay is gone: " + ", ".join(gone_texts))
     if failed_readers and (cls == "own" or expect in ("clean", "gone")):
         return red("a reader failed: " + "; ".join(f"{r}: {errors[r]}" for r in failed_readers))
     if expect == "clean":
@@ -288,14 +319,19 @@ def check_case(d, name, m, mode, status, detail, verifier, logs):
             return red("the verifier is clean but another reader still finds a text: " + ", ".join(seen))
         return row
     if expect == "outside":
-        # A file of the app's own that holds what the canonical profile leaves out (an engine
-        # requirement of a later step): exit 2 is listed with its reason, a leak fails.
+        # A file that holds what the verifier cannot vouch for (outside the canonical profile, a
+        # page too large to draw): exit 2 is listed with its reason, as long as every problem is
+        # one that the manifest names; any other problem, and a leak, fail.
         if rc == 1:
             return red("the verifier found a leak")
         if seen:
             return red("another reader finds a text of the spec: " + ", ".join(seen))
+        named = [a for k, a, _ in m["finding"] if k == "problem"]
+        others = [p for p in problems if not any(t in p for t in named)]
+        if others:
+            return red(f"a problem the manifest does not name: {others[0][:200]}")
         if rc == 2:
-            return counted(f"outside the canonical profile: {reason}")
+            return counted(f"could not check, as the manifest expects: {reason}")
         return row
     if expect == "gone":
         if rc == 1:
@@ -365,7 +401,7 @@ def main():
             rows.append({"name": "(run)", "class": "-", "expect": "-", "status": "-", "input": "",
                          "verifier": "", "qpdf": "", "readers": "", "verdict": "red",
                          "note": f"the folder is of {folder.group(1)}, but the run says {platform}"})
-        if SANDBOX.get(system) != run_txt.get("sandbox"):
+        if "platform" not in run_txt or "sandbox" not in run_txt or SANDBOX.get(system) != run_txt.get("sandbox"):
             rows.append({"name": "(run)", "class": "-", "expect": "-", "status": "-", "input": "",
                          "verifier": "", "qpdf": "", "readers": "", "verdict": "red",
                          "note": f"the engine reported the sandbox {run_txt.get('sandbox')!r}, "

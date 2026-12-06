@@ -56,19 +56,30 @@ which need the redaction request and belong to the steps that build it (7, then 
 When one placement of shared content (a form or an image drawn more than once) is marked, the
 engine redacts only that placement (a copy of the shared object for it) and leaves the others; the
 plan tells the person where else the content appears. So those cases name no needle for the whole
-file: the region says what must go, and the texts that must stay (`<name>.keep.tsv`) say what must
-not.
+file: the region says what must go, and `<name>.keep.tsv` says what must not: texts that must still
+be on a page, and images (by the hash of their samples) that must still be in the file. Today the
+image check sees only that the image is still there, not where it is drawn; a check of the drawing
+outside the regions comes with the redaction request.
+
+The glyph-code fonts of the corpus (two-byte codes, the ligature, CJK, Arabic) carry a font
+program, the signature font of the app (SIL Open Font License 1.1), so that every reader can draw
+those pages: without a program Poppler refuses to draw a page with glyph codes, and the verifier
+could not check it after any redaction. The glyphs drawn are not the letters; the text comes from
+`ToUnicode`.
 
 ## Modes and expectations
 
-The chain runs in one mode, which `run.txt` names:
+The chain runs in a mode (`redact_batch --mode`), which `run.txt` names:
 
-- **passthrough** (now): there is no redaction engine yet, so the chain opens and saves each file as
-  it is. PDFium's save writes the whole file again, which drops an older revision and objects that
-  nothing uses, and keeps everything else. So every hiding place but those must still hold its
-  secret, and the verifier must find it where it is.
-- **redact** (from the step that adds the redaction request to the engine): the chain sends the marks
-  to the engine before the save.
+- **passthrough**: the chain opens and saves each file as it is. PDFium's save writes the whole file
+  again, which drops an older revision and objects that nothing uses, and keeps everything else. So
+  every hiding place but those must still hold its secret, and the verifier must find it where it
+  is. This is the one run that shows that the verifier sees each hiding place, so CI keeps it for
+  good.
+- **redact**: the chain sends the marks to the engine before the save. The step that adds the
+  redaction request to the engine (step 7) makes this mode work and adds a second run per system
+  in CI, next to the passthrough run; the check judges each folder by the mode in its `run.txt`.
+  Until then the mode stops at once.
 
 `manifest.tsv` gives for each case and mode one of:
 
@@ -77,7 +88,7 @@ The chain runs in one mode, which `run.txt` names:
 | `clean` | the verifier gives exit 1 or 2, a reader other than the verifier still finds a text of the spec, a reader fails, or the chain did not save the file | |
 | `leak` | the verifier gives exit 0 (a clean verdict on a file that still holds its secret), or exit 1 without the findings that the column `finding` names | exit 2, with the reason the verifier gives |
 | `gone` | the verifier gives exit 1, another reader still finds the text, or a reader fails | exit 2 |
-| `outside` | the verifier gives exit 1, or another reader finds a text of the spec | exit 2 (the file holds what the canonical profile leaves out; a requirement of a later step) |
+| `outside` | the verifier gives exit 1, another reader finds a text of the spec, or the verifier reports a problem that the case does not name (`problem:` in the column `finding`) | exit 2 with only the named problems: the file holds what the canonical profile leaves out (own-features in passthrough, a requirement of the scrub), or what the verifier cannot draw (page-giant: a page too large to render) or follow (image-in-pattern: an image drawn through a tiling pattern), where failing closed is right |
 | `refuse` | the chain saved the file | |
 
 The column `finding` pins what the verifier must report while a case leaks: each needle of the
@@ -85,6 +96,8 @@ spec, in the place where the case hides it (`text#0@/ActualText`), or the rule o
 (`rule:soft mask inside a redaction region is not blank`). Passthrough is the one time the corpus
 can show that the verifier sees each hiding place; once the engine redacts, a verifier that has
 gone blind to one would give a clean verdict. The header of the manifest describes the syntax.
+
+A case marked `keep` must have its keep file, and no keep text may be empty.
 
 For every case: the input must pass `qpdf --check` without a warning, unless the manifest marks it
 damaged (then it must not pass). A failure of the chain fails the run, unless the manifest says
@@ -96,8 +109,8 @@ macOS `seatbelt`. A missing tool, or a tool of another version than the image pi
 (`REDACTION_TOOL_VERSIONS`), fails the run before anything is checked; so does a missing folder of
 outputs, and a folder whose `run.txt` names another system than its name.
 
-When the redaction engine can redact, its step changes the mode of `redact_batch.rs` and the check
-holds the outputs to the `redact` column; the step adds the differential rule of the plan then (the
+When the redaction engine can redact, the `redact` run holds the outputs to the `redact` column;
+its step adds the differential rule of the plan then (the
 self-check of the engine never says clean where the verifier gives exit 1), because the self-check
 does not exist before it. The other cross-checks of the plan (`pdfimages -list` and `-all`,
 `pdffonts`, `qpdf --json` and `--qdf` as checks of their own, and the damage outside the regions
@@ -114,7 +127,7 @@ of `tools/redaction-verify/Dockerfile`:
 ```sh
 node scripts/fetch-pdfium.mjs
 cargo build -p partridge-engine
-cargo run -p partridge-engine-client --example redact_batch -- \
+cargo run -p partridge-engine-client --example redact_batch -- --mode passthrough \
   --engine target/debug/partridge-engine --pdfium-dir vendor/pdfium/linux-x64 --out /tmp/redaction
 (cd tools/redaction-verify && cargo build --release --locked)
 export VERIFIER_PDFIUM_DIR=$PWD/vendor/pdfium/linux-x64

@@ -5,9 +5,10 @@
 //! them on Linux (`scripts/redaction-corpus/check.py`).
 //!
 //! ```text
-//! redact_batch --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]
+//! redact_batch --mode passthrough|redact --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]
 //! ```
 //!
+//! - `--mode`: what the chain does between opening and saving (below).
 //! - `--engine`: the engine program (`target/debug/partridge-engine`, built first).
 //! - `--pdfium-dir`: the folder with the PDFium library (`vendor/pdfium/<platform>`).
 //! - `--out`: where the results go: `<name>.pdf` (the saved file), `<name>.json` (the spec),
@@ -20,15 +21,16 @@
 //! or `failed` (an error on the way). The program fails when the engine has no sandbox or when no
 //! case could be run; whether each result is right is for the check, not for this program.
 //!
-//! # No redaction engine yet
+//! # Modes
 //!
-//! The redaction itself is built by later steps. Until then the chain runs in the mode
-//! `passthrough`: the file is opened and saved as it is, with nothing taken out. Every hiding place
-//! of the corpus therefore still holds its secret in the saved file, and the verifier must say so
-//! (exit 1, or 2 with a reason); a clean verdict on one of them would be a hole in the chain of
-//! checks. When the engine can redact, [`redact`] sends the marks to it, the mode becomes `redact`,
-//! and the expectations of `scripts/redaction-corpus/manifest.tsv` move to that mode. Nothing else
-//! here changes.
+//! - `passthrough`: the file is opened and saved as it is, with nothing taken out. Every hiding
+//!   place of the corpus therefore still holds its secret in the saved file, and the verifier must
+//!   find it where it is (the column `finding` of `scripts/redaction-corpus/manifest.tsv`). This
+//!   is the one run that shows that the verifier sees each hiding place, so CI keeps it after the
+//!   redaction engine exists.
+//! - `redact`: [`redact`] sends the marks to the engine before the save, and the outputs are held
+//!   to the column `redact` of the manifest. The redaction request is built by later steps; until
+//!   then this mode stops at once. CI adds a run in this mode next to the passthrough run.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -41,7 +43,20 @@ use partridge_engine_client::{
 use partridge_testkit::redact::{redaction_cases, Case, Marks};
 
 /// What the chain does between opening the file and saving it. See the module documentation.
-const MODE: &str = "passthrough";
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Passthrough,
+    Redact,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Passthrough => "passthrough",
+            Mode::Redact => "redact",
+        }
+    }
+}
 
 /// Why the chain did not save a case.
 enum Outcome {
@@ -51,15 +66,19 @@ enum Outcome {
     Failed(String),
 }
 
-/// Redacts the open document `handle` by `marks`. There is no redaction engine yet: the document is
-/// left as it is, so the save that follows writes the file as PDFium reads it (a full rewrite with
-/// nothing taken out). The later steps put the request to the engine here, and return
+/// Redacts the open document `handle` by `marks` in `mode`. In passthrough the document is left as
+/// it is, so the save that follows writes the file as PDFium reads it (a full rewrite with nothing
+/// taken out). The later steps put the request to the engine here for `Mode::Redact`, and return
 /// `Outcome::Refused` for a file the engine declines (an encrypted one, say).
-fn redact(_pool: &EnginePool, _handle: u64, _marks: &Marks) -> Result<(), Outcome> {
-    Ok(())
+fn redact(_pool: &EnginePool, _handle: u64, _marks: &Marks, mode: Mode) -> Result<(), Outcome> {
+    match mode {
+        Mode::Passthrough => Ok(()),
+        Mode::Redact => unreachable!("main refuses the mode redact until the engine can redact"),
+    }
 }
 
 struct Args {
+    mode: Mode,
     engine: PathBuf,
     pdfium: PathBuf,
     out: PathBuf,
@@ -67,6 +86,7 @@ struct Args {
 }
 
 fn args() -> Result<Args, String> {
+    let mut mode = None;
     let mut engine = None;
     let mut pdfium = None;
     let mut out = None;
@@ -79,10 +99,18 @@ fn args() -> Result<Args, String> {
             "--pdfium-dir" => pdfium = Some(PathBuf::from(value()?)),
             "--out" => out = Some(PathBuf::from(value()?)),
             "--only" => only = Some(value()?),
+            "--mode" => {
+                mode = Some(match value()?.as_str() {
+                    "passthrough" => Mode::Passthrough,
+                    "redact" => Mode::Redact,
+                    other => return Err(format!("unknown mode {other}")),
+                })
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
     Ok(Args {
+        mode: mode.ok_or("--mode is needed (passthrough or redact)")?,
         engine: engine.ok_or("--engine is needed")?,
         pdfium: pdfium.ok_or("--pdfium-dir is needed")?,
         out: out.ok_or("--out is needed")?,
@@ -97,6 +125,7 @@ fn error_text(e: &ClientError) -> String {
 
 /// Opens, redacts and saves one case. Returns the engine's sandbox when the file was opened.
 fn run_case(
+    mode: Mode,
     pool: &EnginePool,
     case: &Case,
     input: &Path,
@@ -112,7 +141,7 @@ fn run_case(
         }
     };
     let sandbox = pool.info(handle).ok().map(|i| i.sandbox);
-    let result = redact(pool, handle, &case.marks).and_then(|()| {
+    let result = redact(pool, handle, &case.marks, mode).and_then(|()| {
         // A redaction writes the file again, which breaks any signature it has: the app asks the
         // person first, and the corpus has said yes (a signed file of the kit, a signature field).
         let options = SaveOptions {
@@ -132,10 +161,18 @@ fn main() -> ExitCode {
         Ok(a) => a,
         Err(e) => {
             eprintln!("redact_batch: {e}");
-            eprintln!("usage: redact_batch --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]");
+            eprintln!(
+                "usage: redact_batch --mode passthrough|redact --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]"
+            );
             return ExitCode::from(2);
         }
     };
+    if args.mode == Mode::Redact {
+        eprintln!(
+            "redact_batch: the engine has no redaction request yet; the mode redact comes with it"
+        );
+        return ExitCode::from(2);
+    }
     let inputs = args.out.join("inputs");
     if let Err(e) = fs::create_dir_all(&inputs) {
         eprintln!("redact_batch: {}: {e}", inputs.display());
@@ -171,7 +208,7 @@ fn main() -> ExitCode {
             eprintln!("redact_batch: {}: {e}", case.name);
             return ExitCode::FAILURE;
         }
-        let (result, sandbox) = run_case(&pool, &case, &input, &output);
+        let (result, sandbox) = run_case(args.mode, &pool, &case, &input, &output);
         if let Some(s) = sandbox {
             if !sandbox_in_force(&s) {
                 eprintln!("redact_batch: the engine runs without a sandbox ({s})");
@@ -193,16 +230,18 @@ fn main() -> ExitCode {
         println!("{:<44} {status} {detail}", case.name);
         let _ = writeln!(
             results,
-            "{}\t{}\t{MODE}\t{status}\t{detail}",
+            "{}\t{}\t{}\t{status}\t{detail}",
             case.name,
-            case.class.name()
+            case.class.name(),
+            args.mode.name()
         );
         ran += 1;
     }
     let run = format!(
-        "platform\t{}-{}\nmode\t{MODE}\nsandbox\t{}\ncases\t{ran}\n",
+        "platform\t{}-{}\nmode\t{}\nsandbox\t{}\ncases\t{ran}\n",
         std::env::consts::OS,
         std::env::consts::ARCH,
+        args.mode.name(),
         sandboxes.join("; ")
     );
     if let Err(e) = fs::write(args.out.join("results.tsv"), results)
