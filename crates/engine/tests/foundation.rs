@@ -549,6 +549,37 @@ fn a_fill_that_clears_a_field_whose_name_decodes_alike_is_still_caught() {
     }
 }
 
+// ---- a new object can take the number of a reference to nothing (a fuzz finding) -------------
+
+/// PDFium gives an object that a fill makes the number after the last object it read: here the
+/// font it adds for a character that the font of the field cannot show. A reference of the file to
+/// that number points at nothing until then, and at the new object after it, so the fill changes
+/// the list of annotations of the page as well (`kit::forms_dangling_reference_pdf`). The fuzz
+/// target `engine_open_render` found it on a damaged form. The form has no action, so no copy was
+/// made to take the fill back from: the change is kept and the document marked.
+#[test]
+fn a_fill_whose_new_object_takes_a_reference_to_nothing_is_caught() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for dangling in [false, true] {
+        let doc = open(e, &kit::forms_dangling_reference_pdf(dangling), None).unwrap();
+        let _ = ask(e, RequestBody::FormInfo { doc });
+        let target = field(&fields(e, doc), "name");
+        let answer = fill(e, doc, &target, "typed \u{e5}");
+        if dangling {
+            assert_eq!(error_code(answer), ErrorCode::EditUnexpectedKept);
+            assert!(marks(e, doc).1);
+        } else {
+            assert!(
+                matches!(answer, ResponseBody::FormFields { .. }),
+                "{answer:?}"
+            );
+            assert!(!marks(e, doc).1);
+        }
+        ask(e, RequestBody::Close { doc });
+    }
+}
+
 // ---- resets and hides fired by a keystroke or a validation (review I2) ---------------------
 
 /// A form whose field `target` fires `action` on the event `event` (`K` or `V`), from the `/AA`

@@ -14,7 +14,7 @@
 #
 # Environment:
 #   DOCKER_CONTEXT      the Docker context to use (default: the current context)
-#   VERIFIER_IMAGE      the image name (default: redaction-verify:1)
+#   VERIFIER_IMAGE      the image name (default: redaction-verify:3)
 #   CONTAINER_PREFIX    prefix of the container names (default: redaction-verify)
 #   STEP                a word for the container name (default: test)
 #   RUN_LABELS          space separated key=value labels for the image build and the containers
@@ -24,7 +24,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 root="$(cd "$here/../.." && pwd)"
-image="${VERIFIER_IMAGE:-redaction-verify:1}"
+image="${VERIFIER_IMAGE:-redaction-verify:3}"
 prefix="${CONTAINER_PREFIX:-redaction-verify}"
 step="${STEP:-test}"
 

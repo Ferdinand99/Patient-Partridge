@@ -1590,6 +1590,12 @@ fn main() {
             kit::forms_kids_actions_pdf(Some("/K << /S /ResetForm >>"), kit::KidsParent::Absent),
         ),
         ("form_awkward_values", kit::forms_awkward_values_pdf()),
+        // A reference to the number that PDFium gives the next object it makes: a fill that adds a
+        // font takes it, and is caught as a change of more than the field.
+        (
+            "form_dangling_reference",
+            kit::forms_dangling_reference_pdf(true),
+        ),
         ("corrupt", kit::corrupt_pdf()),
     ];
     for (name, bytes) in pdfs {

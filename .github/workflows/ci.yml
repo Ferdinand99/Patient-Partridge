@@ -390,6 +390,130 @@ jobs:
       - name: Test
         run: cargo test --locked --no-fail-fast
 
+  # The redaction chain on each system (scripts/redaction-corpus/README.md). Linux, Windows and macOS
+  # run the redaction corpus (the hiding places and the app's own files, crates/testkit/src/redact.rs)
+  # through the real engine in its sandbox and the save path of the app
+  # (crates/engine-client/examples/redact_batch.rs), and keep what they wrote as artifacts; the job
+  # "Redaction outputs" judges them on Linux. This run is the mode passthrough: the chain saves each
+  # file as it is, so the verifier must still find every hiding place where it is. It stays after
+  # the redaction engine exists; the step that adds the redaction request adds a run in the mode
+  # redact next to it.
+  redaction-outputs-make:
+    name: Redaction outputs, made on ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-24.04
+          - name: windows
+            os: windows-latest
+          - name: macos
+            os: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: redaction-outputs-${{ matrix.name }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      # The download is checked against the checksum pinned in pdfium.lock.json before it is unpacked.
+      - name: Fetch PDFium
+        run: node scripts/fetch-pdfium.mjs
+      # The same switch as in the Rust job: the engine's empty root needs user namespaces.
+      - name: Allow user namespaces (Linux)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Build the engine and the batch
+        run: |
+          cargo build -p partridge-engine --locked
+          cargo build -p partridge-engine-client --example redact_batch --locked
+      - name: Run the corpus through the chain
+        run: |
+          exe=""
+          root=$(pwd)
+          if [ "$RUNNER_OS" = Windows ]; then
+            exe=.exe
+            root=$(cygpath -m "$root")
+          fi
+          pdfium=$(ls -d vendor/pdfium/*/ | head -n 1)
+          "target/debug/examples/redact_batch$exe" --mode passthrough \
+            --engine "$root/target/debug/partridge-engine$exe" \
+            --pdfium-dir "$root/${pdfium%/}" --out "$RUNNER_TEMP/redaction-outputs"
+          cat "$RUNNER_TEMP/redaction-outputs/run.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: redaction-outputs-${{ matrix.name }}
+          path: ${{ runner.temp }}/redaction-outputs
+          if-no-files-found: error
+          retention-days: 14
+
+  # Judges the outputs of the three systems with the redaction verifier, qpdf --check and two more
+  # readers of text (pdfminer.six and pdftotext), all pinned in the image of
+  # tools/redaction-verify/Dockerfile, against what scripts/redaction-corpus/manifest.tsv expects of
+  # each case. A missing tool, a file of the app's own that the verifier cannot check (exit 2) or
+  # finds a leak in, and a hiding place that it calls clean while the secret must still be there
+  # fail the job; an exit 2 on a hiding place is counted and listed with its reason. The last check
+  # step shows on spoiled copies that each of these happens.
+  redaction-outputs:
+    name: Redaction outputs
+    needs: redaction-outputs-make
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+      # The PDFium helper of the verifier's x-ray render loads the PDFium build of the engine.
+      - name: Fetch PDFium
+        run: node scripts/fetch-pdfium.mjs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: redaction-outputs-*
+          path: ${{ runner.temp }}/outputs
+      - name: Build the image with the pinned tools
+        run: docker build -t redaction-verify:ci - < tools/redaction-verify/Dockerfile
+      - name: Build the verifier
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_HOME=/w/.cargo-verify \
+            -e CARGO_TARGET_DIR=/w/target-verify -v "$GITHUB_WORKSPACE:/w" -w /w/tools/redaction-verify \
+            redaction-verify:ci cargo build --release --locked
+      - name: Check the outputs of Linux, Windows and macOS
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -e VERIFIER_PDFIUM_DIR=/w/vendor/pdfium/linux-x64 \
+            -e REDACTION_VERIFY=/w/target-verify/release/redaction-verify \
+            -v "$GITHUB_WORKSPACE:/w" -v "$RUNNER_TEMP/outputs:/o" redaction-verify:ci \
+            python3 /w/scripts/redaction-corpus/check.py --table /o/table.md \
+            /o/redaction-outputs-linux /o/redaction-outputs-windows /o/redaction-outputs-macos
+      - name: The check fails when it must
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -e VERIFIER_PDFIUM_DIR=/w/vendor/pdfium/linux-x64 \
+            -e REDACTION_VERIFY=/w/target-verify/release/redaction-verify \
+            -v "$GITHUB_WORKSPACE:/w" -v "$RUNNER_TEMP/outputs:/o" redaction-verify:ci \
+            bash /w/scripts/redaction-corpus/proofs.sh /o/redaction-outputs-linux
+      - name: Result table
+        if: always()
+        run: cat "$RUNNER_TEMP/outputs/table.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: redaction-check
+          path: ${{ runner.temp }}/outputs
+          retention-days: 14
+
   # The real window code in a real browser (Chromium), with the content security policy of the app
   # and a stand-in for the Rust side. See e2e/.
   browser:
