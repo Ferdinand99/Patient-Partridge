@@ -608,3 +608,23 @@ fn a_needle_in_a_file_is_never_called_clean_whatever_surrounds_it() {
         assert!(!scan(&file, &text_spec()).is_clean());
     }
 }
+
+#[test]
+fn a_string_of_content_in_utf_16_is_read_as_such() {
+    // A hex string with a byte order mark: only the reading of each string finds it (the joined
+    // text of a stream is read as PDFDocEncoding).
+    let hex: String = [0xFE, 0xFF]
+        .into_iter()
+        .chain(SECRET.encode_utf16().flat_map(|u| u.to_be_bytes()))
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let content = stream(
+        "/Filter /FlateDecode",
+        &kit::flate(format!("BT /F1 12 Tf <{hex}> Tj ET").as_bytes()),
+    );
+    only(
+        scan(&page_with(content, &[], ""), &text_spec()),
+        Place::Stream,
+    );
+}

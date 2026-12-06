@@ -385,3 +385,20 @@ fn every_hiding_place_of_the_corpus_is_seen_in_its_input() {
     }
     assert!(clean.is_empty(), "called clean: {clean:?}");
 }
+
+#[test]
+fn a_drawing_inside_a_form_under_the_box_is_found() {
+    // The form is placed by its matrix; the triangle inside it lies under the region.
+    let form = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100]",
+        b"0 0 1 rg 10 10 m 40 10 l 25 40 l f",
+    );
+    let content = format!("q 1 0 0 1 50 50 cm /F0 Do Q {BOX}");
+    assert_eq!(
+        places(&check(
+            &page(&content, "/XObject << /F0 5 0 R >>", &[form]),
+            region_spec()
+        )),
+        vec![Place::RegionDrawing]
+    );
+}

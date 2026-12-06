@@ -726,7 +726,12 @@ fn xml_entities(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        // The `;` is looked for in the bytes: a cut of the text at a fixed length could fall inside
+        // a character.
+        let Some(end) = rest.as_bytes()[..rest.len().min(12)]
+            .iter()
+            .position(|b| *b == b';')
+        else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -778,5 +783,15 @@ mod tests {
         assert!(text_forms(b"\x80 x").contains(&"\u{2022} x".to_string()));
         assert_eq!(percent_decode("Ola%20Nord+mann%zz"), "Ola Nord mann%zz");
         assert_eq!(xml_entities("O&#108;a &amp; &#x4E;ord"), "Ola & Nord");
+        // A character of several bytes after an `&` (found by the corpus: PDFium's XMP without its
+        // filter, read as text) is no place to cut the text.
+        assert_eq!(
+            xml_entities("a&bc\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}d"),
+            "a&bc\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}d"
+        );
+        assert_eq!(
+            xml_entities("&\u{e6}\u{e6}\u{e6}\u{e6}\u{e6}\u{e6};"),
+            "&\u{e6}\u{e6}\u{e6}\u{e6}\u{e6}\u{e6};"
+        );
     }
 }

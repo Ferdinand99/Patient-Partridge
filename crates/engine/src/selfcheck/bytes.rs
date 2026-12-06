@@ -173,9 +173,13 @@ impl Budget {
 /// digits in either case (a hex string, or hex text in a stream). Duplicates are dropped.
 fn encodings(text: &str) -> Vec<Secret> {
     let mut plain: Vec<Vec<u8>> = vec![text.as_bytes().to_vec()];
-    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut units: Vec<u16> = text.encode_utf16().collect();
     plain.push(units.iter().flat_map(|u| u.to_be_bytes()).collect());
     plain.push(units.iter().flat_map(|u| u.to_le_bytes()).collect());
+    for u in units.iter_mut() {
+        // SAFETY: `u` is a valid, aligned, exclusive reference to a `u16`.
+        unsafe { std::ptr::write_volatile(u, 0) };
+    }
     if let Some(l) = latin1(text) {
         plain.push(l);
     }
