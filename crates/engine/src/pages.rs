@@ -293,6 +293,31 @@ impl PageTools {
 /// the window would show only placeholders for them.
 pub(crate) const MAX_UNREADABLE_IN_A_ROW: u32 = 8;
 
+/// The limit above, and in a test build a value that a test can lower, to reach the refusal of a
+/// loop that runs on a document that has already been opened.
+#[cfg(debug_assertions)]
+static RUN_LIMIT_FOR_TESTS: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(MAX_UNREADABLE_IN_A_ROW);
+
+fn run_limit() -> u32 {
+    #[cfg(debug_assertions)]
+    {
+        RUN_LIMIT_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        MAX_UNREADABLE_IN_A_ROW
+    }
+}
+
+/// Test builds only: sets how many unreadable pages in a row end a loop (the default is
+/// [`MAX_UNREADABLE_IN_A_ROW`]). It holds for the whole process, so a test sets it back.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn set_unreadable_run_limit_for_tests(limit: u32) {
+    RUN_LIMIT_FOR_TESTS.store(limit, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// How long the lookups that fail may take in all, over a whole loop. This catches what the run
 /// limit does not: a tree where every other page is unreadable. It counts time spent on failures
 /// only, so a valid document of any size is not touched by it, and it is far above what the few
@@ -322,7 +347,7 @@ impl UnreadablePages {
     pub(crate) fn unreadable(&mut self, took: Duration) -> Result<(), Failure> {
         self.in_a_row += 1;
         self.spent = self.spent.saturating_add(took);
-        if self.in_a_row >= MAX_UNREADABLE_IN_A_ROW || self.spent >= UNREADABLE_BUDGET {
+        if self.in_a_row >= run_limit() || self.spent >= UNREADABLE_BUDGET {
             return fail(
                 ErrorCode::Corrupt,
                 "the page tree does not hold the pages it claims",

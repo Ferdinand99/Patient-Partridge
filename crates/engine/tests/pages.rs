@@ -3735,6 +3735,31 @@ fn a_few_pages_that_cannot_be_found_do_not_refuse_the_document() {
 }
 
 #[test]
+fn a_fingerprint_of_a_document_that_opened_is_refused_when_its_pages_run_out() {
+    // The run limit is lowered after the open, which is what a document that opened and then fails
+    // the same loop looks like (the time limit of the fingerprint is its own).
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            partridge_engine::pages::set_unreadable_run_limit_for_tests(8);
+        }
+    }
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let (doc, _file) = open_doc(e, &kit::broken_kids_pdf(83, 80, 280));
+    let _restore = Restore;
+    partridge_engine::pages::set_unreadable_run_limit_for_tests(2);
+    assert_eq!(
+        code_of(ask(e, RequestBody::Fingerprint { doc })),
+        ErrorCode::Corrupt
+    );
+    // The document is still there, and with the usual limit the same request answers in full.
+    partridge_engine::pages::set_unreadable_run_limit_for_tests(8);
+    let (pages, failed, _) = fingerprint(e, doc);
+    assert_eq!((pages, failed), (83, 3));
+}
+
+#[test]
 fn a_large_valid_document_still_opens_and_is_fingerprinted_in_full() {
     let mut guard = engine();
     let e = &mut guard.0;
