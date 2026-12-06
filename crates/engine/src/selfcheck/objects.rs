@@ -1,5 +1,6 @@
-//! The file as PDFium reads it: the text of every page, the contents of annotations and the values
-//! of fields, and what lies in the redacted regions.
+//! The file as PDFium reads it: the text of every page, the text of every page with its annotations
+//! flattened into it (in memory), the contents of annotations and the values of fields, and what
+//! lies in the redacted regions.
 //!
 //! The file is loaded from the bytes that are checked, not from the document the engine holds, so
 //! that what is checked is what was written. A region (in the page's default user space, less half
@@ -233,6 +234,95 @@ pub(crate) fn check(
         if !regions.is_empty() {
             objects(b, page, &regions, facts, report);
             render(b, page, &regions, report);
+        }
+        // SAFETY: the handles are open; they are closed once and forgotten.
+        unsafe {
+            if !doc.text.is_null() {
+                b.FPDFText_ClosePage(doc.text);
+            }
+            b.FPDF_ClosePage(doc.page);
+        }
+        doc.text = ptr::null_mut();
+        doc.page = ptr::null_mut();
+    }
+    if !needles.texts.is_empty() {
+        flattened(b, file, count, needles, report);
+    }
+}
+
+/// A further detector: the file loaded again, every page's annotations flattened into the page in
+/// memory (nothing is written back), and the page text of each flattened page searched for the
+/// needles. PDFium's page text does not read appearances; once flattened, it does, as a viewer that
+/// prints or flattens the file draws them. A flatten or a page text that fails is "could not
+/// check".
+fn flattened(
+    b: &dyn PdfiumLibraryBindings,
+    file: &[u8],
+    count: u32,
+    needles: &Needles,
+    report: &mut Report,
+) {
+    // SAFETY: the bytes outlive the document, which `Opened` closes before this returns.
+    let document = unsafe { b.FPDF_LoadMemDocument64(file, None) };
+    let mut doc = Opened {
+        b,
+        document,
+        page: ptr::null_mut(),
+        text: ptr::null_mut(),
+    };
+    if document.is_null() {
+        report.stop(Unchecked::Pdfium);
+        return;
+    }
+    for index in 0..count {
+        // SAFETY: the index is below the page count; the page is closed below.
+        let page = unsafe { b.FPDF_LoadPage(document, index as c_int) };
+        if page.is_null() {
+            report.stop(Unchecked::Pdfium);
+            continue;
+        }
+        // SAFETY: the page is open. 0 is FLAT_NORMALDISPLAY: the appearances a viewer shows.
+        let flat = unsafe { b.FPDFPage_Flatten(page, 0) };
+        // SAFETY: the page is open, and closed once.
+        unsafe { b.FPDF_ClosePage(page) };
+        match flat {
+            // FLATTEN_NOTHINGTODO: no annotation; the page text was read already.
+            2 => continue,
+            1 => {}
+            _ => {
+                report.stop(Unchecked::Pdfium);
+                continue;
+            }
+        }
+        // The flattened page, loaded again (its contents now draw the appearances).
+        // SAFETY: as above; `doc` closes the page and its text page.
+        let page = unsafe { b.FPDF_LoadPage(document, index as c_int) };
+        if page.is_null() {
+            report.stop(Unchecked::Pdfium);
+            continue;
+        }
+        doc.page = page;
+        // SAFETY: the page is open.
+        let text = unsafe { b.FPDFText_LoadPage(page) };
+        doc.text = text;
+        if text.is_null() {
+            report.stop(Unchecked::PageText);
+        } else {
+            let mut found = Report::default();
+            page_text(b, text, needles, &[], &mut found);
+            for ((place, kind), n) in found.found {
+                let place = if place == Place::PageText {
+                    Place::FlattenedText
+                } else {
+                    place
+                };
+                for _ in 0..n {
+                    report.found(place, kind);
+                }
+            }
+            if let Some(why) = found.stop {
+                report.stop(why);
+            }
         }
         // SAFETY: the handles are open; they are closed once and forgotten.
         unsafe {

@@ -317,10 +317,13 @@ pub enum Place {
     /// Text that a content stream shows, read through its fonts (ToUnicode, the simple encodings,
     /// `/Differences`), outside what PDFium reads as page text: appearances, forms, unused fonts.
     FontText = 16,
+    /// The text of a page as PDFium reads it once the annotations are flattened into the page (as
+    /// a viewer that prints or flattens draws them).
+    FlattenedText = 17,
 }
 
 impl Place {
-    pub const ALL: [Place; 16] = [
+    pub const ALL: [Place; 17] = [
         Place::Bytes,
         Place::Stream,
         Place::String,
@@ -337,6 +340,7 @@ impl Place {
         Place::Scrub,
         Place::Revision,
         Place::FontText,
+        Place::FlattenedText,
     ];
 
     pub fn from_u8(v: u8) -> Result<Place, ProtocolError> {
@@ -364,6 +368,7 @@ impl Place {
             Place::Scrub => "scrub",
             Place::Revision => "revision",
             Place::FontText => "font_text",
+            Place::FlattenedText => "flattened_text",
         }
     }
 }

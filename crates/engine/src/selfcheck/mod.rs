@@ -16,7 +16,8 @@
 //!   streams, the strings that content streams show and their inline images, the hashes of
 //!   images, the trailers, the revisions, and the places a scrub empties.
 //! - [`objects`]: the file as PDFium reads it (the reader the app and Chrome use): the text of
-//!   every page, the contents of annotations and fields, and the regions (no character, annotation,
+//!   every page (also with its annotations flattened into it, in memory), the contents of
+//!   annotations and fields, and the regions (no character, annotation,
 //!   drawing or image sample that is not the fill colour may meet a region, and the page drawn as
 //!   it is must show the fill colour there).
 //!
@@ -48,8 +49,8 @@ use pdfium_render::prelude::Pdfium;
 /// What the layers found, and the first reason one of them could not finish.
 #[derive(Debug, Default)]
 pub(crate) struct Report {
-    found: BTreeMap<(Place, Option<NeedleKind>), u32>,
-    stop: Option<Unchecked>,
+    pub(crate) found: BTreeMap<(Place, Option<NeedleKind>), u32>,
+    pub(crate) stop: Option<Unchecked>,
 }
 
 impl Report {
