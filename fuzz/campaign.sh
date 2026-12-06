@@ -12,6 +12,8 @@
 #                               volume, build the targets, start one detached container per lane
 #   fuzz/campaign.sh status     the state of every target: hours done, runs, findings
 #   fuzz/campaign.sh collect D  copy the findings, the status and the logs of the findings into D
+#   fuzz/campaign.sh restart L  start lane L (its spec, as in CAMPAIGN_LANES) again on HEAD; the
+#                               others go on
 #   fuzz/campaign.sh stop       remove the containers of the lanes (the volume stays)
 #   fuzz/campaign.sh loop OUT LANE   (inside a container) run one lane; LANE is target:hours,...
 #
@@ -190,31 +192,33 @@ settings() {
   env_in=(-e CARGO_HOME=/data/cargo -e CARGO_TARGET_DIR=/data/target)
 }
 
-start() {
-  settings
-  if [ -n "$(docker_cmd ps -q --filter "label=fuzz.campaign=$volume")" ]; then
-    echo "campaign: lanes of $volume are running; stop them first" >&2
-    exit 1
-  fi
+ensure_image() {
   if ! docker_cmd image inspect "$image" >/dev/null 2>&1; then
     docker_cmd build "${labels[@]}" --build-arg "TOOLCHAIN=$channel" -t "$image" - <"$here/Dockerfile"
   fi
   docker_cmd volume inspect "$volume" >/dev/null 2>&1 || docker_cmd volume create "${labels[@]}" "$volume" >/dev/null
+}
 
+# The committed sources of HEAD and PDFium into /data/src of the volume, so that a run is tied to
+# one commit. They go to a new folder that then takes the place of the old one in one step, so a
+# lane that goes on running reads whole sources. Corpus and results stay.
+copy_sources() {
   node "$root/scripts/fetch-pdfium.mjs" linux-x64 >&2
-  local commit
   commit=$(git -C "$root" rev-parse HEAD)
-  # The committed sources, so that a campaign is tied to one commit. Corpus and results stay.
   # Line ends as in the repository, whatever the settings of this checkout.
   git -C "$root" -c core.autocrlf=false -c core.eol=lf archive --format=tar HEAD |
     docker_cmd run --rm -i "${labels[@]}" --name "$prefix-copy-$$" -v "$volume:/data" "$image" \
-      sh -c 'rm -rf /data/src && mkdir -p /data/src /data/out && tar -x -C /data/src'
+      sh -c 'rm -rf /data/src.new /data/src.old && mkdir -p /data/src.new /data/out && tar -x -C /data/src.new'
   tar -C "$root/vendor/pdfium" -cf - linux-x64 |
     docker_cmd run --rm -i "${labels[@]}" --name "$prefix-pdfium-$$" -v "$volume:/data" "$image" \
-      sh -c "mkdir -p /data/src/vendor/pdfium && tar -x -C /data/src/vendor/pdfium && echo $commit > /data/out/commit.txt"
+      sh -c "mkdir -p /data/src.new/vendor/pdfium && tar -x -C /data/src.new/vendor/pdfium \
+        && { [ ! -d /data/src ] || mv /data/src /data/src.old; } && mv /data/src.new /data/src"
+}
 
+# Builds the targets of the lanes given.
+build_lanes() {
   local targets=() lane item
-  for lane in "${lanes[@]}"; do
+  for lane in "$@"; do
     IFS=',' read -r -a items <<<"$lane"
     for item in "${items[@]}"; do targets+=("${item%%:*}"); done
   done
@@ -222,18 +226,56 @@ start() {
     -v "$volume:/data" "${env_in[@]}" -e "CARGO_BUILD_JOBS=$build_cpus" -w /data/src/fuzz "$image" \
     sh -c 'cargo metadata --locked --format-version 1 >/dev/null && for t in "$@"; do cargo fuzz build "$t" || exit 1; done' \
     sh "${targets[@]}"
+}
 
-  local i=0 name
+# Starts lane number $1 with the spec $2.
+run_lane() {
+  local name="$prefix-lane$1-$$"
+  docker_cmd run -d "${labels[@]}" --label "fuzz.lane=$2" --label "fuzz.commit=$commit" --name "$name" \
+    --restart unless-stopped --cpus "${CAMPAIGN_CPUS:-2}" --memory "${CAMPAIGN_MEMORY:-6g}" --tmpfs /tmp \
+    -v "$volume:/data" "${env_in[@]}" -e "CAMPAIGN_SLICE_MIN=$slice_min" -e "CAMPAIGN_SLICE_MAX=$slice_max" \
+    -w /data/src/fuzz "$image" bash /data/src/fuzz/campaign.sh loop /data/out "$2" >/dev/null
+  echo "started $name on $commit: $2"
+}
+
+start() {
+  settings
+  if [ -n "$(docker_cmd ps -q --filter "label=fuzz.campaign=$volume")" ]; then
+    echo "campaign: lanes of $volume are running; stop them first, or restart one" >&2
+    exit 1
+  fi
+  ensure_image
+  copy_sources
+  build_lanes "${lanes[@]}"
+  local i=0 lane
   for lane in "${lanes[@]}"; do
     i=$((i + 1))
-    name="$prefix-lane$i-$$"
-    docker_cmd run -d "${labels[@]}" --label "fuzz.lane=$lane" --name "$name" --restart unless-stopped \
-      --cpus "${CAMPAIGN_CPUS:-2}" --memory "${CAMPAIGN_MEMORY:-6g}" --tmpfs /tmp \
-      -v "$volume:/data" "${env_in[@]}" -e "CAMPAIGN_SLICE_MIN=$slice_min" -e "CAMPAIGN_SLICE_MAX=$slice_max" \
-      -w /data/src/fuzz "$image" bash /data/src/fuzz/campaign.sh loop /data/out "$lane" >/dev/null
-    echo "started $name: $lane"
+    run_lane "$i" "$lane"
   done
-  echo "commit $commit; check with: fuzz/campaign.sh status"
+  echo "check with: fuzz/campaign.sh status"
+}
+
+# Starts one lane again on the sources of HEAD (a target of it changed); the other lanes go on.
+# The fuzzing time the lane had done stays counted: when the target changed, move its counters
+# away first (see docs/fuzzing.md).
+restart() {
+  settings
+  local lane=${1:?usage: campaign.sh restart LANE (as in CAMPAIGN_LANES)} i=0 n=0 l ids
+  for l in "${lanes[@]}"; do
+    i=$((i + 1))
+    [ "$l" = "$lane" ] && n=$i
+  done
+  [ "$n" -gt 0 ] || {
+    echo "campaign: $lane is not a lane of this campaign" >&2
+    exit 1
+  }
+  ids=$(docker_cmd ps -aq --filter "label=fuzz.campaign=$volume" --filter "label=fuzz.lane=$lane")
+  # shellcheck disable=SC2086
+  [ -n "$ids" ] && docker_cmd rm -f $ids >/dev/null
+  ensure_image
+  copy_sources
+  build_lanes "$lane"
+  run_lane "$n" "$lane"
 }
 
 # The image to read the volume with: the one the lanes run (the Dockerfile may have changed since),
@@ -250,9 +292,9 @@ helper_image() {
 
 status() {
   settings
-  docker_cmd ps -a --filter "label=fuzz.campaign=$volume" --format '{{.Names}}\t{{.Status}}\t{{.Label "fuzz.lane"}}'
+  docker_cmd ps -a --filter "label=fuzz.campaign=$volume" --format '{{.Names}}\t{{.Status}}\t{{.Label "fuzz.commit"}}\t{{.Label "fuzz.lane"}}'
   docker_cmd run --rm "${labels[@]}" --name "$prefix-status-$$" -v "$volume:/data" "$(helper_image)" \
-    sh -c 'cat /data/out/commit.txt 2>/dev/null; cat /data/out/status.txt 2>/dev/null; echo; echo findings:; cat /data/out/findings.txt 2>/dev/null || echo none'
+    sh -c 'cat /data/out/notes.txt 2>/dev/null; cat /data/out/status.txt 2>/dev/null; echo; echo findings:; cat /data/out/findings.txt 2>/dev/null || echo none'
 }
 
 collect() {
@@ -260,7 +302,7 @@ collect() {
   local dest=${1:?usage: campaign.sh collect DIR}
   mkdir -p "$dest"
   docker_cmd run --rm "${labels[@]}" --name "$prefix-collect-$$" -v "$volume:/data" "$(helper_image)" \
-    sh -c 'cd /data/out && touch findings.txt && mkdir -p artifacts counters && tar -cf - commit.txt status.txt findings.txt artifacts counters $(cut -f5 findings.txt | sed "s#^/data/out/##" | sort -u)' |
+    sh -c 'cd /data/out && touch findings.txt && mkdir -p artifacts counters && touch notes.txt && tar -cf - notes.txt status.txt findings.txt artifacts counters $(cut -f5 findings.txt | sed "s#^/data/out/##" | sort -u)' |
     tar -C "$dest" -xf -
   echo "collected into $dest"
 }
@@ -277,6 +319,7 @@ stop() {
 case "${1:-}" in
   loop) shift; loop "$@" ;;
   start | status | stop) "$1" ;;
+  restart) shift; restart "$@" ;;
   collect) shift; collect "$@" ;;
   *)
     sed -n '2,30p' "${BASH_SOURCE[0]}" >&2

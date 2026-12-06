@@ -1233,6 +1233,9 @@ impl State {
             // What a reader sees of the document before the fill, to hold a fill that was taken
             // back to it.
             let before = self.print_and_marks(doc);
+            // The fields of the page (names, values, flags, options, places): what a fill changes,
+            // which the fingerprint (sizes, text, counts) does not show.
+            let fields_before = self.page_fields(doc, page);
             match self.ask(RequestBody::SetFormField {
                 doc,
                 page,
@@ -1264,6 +1267,11 @@ impl State {
                             assert_eq!(after.2, before.2, "a fill taken back left a change");
                         }
                         assert!(!after.3, "a fill taken back marked the document");
+                    }
+                    if let (Some(before), Some(after)) =
+                        (fields_before, self.page_fields(doc, page))
+                    {
+                        assert_eq!(after, before, "a fill taken back left the fields changed");
                     }
                 }
                 // The same, when it could not be taken back: the document must say so, so that
@@ -1298,6 +1306,14 @@ impl State {
             return None;
         };
         Some((pages, failed, digest, unexpected))
+    }
+
+    /// The fields of a page as the reader lists them; `None` when they cannot be listed.
+    fn page_fields(&mut self, doc: u32, page: u32) -> Option<Vec<partridge_protocol::FormField>> {
+        match self.ask(RequestBody::ListFormFields { doc, page }) {
+            ResponseBody::FormFields { fields } => Some(fields),
+            _ => None,
+        }
     }
 
     /// A page that exists may fail to read or draw, but only with these errors.
