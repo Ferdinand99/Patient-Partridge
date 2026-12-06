@@ -6,7 +6,12 @@
 #   3. a hiding place that the verifier cannot check (exit 2) is counted and listed with its reason,
 #      and does not fail the run;
 #   4. a hiding place that the verifier calls clean while its secret must still be there fails the
-#      run.
+#      run;
+#   5. a tool of another version than the pinned one fails the run, before anything is checked;
+#   6. a leak that is not the one the manifest names for the case fails the run;
+#   7. a text that was not marked and must stay, and is gone, fails the run;
+#   8. a failure of the chain that the manifest does not allow fails the run;
+#   9. an input that qpdf does not pass fails the run.
 #
 # usage: scripts/redaction-corpus/proofs.sh DIR
 #
@@ -45,7 +50,16 @@ for hidden in qpdf pdftotext pdftoppm pdfimages pdfinfo pdffonts pdf2txt.py reda
   echo "ok: without $hidden the run fails ($(tail -n 1 <<<"$out"))"
 done
 
-# 2 to 4 on a copy, against the counts of the folder as it is.
+# 5. A tool of another version.
+set +e
+out=$(REDACTION_TOOL_VERSIONS="qpdf=0" "$python" "$here/check.py" "$dir" 2>&1)
+rc=$?
+set -e
+[ "$rc" -eq 2 ] || fail "check.py with a wrong pinned version ended with $rc, not 2: $out"
+grep -q "qpdf is .*, the pinned version is 0" <<<"$out" || fail "the wrong version was not named: $out"
+echo "ok: a tool of another version fails the run ($(tail -n 1 <<<"$out"))"
+
+# 2 to 4 and 6 to 9 on a copy, against the counts of the folder as it is.
 base=$("$python" "$here/check.py" "$dir" 2>&1) || fail "check.py does not pass the folder as it is: $base"
 counted=$(sed -n 's/.* failed, \([0-9]*\) could not be checked.*/\1/p' <<<"$base" | head -n 1)
 [ -n "$counted" ] || fail "no count in: $base"
@@ -59,6 +73,15 @@ cp "$copy/own-simple.pdf" "$copy/text-run.plain.pdf"
 cp "$copy/own-simple.json" "$copy/text-run.plain.json"
 cp "$dir/own-simple.pdf" "$copy/text-run.compressed.pdf"
 cp "$dir/own-simple.json" "$copy/text-run.compressed.json"
+# 6: a file that leaks its text in the page content, in the place of the case of a link address.
+cp "$dir/text-run.plain.pdf" "$copy/annot-link-uri.plain.pdf"
+# 7: a file without the texts that must stay, in the place of the shared form.
+cp "$dir/own-simple.pdf" "$copy/form-reused.plain.pdf"
+# 8: the chain failed on a case that must not fail.
+sed -i 's/^\(image-jpeg\.plain\t[^\t]*\t[^\t]*\t\)saved\t.*/\1failed\topen: spoiled on purpose/' "$copy/results.tsv"
+grep -q "^image-jpeg.plain.*failed" "$copy/results.tsv" || fail "the results could not be spoiled"
+# 9: a cut input.
+head -c 300 "$dir/inputs/text-white.plain.pdf" >"$copy/inputs/text-white.plain.pdf"
 set +e
 out=$("$python" "$here/check.py" "$copy" 2>&1)
 rc=$?
@@ -77,3 +100,15 @@ echo "ok: exit 2 on a hiding place is counted and listed with its reason"
 grep -q "FAIL text-run.compressed: the verifier calls a file clean that still holds its secret" <<<"$out" ||
   fail "a clean verdict on a hiding place did not fail the run"
 echo "ok: a clean verdict on a file that must still hold its secret fails the run"
+grep -q "FAIL annot-link-uri.plain: the verifier found a leak, but not the one of this case" <<<"$out" ||
+  fail "a leak that is not the one of the case did not fail the run"
+echo "ok: a leak that is not the one the manifest names fails the run"
+grep -q "FAIL form-reused.plain: a text that was not marked and must stay is gone" <<<"$out" ||
+  fail "a text that must stay was gone and the run did not fail"
+echo "ok: a text that must stay and is gone fails the run"
+grep -q "FAIL image-jpeg.plain: the chain failed: open: spoiled on purpose" <<<"$out" ||
+  fail "a failure of the chain did not fail the run"
+echo "ok: a failure of the chain that the manifest does not allow fails the run"
+grep -q "FAIL text-white.plain: qpdf --check does not pass the input" <<<"$out" ||
+  fail "a damaged input did not fail the run"
+echo "ok: an input that qpdf does not pass fails the run"

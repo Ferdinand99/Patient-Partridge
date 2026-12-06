@@ -2,7 +2,7 @@
 //! file is opened by the real engine in its sandbox, redacted, and saved with the save path of the
 //! app (a new file, checked by a second sandboxed engine, put in place in one step). The saved file
 //! and the spec of what must be gone from it are written for the redaction verifier, which judges
-//! them on Linux (`scripts/redaction-corpus/check.sh`).
+//! them on Linux (`scripts/redaction-corpus/check.py`).
 //!
 //! ```text
 //! redact_batch --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]
@@ -11,7 +11,8 @@
 //! - `--engine`: the engine program (`target/debug/partridge-engine`, built first).
 //! - `--pdfium-dir`: the folder with the PDFium library (`vendor/pdfium/<platform>`).
 //! - `--out`: where the results go: `<name>.pdf` (the saved file), `<name>.json` (the spec),
-//!   `inputs/<name>.pdf` (what went in), `results.tsv` (one line per case: name, class, mode,
+//!   `<name>.keep.tsv` (texts that must stay, when the case has any), `inputs/<name>.pdf` (what
+//!   went in), `results.tsv` (one line per case: name, class, mode,
 //!   status, detail) and `run.txt` (the platform, the mode, the engine and its sandbox).
 //! - `--only`: only the cases whose name contains the text.
 //!
@@ -112,7 +113,13 @@ fn run_case(
     };
     let sandbox = pool.info(handle).ok().map(|i| i.sandbox);
     let result = redact(pool, handle, &case.marks).and_then(|()| {
-        pool.save_as(handle, output, SaveOptions::default())
+        // A redaction writes the file again, which breaks any signature it has: the app asks the
+        // person first, and the corpus has said yes (a signed file of the kit, a signature field).
+        let options = SaveOptions {
+            allow_signed: true,
+            ..SaveOptions::default()
+        };
+        pool.save_as(handle, output, options)
             .map(|_| ())
             .map_err(|e| Outcome::Failed(format!("save: {}", error_text(&e))))
     });
@@ -153,9 +160,14 @@ fn main() -> ExitCode {
         let input = inputs.join(format!("{}.pdf", case.name));
         let output = args.out.join(format!("{}.pdf", case.name));
         let spec = args.out.join(format!("{}.json", case.name));
-        if let Err(e) =
-            fs::write(&input, &case.pdf).and_then(|()| fs::write(&spec, case.marks.spec_json()))
-        {
+        let keep = args.out.join(format!("{}.keep.tsv", case.name));
+        let written = fs::write(&input, &case.pdf)
+            .and_then(|()| fs::write(&spec, case.marks.spec_json()))
+            .and_then(|()| match case.marks.keep_tsv() {
+                k if k.is_empty() => Ok(()),
+                k => fs::write(&keep, k),
+            });
+        if let Err(e) = written {
             eprintln!("redact_batch: {}: {e}", case.name);
             return ExitCode::FAILURE;
         }

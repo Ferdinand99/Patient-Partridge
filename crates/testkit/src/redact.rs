@@ -105,9 +105,15 @@ pub struct Marks {
     pub fields: Vec<String>,
     pub bookmarks: Vec<String>,
     pub attachments: Vec<String>,
+    /// SHA-256 (hex) of images that must be gone: their samples, or their data as stored.
+    pub image_sha256: Vec<String>,
     pub regions: Vec<Region>,
     /// The document data is scrubbed too (Info, XMP, private data, thumbnails, attachments...).
     pub scrub: bool,
+    /// Texts that must still be on a page after the redaction (page from 1, text): what was not
+    /// marked and must not be taken away with what was. Not part of the verifier's spec; the
+    /// corpus check reads them (`<name>.keep.tsv`, see [`Marks::keep_tsv`]).
+    pub keep: Vec<(u32, String)>,
 }
 
 impl Marks {
@@ -128,6 +134,24 @@ impl Marks {
     fn scrub(mut self) -> Marks {
         self.scrub = true;
         self
+    }
+
+    fn image(mut self, data: &[u8]) -> Marks {
+        self.image_sha256.push(sha256_hex(data));
+        self
+    }
+
+    fn keep(mut self, page: u32, text: &str) -> Marks {
+        self.keep.push((page, text.to_owned()));
+        self
+    }
+
+    /// The texts that must stay, one line each: the page, a tab, the text. Empty when there are none.
+    pub fn keep_tsv(&self) -> String {
+        self.keep
+            .iter()
+            .map(|(page, text)| format!("{page}\t{text}\n"))
+            .collect()
     }
 
     /// The marks as a spec of the redaction verifier (`redaction-verify --spec`): the needles by
@@ -157,6 +181,7 @@ impl Marks {
         list(&mut out, "fields", &self.fields);
         list(&mut out, "bookmarks", &self.bookmarks);
         list(&mut out, "attachments", &self.attachments);
+        list(&mut out, "image_sha256", &self.image_sha256);
         let mut parts: Vec<String> = Vec::new();
         if !self.regions.is_empty() {
             let regions: Vec<String> = self
@@ -252,6 +277,26 @@ pub fn own_cases() -> Vec<Case> {
             crate::fonts_pdf(),
         ),
         own("rtl", "right-to-left text (rtl_pdf)", crate::rtl_pdf()),
+        own(
+            "forms",
+            "a form with every kind of field (forms_pdf)",
+            crate::forms_pdf(),
+        ),
+        own(
+            "annotated",
+            "annotations of the reader (annotated_pdf)",
+            crate::annotated_pdf(),
+        ),
+        own(
+            "features",
+            "outline, links, an attachment (features_pdf)",
+            crate::features_pdf(),
+        ),
+        own(
+            "signed",
+            "a signed document (signed_pdf)",
+            crate::signed_pdf(),
+        ),
     ]
 }
 
@@ -322,7 +367,8 @@ fn places() -> Vec<Place> {
         place!("text-embedded-font", "the name in an embedded TrueType font that has every glyph", TWO, text_embedded_font),
         place!("text-hidden-layer", "the name in an optional content group that is off", TWO, text_hidden_layer),
         place!("form-once", "the name in a form XObject drawn once", TWO, form_once),
-        place!("form-reused", "a form with the name drawn twice on page 1 and once on page 2; only one placement marked", ALL, form_reused),
+        place!("form-reused", "a form with the name drawn twice on page 1 and once on page 2; only one placement marked, the others must stay", ALL, form_reused),
+        place!("text-ligature", "the name starts with a ligature glyph (one code for two letters) right after kept text in the same run", TWO, text_ligature),
         place!("form-bbox-clipped", "the name in a form whose /BBox clips it away", TWO, form_bbox_clipped),
         place!("type3-shared", "a Type 3 font used on two pages, the name on page 1", TWO, type3_shared),
         // Pages and coordinates.
@@ -331,28 +377,39 @@ fn places() -> Vec<Place> {
         place!("page-userunit", "the name on a page with /UserUnit 2", TWO, page_userunit),
         place!("page-giant", "the name on a page of 14 400 by 14 400 points", ONE, page_giant),
         // Annotations and fields.
-        place!("annot-freetext", "a FreeText annotation with the name in /Contents and its appearance", TWO, annot_freetext),
-        place!("annot-note-popup", "a note with the name in /Contents and /RC, and its pop-up", TWO, annot_note_popup),
-        place!("annot-link-uri", "a link whose address holds the name", TWO, annot_link_uri),
-        place!("annot-other-state", "a stamp whose down appearance (/D) draws the name", TWO, annot_other_state),
+        place!("annot-freetext", "a FreeText annotation with the name in /Contents and its appearance", ALL, annot_freetext),
+        place!("annot-note-popup", "a note with the name in /Contents and /RC, and its pop-up", ALL, annot_note_popup),
+        place!("annot-link-uri", "a link whose address holds the name", ALL, annot_link_uri),
+        place!("annot-other-state", "a stamp whose down appearance (/D) draws the name", ALL, annot_other_state),
         place!("field-text", "a text field with the name in /V, a number in /DV, and its appearance", ALL, field_text),
-        place!("field-no-appearance", "a text field with the name in /V and no appearance", TWO, field_no_appearance),
-        place!("field-choice-options", "a combo box with the name in /Opt", TWO, field_choice_options),
+        place!("field-no-appearance", "a text field with the name in /V and no appearance", ALL, field_no_appearance),
+        place!("field-choice-options", "a combo box with the name in /Opt", ALL, field_choice_options),
+        place!("field-checkbox", "a check box whose on state and value are the name", TWO, field_checkbox),
+        place!("field-radio", "radio buttons whose states and options are the name", TWO, field_radio),
+        place!("field-pushbutton", "a push button whose caption (/MK /CA) and appearance are the name", TWO, field_pushbutton),
+        place!("field-signature", "a signature field whose value names the signer", TWO, field_signature),
+        place!("field-tooltip", "a text field whose tooltip (/TU) is the name", TWO, field_tooltip),
+        place!("field-javascript", "a text field whose JavaScript action holds the name", TWO, field_javascript),
+        place!("annot-freetext-no-appearance", "a FreeText annotation with the name in /Contents and no appearance", TWO, annot_freetext_no_appearance),
+        place!("annot-file-attachment", "a file attachment annotation whose file and description hold the name", TWO, annot_file_attachment),
+        place!("annot-highlight", "a highlight over the name, with the name in its /Contents", TWO, annot_highlight),
+        place!("annot-redact", "an unapplied redaction annotation of another program, with the name as /OverlayText", TWO, annot_redact),
         // Document data.
-        place!("doc-info", "the name in the Info dictionary", ALL, doc_info),
-        place!("doc-xmp", "the name in the XMP of the catalog", TWO, doc_xmp),
+        place!("doc-info", "the name in the Info dictionary (in the updated variant only in the Info of the older revision)", ALL, doc_info),
+        place!("doc-info-two-revisions", "the name in the Info dictionary of an older revision and of the current one", ONE, doc_info_two_revisions),
+        place!("doc-xmp", "the name in the XMP of the catalog", ALL, doc_xmp),
         place!("image-xmp", "the name in the XMP of an image", TWO, image_xmp),
-        place!("doc-pieceinfo", "the name in /PieceInfo, private data of an application", TWO, doc_pieceinfo),
+        place!("doc-pieceinfo", "the name in /PieceInfo, private data of an application", ALL, doc_pieceinfo),
         place!("page-thumbnail", "a thumbnail of a page that shows the name", TWO, page_thumbnail),
-        place!("doc-bookmark", "the name as the title of a bookmark", TWO, doc_bookmark),
+        place!("doc-bookmark", "the name as the title of a bookmark", ALL, doc_bookmark),
         place!("doc-attachment", "an attached file that holds the name, and its description", ALL, doc_attachment),
-        place!("doc-structure", "the name in /Alt and /ActualText of the structure tree", TWO, doc_structure),
-        place!("doc-named-dest", "the name as a named destination", TWO, doc_named_dest),
+        place!("doc-structure", "the name in /Alt and /ActualText of the structure tree", ALL, doc_structure),
+        place!("doc-named-dest", "the name as a named destination", ALL, doc_named_dest),
         // File structure.
         place!("old-revision", "the name only in an older revision of the page content", ONE, old_revision),
         place!("orphan-object", "the name in an object that nothing refers to", TWO, orphan_object),
         place!("orphan-in-update", "the name in an object that an incremental update adds and nothing uses", ONE, orphan_in_update),
-        place!("linearized", "the name in a file that starts with a linearization dictionary", ONE, linearized),
+        place!("linearized-damaged", "the name in a file that starts with a linearization dictionary whose hint tables are missing (damaged on purpose)", ONE, linearized),
         place!("encrypted", "a title in the clear XMP of a file protected with an empty user password", ONE, encrypted),
         // Images.
         place!("image-two-colours", "an RGB image whose left half is the secret, marked over that half", ALL, image_two_colours),
@@ -364,6 +421,9 @@ fn places() -> Vec<Place> {
         place!("image-mirrored", "an image drawn mirrored and upside down", TWO, image_mirrored),
         place!("image-in-form", "an image inside a form XObject", TWO, image_in_form),
         place!("image-in-pattern", "an image inside a tiling pattern", TWO, image_in_pattern),
+        place!("image-reused", "an image drawn twice on page 1 and once on page 2; only one placement marked", TWO, image_reused),
+        place!("image-jpx", "a JPEG 2000 image with a black square", TWO, image_jpx),
+        place!("image-jbig2", "a JBIG2 image (generic region, MMR) with a black square", TWO, image_jbig2),
     ]
 }
 
@@ -474,12 +534,14 @@ fn text_ocr_invisible() -> Doc {
         }
     }
     let im = d.image(w, h, 1, &samples, "");
+    let scan = samples.clone();
     let content =
         format!("q 612 0 0 792 0 0 cm /Scan Do Q\nBT 3 Tr /F1 12 Tf 72 700 Td ({NAME}) Tj ET\n");
     d.page(&content, "", &format!("/XObject << /Scan {im} 0 R >>"));
     d.marks = Marks::default()
         .text(NAME)
-        .region(1, text_box(72.0, 700.0, 12.0, NAME));
+        .region(1, text_box(72.0, 700.0, 12.0, NAME))
+        .image(&scan);
     d
 }
 
@@ -723,12 +785,13 @@ fn form_reused() -> Doc {
         &xo,
     );
     d.page(&three_lines("q 1 0 0 1 72 700 cm /Fm1 Do Q\n"), "", &xo);
-    // Only the first placement on page 1 is marked: the others still show the name, so the name
-    // is not gone from the file, and whatever the engine does with the shared form must keep
-    // or remove the others knowingly.
+    // Only the first placement on page 1 is marked. The engine must take the name out of that
+    // placement alone (a copy of the form for it) and leave the others: the name is no needle
+    // of the whole file, the region says what must go, and the other placements must stay.
     d.marks = Marks::default()
-        .text(NAME)
-        .region(1, text_box(72.0, 700.0, 12.0, NAME));
+        .region(1, text_box(72.0, 700.0, 12.0, NAME))
+        .keep(1, NAME)
+        .keep(2, NAME);
     d
 }
 
@@ -1150,6 +1213,7 @@ fn page_thumbnail() -> Doc {
     d.marks = Marks::default()
         .text(NAME)
         .region(1, text_box(72.0, 700.0, 12.0, NAME))
+        .image(&samples)
         .scrub();
     d
 }
@@ -1324,7 +1388,9 @@ fn image_two_colours() -> Doc {
         &format!("/XObject << /Im1 {im} 0 R >>"),
     );
     // The left half of the placement (72..172).
-    d.marks = Marks::default().region(1, [80.0, 410.0, 164.0, 490.0]);
+    d.marks = Marks::default()
+        .region(1, [80.0, 410.0, 164.0, 490.0])
+        .image(&two_colour_samples());
     d
 }
 
@@ -1343,6 +1409,7 @@ fn cross(on: u8, off: u8) -> Vec<u8> {
 fn image_soft_mask() -> Doc {
     let mut d = Doc::new();
     let mask = d.image(32, 32, 1, &cross(255, 40), "");
+    let mask_samples = cross(255, 40);
     let im = d.image(
         32,
         32,
@@ -1355,7 +1422,9 @@ fn image_soft_mask() -> Doc {
         "",
         &format!("/XObject << /Im1 {im} 0 R >>"),
     );
-    d.marks = Marks::default().region(1, [100.0, 408.0, 172.0, 480.0]);
+    d.marks = Marks::default()
+        .region(1, [100.0, 408.0, 172.0, 480.0])
+        .image(&mask_samples);
     d
 }
 
@@ -1380,7 +1449,9 @@ fn image_stencil() -> Doc {
         "",
         &format!("/XObject << /Mk1 {mask} 0 R >>"),
     );
-    d.marks = Marks::default().region(1, [100.0, 408.0, 172.0, 480.0]);
+    d.marks = Marks::default()
+        .region(1, [100.0, 408.0, 172.0, 480.0])
+        .image(&square_bits());
     d
 }
 
@@ -1391,6 +1462,9 @@ fn image_inline() -> Doc {
     content.extend_from_slice(&cross(20, 230));
     content.extend_from_slice(b"\nEI Q\n");
     d.page_bytes("[0 0 612 792]", &content, "", "", "");
+    // No image needle: the verifier hashes an inline image only through pdfimages, which writes
+    // this gray image as RGB and, in this run, one sample later than the content has it; the
+    // region rules see the samples.
     d.marks = Marks::default().region(1, [100.0, 408.0, 172.0, 480.0]);
     d
 }
@@ -1399,7 +1473,7 @@ fn image_jpeg() -> Doc {
     let mut d = Doc::new();
     let data = jpeg_48();
     let im = d.raw(
-        "/Type /XObject /Subtype /Image /Width 48 /Height 48 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+        "/Type /XObject /Subtype /Image /Width 48 /Height 48 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /DCTDecode",
         &data,
     );
     d.page(
@@ -1407,7 +1481,9 @@ fn image_jpeg() -> Doc {
         "",
         &format!("/XObject << /Im1 {im} 0 R >>"),
     );
-    d.marks = Marks::default().region(1, [96.0, 384.0, 192.0, 480.0]);
+    d.marks = Marks::default()
+        .region(1, [96.0, 384.0, 192.0, 480.0])
+        .image(&data);
     d
 }
 
@@ -1453,7 +1529,9 @@ fn image_ccitt() -> Doc {
         "",
         &format!("/XObject << /Im1 {im} 0 R >>"),
     );
-    d.marks = Marks::default().region(1, [100.0, 408.0, 172.0, 480.0]);
+    d.marks = Marks::default()
+        .region(1, [100.0, 408.0, 172.0, 480.0])
+        .image(&ccitt_square());
     d
 }
 
@@ -1469,7 +1547,8 @@ fn image_mirrored() -> Doc {
     );
     d.marks = Marks::default()
         .region(1, [180.0, 410.0, 264.0, 490.0])
-        .region(1, [180.0, 210.0, 264.0, 290.0]);
+        .region(1, [180.0, 210.0, 264.0, 290.0])
+        .image(&two_colour_samples());
     d
 }
 
@@ -1487,7 +1566,9 @@ fn image_in_form() -> Doc {
         "",
         &format!("/XObject << /Fm1 {fm} 0 R >>"),
     );
-    d.marks = Marks::default().region(1, [100.0, 408.0, 172.0, 480.0]);
+    d.marks = Marks::default()
+        .region(1, [100.0, 408.0, 172.0, 480.0])
+        .image(&cross(20, 230));
     d
 }
 
@@ -1506,8 +1587,486 @@ fn image_in_pattern() -> Doc {
         "",
         &format!("/Pattern << /P1 {pattern} 0 R >>"),
     );
+    d.marks = Marks::default()
+        .region(1, [100.0, 408.0, 172.0, 480.0])
+        .image(&cross(20, 230));
+    d
+}
+
+// --- Added after the review of the first corpus ---------------------------------------------------
+
+/// The code of the ligature glyph `Fi` in [`text_ligature`].
+const LIGATURE: u16 = 0x0F01;
+
+fn text_ligature() -> Doc {
+    // "Name: " and the secret "Fiona Nordmann" in one run; the secret starts with one glyph for the
+    // two letters `Fi`. A split of the run that counts letters where it should count glyphs (or
+    // the other way round) is one off at the edge of the secret.
+    let before = "Name: ";
+    let rest = "ona Nordmann";
+    let font_text = format!("{before}{rest}");
+    let mut d = Doc::new();
+    let cmap = to_unicode(&font_text, &[(LIGATURE, "Fi")]);
+    let font = d.type0_with_map("STUVWX+DejaVuSans", &cmap, false);
+    let mut codes = cid_codes(&font_text, before);
+    codes.pop();
+    let _ = write!(codes, "{LIGATURE:04X}");
+    codes.push_str(&cid_codes(&font_text, rest)[1..]);
+    let content = three_lines(&format!("BT /F2 12 Tf 72 700 Td {codes} Tj ET\n"));
+    d.page(&content, &format!("/F2 {font} 0 R"), "");
+    // Every glyph advances 600 thousandths (the font's /DW): 6 glyphs before, 13 in the secret.
+    let x0 = 72.0 + 6.0 * 7.2;
+    d.marks = Marks::default()
+        .text("Fiona Nordmann")
+        .region(1, [x0 - 1.0, 696.0, x0 + 13.0 * 7.2 + 2.0, 712.0])
+        .keep(1, "Name:");
+    d
+}
+
+/// A widget whose `/AP` normal appearance has the states `on` (drawing `text`) and `/Off`.
+fn states(d: &mut Doc, on: &str, text: &str) -> String {
+    let drawn = appearance(d, 16.0, 16.0, text);
+    let off = d.stream("/Type /XObject /Subtype /Form /BBox [0 0 16 16]", b"");
+    format!("/AP << /N << /{on} {drawn} 0 R /Off {off} 0 R >> >>")
+}
+
+/// The name as a PDF name (the space written `#20`).
+const NAME_AS_NAME: &str = "Ola#20Nordmann";
+
+fn acroform(d: &mut Doc, fields: &str) {
+    let helv = d.helvetica();
+    d.catalog_extra = format!(
+        " /AcroForm << /Fields [{fields}] /DA (/Helv 12 Tf 0 g) /DR << /Font << /Helv {helv} 0 R >> >> >>"
+    );
+}
+
+fn field_marks(rect: [f64; 4]) -> Marks {
+    let mut m = Marks::default().region(1, rect);
+    m.fields = vec![NAME.into()];
+    m
+}
+
+fn field_checkbox() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let ap = states(&mut d, NAME_AS_NAME, "X");
+    let field = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /V /{NAME_AS_NAME} /AS /{NAME_AS_NAME} \
+         /Rect [72 600 88 616] /P {page} 0 R /F 4 {ap} >>"
+    ));
+    acroform(&mut d, &format!("{field} 0 R"));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{field} 0 R]"),
+    );
+    d.marks = field_marks([70.0, 598.0, 90.0, 618.0]);
+    d
+}
+
+fn field_radio() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let parent = d.reserve();
+    let ap1 = states(&mut d, NAME_AS_NAME, "O");
+    let ap2 = states(&mut d, "Kari", "O");
+    let first = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Widget /Parent {parent} 0 R /AS /{NAME_AS_NAME} \
+         /Rect [72 600 88 616] /P {page} 0 R /F 4 {ap1} >>"
+    ));
+    let second = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Widget /Parent {parent} 0 R /AS /Off \
+         /Rect [300 600 316 616] /P {page} 0 R /F 4 {ap2} >>"
+    ));
+    d.set(
+        parent,
+        Body::Dict(format!(
+            "<< /FT /Btn /Ff 49152 /T (person) /V /{NAME_AS_NAME} /Kids [{first} 0 R {second} 0 R] >>"
+        )),
+    );
+    acroform(&mut d, &format!("{parent} 0 R"));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{first} 0 R {second} 0 R]"),
+    );
+    d.marks = field_marks([70.0, 598.0, 90.0, 618.0]);
+    d
+}
+
+fn field_pushbutton() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let ap = appearance(&mut d, 180.0, 22.0, NAME);
+    let field = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (open) /MK << /CA {} >> \
+         /Rect [72 600 252 622] /P {page} 0 R /F 4 /DA (/Helv 12 Tf 0 g) /AP << /N {ap} 0 R >> >>",
+        lit(NAME)
+    ));
+    acroform(&mut d, &format!("{field} 0 R"));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{field} 0 R]"),
+    );
+    d.marks = field_marks([70.0, 598.0, 254.0, 624.0]);
+    d
+}
+
+fn field_signature() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let ap = appearance(&mut d, 180.0, 22.0, NAME);
+    let sig = d.dict(&format!(
+        "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /Name {} \
+         /Reason (Approved) /M (D:20261201120000Z) /ByteRange [0 0 0 0] /Contents <00000000> >>",
+        lit(NAME)
+    ));
+    let field = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Sig /T (signature) /V {sig} 0 R \
+         /Rect [72 600 252 622] /P {page} 0 R /F 4 /AP << /N {ap} 0 R >> >>"
+    ));
+    acroform(&mut d, &format!("{field} 0 R"));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{field} 0 R]"),
+    );
+    d.marks = field_marks([70.0, 598.0, 254.0, 624.0]);
+    d
+}
+
+fn field_tooltip() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let ap = appearance(&mut d, 180.0, 22.0, "");
+    let field = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (holder) /TU {} /V () \
+         /Rect [72 600 252 622] /P {page} 0 R /F 4 /DA (/Helv 12 Tf 0 g) /AP << /N {ap} 0 R >> >>",
+        lit(NAME)
+    ));
+    acroform(&mut d, &format!("{field} 0 R"));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{field} 0 R]"),
+    );
+    d.marks = field_marks([70.0, 598.0, 254.0, 624.0]);
+    d
+}
+
+fn field_javascript() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let ap = appearance(&mut d, 180.0, 22.0, "");
+    let field = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Tx /T (holder) /V () \
+         /AA << /K << /S /JavaScript /JS {} >> >> \
+         /Rect [72 600 252 622] /P {page} 0 R /F 4 /DA (/Helv 12 Tf 0 g) /AP << /N {ap} 0 R >> >>",
+        lit(&format!("app.alert('{NAME}');"))
+    ));
+    acroform(&mut d, &format!("{field} 0 R"));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{field} 0 R]"),
+    );
+    d.marks = Marks::default()
+        .text(NAME)
+        .region(1, [70.0, 598.0, 254.0, 624.0]);
+    d
+}
+
+fn annot_freetext_no_appearance() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let annot = d.dict(&format!(
+        "<< /Type /Annot /Subtype /FreeText /Rect [72 600 252 624] /P {page} 0 R /Contents {} \
+         /DA (/Helv 12 Tf 0 g) /F 4 >>",
+        lit(NAME)
+    ));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{annot} 0 R]"),
+    );
+    d.marks = Marks::default()
+        .text(NAME)
+        .region(1, [70.0, 598.0, 254.0, 626.0]);
+    d
+}
+
+fn annot_file_attachment() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let body = format!("Notes about {NAME}, number {NUMBER}.\n");
+    let ef = d.stream(
+        &format!(
+            "/Type /EmbeddedFile /Subtype /text#2Fplain /Params << /Size {} >>",
+            body.len()
+        ),
+        body.as_bytes(),
+    );
+    let annot = d.dict(&format!(
+        "<< /Type /Annot /Subtype /FileAttachment /Rect [72 600 92 620] /P {page} 0 R /Name /PushPin \
+         /Contents (Notes) /F 4 /FS << /Type /Filespec /F (notes.txt) /UF (notes.txt) /Desc {} \
+         /EF << /F {ef} 0 R >> >> >>",
+        lit(&format!("Background on {NUMBER}"))
+    ));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(""),
+        "",
+        "",
+        &format!(" /Annots [{annot} 0 R]"),
+    );
+    let mut m = Marks::default().region(1, [70.0, 598.0, 94.0, 622.0]);
+    m.attachments = vec![NAME.into(), NUMBER.into()];
+    d.marks = m;
+    d
+}
+
+/// `/QuadPoints` of a rectangle (upper left, upper right, lower left, lower right).
+fn quad(r: [f64; 4]) -> String {
+    let [x0, y0, x1, y1] = r;
+    [x0, y1, x1, y1, x0, y0, x1, y0]
+        .iter()
+        .map(|v| num(*v))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn annot_highlight() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let r = text_box(72.0, 700.0, 12.0, NAME);
+    let annot = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Highlight /Rect [{} {} {} {}] /QuadPoints [{}] /C [1 1 0] \
+         /P {page} 0 R /Contents {} /T (Reviewer) /F 4 >>",
+        num(r[0]),
+        num(r[1]),
+        num(r[2]),
+        num(r[3]),
+        quad(r),
+        lit(&format!("Check {NAME}"))
+    ));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(&line(72.0, 700.0, 12.0, NAME)),
+        "",
+        "",
+        &format!(" /Annots [{annot} 0 R]"),
+    );
+    d.marks = Marks::default().text(NAME).region(1, r);
+    d
+}
+
+fn annot_redact() -> Doc {
+    let mut d = Doc::new();
+    let page = d.reserve();
+    let r = [70.0, 694.0, 200.0, 714.0];
+    let annot = d.dict(&format!(
+        "<< /Type /Annot /Subtype /Redact /Rect [70 694 200 714] /QuadPoints [{}] /IC [0 0 0] \
+         /OverlayText {} /Contents {} /P {page} 0 R /F 4 >>",
+        quad(r),
+        lit(NAME),
+        lit(&format!("Remove {NAME}"))
+    ));
+    d.page_at(
+        page,
+        "[0 0 612 792]",
+        &three_lines(&line(72.0, 700.0, 12.0, "Profile 2291")),
+        "",
+        "",
+        &format!(" /Annots [{annot} 0 R]"),
+    );
+    d.marks = Marks::default().text(NAME).region(1, r);
+    d
+}
+
+fn doc_info_two_revisions() -> Doc {
+    let mut d = Doc::new();
+    plain_page(&mut d);
+    let info = d.dict(&format!(
+        "<< /Title (Report about {NAME}) /Producer (Partridge corpus) >>"
+    ));
+    d.info_object = Some(info);
+    d.updates.push(vec![(
+        info,
+        Body::Dict(format!(
+            "<< /Title (Report about {NAME}) /Producer (Partridge corpus) /ModDate (D:20261201120000Z) >>"
+        )),
+    )]);
+    let mut m = Marks::default().scrub();
+    m.metadata = vec![NAME.into()];
+    d.marks = m;
+    d
+}
+
+fn image_reused() -> Doc {
+    let mut d = Doc::new();
+    let im = d.image(32, 32, 1, &cross(20, 230), "");
+    let xo = format!("/XObject << /Im1 {im} 0 R >>");
+    d.page(
+        &three_lines("q 128 0 0 128 72 380 cm /Im1 Do Q\nq 128 0 0 128 300 380 cm /Im1 Do Q\n"),
+        "",
+        &xo,
+    );
+    d.page(&three_lines("q 128 0 0 128 72 380 cm /Im1 Do Q\n"), "", &xo);
+    // Only the first placement is marked: the image is no needle of the whole file, and the other
+    // placements must stay.
     d.marks = Marks::default().region(1, [100.0, 408.0, 172.0, 480.0]);
     d
+}
+
+/// A 16 x 16 gray JPEG 2000 file (JP2, lossless, 5/3 wavelet) of a black square of 8 x 8 on white:
+/// made once with OpenJPEG 2.5.0 (`opj_compress -i square.pgm -o square.jp2 -n 2`, from the PGM
+/// that [`square_gray`] describes) and kept as hex here. Its comment marker names the encoder.
+const JPX_SQUARE: &str = "0000000c6a5020200d0a870a00000014667479706a703220000000006a7032200000002d6a703268000000166968647200000010000000100001070700000000000f636f6c7201000000000011000000f86a703263ff4fff510029000000000010000000100000000000000000000000100000001000000000000000000001070101ff52000c00000001000104040001ff5c00074040484850ff640025000143726561746564206279204f70656e4a5045472076657273696f6e20322e352e30ff90000a0000000000830001ff93df81d0192c0938235e26ab4a1c75276b90a300494f37fa9e04df3390c9a7560e1fd6ed2bb7560e16bae5b974eabe41954346d14e74da592c7e9b0039b3cfc04e7e0270fb424019e4a3c49dd8d94e87f6fa2e1b0bf8df444cea20dd13031869bd3df8cfb421f66712952a7c2f15f31680142b6c50e7ffd9";
+
+/// The samples the JPX and JBIG2 images hold: 16 x 16, a black square in rows and columns 4 to 11.
+pub fn square_gray() -> Vec<u8> {
+    (0..16)
+        .flat_map(|r| {
+            (0..16).map(move |c| {
+                if (4..12).contains(&r) && (4..12).contains(&c) {
+                    0
+                } else {
+                    255
+                }
+            })
+        })
+        .collect()
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
+        .collect()
+}
+
+fn image_jpx() -> Doc {
+    let mut d = Doc::new();
+    let data = unhex(JPX_SQUARE);
+    let im = d.raw(
+        "/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /JPXDecode",
+        &data,
+    );
+    d.page(
+        &three_lines("q 128 0 0 128 72 380 cm /Im1 Do Q\n"),
+        "",
+        &format!("/XObject << /Im1 {im} 0 R >>"),
+    );
+    d.marks = Marks::default()
+        .region(1, [100.0, 408.0, 172.0, 480.0])
+        .image(&data);
+    d
+}
+
+/// The same square as a JBIG2 stream as PDF embeds it (no file header): a page information
+/// segment and an immediate generic region coded with MMR (the two-dimensional code of fax Group
+/// 4); PDF leaves out the file header and the end-of-page and end-of-file segments. Checked with
+/// `jbig2dec --embedded`. Written here by hand: rows 0 to 3 and 13 to 15 are white (`V0`),
+/// row 4 starts the square (horizontal mode: 4 white, 8 black, then `V0`), rows 5 to 11 repeat the
+/// row above (`V0 V0 V0`), row 12 ends it (pass mode, `V0`), then the end of the block.
+fn jbig2_square() -> Vec<u8> {
+    let mut bits = String::new();
+    for row in 0..16 {
+        bits.push_str(
+            match row {
+                4 => "001".to_owned() + "1011" + "000101" + "1",
+                5..=11 => "111".to_owned(),
+                12 => "0001".to_owned() + "1",
+                _ => "1".to_owned(),
+            }
+            .as_str(),
+        );
+    }
+    bits.push_str("000000000001000000000001");
+    while !bits.len().is_multiple_of(8) {
+        bits.push('0');
+    }
+    let mmr: Vec<u8> = bits
+        .as_bytes()
+        .chunks(8)
+        .map(|c| c.iter().fold(0u8, |acc, b| (acc << 1) | (b - b'0')))
+        .collect();
+    let segment = |number: u32, kind: u8, data: &[u8]| {
+        let mut s = number.to_be_bytes().to_vec();
+        s.push(kind);
+        s.push(0); // no segment referred to
+        s.push(1); // page 1
+        s.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        s.extend_from_slice(data);
+        s
+    };
+    let mut page = Vec::new();
+    page.extend_from_slice(&16u32.to_be_bytes());
+    page.extend_from_slice(&16u32.to_be_bytes());
+    page.extend_from_slice(&[0; 8]); // no resolution
+    page.push(0); // flags: default pixel 0
+    page.extend_from_slice(&[0, 0]); // no striping
+    let mut region = Vec::new();
+    region.extend_from_slice(&16u32.to_be_bytes());
+    region.extend_from_slice(&16u32.to_be_bytes());
+    region.extend_from_slice(&[0; 8]); // at 0, 0
+    region.push(0); // combination: OR
+    region.push(1); // MMR
+    region.extend_from_slice(&mmr);
+    let mut out = segment(0, 48, &page);
+    out.extend(segment(1, 38, &region));
+    out
+}
+
+fn image_jbig2() -> Doc {
+    let mut d = Doc::new();
+    let data = jbig2_square();
+    let im = d.raw(
+        "/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /JBIG2Decode",
+        &data,
+    );
+    d.page(
+        &three_lines("q 128 0 0 128 72 380 cm /Im1 Do Q\n"),
+        "",
+        &format!("/XObject << /Im1 {im} 0 R >>"),
+    );
+    d.marks = Marks::default()
+        .region(1, [100.0, 408.0, 172.0, 480.0])
+        .image(&data);
+    d
+}
+
+/// SHA-256 of `data`, in lowercase hexadecimal (the form of the verifier's image needles).
+pub fn sha256_hex(data: &[u8]) -> String {
+    ring::digest::digest(&ring::digest::SHA256, data)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 // --- The writer ----------------------------------------------------------------------------------
@@ -1533,6 +2092,8 @@ struct Doc {
     helvetica: Option<u32>,
     catalog_extra: String,
     info: Option<String>,
+    /// An object of the document that is the Info dictionary (instead of `info`).
+    info_object: Option<u32>,
     /// The content stream of the first page.
     first_content: Option<u32>,
     /// Incremental updates written after the file, each a list of objects.
@@ -1553,6 +2114,7 @@ impl Doc {
             helvetica: None,
             catalog_extra: String::new(),
             info: None,
+            info_object: None,
             first_content: None,
             updates: Vec::new(),
             linearized: false,
@@ -1632,7 +2194,12 @@ impl Doc {
     /// A Type0 font for the characters of `text`, with two-byte codes (see [`cid_codes`]), a
     /// `ToUnicode` map, and no program (the viewer picks a font).
     fn type0(&mut self, base: &str, text: &str, vertical: bool) -> u32 {
-        let map = self.stream("", to_unicode(text).as_bytes());
+        self.type0_with_map(base, &to_unicode(text, &[]), vertical)
+    }
+
+    /// As [`Doc::type0`], with the `ToUnicode` map given.
+    fn type0_with_map(&mut self, base: &str, cmap: &str, vertical: bool) -> u32 {
+        let map = self.stream("", cmap.as_bytes());
         let descriptor = self.dict(&format!(
             "<< /Type /FontDescriptor /FontName /{base} /Flags 4 /FontBBox [-100 -200 1000 900] \
              /ItalicAngle 0 /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >>"
@@ -1741,11 +2308,13 @@ impl Doc {
         let mut objs = self.all();
         let compress = variant != Variant::Plain && variant != Variant::Updated;
         let mut size = objs.keys().max().copied().unwrap_or(2) + 1;
-        let info = self.info.as_ref().map(|i| {
-            let n = size;
-            size += 1;
-            objs.insert(n, Body::Dict(i.clone()));
-            n
+        let info = self.info_object.or_else(|| {
+            self.info.as_ref().map(|i| {
+                let n = size;
+                size += 1;
+                objs.insert(n, Body::Dict(i.clone()));
+                n
+            })
         });
         let info_key = info.map(|n| format!(" /Info {n} 0 R")).unwrap_or_default();
         let mut file = if variant == Variant::ObjectStreams {
@@ -2167,7 +2736,9 @@ fn cid_codes(font_text: &str, shown: &str) -> String {
     s
 }
 
-fn to_unicode(font_text: &str) -> String {
+/// The `ToUnicode` map of a font made for `font_text`, and `extra` codes, each with the text it
+/// stands for (a ligature: one code, two letters).
+fn to_unicode(font_text: &str, extra: &[(u16, &str)]) -> String {
     let chars = distinct(font_text);
     let mut out = String::from(
         "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
@@ -2175,7 +2746,7 @@ fn to_unicode(font_text: &str) -> String {
          /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
          1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
     );
-    let _ = writeln!(out, "{} beginbfchar", chars.len());
+    let _ = writeln!(out, "{} beginbfchar", chars.len() + extra.len());
     for c in &chars {
         let units: String = c
             .encode_utf16(&mut [0; 2])
@@ -2183,6 +2754,10 @@ fn to_unicode(font_text: &str) -> String {
             .map(|u| format!("{u:04X}"))
             .collect();
         let _ = writeln!(out, "<{:04X}> <{units}>", cid_code(font_text, *c));
+    }
+    for (code, text) in extra {
+        let units: String = text.encode_utf16().map(|u| format!("{u:04X}")).collect();
+        let _ = writeln!(out, "<{code:04X}> <{units}>");
     }
     out.push_str("endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
     out
@@ -2318,17 +2893,12 @@ mod jpeg {
 mod tests {
     use super::*;
 
-    fn offsets_hold(pdf: &[u8]) -> Result<(), String> {
+    fn offsets_hold(pdf: &[u8]) -> Result<usize, String> {
         // Every classic cross-reference entry in use points at `N 0 obj`. The offsets count bytes,
         // so the file is read as bytes (it holds binary data).
-        let find = |from: usize, what: &[u8]| {
-            pdf[from..]
-                .windows(what.len())
-                .position(|w| w == what)
-                .map(|p| p + from)
-        };
         let mut pos = 0;
-        while let Some(at) = find(pos, b"\nxref\n") {
+        let mut checked = 0;
+        while let Some(at) = find(pdf, b"\nxref\n", pos) {
             let start = at + 6;
             let mut lines = pdf[start..]
                 .split(|b| *b == b'\n')
@@ -2350,12 +2920,13 @@ mod tests {
                         if !pdf[off..].starts_with(want.as_bytes()) {
                             return Err(format!("entry {} points at {off}", first + i));
                         }
+                        checked += 1;
                     }
                 }
             }
             pos = start;
         }
-        Ok(())
+        Ok(checked)
     }
 
     #[test]
@@ -2386,18 +2957,124 @@ mod tests {
         }
     }
 
+    /// Where `what` is in `hay`, from `from` on. The files hold binary data, so offsets are bytes.
+    fn find(hay: &[u8], what: &[u8], from: usize) -> Option<usize> {
+        hay.get(from..)?
+            .windows(what.len())
+            .position(|w| w == what)
+            .map(|p| p + from)
+    }
+
+    /// The number after `key` in `dict` (ASCII text).
+    fn number_after(dict: &str, key: &str) -> Option<usize> {
+        let i = dict.find(key)? + key.len();
+        dict[i..].split_whitespace().next()?.parse().ok()
+    }
+
+    /// Every entry of every cross-reference stream: one in use points at `N 0 obj`, one in an object
+    /// stream names a stream that is in use. Returns how many entries were checked.
+    fn xref_streams_hold(pdf: &[u8]) -> Result<usize, String> {
+        use std::io::Read as _;
+        let mut checked = 0;
+        let mut from = 0;
+        while let Some(at) = find(pdf, b"/Type /XRef", from) {
+            from = at + 1;
+            let dict_end = find(pdf, b">>\nstream\n", at).ok_or("no stream")?;
+            let dict = String::from_utf8_lossy(&pdf[at..dict_end]).into_owned();
+            if !dict.contains("/W [1 4 2]") {
+                return Err("unexpected /W".into());
+            }
+            let size = number_after(&dict, "/Size ").ok_or("no /Size")?;
+            let length = number_after(&dict, "/Length ").ok_or("no /Length")?;
+            let index: Vec<usize> = match dict.find("/Index [") {
+                Some(i) => {
+                    let rest = &dict[i + 8..];
+                    rest[..rest.find(']').ok_or("bad /Index")?]
+                        .split_whitespace()
+                        .map(|n| n.parse().map_err(|_| "bad /Index".to_string()))
+                        .collect::<Result<_, _>>()?
+                }
+                None => vec![0, size],
+            };
+            let start = dict_end + b">>\nstream\n".len();
+            let mut data = Vec::new();
+            flate2::read::ZlibDecoder::new(&pdf[start..start + length])
+                .read_to_end(&mut data)
+                .map_err(|e| e.to_string())?;
+            let mut entries = data.chunks(7);
+            for pair in index.chunks(2) {
+                for n in pair[0]..pair[0] + pair[1] {
+                    let e = entries.next().ok_or("short xref stream")?;
+                    let a = u32::from_be_bytes([e[1], e[2], e[3], e[4]]) as usize;
+                    match e[0] {
+                        1 => {
+                            if !pdf[a..].starts_with(format!("{n} 0 obj").as_bytes()) {
+                                return Err(format!("entry {n} points at {a}"));
+                            }
+                            checked += 1;
+                        }
+                        2 => {
+                            let head = format!("\n{a} 0 obj\n<< /Type /ObjStm");
+                            if find(pdf, head.as_bytes(), 0).is_none() {
+                                return Err(format!(
+                                    "entry {n} names {a}, which is no object stream"
+                                ));
+                            }
+                            checked += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(checked)
+    }
+
     #[test]
     fn the_tables_point_at_the_objects() {
         for c in corpus_cases() {
-            offsets_hold(&c.pdf).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+            let tables = offsets_hold(&c.pdf).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+            let streams = xref_streams_hold(&c.pdf).unwrap_or_else(|e| panic!("{}: {e}", c.name));
+            if c.name.ends_with(".objstm") {
+                assert!(streams > 3, "{}: {streams} stream entries checked", c.name);
+            } else {
+                assert!(tables > 3, "{}: {tables} table entries checked", c.name);
+            }
         }
+    }
+
+    /// How the secret of a case is written in its plain file, beyond the usual encodings: the
+    /// pieces of a kerned run, a letter drawn alone, glyph codes in visual order, a ligature code,
+    /// a name with an escaped space.
+    fn special_evidence(name: &str) -> Option<Vec<u8>> {
+        let place = name.split('.').next().unwrap_or("");
+        Some(match place {
+            "text-kerned" => b"(Ola) -250 ( Nor)".to_vec(),
+            "text-reordered" => b"(n) Tj ET\nBT /F1 12 Tf".to_vec(),
+            "text-arabic" => {
+                let visual: String = ARABIC_NAME.chars().rev().collect();
+                cid_codes(ARABIC_NAME, &visual).into_bytes()
+            }
+            "text-ligature" => format!("{LIGATURE:04X}").into_bytes(),
+            "field-checkbox" | "field-radio" => NAME_AS_NAME.as_bytes().to_vec(),
+            _ => return None,
+        })
     }
 
     #[test]
     fn the_secret_is_in_the_plain_files() {
         // In the plain variant the secret is in the bytes as they are, in one of its encodings
-        // (literal, UTF-16, glyph codes); this checks that a case really holds what it says.
+        // (literal, UTF-16, glyph codes, ...); this checks that a case really holds what it says.
+        let holds = |pdf: &[u8], f: &[u8]| !f.is_empty() && pdf.windows(f.len()).any(|w| w == f);
         for c in corpus_cases().iter().filter(|c| c.name.ends_with(".plain")) {
+            if let Some(evidence) = special_evidence(&c.name) {
+                assert!(
+                    holds(&c.pdf, &evidence),
+                    "{} does not hold its secret",
+                    c.name
+                );
+                continue;
+            }
             let all: Vec<&String> = c
                 .marks
                 .text
@@ -2411,25 +3088,17 @@ mod tests {
                 continue;
             }
             let found = all.iter().any(|s| {
-                let forms = [
+                [
                     s.as_bytes().to_vec(),
                     utf16_hex(s).into_bytes(),
                     cid_codes(s, s).into_bytes(),
                     type3_codes_or_empty(s),
                     s.replace(' ', "%20").into_bytes(),
-                ];
-                forms
-                    .iter()
-                    .filter(|f| !f.is_empty())
-                    .any(|f| c.pdf.windows(f.len()).any(|w| w == f.as_slice()))
+                ]
+                .iter()
+                .any(|f| holds(&c.pdf, f))
             });
-            let pieces = c.pdf.windows(5).any(|w| w == b"(Ola)") // kerned pieces
-                || c.pdf.windows(4).any(|w| w == b"(O) "); // letter by letter
-            assert!(
-                found || pieces || c.name.starts_with("text-arabic"),
-                "{} does not hold its secret",
-                c.name
-            );
+            assert!(found, "{} does not hold its secret", c.name);
         }
     }
 
@@ -2439,6 +3108,41 @@ mod tests {
         } else {
             Vec::new()
         }
+    }
+
+    #[test]
+    fn the_image_needles_are_in_the_plain_files() {
+        // An image needle is the hash of the samples or of the data as stored; in the plain file
+        // the stream holds them as they are (an inline image: its samples in the content).
+        for c in corpus_cases().iter().filter(|c| c.name.ends_with(".plain")) {
+            for want in &c.marks.image_sha256 {
+                // An inline image is in the content, not a stream of its own.
+                let found = c.name.starts_with("image-inline")
+                    || stream_datas(&c.pdf).iter().any(|d| sha256_hex(d) == *want);
+                assert!(found, "{}: no stream with the image of the needle", c.name);
+            }
+        }
+    }
+
+    /// The data of every stream of a file (by `/Length`).
+    fn stream_datas(pdf: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        while let Some(at) = find(pdf, b" >>\nstream\n", from) {
+            from = at + 1;
+            let Some(l) = pdf[..at].windows(8).rposition(|w| w == b"/Length ") else {
+                continue;
+            };
+            let Some(length) = number_after(&String::from_utf8_lossy(&pdf[l..at]), "/Length ")
+            else {
+                continue;
+            };
+            let start = at + b" >>\nstream\n".len();
+            if start + length <= pdf.len() {
+                out.push(pdf[start..start + length].to_vec());
+            }
+        }
+        out
     }
 
     #[test]
