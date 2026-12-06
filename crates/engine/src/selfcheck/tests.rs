@@ -611,20 +611,30 @@ fn a_needle_in_a_file_is_never_called_clean_whatever_surrounds_it() {
 
 #[test]
 fn a_string_of_content_in_utf_16_is_read_as_such() {
-    // A hex string with a byte order mark: only the reading of each string finds it (the joined
-    // text of a stream is read as PDFDocEncoding).
-    let hex: String = [0xFE, 0xFF]
+    // A string with a byte order mark, as hex and as a literal string of octal escapes: only the
+    // reading of each string finds it. The joined text of a stream is read as PDFDocEncoding, which
+    // does find UTF-16 of Latin letters (their high bytes are zeros, which folding drops), so the
+    // needle is Japanese.
+    let name = "\u{5c71}\u{7530}\u{592a}\u{90ce}";
+    let spec = CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Text, name)],
+        ..CheckSpec::default()
+    };
+    let units: Vec<u8> = [0xFE, 0xFF]
         .into_iter()
-        .chain(SECRET.encode_utf16().flat_map(|u| u.to_be_bytes()))
+        .chain(name.encode_utf16().flat_map(|u| u.to_be_bytes()))
+        .collect();
+    let hex: String = units
+        .iter()
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(" ");
-    let content = stream(
-        "/Filter /FlateDecode",
-        &kit::flate(format!("BT /F1 12 Tf <{hex}> Tj ET").as_bytes()),
-    );
-    only(
-        scan(&page_with(content, &[], ""), &text_spec()),
-        Place::Stream,
-    );
+    let octal: String = units.iter().map(|b| format!("\\{b:03o}")).collect();
+    for shown in [format!("<{hex}>"), format!("({octal})")] {
+        let content = stream(
+            "/Filter /FlateDecode",
+            &kit::flate(format!("BT /F1 12 Tf {shown} Tj ET").as_bytes()),
+        );
+        only(scan(&page_with(content, &[], ""), &spec), Place::Stream);
+    }
 }
