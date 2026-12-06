@@ -4,9 +4,14 @@
 //! The needles are secrets. They live in the memory of this process and of the engine, and nowhere
 //! else: never in the window (an answer to it names kinds and counts, never a value), never in a
 //! log or an error message (a `CheckSpec` shows only the kind and length of a needle). Every copy is
-//! overwritten when it is dropped (`partridge_protocol::Needle`), as the signer's password is:
-//! a spec that is replaced, taken for a save or forgotten when its document closes is gone from
-//! memory. The redaction engine (Plan and Apply) hands its spec to [`Redactions::put`].
+//! overwritten when it is dropped (`partridge_protocol::Needle`), as the signer's password is.
+//!
+//! A document's spec is held for the whole redaction session of that document: until the document
+//! is closed or the person leaves redaction, not one save. Every save of it is checked against it,
+//! an undo or a snapshot that brings content back cannot drop it, and a second redaction adds to it
+//! (the union of the needles, the regions and the scrub). Signing a copy and copying pages out are
+//! refused while a spec is held, because they write the document without the check. The redaction
+//! engine (Plan and Apply) hands its spec to [`Redactions::put`].
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -19,19 +24,41 @@ use tauri::State;
 
 use crate::{blocking, CommandError, Engine};
 
-/// The spec of each document whose next save must be checked, by the handle of the document.
+/// The spec of each document in a redaction session, by the handle of the document.
 #[derive(Default)]
 pub struct Redactions(Mutex<HashMap<u64, CheckSpec>>);
+
+/// `spec` with `more` added: the needles and regions of both (each once), and both scrubs.
+fn union(mut spec: CheckSpec, more: CheckSpec) -> CheckSpec {
+    spec.scrub = spec.scrub.union(more.scrub);
+    for n in &more.needles {
+        if !spec.needles.contains(n) {
+            spec.needles.push(n.clone());
+        }
+    }
+    for r in more.regions {
+        if !spec.regions.contains(&r) {
+            spec.regions.push(r);
+        }
+    }
+    spec
+}
 
 impl Redactions {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, CheckSpec>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Keeps `spec` for the next save of `doc`. A spec kept before is dropped (and overwritten).
+    /// Adds `spec` to what every save of `doc` is checked against, for the rest of its redaction
+    /// session.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn put(&self, doc: u64, spec: CheckSpec) {
-        self.lock().insert(doc, spec);
+        let mut all = self.lock();
+        let merged = match all.remove(&doc) {
+            Some(held) => union(held, spec),
+            None => spec,
+        };
+        all.insert(doc, merged);
     }
 
     /// A copy of the spec of `doc`, for a check (the copy is overwritten when it is dropped).
@@ -39,10 +66,28 @@ impl Redactions {
         self.lock().get(&doc).cloned()
     }
 
-    /// Forgets the spec of `doc` (its document closed, or it was saved).
+    /// Ends the redaction session of `doc`: its document closed, or the person left redaction.
+    /// A save never ends it.
     pub fn forget(&self, doc: u64) {
         self.lock().remove(&doc);
     }
+
+    /// Whether `doc` is in a redaction session.
+    pub fn holds(&self, doc: u64) -> bool {
+        self.lock().contains_key(&doc)
+    }
+}
+
+/// Refuses a write of `doc` that does not go through the self-check (signing a copy, copying
+/// pages out) while the document is in a redaction session.
+pub fn refuse_while_redacting(redactions: &Redactions, doc: u64) -> Result<(), CommandError> {
+    if redactions.holds(doc) {
+        return Err(CommandError {
+            code: "redaction_pending".into(),
+            message: "the document has content marked to be removed; save it first, then sign or copy pages from the saved file".into(),
+        });
+    }
+    Ok(())
 }
 
 /// One kind of finding, for the window: where, what kind of needle, how often. Never a value.
@@ -94,7 +139,8 @@ pub fn view(verdict: &Verdict) -> CheckView {
 
 /// Saves `doc` (to `target`, or to its own file), with the new file checked against `spec` before
 /// it is put in place when there is one (step 4b of the save). Every save of a document that has a
-/// spec goes this way, so that nothing that was to be removed is saved unchecked.
+/// spec goes this way, so that nothing that was to be removed is saved unchecked; the spec stays
+/// held after the save.
 pub fn save_checked(
     pool: &EnginePool,
     doc: u64,
@@ -190,5 +236,40 @@ mod tests {
         assert!(!format!("{:?}", r.0.lock().unwrap()).contains(SECRET));
         r.forget(1);
         assert!(r.get(1).is_none());
+    }
+
+    #[test]
+    fn a_spec_is_held_for_the_whole_session_and_grows() {
+        let r = Redactions::default();
+        r.put(1, spec());
+        // A copy for a save does not take it away: a second save is checked as well.
+        let first = r.get(1).unwrap();
+        drop(first);
+        assert!(r.get(1).is_some());
+        // A second redaction while a save runs adds to it; nothing is lost.
+        let more = CheckSpec {
+            needles: vec![Needle::text(NeedleKind::Text, "Kari")],
+            scrub: partridge_engine_client::ScrubSet::INFO,
+            ..CheckSpec::default()
+        };
+        r.put(1, more);
+        r.put(1, spec());
+        let held = r.get(1).unwrap();
+        assert_eq!(held.needles.len(), 2);
+        assert!(held.scrub.contains(partridge_engine_client::ScrubSet::INFO));
+        // Another document is not in a session.
+        assert!(!r.holds(2));
+    }
+
+    #[test]
+    fn signing_and_copying_pages_out_are_refused_while_a_spec_is_held() {
+        let r = Redactions::default();
+        assert!(refuse_while_redacting(&r, 1).is_ok());
+        r.put(1, spec());
+        let err = refuse_while_redacting(&r, 1).unwrap_err();
+        assert_eq!(err.code, "redaction_pending");
+        assert!(!err.message.contains(SECRET));
+        r.forget(1);
+        assert!(refuse_while_redacting(&r, 1).is_ok());
     }
 }

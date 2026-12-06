@@ -544,9 +544,12 @@ pub async fn sign_document(
     engine: State<'_, Engine>,
     update_state: State<'_, UpdateState>,
     certificate: State<'_, CertificateState>,
+    redactions: State<'_, crate::redact::Redactions>,
     doc: u64,
     args: SignArgs,
 ) -> Result<Option<SignedInfo>, CommandError> {
+    // A signed copy is written without the self-check of a redaction.
+    crate::redact::refuse_while_redacting(&redactions, doc)?;
     if update_state.unsaved().is_dirty(doc) {
         return Err(error(
             "sign_unsaved",

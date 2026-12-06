@@ -274,12 +274,15 @@ pub async fn pages_extract(
     app: AppHandle,
     engine: State<'_, Engine>,
     update_state: State<'_, UpdateState>,
+    redactions: State<'_, crate::redact::Redactions>,
     doc: u64,
     pages: Vec<u32>,
     allow_signed: bool,
     allow_unprotected: bool,
     progress: Progress,
 ) -> Result<Option<SavedInfo>, CommandError> {
+    // Pages copied out are written without the self-check of a redaction.
+    crate::redact::refuse_while_redacting(&redactions, doc)?;
     let pool = engine.0.clone();
     let Some(current) = pool.source_path(doc) else {
         return Err(CommandError::from(
