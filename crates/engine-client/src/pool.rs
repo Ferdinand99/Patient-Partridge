@@ -262,6 +262,18 @@ impl EnginePool {
         self.save_to_path(handle, None, options, None)
     }
 
+    /// As [`EnginePool::save`], with the self-check of the new file against `check` before it is
+    /// put in place (see [`EnginePool::save_as_checked`]).
+    pub fn save_checked(
+        &self,
+        handle: u64,
+        options: SaveOptions,
+        check: &CheckSpec,
+    ) -> Result<SaveOutcome, ClientError> {
+        crate::redact::spec_ok(check)?;
+        self.save_to_path(handle, None, options, Some(check))
+    }
+
     /// Saves the document to `target`, a file that may exist already. When it works, the document
     /// belongs to `target` from then on.
     pub fn save_as(
@@ -579,6 +591,17 @@ impl EnginePool {
     pub fn pin_state(&self, handle: u64) -> Result<bool, ClientError> {
         let (client, doc) = self.entry(handle)?;
         client.pin_state(doc)
+    }
+
+    /// Checks the file the document was opened from against `spec` (see
+    /// `EngineClient::self_check`).
+    pub fn self_check(
+        &self,
+        handle: u64,
+        spec: CheckSpec,
+    ) -> Result<partridge_protocol::Verdict, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.self_check(doc, spec)
     }
 
     /// The scripts the engine of a document had no font for when PDFium asked.

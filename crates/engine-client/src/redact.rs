@@ -32,9 +32,7 @@ pub fn spec_ok(spec: &CheckSpec) -> Result<(), ClientError> {
         return Err(refuse("the check has too many regions"));
     }
     if !spec.needles.iter().all(|n| n.is_valid()) {
-        return Err(refuse(
-            "a text to look for is empty, too long or not text",
-        ));
+        return Err(refuse("a text to look for is empty, too long or not text"));
     }
     let boxes = spec.regions.iter().all(|r| {
         r.rect
@@ -66,7 +64,9 @@ pub fn describe(findings: &[Finding]) -> String {
 pub fn describe_unchecked(why: Unchecked) -> &'static str {
     match why {
         Unchecked::Encrypted => "the file is encrypted",
-        Unchecked::UnknownFilter => "a stream of the file is compressed in a way the check does not read",
+        Unchecked::UnknownFilter => {
+            "a stream of the file is compressed in a way the check does not read"
+        }
         Unchecked::BadStream => "a stream of the file could not be read",
         Unchecked::BadStructure => "the structure of the file could not be read",
         Unchecked::TooLarge => "the file is too large to check",

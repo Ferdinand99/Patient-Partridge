@@ -94,7 +94,11 @@ impl Needles {
 
     /// The text needles that occur in `hay` in one of their encodings, by index. The work is
     /// charged to `budget`.
-    pub fn find_bytes(&self, hay: &[u8], budget: &mut Budget) -> Result<BTreeSet<usize>, Unchecked> {
+    pub fn find_bytes(
+        &self,
+        hay: &[u8],
+        budget: &mut Budget,
+    ) -> Result<BTreeSet<usize>, Unchecked> {
         let mut found = BTreeSet::new();
         if self.texts.is_empty() {
             return Ok(found);
@@ -157,10 +161,7 @@ impl Budget {
     }
 
     pub fn spend(&mut self, steps: u64) -> Result<(), Unchecked> {
-        self.left = self
-            .left
-            .checked_sub(steps)
-            .ok_or(Unchecked::TooMuchWork)?;
+        self.left = self.left.checked_sub(steps).ok_or(Unchecked::TooMuchWork)?;
         Ok(())
     }
 }
@@ -308,21 +309,20 @@ fn pdfdoc_encode(text: &str) -> Option<Vec<u8>> {
 pub(crate) fn fold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        let expanded: &str;
         let mut one = [0u8; 4];
-        match c {
-            '\u{FB00}' => expanded = "ff",
-            '\u{FB01}' => expanded = "fi",
-            '\u{FB02}' => expanded = "fl",
-            '\u{FB03}' => expanded = "ffi",
-            '\u{FB04}' => expanded = "ffl",
-            '\u{FB05}' | '\u{FB06}' => expanded = "st",
+        let expanded: &str = match c {
+            '\u{FB00}' => "ff",
+            '\u{FB01}' => "fi",
+            '\u{FB02}' => "fl",
+            '\u{FB03}' => "ffi",
+            '\u{FB04}' => "ffl",
+            '\u{FB05}' | '\u{FB06}' => "st",
             '\u{FF01}'..='\u{FF5E}' => {
                 let ascii = char::from_u32(u32::from(c) - 0xFF01 + 0x21).unwrap_or(c);
-                expanded = ascii.encode_utf8(&mut one);
+                ascii.encode_utf8(&mut one)
             }
-            _ => expanded = c.encode_utf8(&mut one),
-        }
+            _ => c.encode_utf8(&mut one),
+        };
         for c in expanded.chars() {
             if drops_out(c) {
                 continue;
@@ -496,7 +496,10 @@ fn parse_at(bytes: &[u8], pos: &mut usize, depth: usize, budget: &mut Budget) ->
                 }
                 return Some(Obj::Int(v));
             }
-            text.parse::<f64>().ok().map(|_| Obj::Real).or(Some(Obj::Real))
+            text.parse::<f64>()
+                .ok()
+                .map(|_| Obj::Real)
+                .or(Some(Obj::Real))
         }
         _ => match token(bytes, pos)? {
             b"true" => Some(Obj::Bool(true)),
@@ -612,7 +615,10 @@ pub(crate) fn carve(bytes: &[u8], budget: &mut Budget) -> Result<Carving, Unchec
         budget.spend((at - from) as u64 + 1)?;
         from = at + 3;
         // `obj` as a word, not the end of `endobj` or a part of another word.
-        if bytes.get(at + 3).is_some_and(|b| !is_space(*b) && !is_delimiter(*b)) {
+        if bytes
+            .get(at + 3)
+            .is_some_and(|b| !is_space(*b) && !is_delimiter(*b))
+        {
             continue;
         }
         let Some((num, _generation, start)) = header_before(bytes, at) else {
@@ -646,11 +652,7 @@ pub(crate) fn carve(bytes: &[u8], budget: &mut Budget) -> Result<Carving, Unchec
         }
         spans.push((start, end));
         from = from.max(end);
-        objects.push(Carved {
-            num,
-            value,
-            data,
-        });
+        objects.push(Carved { num, value, data });
     }
     // Every `stream` keyword outside an object must be one of the streams read.
     let mut from = 0usize;
@@ -1061,7 +1063,9 @@ fn predicted(data: Vec<u8>, parms: &Dict) -> Result<Vec<u8>, Unchecked> {
     let colors = parms.int(b"Colors").unwrap_or(1);
     let bpc = parms.int(b"BitsPerComponent").unwrap_or(8);
     let columns = parms.int(b"Columns").unwrap_or(1);
-    if !(1..=32).contains(&colors) || ![1, 2, 4, 8, 16].contains(&bpc) || !(1..=1 << 20).contains(&columns)
+    if !(1..=32).contains(&colors)
+        || ![1, 2, 4, 8, 16].contains(&bpc)
+        || !(1..=1 << 20).contains(&columns)
     {
         return Err(Unchecked::UnknownFilter);
     }
@@ -1197,7 +1201,11 @@ mod tests {
         assert_eq!(d.get(b"B"), Some(&Obj::Str(vec![0x4F, 0x6C, 0x60])));
         assert_eq!(
             d.get(b"C"),
-            Some(&Obj::Array(vec![Obj::Int(1), Obj::Ref(2, 0), Obj::Name(b"N a".to_vec())]))
+            Some(&Obj::Array(vec![
+                Obj::Int(1),
+                Obj::Ref(2, 0),
+                Obj::Name(b"N a".to_vec())
+            ]))
         );
         assert_eq!(pos, src.len());
         // Too deep is not read.
@@ -1227,7 +1235,10 @@ mod tests {
             _ => panic!("not decoded"),
         };
         assert_eq!(run(&dict("<< /Filter /FlateDecode >>"), &flate), text);
-        assert_eq!(run(&dict("<< /Filter /ASCIIHexDecode >>"), &hex(&text, true)), text);
+        assert_eq!(
+            run(&dict("<< /Filter /ASCIIHexDecode >>"), &hex(&text, true)),
+            text
+        );
         // "Man " in ASCII85 is 9jqo^ (the example of the specification), with a z group of zeros.
         assert_eq!(
             run(&dict("<< /Filter /ASCII85Decode >>"), b"9jqo^z~>"),
@@ -1240,7 +1251,10 @@ mod tests {
             [45, 45, 45, 45, 45, 65, 45, 45, 45, 66]
         );
         assert_eq!(
-            run(&dict("<< /Filter /RunLengthDecode >>"), &[2, b'O', b'l', b'a', 254, b'!', 128]),
+            run(
+                &dict("<< /Filter /RunLengthDecode >>"),
+                &[2, b'O', b'l', b'a', 254, b'!', 128]
+            ),
             b"Ola!!!"
         );
         // A chain: hex of Flate.
@@ -1259,16 +1273,27 @@ mod tests {
             ("<< /Filter 5 >>", b"x"),
         ] {
             assert!(
-                matches!(decode(&dict(d), data, &mut Budget::for_file(0)), Err(Unchecked::UnknownFilter)),
+                matches!(
+                    decode(&dict(d), data, &mut Budget::for_file(0)),
+                    Err(Unchecked::UnknownFilter)
+                ),
                 "{d}"
             );
         }
         assert!(matches!(
-            decode(&dict("<< /Filter /FlateDecode >>"), b"not zlib", &mut Budget::for_file(0)),
+            decode(
+                &dict("<< /Filter /FlateDecode >>"),
+                b"not zlib",
+                &mut Budget::for_file(0)
+            ),
             Err(Unchecked::BadStream)
         ));
         assert!(matches!(
-            decode(&dict("<< /Filter /DCTDecode >>"), b"\xff\xd8", &mut Budget::for_file(0)),
+            decode(
+                &dict("<< /Filter /DCTDecode >>"),
+                b"\xff\xd8",
+                &mut Budget::for_file(0)
+            ),
             Ok(Decoded::Picture(_))
         ));
     }

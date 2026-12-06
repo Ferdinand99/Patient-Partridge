@@ -54,17 +54,16 @@ mod author;
 mod pages;
 pub use pages::{ExportError, Exported, PagesChanged, PagesCropped};
 mod redact;
-pub use redact::{describe as describe_findings, describe_unchecked, spec_ok as check_spec_ok};
 pub use partridge_protocol::{
     CheckRegion, CheckSpec, Finding, Needle, NeedleKind, Place, ScrubSet, Unchecked, Verdict,
 };
+pub use redact::{describe as describe_findings, describe_unchecked, spec_ok as check_spec_ok};
 mod pool;
 pub use pool::{Cancelled, EnginePool, ExtractOptions, InsertOptions, InsertOutcome, PageProgress};
 mod save;
 pub use save::{
     file_holds_signature, scan_for_signature, verify_written, verify_written_checked, DocInfo,
-    FileScan, Fingerprint,
-    SaveError, SaveOptions, SaveOutcome,
+    FileScan, Fingerprint, SaveError, SaveOptions, SaveOutcome,
 };
 mod sign;
 pub use sign::{verify_signed, SignOptions, SignOutcome};

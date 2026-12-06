@@ -19,7 +19,9 @@ fn pdf(objects: &[Vec<u8>], trailer: &str) -> Vec<u8> {
         out.extend_from_slice(b"\nendobj\n");
     }
     let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for o in offsets {
         out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
     }
@@ -89,7 +91,10 @@ fn utf16le(text: &str) -> Vec<u8> {
 
 #[test]
 fn a_file_without_the_needle_is_clean() {
-    assert_eq!(scan(&page_with(plain_page(), &[], ""), &text_spec()), Verdict::Clean);
+    assert_eq!(
+        scan(&page_with(plain_page(), &[], ""), &text_spec()),
+        Verdict::Clean
+    );
 }
 
 #[test]
@@ -234,7 +239,12 @@ fn lzw_encode(data: &[u8]) -> Vec<u8> {
 
 #[test]
 fn an_unknown_filter_could_not_be_checked() {
-    for filter in ["/Filter /JBIG2Decode", "/Filter /JPXDecode", "/Filter /Crypt", "/Filter /Foo"] {
+    for filter in [
+        "/Filter /JBIG2Decode",
+        "/Filter /JPXDecode",
+        "/Filter /Crypt",
+        "/Filter /Foo",
+    ] {
         let file = attached(filter, b"data");
         assert_eq!(
             scan(&file, &text_spec()),
@@ -282,7 +292,11 @@ fn an_object_that_cannot_be_read_could_not_be_checked() {
 #[test]
 fn strings_are_searched_with_their_escapes_undone() {
     // `\157` is o: the raw bytes do not hold the needle.
-    let file = page_with(plain_page(), &[b"<< /Title (Ola N\\157rdmann) >>".to_vec()], "");
+    let file = page_with(
+        plain_page(),
+        &[b"<< /Title (Ola N\\157rdmann) >>".to_vec()],
+        "",
+    );
     only(scan(&file, &text_spec()), Place::String);
 }
 
@@ -290,7 +304,11 @@ fn strings_are_searched_with_their_escapes_undone() {
 fn utf_16_strings_with_a_language_code_are_searched() {
     let mut hex = String::from("<FEFF004F006C0061001B006E0062001B0020004E006F00720064");
     hex.push_str("006D0061006E006E>");
-    let file = page_with(plain_page(), &[format!("<< /Title {hex} >>").into_bytes()], "");
+    let file = page_with(
+        plain_page(),
+        &[format!("<< /Title {hex} >>").into_bytes()],
+        "",
+    );
     only(scan(&file, &text_spec()), Place::String);
 }
 
@@ -340,7 +358,10 @@ fn the_strings_of_content_are_searched() {
         "/Filter /FlateDecode",
         &kit::flate(b"BT /F1 12 Tf (Ola N\\157rdmann) Tj ET"),
     );
-    only(scan(&page_with(content, &[], ""), &text_spec()), Place::Stream);
+    only(
+        scan(&page_with(content, &[], ""), &text_spec()),
+        Place::Stream,
+    );
 }
 
 #[test]
@@ -349,7 +370,10 @@ fn the_pieces_of_content_are_joined() {
         "/Filter /FlateDecode",
         &kit::flate(b"BT /F1 12 Tf [(Ol) -20 (a No) 30 (rd)] TJ (mann) Tj ET"),
     );
-    only(scan(&page_with(content, &[], ""), &text_spec()), Place::Stream);
+    only(
+        scan(&page_with(content, &[], ""), &text_spec()),
+        Place::Stream,
+    );
 }
 
 #[test]
@@ -357,7 +381,10 @@ fn xml_is_read_with_its_references_undone() {
     let xmp = b"<?xpacket begin=''?><x:xmpmeta><dc:creator>O&#108;a <b/>Nordmann</dc:creator></x:xmpmeta>";
     let file = page_with(
         plain_page(),
-        &[stream("/Type /Metadata /Subtype /XML /Filter /FlateDecode", &kit::flate(xmp))],
+        &[stream(
+            "/Type /Metadata /Subtype /XML /Filter /FlateDecode",
+            &kit::flate(xmp),
+        )],
         "",
     );
     only(scan(&file, &text_spec()), Place::Stream);
@@ -367,7 +394,10 @@ fn xml_is_read_with_its_references_undone() {
 fn a_file_inside_a_stream_is_read() {
     // An attached PDF whose page content is compressed: only reading the inner file finds it.
     let inner = page_with(
-        stream("/Filter /FlateDecode", &kit::flate(b"BT (Ola N\\157rdmann) Tj ET")),
+        stream(
+            "/Filter /FlateDecode",
+            &kit::flate(b"BT (Ola N\\157rdmann) Tj ET"),
+        ),
         &[],
         "",
     );
@@ -377,7 +407,11 @@ fn a_file_inside_a_stream_is_read() {
 
 #[test]
 fn an_encrypted_file_could_not_be_checked() {
-    let file = page_with(plain_page(), &[b"<< /Filter /Standard /V 1 /R 2 >>".to_vec()], " /Encrypt 5 0 R");
+    let file = page_with(
+        plain_page(),
+        &[b"<< /Filter /Standard /V 1 /R 2 >>".to_vec()],
+        " /Encrypt 5 0 R",
+    );
     assert_eq!(
         scan(&file, &text_spec()),
         Verdict::CouldNotCheck(Unchecked::Encrypted)
@@ -392,7 +426,9 @@ fn image_spec(data: &[u8]) -> CheckSpec {
     CheckSpec {
         needles: vec![Needle {
             kind: NeedleKind::ImageSha256,
-            bytes: ring::digest::digest(&ring::digest::SHA256, data).as_ref().to_vec(),
+            bytes: ring::digest::digest(&ring::digest::SHA256, data)
+                .as_ref()
+                .to_vec(),
         }],
         ..CheckSpec::default()
     }
@@ -421,7 +457,11 @@ fn an_inline_image_is_found_by_its_hash() {
     let mut content = b"q 10 0 0 10 0 0 cm BI /W 4 /H 4 /BPC 8 /CS /G ID ".to_vec();
     content.extend_from_slice(&samples);
     content.extend_from_slice(b"\nEI Q");
-    let file = page_with(stream("/Filter /FlateDecode", &kit::flate(&content)), &[], "");
+    let file = page_with(
+        stream("/Filter /FlateDecode", &kit::flate(&content)),
+        &[],
+        "",
+    );
     only(scan(&file, &image_spec(&samples)), Place::Image);
 }
 
@@ -457,13 +497,25 @@ fn scrub(set: ScrubSet) -> CheckSpec {
 fn every_place_of_the_scrub_is_checked() {
     for (dict, set) in [
         ("<< /Metadata 3 0 R >>", ScrubSet::METADATA),
-        ("<< /Outlines << /Count 1 /First 3 0 R >> >>", ScrubSet::OUTLINES),
+        (
+            "<< /Outlines << /Count 1 /First 3 0 R >> >>",
+            ScrubSet::OUTLINES,
+        ),
         ("<< /StructTreeRoot << /K 3 0 R >> >>", ScrubSet::STRUCTURE),
         ("<< /Thumb 3 0 R >>", ScrubSet::THUMBNAILS),
-        ("<< /PieceInfo << /App << /Private 3 0 R >> >> >>", ScrubSet::PIECE_INFO),
-        ("<< /EmbeddedFiles << /Names [(a) 3 0 R] >> >>", ScrubSet::ATTACHMENTS),
+        (
+            "<< /PieceInfo << /App << /Private 3 0 R >> >> >>",
+            ScrubSet::PIECE_INFO,
+        ),
+        (
+            "<< /EmbeddedFiles << /Names [(a) 3 0 R] >> >>",
+            ScrubSet::ATTACHMENTS,
+        ),
         ("<< /AF [3 0 R] >>", ScrubSet::ATTACHMENTS),
-        ("<< /JavaScript << /Names [(a) 3 0 R] >> >>", ScrubSet::SCRIPTS),
+        (
+            "<< /JavaScript << /Names [(a) 3 0 R] >> >>",
+            ScrubSet::SCRIPTS,
+        ),
         ("<< /S /JavaScript /JS (app.alert(1)) >>", ScrubSet::SCRIPTS),
         ("<< /AA << /O 3 0 R >> >>", ScrubSet::SCRIPTS),
         ("<< /OpenAction [3 0 R /Fit] >>", ScrubSet::SCRIPTS),
@@ -475,8 +527,9 @@ fn every_place_of_the_scrub_is_checked() {
         only(scan(&file, &scrub(set)), Place::Scrub);
         // Another part of the scrub does not look at it.
         let other = ScrubSet::ALL;
-        let others = ScrubSet::from_bits(other.bits() & !set.bits() & !ScrubSet::ONE_REVISION.bits())
-            .unwrap();
+        let others =
+            ScrubSet::from_bits(other.bits() & !set.bits() & !ScrubSet::ONE_REVISION.bits())
+                .unwrap();
         assert_eq!(scan(&file, &scrub(others)), Verdict::Clean, "{dict}");
     }
 }
@@ -494,13 +547,21 @@ fn an_empty_place_of_the_scrub_is_fine_and_a_value_outside_a_field_is_not_a_fiel
         let file = page_with(plain_page(), &[dict.as_bytes().to_vec()], "");
         let all_but_revision =
             ScrubSet::from_bits(ScrubSet::ALL.bits() & !ScrubSet::ONE_REVISION.bits()).unwrap();
-        assert_eq!(scan(&file, &scrub(all_but_revision)), Verdict::Clean, "{dict}");
+        assert_eq!(
+            scan(&file, &scrub(all_but_revision)),
+            Verdict::Clean,
+            "{dict}"
+        );
     }
 }
 
 #[test]
 fn the_info_dictionary_is_checked_in_the_trailer() {
-    let full = page_with(plain_page(), &[b"<< /Author (x) >>".to_vec()], " /Info 5 0 R");
+    let full = page_with(
+        plain_page(),
+        &[b"<< /Author (x) >>".to_vec()],
+        " /Info 5 0 R",
+    );
     only(scan(&full, &scrub(ScrubSet::INFO)), Place::Scrub);
     let empty = page_with(plain_page(), &[b"<< >>".to_vec()], " /Info 5 0 R");
     assert_eq!(scan(&empty, &scrub(ScrubSet::INFO)), Verdict::Clean);

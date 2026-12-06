@@ -168,7 +168,8 @@ fn the_caps_hold_at_the_cap_and_one_past_it() {
     // One needle too many: the encoder writes the cap, a decoder refuses a count past it.
     let mut over = request.clone();
     if let RequestBody::Redact(RedactRequest::Check { spec, .. }) = &mut over.body {
-        spec.needles.push(Needle::text(NeedleKind::Text, "one more"));
+        spec.needles
+            .push(Needle::text(NeedleKind::Text, "one more"));
     }
     let bytes = over.encode();
     let decoded = Request::decode(&bytes).unwrap();
@@ -298,7 +299,10 @@ fn a_spec_of_nothing_and_unknown_scrub_bits_are_refused() {
         Request::decode(&nothing),
         Err(ProtocolError::InvalidLength)
     ));
-    assert_eq!(ScrubSet::from_bits(ScrubSet::ALL.bits()), Some(ScrubSet::ALL));
+    assert_eq!(
+        ScrubSet::from_bits(ScrubSet::ALL.bits()),
+        Some(ScrubSet::ALL)
+    );
     assert_eq!(ScrubSet::from_bits(ScrubSet::ALL.bits() + 1), None);
     let mut forged = check(spec()).encode();
     forged[9..13].copy_from_slice(&(ScrubSet::ALL.bits() + 1).to_le_bytes());

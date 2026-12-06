@@ -17,6 +17,7 @@ mod links;
 mod locate;
 mod pages;
 mod positions;
+mod redact;
 mod session;
 mod sigmarks;
 mod signatures;
@@ -452,8 +453,11 @@ async fn close_pdf(
     engine: State<'_, Engine>,
     known: State<'_, LinkMemory>,
     update_state: State<'_, UpdateState>,
+    redactions: State<'_, redact::Redactions>,
     doc: u64,
 ) -> Result<(), CommandError> {
+    // What was to be removed from the document is forgotten (and overwritten) with it.
+    redactions.forget(doc);
     known
         .0
         .lock()
@@ -512,6 +516,7 @@ impl From<SaveOutcome> for SavedInfo {
 async fn save_pdf(
     engine: State<'_, Engine>,
     update_state: State<'_, UpdateState>,
+    redactions: State<'_, redact::Redactions>,
     doc: u64,
     overwrite_changed: bool,
     allow_signed: bool,
@@ -526,7 +531,14 @@ async fn save_pdf(
         allow_signed,
         overwrite_changed,
     };
-    let outcome = blocking(move || pool.save(doc, options)).await?;
+    // A document from which something is to be removed is saved only when the new file passes
+    // the self-check (its spec stays with the app until a save of it worked).
+    let spec = redactions.get(doc);
+    let checked = spec.is_some();
+    let outcome = blocking(move || redact::save_checked(&pool, doc, None, options, spec)).await?;
+    if checked {
+        redactions.forget(doc);
+    }
     // The dirty state is not touched here. A save writes the document as it was when the save
     // began; an edit may have come since, and only the window knows. It tells the app process
     // through `set_dirty` when the document is clean.
@@ -541,6 +553,7 @@ async fn save_pdf_as(
     app: AppHandle,
     engine: State<'_, Engine>,
     update_state: State<'_, UpdateState>,
+    redactions: State<'_, redact::Redactions>,
     doc: u64,
     allow_signed: bool,
 ) -> Result<Option<SavedInfo>, CommandError> {
@@ -578,7 +591,13 @@ async fn save_pdf_as(
         allow_signed,
         overwrite_changed: false,
     };
-    let outcome = blocking(move || pool.save_as(doc, &target, options)).await?;
+    let spec = redactions.get(doc);
+    let checked = spec.is_some();
+    let outcome =
+        blocking(move || redact::save_checked(&pool, doc, Some(&target), options, spec)).await?;
+    if checked {
+        redactions.forget(doc);
+    }
     let info = SavedInfo::from(outcome);
     update_state.move_doc(doc, &info.path);
     Ok(Some(info))
@@ -916,6 +935,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Pending::default())
+        .manage(redact::Redactions::default())
         .setup(|app| {
             let positions_file = app
                 .path()
@@ -983,6 +1003,7 @@ pub fn run() {
             open_pdf,
             render_page,
             close_pdf,
+            redact::redaction_check,
             set_dirty,
             save_pdf,
             save_pdf_as,

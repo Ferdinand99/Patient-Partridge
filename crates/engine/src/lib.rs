@@ -623,9 +623,9 @@ impl Engine {
                 };
                 drop(spec);
                 self.check_source(progress)?;
-                Ok(ResponseBody::Redact(partridge_protocol::RedactResponse::Checked(
-                    verdict,
-                )))
+                Ok(ResponseBody::Redact(
+                    partridge_protocol::RedactResponse::Checked(verdict),
+                ))
             }
             RequestBody::Outline { doc } => {
                 let document = self.document(doc)?;

@@ -185,7 +185,12 @@ impl Drop for Needle {
 
 impl fmt::Debug for Needle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Needle({}, {} bytes)", self.kind.name(), self.bytes.len())
+        write!(
+            f,
+            "Needle({}, {} bytes)",
+            self.kind.name(),
+            self.bytes.len()
+        )
     }
 }
 
@@ -655,7 +660,11 @@ impl RedactRequest {
     pub(crate) fn encoded_len(&self) -> usize {
         match self {
             RedactRequest::Check { spec, .. } => {
-                let needles: usize = spec.needles.iter().map(|n| NEEDLE_MIN + n.bytes.len()).sum();
+                let needles: usize = spec
+                    .needles
+                    .iter()
+                    .map(|n| NEEDLE_MIN + n.bytes.len())
+                    .sum();
                 1 + 4 + 4 + 4 + 4 + needles + 4 + spec.regions.len() * REGION_LEN
             }
         }

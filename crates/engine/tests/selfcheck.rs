@@ -53,10 +53,13 @@ fn found_in(name: &str, place: Place) {
 fn the_text_of_a_page_is_read_through_its_fonts() {
     // Two-byte glyph codes with a ToUnicode map: no byte of the file holds the letters in order.
     let c = case("text-glyph-codes.compressed");
-    let v = check(&c.pdf, CheckSpec {
-        needles: c.marks.check_spec().needles,
-        ..CheckSpec::default()
-    });
+    let v = check(
+        &c.pdf,
+        CheckSpec {
+            needles: c.marks.check_spec().needles,
+            ..CheckSpec::default()
+        },
+    );
     assert_eq!(places(&v), vec![Place::PageText], "{v:?}");
 }
 
@@ -133,7 +136,9 @@ fn page(content: &str, resources: &str, extra: &[Vec<u8>]) -> Vec<u8> {
         out.extend_from_slice(b"\nendobj\n");
     }
     let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for o in offsets {
         out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
     }
@@ -177,7 +182,11 @@ fn the_box_alone_is_clean() {
     );
     assert_eq!(
         check(
-            &page("q 1 0 0 1 50 50 cm /F0 Do Q", "/XObject << /F0 5 0 R >>", &[form]),
+            &page(
+                "q 1 0 0 1 50 50 cm /F0 Do Q",
+                "/XObject << /F0 5 0 R >>",
+                &[form]
+            ),
             region_spec()
         ),
         Verdict::Clean
@@ -216,18 +225,27 @@ fn an_image_under_a_region_must_be_the_fill() {
     let draw = format!("q 200 0 0 200 0 0 cm /Im0 Do Q {BOX}");
     let res = "/XObject << /Im0 5 0 R >>";
     let black = [0u8; 16];
-    assert_eq!(check(&page(&draw, res, &[gray_image(&black, "")]), region_spec()), Verdict::Clean);
+    assert_eq!(
+        check(&page(&draw, res, &[gray_image(&black, "")]), region_spec()),
+        Verdict::Clean
+    );
     // One sample under the region that is not black.
     let mut one = black;
     one[2 * 4 + 1] = 200;
     assert_eq!(
-        places(&check(&page(&draw, res, &[gray_image(&one, "")]), region_spec())),
+        places(&check(
+            &page(&draw, res, &[gray_image(&one, "")]),
+            region_spec()
+        )),
         vec![Place::RegionImage]
     );
     // A sample away from the region may be anything.
     let mut away = black;
     away[15] = 200;
-    assert_eq!(check(&page(&draw, res, &[gray_image(&away, "")]), region_spec()), Verdict::Clean);
+    assert_eq!(
+        check(&page(&draw, res, &[gray_image(&away, "")]), region_spec()),
+        Verdict::Clean
+    );
 }
 
 #[test]
@@ -251,8 +269,14 @@ fn a_needle_never_comes_back_out() {
     let secret = "Ola Nordmann";
     let forms: Vec<Vec<u8>> = vec![
         secret.as_bytes().to_vec(),
-        secret.encode_utf16().flat_map(|u| u.to_be_bytes()).collect(),
-        secret.encode_utf16().flat_map(|u| u.to_le_bytes()).collect(),
+        secret
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect(),
+        secret
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect(),
     ];
     let spec = || CheckSpec {
         needles: vec![Needle::text(NeedleKind::Text, secret)],
@@ -265,15 +289,24 @@ fn a_needle_never_comes_back_out() {
         let mut guard = engine();
         let engine = &mut guard.0;
         let doc = open(engine, &c.pdf, None).unwrap();
-        answers.push(ask(engine, RequestBody::Redact(RedactRequest::Check { doc, spec: spec() })));
+        answers.push(ask(
+            engine,
+            RequestBody::Redact(RedactRequest::Check { doc, spec: spec() }),
+        ));
         // A document that is not open.
         answers.push(ask(
             engine,
-            RequestBody::Redact(RedactRequest::Check { doc: doc + 50, spec: spec() }),
+            RequestBody::Redact(RedactRequest::Check {
+                doc: doc + 50,
+                spec: spec(),
+            }),
         ));
         let _ = ask(engine, RequestBody::Close { doc });
         let doc = open(engine, &partridge_testkit::encrypted_pdf("", 1), Some("")).unwrap();
-        answers.push(ask(engine, RequestBody::Redact(RedactRequest::Check { doc, spec: spec() })));
+        answers.push(ask(
+            engine,
+            RequestBody::Redact(RedactRequest::Check { doc, spec: spec() }),
+        ));
         let _ = ask(engine, RequestBody::Close { doc });
     }
     assert!(matches!(
@@ -286,7 +319,11 @@ fn a_needle_never_comes_back_out() {
         ResponseBody::Redact(RedactResponse::Checked(Verdict::CouldNotCheck(_)))
     ));
     for body in answers {
-        let bytes = Response { id: 1, body: body.clone() }.encode();
+        let bytes = Response {
+            id: 1,
+            body: body.clone(),
+        }
+        .encode();
         let shown = format!("{body:?}").into_bytes();
         for form in &forms {
             for hay in [&bytes, &shown] {
@@ -300,7 +337,10 @@ fn a_needle_never_comes_back_out() {
     // The request itself never shows its needle.
     let request = Request {
         id: 1,
-        body: RequestBody::Redact(RedactRequest::Check { doc: 1, spec: spec() }),
+        body: RequestBody::Redact(RedactRequest::Check {
+            doc: 1,
+            spec: spec(),
+        }),
     };
     assert!(!format!("{request:?}").contains(secret));
 }
@@ -315,7 +355,13 @@ fn the_check_reads_the_file_and_not_the_changes() {
     let mut guard = engine();
     let engine = &mut guard.0;
     let doc = open(engine, &c.pdf, None).unwrap();
-    let _ = ask(engine, RequestBody::Redact(RedactRequest::Check { doc, spec: c.marks.check_spec() }));
+    let _ = ask(
+        engine,
+        RequestBody::Redact(RedactRequest::Check {
+            doc,
+            spec: c.marks.check_spec(),
+        }),
+    );
     assert_eq!(
         ask(engine, RequestBody::PinState { doc }),
         ResponseBody::PinState { pinned: true }

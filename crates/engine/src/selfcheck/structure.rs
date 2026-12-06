@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use partridge_protocol::{CheckSpec, Place, ScrubSet, Unchecked};
 
 use super::bytes::{
-    carve, decode, find, fold, literal_string, parse_value, pdfdoc_decode, Budget, Carved,
-    Decoded, Dict, Needles, Obj,
+    carve, decode, find, fold, literal_string, parse_value, pdfdoc_decode, Budget, Carved, Decoded,
+    Dict, Needles, Obj,
 };
 use super::Report;
 use crate::metadata::{is_space, skip_space, token};
@@ -112,7 +112,10 @@ pub(crate) fn read(
             _ => None,
         })
         .collect();
-    let all_trailers: Vec<&Dict> = trailers.iter().chain(xref_streams.iter().copied()).collect();
+    let all_trailers: Vec<&Dict> = trailers
+        .iter()
+        .chain(xref_streams.iter().copied())
+        .collect();
     if all_trailers.is_empty() {
         reader.report.stop(Unchecked::BadStructure);
     }
@@ -194,12 +197,17 @@ struct Reader<'a> {
 
 /// True for the dictionary of an image that has a mask or is one.
 fn has_mask(dict: &Dict) -> bool {
-    let set = |key: &[u8]| dict.get(key).is_some_and(|v| *v != Obj::Null && *v != Obj::Bool(false) && *v != Obj::Int(0));
+    let set = |key: &[u8]| {
+        dict.get(key)
+            .is_some_and(|v| *v != Obj::Null && *v != Obj::Bool(false) && *v != Obj::Int(0))
+    };
     set(b"SMask") || set(b"Mask") || set(b"SMaskInData") || set(b"ImageMask") || set(b"IM")
 }
 
 fn sha256(data: &[u8]) -> Vec<u8> {
-    ring::digest::digest(&ring::digest::SHA256, data).as_ref().to_vec()
+    ring::digest::digest(&ring::digest::SHA256, data)
+        .as_ref()
+        .to_vec()
 }
 
 /// The keys a scrub empties, and the part of the scrub each belongs to. `/V` and `/DV` count in
@@ -614,7 +622,9 @@ fn inline_length(dict: &Dict) -> Option<usize> {
                 b"CMYK" | b"DeviceCMYK" => 4,
                 _ => return None,
             },
-            Some(Obj::Array(a)) if matches!(a.first(), Some(Obj::Name(n)) if n == b"I" || n == b"Indexed") => 1,
+            Some(Obj::Array(a)) if matches!(a.first(), Some(Obj::Name(n)) if n == b"I" || n == b"Indexed") => {
+                1
+            }
             _ => return None,
         }
     };
@@ -728,9 +738,9 @@ fn xml_entities(text: &str) -> String {
             "gt" => Some('>'),
             "quot" => Some('"'),
             "apos" => Some('\''),
-            e if e.starts_with("#x") || e.starts_with("#X") => {
-                u32::from_str_radix(&e[2..], 16).ok().and_then(char::from_u32)
-            }
+            e if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16)
+                .ok()
+                .and_then(char::from_u32),
             e if e.starts_with('#') => e[1..].parse().ok().and_then(char::from_u32),
             _ => None,
         };
@@ -760,8 +770,10 @@ mod tests {
             .chain("Ola".encode_utf16().flat_map(|u| u.to_be_bytes()))
             .collect();
         assert!(text_forms(&utf16).contains(&"Ola".to_string()));
-        let tagged: Vec<u8> = [0xFE, 0xFF, 0, b'O', 0, 0x1B, 0, b'e', 0, b'n', 0, 0x1B, 0, b'l']
-            .to_vec();
+        let tagged: Vec<u8> = [
+            0xFE, 0xFF, 0, b'O', 0, 0x1B, 0, b'e', 0, b'n', 0, 0x1B, 0, b'l',
+        ]
+        .to_vec();
         assert!(text_forms(&tagged).contains(&"Ol".to_string()));
         assert!(text_forms(b"\x80 x").contains(&"\u{2022} x".to_string()));
         assert_eq!(percent_decode("Ola%20Nord+mann%zz"), "Ola Nord mann%zz");

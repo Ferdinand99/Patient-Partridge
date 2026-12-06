@@ -110,7 +110,12 @@ impl Matrix {
             self.apply(r[0], r[3]),
             self.apply(r[2], r[3]),
         ];
-        let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        let mut out = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
         for (x, y) in corners {
             out[0] = out[0].min(x);
             out[1] = out[1].min(y);
@@ -130,8 +135,16 @@ fn inner(region: &CheckRegion) -> [f32; 4] {
 /// True when the box `b` meets the inside of `r` (both `[x0, y0, x1, y1]`). A region too small to
 /// have an inside is met by anything that touches it.
 fn meets(b: [f32; 4], r: [f32; 4]) -> bool {
-    let (rx0, rx1) = if r[0] < r[2] { (r[0], r[2]) } else { (r[2], r[0]) };
-    let (ry0, ry1) = if r[1] < r[3] { (r[1], r[3]) } else { (r[3], r[1]) };
+    let (rx0, rx1) = if r[0] < r[2] {
+        (r[0], r[2])
+    } else {
+        (r[2], r[0])
+    };
+    let (ry0, ry1) = if r[1] < r[3] {
+        (r[1], r[3])
+    } else {
+        (r[3], r[1])
+    };
     let (bx0, bx1) = (b[0].min(b[2]), b[0].max(b[2]));
     let (by0, by1) = (b[1].min(b[3]), b[1].max(b[3]));
     bx0 <= rx1 && bx1 >= rx0 && by0 <= ry1 && by1 >= ry0 && (bx1 > rx0 || bx0 < rx1)
@@ -243,7 +256,7 @@ fn page_text(
 ) {
     // SAFETY: the text page is open.
     let n = unsafe { b.FPDFText_CountChars(text) };
-    if n < 0 || n > MAX_CHARS {
+    if !(0..=MAX_CHARS).contains(&n) {
         report.stop(Unchecked::PageText);
         return;
     }
@@ -403,7 +416,16 @@ fn objects(
     for i in 0..count {
         // SAFETY: the index is below the count.
         let object = unsafe { b.FPDFPage_GetObject(page, i) };
-        one_object(b, page, object, Matrix::IDENTITY, regions, &mut tally, report, 0);
+        one_object(
+            b,
+            page,
+            object,
+            Matrix::IDENTITY,
+            regions,
+            &mut tally,
+            report,
+            0,
+        );
     }
 }
 
@@ -523,8 +545,10 @@ fn path(
         if rectangle && holds(bounds, region) {
             continue;
         }
-        let thin_x = bounds[2] - bounds[0] <= 2.0 && bounds[1] <= region[1] && bounds[3] >= region[3];
-        let thin_y = bounds[3] - bounds[1] <= 2.0 && bounds[0] <= region[0] && bounds[2] >= region[2];
+        let thin_x =
+            bounds[2] - bounds[0] <= 2.0 && bounds[1] <= region[1] && bounds[3] >= region[3];
+        let thin_y =
+            bounds[3] - bounds[1] <= 2.0 && bounds[0] <= region[0] && bounds[2] >= region[2];
         if (thin_x || thin_y) && tally.rules[i] < 2 {
             tally.rules[i] += 1;
             continue;
@@ -563,8 +587,14 @@ fn is_rectangle(b: &dyn PdfiumLibraryBindings, object: FPDF_PAGEOBJECT, outer: M
     }
     let xs: Vec<f32> = points.iter().map(|p| p.0).collect();
     let ys: Vec<f32> = points.iter().map(|p| p.1).collect();
-    let (x0, x1) = (xs.iter().cloned().fold(f32::INFINITY, f32::min), xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max));
-    let (y0, y1) = (ys.iter().cloned().fold(f32::INFINITY, f32::min), ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max));
+    let (x0, x1) = (
+        xs.iter().cloned().fold(f32::INFINITY, f32::min),
+        xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
+    );
+    let (y0, y1) = (
+        ys.iter().cloned().fold(f32::INFINITY, f32::min),
+        ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
+    );
     let near = |a: f32, b: f32| (a - b).abs() < 0.01;
     points
         .iter()
