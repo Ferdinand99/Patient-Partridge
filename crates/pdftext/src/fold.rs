@@ -1150,6 +1150,15 @@ mod tests {
             ),
             (true, true)
         );
+        // The middles in the opposite order of the needle: one is reached only after the other.
+        assert_eq!(
+            split_over(
+                &segs(&["Berg y", "Hansen", "Nordmann", "x Ola"]),
+                &pat4,
+                &c4
+            ),
+            (true, true)
+        );
     }
 
     #[test]
