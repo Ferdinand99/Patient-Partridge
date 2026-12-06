@@ -1114,6 +1114,26 @@ fn accents_drawn_as_glyphs_of_their_own_are_read_without_diacritics() {
         1
     );
     assert!(needles.find_read(&read("Bjarne Sæther"), false).is_empty());
+    // A needle without diacritics, the text with accents drawn as glyphs of their own (TeX draws
+    // the accent first): only the reading without diacritics of the text read through its fonts
+    // compares them.
+    let content =
+        b"BT /F1 14 Tf 72 700 Td [(J) 0 (\\264) 0 (er) 0 (\\210) 0 (ome) 0 ( Dahl)] TJ ET";
+    let file = pdf(
+        &[
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_vec(),
+            stream("", content),
+            HELVETICA.to_vec(),
+        ],
+        "",
+    );
+    let plain = CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Text, "Jerome Dahl")],
+        ..CheckSpec::default()
+    };
+    only(scan(&file, &plain), Place::FontText);
 }
 
 #[test]

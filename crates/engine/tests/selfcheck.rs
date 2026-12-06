@@ -553,6 +553,17 @@ fn a_name_over_two_rows_of_a_table_is_found_in_the_page_text() {
 }
 
 #[test]
+fn lines_drawn_from_the_bottom_up_are_read_from_the_top_in_the_page_text() {
+    // The stream draws the lower line first: the cells of the page are read from the top, so the
+    // line with "Ola" is followed by the one with "Nordmann".
+    let file = pages(&[
+        "BT /F1 12 Tf 72 686 Td (Nordmann went home after) Tj 0 14 Td (the story is about Ola) Tj ET",
+    ]);
+    let v = check(&file, needle("Ola Nordmann"));
+    assert!(places(&v).contains(&Place::PageText), "{v:?}");
+}
+
+#[test]
 fn accents_drawn_as_glyphs_of_their_own_are_found_in_the_page_text() {
     // A grave (U+0060) drawn after the e it sits over: PDFium gives it as a character of its own,
     // and the reading without diacritics compares the name.

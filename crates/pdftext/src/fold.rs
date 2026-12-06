@@ -1830,11 +1830,14 @@ mod tests {
         assert!(m("Rene\u{B4} was here", "René"));
         assert!(m("Gise ` le", "Gisèle"));
         assert!(m("(Ren\u{301}e)", "René"));
+        // The accent before the first letter, as TeX draws it.
+        assert!(m("by \u{B4}Emile Zola", "Émile Zola"));
         // A needle without diacritics, the text with a stray accent.
         assert!(m("J\u{B4}erome", "Jerome"));
         // Not inside other words, and not without a mark.
         assert!(!m("Irene and the serene garden, Ire\u{B4}ne", "René"));
         assert!(!m("Kari Hagen was there", "Hågen"));
+        assert!(!m("Ha\u{30A}genes", "Hågen"));
         assert!(!m("The principal sent the capital report", "Pål"));
         assert!(!m("Please release the case /BaseFont", "Åse"));
         assert!(!m("Report by Sorensen", "Søren"));

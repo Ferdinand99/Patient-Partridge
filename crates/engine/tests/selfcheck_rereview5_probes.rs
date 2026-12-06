@@ -376,6 +376,24 @@ fn absent() -> Vec<(String, Vec<u8>, String)> {
         placed(f7, true, helvetica()),
         "Ola Nordmann",
     );
+    // ---- Two more of the same kind, from this round: the words of two lines sized in the text
+    // matrix that stand over each other (cut at every word gap, "Ola" would be followed by
+    // "Nordmann" under it), and a first name that ends the second page while the surname starts
+    // the first (a page is never read after the one that follows it).
+    let words = b"BT /F1 1 Tf 12 0 0 12 72 700 Tm (Today Ola) Tj 12 0 0 12 72 686 Tm (we saw Nordmann) Tj ET";
+    add(
+        "f6c-size-in-the-text-matrix-words-over-each-other",
+        placed(words, true, helvetica()),
+        "Ola Nordmann",
+    );
+    add(
+        "f8-first-name-ends-the-page-after-the-surname",
+        two_pages(
+            b"BT /F1 12 Tf 72 700 Td (Nordmann was the name on the door.) Tj ET",
+            b"BT /F1 12 Tf 72 700 Td (Kari came back with Ola) Tj ET",
+        ),
+        "Ola Nordmann",
+    );
     out
 }
 
