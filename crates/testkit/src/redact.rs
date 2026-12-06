@@ -171,6 +171,48 @@ impl Marks {
         texts.chain(images).collect()
     }
 
+    /// The marks as the spec of the engine's self-check: the same needles by kind, the regions
+    /// (pages from 0) with their fill, and the whole scrub when the document data is scrubbed.
+    pub fn check_spec(&self) -> partridge_protocol::CheckSpec {
+        use partridge_protocol::{CheckRegion, CheckSpec, Needle, NeedleKind, ScrubSet};
+        let mut needles = Vec::new();
+        for (kind, values) in [
+            (NeedleKind::Text, &self.text),
+            (NeedleKind::Metadata, &self.metadata),
+            (NeedleKind::Field, &self.fields),
+            (NeedleKind::Bookmark, &self.bookmarks),
+            (NeedleKind::Attachment, &self.attachments),
+        ] {
+            needles.extend(values.iter().map(|v| Needle::text(kind, v)));
+        }
+        for hex in &self.image_sha256 {
+            let bytes = (0..hex.len() / 2)
+                .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).expect("a hex digest"))
+                .collect();
+            needles.push(Needle {
+                kind: NeedleKind::ImageSha256,
+                bytes,
+            });
+        }
+        CheckSpec {
+            scrub: if self.scrub {
+                ScrubSet::ALL
+            } else {
+                ScrubSet::NONE
+            },
+            needles,
+            regions: self
+                .regions
+                .iter()
+                .map(|r| CheckRegion {
+                    page: r.page - 1,
+                    rect: r.rect.map(|v| v as f32),
+                    fill: r.fill,
+                })
+                .collect(),
+        }
+    }
+
     /// The marks as a spec of the redaction verifier (`redaction-verify --spec`): the needles by
     /// kind, the regions with their fill colour, and `scrubbed`.
     pub fn spec_json(&self) -> String {

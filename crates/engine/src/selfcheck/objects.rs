@@ -1,0 +1,792 @@
+//! The file as PDFium reads it: the text of every page, the contents of annotations and the values
+//! of fields, and what lies in the redacted regions.
+//!
+//! The file is loaded from the bytes that are checked, not from the document the engine holds, so
+//! that what is checked is what was written. A region (in the page's default user space, less half
+//! a point at its edge) must be met by no character (a space or a character PDFium made up
+//! itself aside), no annotation, no drawing but one rectangle that holds the whole region (the box
+//! that redacts, or a background) and at most two thin rules across it, and no image sample that is
+//! not the fill colour; and the page drawn as it is must show the fill colour there. Whatever cannot
+//! be placed or compared (an image with a mask, a stencil, an image PDFium cannot hand out) is
+//! "could not check".
+
+use std::os::raw::{c_int, c_ulong};
+use std::ptr;
+
+use partridge_protocol::{CheckRegion, CheckSpec, Place, Unchecked};
+use pdfium_render::prelude::*;
+
+use super::bytes::{fold, Needles};
+use super::structure::Facts;
+use super::Report;
+
+// `FPDF_PAGEOBJ_*`.
+const OBJ_TEXT: c_int = 1;
+const OBJ_PATH: c_int = 2;
+const OBJ_IMAGE: c_int = 3;
+const OBJ_SHADING: c_int = 4;
+const OBJ_FORM: c_int = 5;
+
+// `FPDFBitmap_*` formats.
+const BITMAP_GRAY: c_int = 1;
+const BITMAP_BGR: c_int = 2;
+const BITMAP_BGRX: c_int = 3;
+const BITMAP_BGRA: c_int = 4;
+
+// `FPDF_COLORSPACE_UNKNOWN`.
+const COLORSPACE_UNKNOWN: c_int = 0;
+
+/// The edge of a region that is left out, in points: the anti-aliasing of what lies next to it.
+const EDGE: f32 = 0.5;
+
+/// The edge of a region that the render check leaves out, in pixels.
+const RENDER_EDGE: i32 = 2;
+
+/// How far a pixel of the render or a sample of an image may be from the fill colour, per
+/// component: the rounding of colour conversion.
+const TOLERANCE: i32 = 2;
+
+/// The render check draws the page at most this many pixels.
+const RENDER_PIXELS: f32 = 16_000_000.0;
+
+/// The most characters of a page the check reads.
+const MAX_CHARS: c_int = 4_000_000;
+
+/// The most samples of one image the check compares.
+const MAX_SAMPLES: u64 = 64 * 1024 * 1024;
+
+/// How deep form objects nest before the check stops.
+const MAX_FORM_DEPTH: usize = 16;
+
+/// The most annotations of a page the check reads.
+const MAX_ANNOTS: c_int = 10_000;
+
+/// The keys of an annotation whose text a viewer shows, and where a finding in them counts.
+const ANNOT_KEYS: [(&str, Place); 7] = [
+    ("Contents", Place::Annotation),
+    ("T", Place::Annotation),
+    ("Subj", Place::Annotation),
+    ("RC", Place::Annotation),
+    ("TU", Place::FormField),
+    ("V", Place::FormField),
+    ("DV", Place::FormField),
+];
+
+/// A matrix of PDFium: `x' = a x + c y + e`, `y' = b x + d y + f`.
+#[derive(Debug, Clone, Copy)]
+struct Matrix([f32; 6]);
+
+impl Matrix {
+    const IDENTITY: Matrix = Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+    fn apply(&self, x: f32, y: f32) -> (f32, f32) {
+        let [a, b, c, d, e, f] = self.0;
+        (a * x + c * y + e, b * x + d * y + f)
+    }
+
+    /// `self` after `inner`: a point goes through `inner` first.
+    fn after(&self, inner: &Matrix) -> Matrix {
+        let [a, b, c, d, e, f] = inner.0;
+        let (a2, b2) = self.linear(a, b);
+        let (c2, d2) = self.linear(c, d);
+        let (e2, f2) = self.apply(e, f);
+        Matrix([a2, b2, c2, d2, e2, f2])
+    }
+
+    fn linear(&self, x: f32, y: f32) -> (f32, f32) {
+        let [a, b, c, d, ..] = self.0;
+        (a * x + c * y, b * x + d * y)
+    }
+
+    fn is_finite(&self) -> bool {
+        self.0.iter().all(|v| v.is_finite())
+    }
+
+    /// The bounds of the box `[x0, y0, x1, y1]` taken through the matrix.
+    fn bounds(&self, r: [f32; 4]) -> [f32; 4] {
+        let corners = [
+            self.apply(r[0], r[1]),
+            self.apply(r[2], r[1]),
+            self.apply(r[0], r[3]),
+            self.apply(r[2], r[3]),
+        ];
+        let mut out = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for (x, y) in corners {
+            out[0] = out[0].min(x);
+            out[1] = out[1].min(y);
+            out[2] = out[2].max(x);
+            out[3] = out[3].max(y);
+        }
+        out
+    }
+}
+
+/// A region less its edge.
+fn inner(region: &CheckRegion) -> [f32; 4] {
+    let r = region.rect;
+    [r[0] + EDGE, r[1] + EDGE, r[2] - EDGE, r[3] - EDGE]
+}
+
+/// True when the box `b` meets the inside of `r` (both `[x0, y0, x1, y1]`). A region too small to
+/// have an inside is met by anything that touches it.
+fn meets(b: [f32; 4], r: [f32; 4]) -> bool {
+    let (rx0, rx1) = if r[0] < r[2] { (r[0], r[2]) } else { (r[2], r[0]) };
+    let (ry0, ry1) = if r[1] < r[3] { (r[1], r[3]) } else { (r[3], r[1]) };
+    let (bx0, bx1) = (b[0].min(b[2]), b[0].max(b[2]));
+    let (by0, by1) = (b[1].min(b[3]), b[1].max(b[3]));
+    bx0 <= rx1 && bx1 >= rx0 && by0 <= ry1 && by1 >= ry0 && (bx1 > rx0 || bx0 < rx1)
+}
+
+/// True when `b` holds all of `r`.
+fn holds(b: [f32; 4], r: [f32; 4]) -> bool {
+    b[0] <= r[0] && b[1] <= r[1] && b[2] >= r[2] && b[3] >= r[3]
+}
+
+/// Closes what PDFium opened, whatever way the check ends.
+struct Opened<'a> {
+    b: &'a dyn PdfiumLibraryBindings,
+    document: FPDF_DOCUMENT,
+    page: FPDF_PAGE,
+    text: FPDF_TEXTPAGE,
+}
+
+impl Drop for Opened<'_> {
+    fn drop(&mut self) {
+        // SAFETY: each handle is null or open, and is closed once, page parts before the document.
+        unsafe {
+            if !self.text.is_null() {
+                self.b.FPDFText_ClosePage(self.text);
+            }
+            if !self.page.is_null() {
+                self.b.FPDF_ClosePage(self.page);
+            }
+            if !self.document.is_null() {
+                self.b.FPDF_CloseDocument(self.document);
+            }
+        }
+    }
+}
+
+/// Reads `file` with PDFium and reports into `report`.
+pub(crate) fn check(
+    pdfium: &Pdfium,
+    file: &[u8],
+    needles: &Needles,
+    spec: &CheckSpec,
+    facts: &Facts,
+    report: &mut Report,
+    progress: &mut dyn FnMut(u32),
+) {
+    let b = pdfium.bindings();
+    // SAFETY: the bytes outlive the document, which `Opened` closes before this returns.
+    let document = unsafe { b.FPDF_LoadMemDocument64(file, None) };
+    let mut doc = Opened {
+        b,
+        document,
+        page: ptr::null_mut(),
+        text: ptr::null_mut(),
+    };
+    if document.is_null() {
+        report.stop(Unchecked::Pdfium);
+        return;
+    }
+    // SAFETY: the document is open.
+    let count = unsafe { b.FPDF_GetPageCount(document) }.max(0) as u32;
+    if spec.regions.iter().any(|r| r.page >= count) {
+        report.stop(Unchecked::Region);
+    }
+    for index in 0..count {
+        progress(index);
+        let regions: Vec<&CheckRegion> = spec.regions.iter().filter(|r| r.page == index).collect();
+        if needles.texts.is_empty() && regions.is_empty() {
+            continue;
+        }
+        // SAFETY: the index is below the page count; `doc` closes the page.
+        let page = unsafe { b.FPDF_LoadPage(document, index as c_int) };
+        if page.is_null() {
+            report.stop(Unchecked::Pdfium);
+            continue;
+        }
+        doc.page = page;
+        // SAFETY: the page is open; `doc` closes the text page.
+        let text = unsafe { b.FPDFText_LoadPage(page) };
+        doc.text = text;
+        if text.is_null() {
+            report.stop(Unchecked::PageText);
+        } else {
+            page_text(b, text, needles, &regions, report);
+        }
+        annotations(b, page, needles, &regions, report);
+        if !regions.is_empty() {
+            objects(b, page, &regions, facts, report);
+            render(b, page, &regions, report);
+        }
+        // SAFETY: the handles are open; they are closed once and forgotten.
+        unsafe {
+            if !doc.text.is_null() {
+                b.FPDFText_ClosePage(doc.text);
+            }
+            b.FPDF_ClosePage(doc.page);
+        }
+        doc.text = ptr::null_mut();
+        doc.page = ptr::null_mut();
+    }
+}
+
+/// The text of the page, and the characters that meet a region.
+fn page_text(
+    b: &dyn PdfiumLibraryBindings,
+    text: FPDF_TEXTPAGE,
+    needles: &Needles,
+    regions: &[&CheckRegion],
+    report: &mut Report,
+) {
+    // SAFETY: the text page is open.
+    let n = unsafe { b.FPDFText_CountChars(text) };
+    if n < 0 || n > MAX_CHARS {
+        report.stop(Unchecked::PageText);
+        return;
+    }
+    if n == 0 {
+        return;
+    }
+    if !needles.texts.is_empty() {
+        let mut buffer = vec![0u16; n as usize + 1];
+        // SAFETY: the buffer has room for `n` characters and the terminator.
+        let got = unsafe { b.FPDFText_GetText(text, 0, n, buffer.as_mut_ptr()) };
+        if got <= 0 {
+            report.stop(Unchecked::PageText);
+        } else {
+            buffer.truncate((got as usize).saturating_sub(1).min(n as usize));
+            let mut plain = String::from_utf16_lossy(&buffer);
+            let folded = fold(&plain);
+            for i in needles.find_folded(&folded) {
+                report.found(Place::PageText, Some(needles.texts[i].kind));
+            }
+            drop(super::bytes::SecretText(std::mem::take(&mut plain)));
+            drop(super::bytes::SecretText(folded));
+            partridge_protocol::wipe_bytes(bytemuck_u16(&mut buffer));
+        }
+    }
+    if regions.is_empty() {
+        return;
+    }
+    let boxes: Vec<[f32; 4]> = regions.iter().map(|r| inner(r)).collect();
+    for i in 0..n {
+        // SAFETY: the index is below the count.
+        let code = unsafe { b.FPDFText_GetUnicode(text, i) };
+        let generated = unsafe { b.FPDFText_IsGenerated(text, i) } == 1;
+        if generated || char::from_u32(code).is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let mut r = FS_RECTF {
+            left: 0.0,
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+        };
+        // SAFETY: the index is below the count; `r` is written by the call.
+        if !b.is_true(unsafe { b.FPDFText_GetLooseCharBox(text, i, &mut r) }) {
+            report.stop(Unchecked::PageText);
+            continue;
+        }
+        let char_box = [r.left, r.bottom, r.right, r.top];
+        if !char_box.iter().all(|v| v.is_finite()) {
+            report.stop(Unchecked::PageText);
+            continue;
+        }
+        if boxes.iter().any(|reg| meets(char_box, *reg)) {
+            report.found(Place::RegionText, None);
+        }
+    }
+}
+
+/// The units of a UTF-16 buffer as bytes, to overwrite them.
+fn bytemuck_u16(units: &mut [u16]) -> &mut [u8] {
+    // SAFETY: a `u16` is two bytes with no padding; the slice covers exactly the same memory.
+    unsafe { std::slice::from_raw_parts_mut(units.as_mut_ptr().cast::<u8>(), units.len() * 2) }
+}
+
+/// The text of the annotations of the page, and the annotations that meet a region.
+fn annotations(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    needles: &Needles,
+    regions: &[&CheckRegion],
+    report: &mut Report,
+) {
+    // SAFETY: the page is open.
+    let count = unsafe { b.FPDFPage_GetAnnotCount(page) };
+    if !(0..=MAX_ANNOTS).contains(&count) {
+        report.stop(Unchecked::Pdfium);
+        return;
+    }
+    for i in 0..count {
+        // SAFETY: the index is below the count; the handle is closed below.
+        let annot = unsafe { b.FPDFPage_GetAnnot(page, i) };
+        if annot.is_null() {
+            continue;
+        }
+        if !needles.texts.is_empty() {
+            for (key, place) in ANNOT_KEYS {
+                // SAFETY: a first call with no buffer asks for the length in bytes.
+                let len = unsafe { b.FPDFAnnot_GetStringValue(annot, key, ptr::null_mut(), 0) };
+                if len <= 2 || len > 64 * 1024 * 1024 {
+                    continue;
+                }
+                let mut units = vec![0u16; (len as usize).div_ceil(2)];
+                // SAFETY: the buffer holds `len` bytes.
+                let got = unsafe {
+                    b.FPDFAnnot_GetStringValue(annot, key, units.as_mut_ptr(), len as c_ulong)
+                };
+                if got != len {
+                    continue;
+                }
+                units.pop();
+                let mut value = String::from_utf16_lossy(&units);
+                let folded = fold(&value);
+                for n in needles.find_folded(&folded) {
+                    report.found(place, Some(needles.texts[n].kind));
+                }
+                partridge_protocol::wipe_bytes(bytemuck_u16(&mut units));
+                drop(super::bytes::SecretText(std::mem::take(&mut value)));
+                drop(super::bytes::SecretText(folded));
+            }
+        }
+        if !regions.is_empty() {
+            let mut r = FS_RECTF {
+                left: 0.0,
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+            };
+            // SAFETY: the handle is open; `r` is written by the call.
+            if b.is_true(unsafe { b.FPDFAnnot_GetRect(annot, &mut r) }) {
+                let rect = [r.left, r.bottom, r.right, r.top];
+                if regions.iter().any(|reg| meets(rect, inner(reg))) {
+                    report.found(Place::RegionAnnotation, None);
+                }
+            } else {
+                report.stop(Unchecked::Region);
+            }
+        }
+        // SAFETY: the handle is open and closed once.
+        unsafe { b.FPDFPage_CloseAnnot(annot) };
+    }
+}
+
+/// What the regions of a page have counted so far.
+struct Tally<'a> {
+    /// Thin rules across each region.
+    rules: Vec<u32>,
+    facts: &'a Facts,
+}
+
+/// The page objects that meet a region, followed into forms.
+fn objects(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    regions: &[&CheckRegion],
+    facts: &Facts,
+    report: &mut Report,
+) {
+    let mut tally = Tally {
+        rules: vec![0; regions.len()],
+        facts,
+    };
+    // SAFETY: the page is open.
+    let count = unsafe { b.FPDFPage_CountObjects(page) };
+    if count < 0 {
+        report.stop(Unchecked::Pdfium);
+        return;
+    }
+    for i in 0..count {
+        // SAFETY: the index is below the count.
+        let object = unsafe { b.FPDFPage_GetObject(page, i) };
+        one_object(b, page, object, Matrix::IDENTITY, regions, &mut tally, report, 0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn one_object(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    object: FPDF_PAGEOBJECT,
+    outer: Matrix,
+    regions: &[&CheckRegion],
+    tally: &mut Tally<'_>,
+    report: &mut Report,
+    depth: usize,
+) {
+    if object.is_null() {
+        report.stop(Unchecked::Pdfium);
+        return;
+    }
+    // SAFETY (every call below): the object belongs to the open page.
+    let kind = unsafe { b.FPDFPageObj_GetType(object) };
+    let (mut l, mut bo, mut r, mut t) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    if !b.is_true(unsafe { b.FPDFPageObj_GetBounds(object, &mut l, &mut bo, &mut r, &mut t) }) {
+        // An object with no bounds draws nothing (an empty path, a form of nothing).
+        if kind == OBJ_FORM {
+            return;
+        }
+        if kind == OBJ_TEXT {
+            return;
+        }
+        report.stop(Unchecked::Region);
+        return;
+    }
+    let bounds = outer.bounds([l, bo, r, t]);
+    if !bounds.iter().all(|v| v.is_finite()) {
+        report.stop(Unchecked::Region);
+        return;
+    }
+    let hit: Vec<usize> = (0..regions.len())
+        .filter(|i| meets(bounds, inner(regions[*i])))
+        .collect();
+    if hit.is_empty() {
+        return;
+    }
+    match kind {
+        // Characters are checked one by one with the text of the page.
+        OBJ_TEXT => {}
+        OBJ_PATH => path(b, object, outer, bounds, &hit, regions, tally, report),
+        OBJ_SHADING => report.found(Place::RegionDrawing, None),
+        OBJ_IMAGE => image(b, page, object, outer, &hit, regions, tally.facts, report),
+        OBJ_FORM => {
+            if depth >= MAX_FORM_DEPTH {
+                report.stop(Unchecked::TooDeep);
+                return;
+            }
+            let Some(m) = matrix(b, object) else {
+                report.stop(Unchecked::Region);
+                return;
+            };
+            let through = outer.after(&m);
+            let count = unsafe { b.FPDFFormObj_CountObjects(object) };
+            if count < 0 {
+                report.stop(Unchecked::Pdfium);
+                return;
+            }
+            for i in 0..count {
+                let inner_object = unsafe { b.FPDFFormObj_GetObject(object, i as c_ulong) };
+                one_object(
+                    b,
+                    page,
+                    inner_object,
+                    through,
+                    regions,
+                    tally,
+                    report,
+                    depth + 1,
+                );
+            }
+        }
+        _ => report.stop(Unchecked::Region),
+    }
+}
+
+fn matrix(b: &dyn PdfiumLibraryBindings, object: FPDF_PAGEOBJECT) -> Option<Matrix> {
+    let mut m = FS_MATRIX {
+        a: 0.0,
+        b: 0.0,
+        c: 0.0,
+        d: 0.0,
+        e: 0.0,
+        f: 0.0,
+    };
+    // SAFETY: the object is open; `m` is written by the call.
+    if !b.is_true(unsafe { b.FPDFPageObj_GetMatrix(object, &mut m) }) {
+        return None;
+    }
+    let m = Matrix([m.a, m.b, m.c, m.d, m.e, m.f]);
+    m.is_finite().then_some(m)
+}
+
+/// A path that meets a region: one rectangle that holds the whole region (the box that redacts,
+/// or a background) is allowed, and so are two thin rules (at most 2 points thick) that cross the
+/// whole region. Any other path draws something there.
+#[allow(clippy::too_many_arguments)]
+fn path(
+    b: &dyn PdfiumLibraryBindings,
+    object: FPDF_PAGEOBJECT,
+    outer: Matrix,
+    bounds: [f32; 4],
+    hit: &[usize],
+    regions: &[&CheckRegion],
+    tally: &mut Tally<'_>,
+    report: &mut Report,
+) {
+    let rectangle = is_rectangle(b, object, outer);
+    for &i in hit {
+        let region = inner(regions[i]);
+        if rectangle && holds(bounds, region) {
+            continue;
+        }
+        let thin_x = bounds[2] - bounds[0] <= 2.0 && bounds[1] <= region[1] && bounds[3] >= region[3];
+        let thin_y = bounds[3] - bounds[1] <= 2.0 && bounds[0] <= region[0] && bounds[2] >= region[2];
+        if (thin_x || thin_y) && tally.rules[i] < 2 {
+            tally.rules[i] += 1;
+            continue;
+        }
+        report.found(Place::RegionDrawing, None);
+    }
+}
+
+/// True when the path is one rectangle whose sides run along the axes of the page.
+fn is_rectangle(b: &dyn PdfiumLibraryBindings, object: FPDF_PAGEOBJECT, outer: Matrix) -> bool {
+    let Some(m) = matrix(b, object) else {
+        return false;
+    };
+    let through = outer.after(&m);
+    // SAFETY: the object is a path of the open page.
+    let count = unsafe { b.FPDFPath_CountSegments(object) };
+    if !(4..=6).contains(&count) {
+        return false;
+    }
+    let mut points = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let segment = unsafe { b.FPDFPath_GetPathSegment(object, i) };
+        if segment.is_null() {
+            return false;
+        }
+        // Only moves and lines (`FPDF_SEGMENT_MOVETO` 2, `FPDF_SEGMENT_LINETO` 0).
+        let kind = unsafe { b.FPDFPathSegment_GetType(segment) };
+        if kind != 0 && kind != 2 {
+            return false;
+        }
+        let (mut x, mut y) = (0.0f32, 0.0f32);
+        if !b.is_true(unsafe { b.FPDFPathSegment_GetPoint(segment, &mut x, &mut y) }) {
+            return false;
+        }
+        points.push(through.apply(x, y));
+    }
+    let xs: Vec<f32> = points.iter().map(|p| p.0).collect();
+    let ys: Vec<f32> = points.iter().map(|p| p.1).collect();
+    let (x0, x1) = (xs.iter().cloned().fold(f32::INFINITY, f32::min), xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max));
+    let (y0, y1) = (ys.iter().cloned().fold(f32::INFINITY, f32::min), ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max));
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    points
+        .iter()
+        .all(|(x, y)| (near(*x, x0) || near(*x, x1)) && (near(*y, y0) || near(*y, y1)))
+}
+
+/// An image that meets a region: every sample whose square meets the region must be the fill
+/// colour. An image with a mask or transparency, a stencil, and one whose samples PDFium does not
+/// hand out cannot be compared.
+#[allow(clippy::too_many_arguments)]
+fn image(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    object: FPDF_PAGEOBJECT,
+    outer: Matrix,
+    hit: &[usize],
+    regions: &[&CheckRegion],
+    facts: &Facts,
+    report: &mut Report,
+) {
+    // SAFETY (every call below): the object is an image of the open page.
+    if b.is_true(unsafe { b.FPDFPageObj_HasTransparency(object) }) {
+        report.stop(Unchecked::Image);
+        return;
+    }
+    // An image with a mask: PDFium's samples leave the mask out. It is known by its stored data.
+    let len = unsafe { b.FPDFImageObj_GetImageDataRaw(object, ptr::null_mut(), 0) } as usize;
+    let mut raw = vec![0u8; len];
+    if len > 0 {
+        let got = unsafe {
+            b.FPDFImageObj_GetImageDataRaw(object, raw.as_mut_ptr().cast(), len as c_ulong)
+        } as usize;
+        if got != len {
+            report.stop(Unchecked::Image);
+            return;
+        }
+    }
+    let digest = ring::digest::digest(&ring::digest::SHA256, &raw);
+    if facts.masked.contains(digest.as_ref()) {
+        report.stop(Unchecked::Image);
+        return;
+    }
+    let mut meta = FPDF_IMAGEOBJ_METADATA {
+        width: 0,
+        height: 0,
+        horizontal_dpi: 0.0,
+        vertical_dpi: 0.0,
+        bits_per_pixel: 0,
+        colorspace: 0,
+        marked_content_id: 0,
+    };
+    if !b.is_true(unsafe { b.FPDFImageObj_GetImageMetadata(object, page, &mut meta) })
+        || meta.colorspace == COLORSPACE_UNKNOWN
+    {
+        report.stop(Unchecked::Image);
+        return;
+    }
+    let Some(m) = matrix(b, object) else {
+        report.stop(Unchecked::Image);
+        return;
+    };
+    let through = outer.after(&m);
+    let bitmap = unsafe { b.FPDFImageObj_GetBitmap(object) };
+    if bitmap.is_null() {
+        report.stop(Unchecked::Image);
+        return;
+    }
+    let w = unsafe { b.FPDFBitmap_GetWidth(bitmap) };
+    let h = unsafe { b.FPDFBitmap_GetHeight(bitmap) };
+    let stride = unsafe { b.FPDFBitmap_GetStride(bitmap) };
+    let format = unsafe { b.FPDFBitmap_GetFormat(bitmap) };
+    let buffer = unsafe { b.FPDFBitmap_GetBuffer(bitmap) }.cast::<u8>();
+    let bpp: usize = match format {
+        BITMAP_GRAY => 1,
+        BITMAP_BGR => 3,
+        BITMAP_BGRX | BITMAP_BGRA => 4,
+        _ => 0,
+    };
+    let fine = w > 0
+        && h > 0
+        && stride > 0
+        && bpp > 0
+        && !buffer.is_null()
+        && (w as u64) * (h as u64) <= MAX_SAMPLES
+        && (stride as usize) >= (w as usize) * bpp;
+    if !fine {
+        unsafe { b.FPDFBitmap_Destroy(bitmap) };
+        report.stop(Unchecked::Image);
+        return;
+    }
+    // SAFETY: PDFium's bitmap holds `stride * h` bytes until it is destroyed below.
+    let data = unsafe { std::slice::from_raw_parts(buffer, stride as usize * h as usize) };
+    let (wf, hf) = (w as f32, h as f32);
+    for &i in hit {
+        let region = inner(regions[i]);
+        let fill = regions[i].fill;
+        let mut differs = false;
+        'rows: for y in 0..h {
+            for x in 0..w {
+                // The square of the sample in the unit square of the image (row 0 is the top).
+                let square = [
+                    x as f32 / wf,
+                    1.0 - (y + 1) as f32 / hf,
+                    (x + 1) as f32 / wf,
+                    1.0 - y as f32 / hf,
+                ];
+                if !meets(through.bounds(square), region) {
+                    continue;
+                }
+                let at = y as usize * stride as usize + x as usize * bpp;
+                let close = |v: u8, want: u8| (i32::from(v) - i32::from(want)).abs() <= TOLERANCE;
+                let same = match format {
+                    BITMAP_GRAY => {
+                        fill[0] == fill[1] && fill[1] == fill[2] && close(data[at], fill[0])
+                    }
+                    _ => {
+                        close(data[at + 2], fill[0])
+                            && close(data[at + 1], fill[1])
+                            && close(data[at], fill[2])
+                            && (format != BITMAP_BGRA || data[at + 3] == 255)
+                    }
+                };
+                if !same {
+                    differs = true;
+                    break 'rows;
+                }
+            }
+        }
+        if differs {
+            report.found(Place::RegionImage, None);
+        }
+    }
+    unsafe { b.FPDFBitmap_Destroy(bitmap) };
+}
+
+/// The page drawn as it is (without its annotations, which are checked on their own) must show the
+/// fill colour inside each region.
+fn render(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    regions: &[&CheckRegion],
+    report: &mut Report,
+) {
+    // SAFETY (every call below): the page is open; the bitmap is destroyed at the end.
+    let width = unsafe { b.FPDF_GetPageWidthF(page) };
+    let height = unsafe { b.FPDF_GetPageHeightF(page) };
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        report.stop(Unchecked::Region);
+        return;
+    }
+    let scale = (RENDER_PIXELS / (width * height)).sqrt().min(2.0);
+    let sx = ((width * scale).ceil() as c_int).max(1);
+    let sy = ((height * scale).ceil() as c_int).max(1);
+    let bitmap = unsafe { b.FPDFBitmap_Create(sx, sy, 0) };
+    if bitmap.is_null() {
+        report.stop(Unchecked::Region);
+        return;
+    }
+    unsafe {
+        b.FPDFBitmap_FillRect(bitmap, 0, 0, sx, sy, 0xFFFF_FFFF);
+        b.FPDF_RenderPageBitmap(bitmap, page, 0, 0, sx, sy, 0, 0);
+    }
+    let stride = unsafe { b.FPDFBitmap_GetStride(bitmap) };
+    let buffer = unsafe { b.FPDFBitmap_GetBuffer(bitmap) }.cast::<u8>();
+    if buffer.is_null() || stride < sx * 4 {
+        unsafe { b.FPDFBitmap_Destroy(bitmap) };
+        report.stop(Unchecked::Region);
+        return;
+    }
+    // SAFETY: the bitmap holds `stride * sy` bytes until it is destroyed below.
+    let data = unsafe { std::slice::from_raw_parts(buffer, stride as usize * sy as usize) };
+    for region in regions {
+        let r = region.rect;
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        for (px, py) in [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])] {
+            let (mut dx, mut dy) = (0 as c_int, 0 as c_int);
+            if !b.is_true(unsafe {
+                b.FPDF_PageToDevice(
+                    page,
+                    0,
+                    0,
+                    sx,
+                    sy,
+                    0,
+                    f64::from(px),
+                    f64::from(py),
+                    &mut dx,
+                    &mut dy,
+                )
+            }) {
+                report.stop(Unchecked::Region);
+                continue;
+            }
+            xs.push(dx);
+            ys.push(dy);
+        }
+        if xs.len() != 4 {
+            continue;
+        }
+        let x0 = (*xs.iter().min().unwrap_or(&0) + RENDER_EDGE).max(0);
+        let x1 = (*xs.iter().max().unwrap_or(&0) - RENDER_EDGE).min(sx);
+        let y0 = (*ys.iter().min().unwrap_or(&0) + RENDER_EDGE).max(0);
+        let y1 = (*ys.iter().max().unwrap_or(&0) - RENDER_EDGE).min(sy);
+        let fill = region.fill;
+        let mut differs = false;
+        'rows: for y in y0..y1 {
+            for x in x0..x1 {
+                let at = y as usize * stride as usize + x as usize * 4;
+                let close = |v: u8, want: u8| (i32::from(v) - i32::from(want)).abs() <= 8;
+                if !(close(data[at + 2], fill[0])
+                    && close(data[at + 1], fill[1])
+                    && close(data[at], fill[2]))
+                {
+                    differs = true;
+                    break 'rows;
+                }
+            }
+        }
+        if differs {
+            report.found(Place::RegionNotCovered, None);
+        }
+    }
+    unsafe { b.FPDFBitmap_Destroy(bitmap) };
+}

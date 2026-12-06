@@ -33,6 +33,7 @@ pub mod metadata;
 pub mod pages;
 pub mod pagetree;
 pub mod save;
+pub mod selfcheck;
 pub mod sigcheck;
 pub mod sigmark;
 pub mod signatures;
@@ -185,6 +186,7 @@ fn changes_the_document(body: &RequestBody) -> bool {
             | RequestBody::ListFormFields { .. }
             | RequestBody::ListAnnots { .. }
             | RequestBody::Author(_)
+            | RequestBody::Redact(_)
     )
 }
 
@@ -220,6 +222,7 @@ fn keeps_fill_snapshots(body: &RequestBody) -> bool {
             | RequestBody::FormInfo { .. }
             | RequestBody::ListFormFields { .. }
             | RequestBody::SetFormField { .. }
+            | RequestBody::Redact(_)
     )
 }
 
@@ -598,6 +601,32 @@ impl Engine {
                 })
             }
             RequestBody::Author(request) => author::glue::handle(self, pdfium, request, progress),
+            RequestBody::Redact(partridge_protocol::RedactRequest::Check { doc, spec }) => {
+                self.document(doc)?;
+                // The file must be what was read, and it is read whole (pinned) for the check: what
+                // is checked is the bytes of the file, not the document with its changes.
+                self.check_source(progress)?;
+                self.pin_source(progress)?;
+                let Some(source) = self.source.clone() else {
+                    return fail(ErrorCode::Internal, "the document has no file behind it");
+                };
+                let verdict = {
+                    let guard = source::lock(&source);
+                    match guard.pinned_bytes() {
+                        Some(bytes) => selfcheck::check(pdfium, bytes, &spec, progress),
+                        // A file the engine does not hold in memory (over the limit, or no memory
+                        // for it) is not checked.
+                        None => partridge_protocol::Verdict::CouldNotCheck(
+                            partridge_protocol::Unchecked::TooLarge,
+                        ),
+                    }
+                };
+                drop(spec);
+                self.check_source(progress)?;
+                Ok(ResponseBody::Redact(partridge_protocol::RedactResponse::Checked(
+                    verdict,
+                )))
+            }
             RequestBody::Outline { doc } => {
                 let document = self.document(doc)?;
                 let items = text::outline(document);

@@ -3098,6 +3098,7 @@ dependencies = [
  "flate2",
  "md-5",
  "num-bigint",
+ "partridge-protocol",
  "ring",
 ]
 
