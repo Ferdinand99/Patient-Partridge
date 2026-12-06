@@ -456,8 +456,6 @@ async fn close_pdf(
     redactions: State<'_, redact::Redactions>,
     doc: u64,
 ) -> Result<(), CommandError> {
-    // What was to be removed from the document is forgotten (and overwritten) with it.
-    redactions.forget(doc);
     known
         .0
         .lock()
@@ -471,6 +469,10 @@ async fn close_pdf(
         Ok(())
     })
     .await;
+    // What was to be removed from the document is forgotten (and overwritten) with it, only once
+    // the engine has closed the document: a save that starts while the close is under way is
+    // still checked.
+    redactions.forget(doc);
     Ok(())
 }
 

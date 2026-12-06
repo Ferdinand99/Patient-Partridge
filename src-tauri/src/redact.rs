@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use partridge_engine_client::{
-    describe_unchecked, CheckSpec, ClientError, EnginePool, SaveOptions, SaveOutcome, Verdict,
+    check_spec_ok, describe_unchecked, CheckSpec, ClientError, EnginePool, SaveOptions,
+    SaveOutcome, Verdict,
 };
 use serde::Serialize;
 use tauri::State;
@@ -50,15 +51,34 @@ impl Redactions {
     }
 
     /// Adds `spec` to what every save of `doc` is checked against, for the rest of its redaction
-    /// session.
+    /// session. Needles and regions that are held already are not added twice.
+    ///
+    /// The caller (the redaction engine, Task 7) must call `put` *before* it applies the redaction
+    /// to the document: a save copies the spec when it starts, and signing and copying pages out
+    /// check for a spec when they start, so a redaction applied before its `put` could be written
+    /// in that window without the check.
+    ///
+    /// A spec that would grow past what one check carries (the caps of the protocol: needles,
+    /// regions) is refused here, with the code `redaction_spec_full`, and the held spec stays as it
+    /// was: the person is told before the redaction is applied, instead of every later save of the
+    /// document failing.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn put(&self, doc: u64, spec: CheckSpec) {
+    pub fn put(&self, doc: u64, spec: CheckSpec) -> Result<(), CommandError> {
         let mut all = self.lock();
-        let merged = match all.remove(&doc) {
-            Some(held) => union(held, spec),
+        let merged = match all.get(&doc) {
+            Some(held) => union(held.clone(), spec),
             None => spec,
         };
+        if let Err(e) = check_spec_ok(&merged) {
+            return Err(CommandError {
+                code: "redaction_spec_full".into(),
+                message: format!(
+                    "this redaction cannot be added to the ones already marked in the document ({e}); save the document first, then redact further"
+                ),
+            });
+        }
         all.insert(doc, merged);
+        Ok(())
     }
 
     /// A copy of the spec of `doc`, for a check (the copy is overwritten when it is dropped).
@@ -229,7 +249,7 @@ mod tests {
     fn a_spec_is_kept_per_document_and_forgotten() {
         let r = Redactions::default();
         assert!(r.get(1).is_none());
-        r.put(1, spec());
+        r.put(1, spec()).unwrap();
         let copy = r.get(1).unwrap();
         assert_eq!(copy.needles[0].as_text(), Some(SECRET));
         // The state never shows a needle in its debug form either.
@@ -241,7 +261,7 @@ mod tests {
     #[test]
     fn a_spec_is_held_for_the_whole_session_and_grows() {
         let r = Redactions::default();
-        r.put(1, spec());
+        r.put(1, spec()).unwrap();
         // A copy for a save does not take it away: a second save is checked as well.
         let first = r.get(1).unwrap();
         drop(first);
@@ -252,8 +272,8 @@ mod tests {
             scrub: partridge_engine_client::ScrubSet::INFO,
             ..CheckSpec::default()
         };
-        r.put(1, more);
-        r.put(1, spec());
+        r.put(1, more).unwrap();
+        r.put(1, spec()).unwrap();
         let held = r.get(1).unwrap();
         assert_eq!(held.needles.len(), 2);
         assert!(held.scrub.contains(partridge_engine_client::ScrubSet::INFO));
@@ -265,11 +285,34 @@ mod tests {
     fn signing_and_copying_pages_out_are_refused_while_a_spec_is_held() {
         let r = Redactions::default();
         assert!(refuse_while_redacting(&r, 1).is_ok());
-        r.put(1, spec());
+        r.put(1, spec()).unwrap();
         let err = refuse_while_redacting(&r, 1).unwrap_err();
         assert_eq!(err.code, "redaction_pending");
         assert!(!err.message.contains(SECRET));
         r.forget(1);
         assert!(refuse_while_redacting(&r, 1).is_ok());
+    }
+    #[test]
+    fn a_redaction_that_would_go_past_the_caps_is_refused_when_it_is_put() {
+        let r = Redactions::default();
+        let one = |i: usize| CheckSpec {
+            needles: vec![Needle::text(NeedleKind::Text, &format!("name {i}"))],
+            ..CheckSpec::default()
+        };
+        let mut first_refused = None;
+        for i in 0..300 {
+            if let Err(e) = r.put(1, one(i)) {
+                assert_eq!(e.code, "redaction_spec_full");
+                assert!(!e.message.contains("name "), "{}", e.message);
+                first_refused = Some(i);
+                break;
+            }
+        }
+        // As many as one check carries, and not one more.
+        assert_eq!(first_refused, Some(256));
+        assert_eq!(r.get(1).unwrap().needles.len(), 256);
+        // A needle that is held already adds nothing, so it is taken.
+        assert!(r.put(1, one(3)).is_ok());
+        assert_eq!(r.get(1).unwrap().needles.len(), 256);
     }
 }
