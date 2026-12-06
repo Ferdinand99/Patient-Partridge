@@ -687,7 +687,7 @@ impl Engine {
             RequestBody::Fingerprint { doc } => {
                 let document = self.document(doc)?;
                 self.check_source(progress)?;
-                let print = save::fingerprint(document, progress);
+                let print = save::fingerprint(document, progress)?;
                 self.check_source(progress)?;
                 Ok(print)
             }
@@ -1342,14 +1342,17 @@ impl Engine {
         self.source = Some(guard);
         // A report about an earlier file says nothing about this one.
         self.verdict_given = false;
-        // One unreadable page must not refuse the whole document: it gets a placeholder size.
-        let page_list = doc.pages();
-        let pages = (0..page_list.len())
-            .map(|i| match page_list.page_size(i) {
-                Ok(r) => sane_size(r.width().value, r.height().value),
-                Err(_) => sane_size(0.0, 0.0),
-            })
-            .collect();
+        // One unreadable page must not refuse the whole document: it gets a placeholder size. A
+        // run of them is a tree that does not hold the pages it claims, and that is refused:
+        // every lookup of a page that cannot be found walks the tree again inside PDFium.
+        let pages = match pages::page_sizes_checked(&doc) {
+            Ok(pages) => pages,
+            Err(failure) => {
+                // Nothing is kept of this file.
+                self.source = None;
+                return Err(failure);
+            }
+        };
         let id = self.next_doc;
         self.next_doc = self.next_doc.wrapping_add(1).max(1);
         if let Some(password) = password {

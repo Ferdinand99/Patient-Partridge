@@ -28,7 +28,9 @@ use partridge_protocol::{
 use partridge_signer_protocol::{Certificate, HashKind};
 use ring::digest;
 
-use crate::save::{write_checked, DocInfo, FileStamp, Fingerprint, SaveError, SaveOptions};
+use crate::save::{
+    corrupt_as_unreadable, write_checked, DocInfo, FileStamp, Fingerprint, SaveError, SaveOptions,
+};
 use crate::signer::SignerSession;
 use crate::{ClientError, EngineClient, EngineConfig, SaveStreamError};
 
@@ -247,7 +249,9 @@ pub(crate) fn sign_document(
     }
     // What the pages are like now, as the engine that holds the document sees them. The file that
     // is written must give the same, apart from the new signature field.
-    let print = client.sign_fingerprint(doc)?;
+    let print = client
+        .sign_fingerprint(doc)
+        .map_err(corrupt_as_unreadable)?;
     if print.failed > 0 {
         return Err(SaveError::SourceUnreadable.into());
     }

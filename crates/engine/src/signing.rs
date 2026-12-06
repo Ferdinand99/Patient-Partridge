@@ -106,7 +106,7 @@ pub(crate) fn handle(
         SignRequest::Fingerprint { doc } => {
             let document = engine.document(doc)?;
             engine.check_source(progress)?;
-            let print = save::fingerprint_with(document, true, progress);
+            let print = save::fingerprint_with(document, true, progress)?;
             engine.check_source(progress)?;
             Ok(print)
         }

@@ -820,7 +820,10 @@ pub(crate) fn save_document(
     }
     // What the pages are like now, as the engine that holds the document sees them. The file
     // that is written must give the same.
-    let print = client.fingerprint(doc).map_err(from_engine)?;
+    let print = client
+        .fingerprint(doc)
+        .map_err(corrupt_as_unreadable)
+        .map_err(from_engine)?;
     if print.failed > 0 {
         return Err(SaveError::SourceUnreadable.into());
     }
@@ -1017,6 +1020,19 @@ fn digest_of_file(path: &Path) -> io::Result<u64> {
             return Ok(sum.finish());
         }
         sum.update(&buffer[..n]);
+    }
+}
+
+/// The engine answers `Corrupt` to a description of the pages when a run of them cannot be loaded
+/// (a page tree that does not hold the pages it claims). For a save or a signature that is the same
+/// as a document with a page that cannot be read, and gets the same message, not the engine's text.
+pub(crate) fn corrupt_as_unreadable(e: ClientError) -> ClientError {
+    match e {
+        ClientError::Engine {
+            code: ErrorCode::Corrupt,
+            ..
+        } => SaveError::SourceUnreadable.into(),
+        other => other,
     }
 }
 
@@ -1357,6 +1373,30 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     // ---- the pieces ----------------------------------------------------------------------
+
+    #[test]
+    fn a_description_of_the_pages_that_the_engine_refuses_as_corrupt_is_an_unreadable_source() {
+        let refused = ClientError::Engine {
+            code: ErrorCode::Corrupt,
+            message: "the page tree does not hold the pages it claims".into(),
+        };
+        assert!(matches!(
+            corrupt_as_unreadable(refused),
+            ClientError::Save(SaveError::SourceUnreadable)
+        ));
+        // Any other answer is left as it was.
+        let other = ClientError::Engine {
+            code: ErrorCode::SaveFailed,
+            message: "x".into(),
+        };
+        assert!(matches!(
+            corrupt_as_unreadable(other),
+            ClientError::Engine {
+                code: ErrorCode::SaveFailed,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn a_file_with_the_words_of_a_signature_is_told_from_one_without_wherever_they_fall() {
