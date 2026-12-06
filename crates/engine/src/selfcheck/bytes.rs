@@ -52,6 +52,9 @@ pub(crate) struct TextNeedle {
     pub folded: SecretText,
     /// The same, as characters (for the search with gaps), made once.
     pub folded_chars: SecretChars,
+    /// Where a line or a column break may cut the folded needle (see
+    /// `partridge_pdftext::fold::cuts`): after each of its words.
+    pub cuts: Vec<usize>,
 }
 
 /// An image needle: the SHA-256 of the data or the samples of an image.
@@ -97,11 +100,16 @@ impl Needles {
             }
             let mut chars = Vec::with_capacity(folded.0.len());
             chars.extend(folded.0.chars());
+            let cuts = partridge_pdftext::fold::cuts(text, chars.len(), &|word| {
+                let w = SecretText(fold_secret(word));
+                w.0.chars().count()
+            });
             texts.push(TextNeedle {
                 kind: needle.kind,
                 forms: encodings(text),
                 folded,
                 folded_chars: SecretChars(chars),
+                cuts,
             });
         }
         let mut first = vec![Vec::new(); 256];

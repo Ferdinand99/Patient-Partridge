@@ -902,6 +902,89 @@ fn a_literal_string_of_content_that_does_not_end_could_not_be_checked() {
 }
 
 #[test]
+fn a_font_program_is_never_read_as_content() {
+    // A TrueType program (as the structure says: /FontFile2 of a descriptor) whose binary data
+    // holds a "(" that does not end, and one that nothing points to (its dictionary says what it
+    // is). Read as content, each would be a string that does not end: "could not check". Their
+    // bytes are still searched.
+    let program = |extra: &[u8]| {
+        let mut p = b"\x00\x01\x00\x00\x00\x09cmap(\x81\x02\x03".to_vec();
+        p.extend_from_slice(extra);
+        p
+    };
+    let font = b"<< /Type /Font /Subtype /TrueType /BaseFont /ABCDEF+T /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R >>".to_vec();
+    let desc = b"<< /Type /FontDescriptor /Flags 32 /FontFile2 7 0 R >>".to_vec();
+    let content = stream("", b"BT /F1 12 Tf 10 10 Td (Hello) Tj ET");
+    for (extra, orphan) in [
+        (
+            vec![
+                font.clone(),
+                desc.clone(),
+                stream("/Length1 13", &program(b"")),
+            ],
+            false,
+        ),
+        (vec![stream("/Length1 13", &program(b""))], true),
+    ] {
+        let file = page_with(content.clone(), &extra, "");
+        assert_eq!(
+            scan(&file, &text_spec()),
+            Verdict::Clean,
+            "orphan: {orphan}"
+        );
+        // Also when only images are looked for (the text is not read through fonts then).
+        assert_eq!(
+            scan(&file, &image_spec(b"not in the file")),
+            Verdict::Clean,
+            "orphan: {orphan}"
+        );
+    }
+    // The needle in the bytes of the program is found.
+    let file = page_with(
+        content,
+        &[
+            font,
+            desc,
+            stream("/Length1 13", &program(SECRET.as_bytes())),
+        ],
+        "",
+    );
+    assert!(places(&scan(&file, &text_spec())).contains(&Place::Stream));
+}
+
+#[test]
+fn a_name_over_a_column_break_is_found() {
+    // Two columns, the right one drawn first: "Ola" ends the left column and "Nordmann" starts
+    // the right one, far apart in the order of the stream and of the page. The strings are shown
+    // one letter at a time, so that the byte layers do not see the words.
+    let spaced = |t: &str| -> String {
+        let items: Vec<String> = t.chars().map(|c| format!("({c})")).collect();
+        format!("[{}] TJ", items.join(" 0 "))
+    };
+    let content = format!(
+        "BT /F1 12 Tf 1 0 0 1 330 700 Tm {} 1 0 0 1 330 686 Tm (the long day) Tj 1 0 0 1 72 700 Tm (This is a story) Tj 1 0 0 1 72 686 Tm {} ET",
+        spaced("Nordmann went"),
+        spaced("said to be Ola")
+    );
+    let font = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+        .to_vec();
+    let file = page_with(
+        stream("", content.as_bytes()),
+        std::slice::from_ref(&font),
+        "",
+    );
+    only(scan(&file, &text_spec()), Place::FontText);
+    // Inside a word, a break without a hyphen is no cut: "Nord" and "mann" alone are clean.
+    let content = format!(
+        "BT /F1 12 Tf 1 0 0 1 330 700 Tm {} 1 0 0 1 72 686 Tm {} ET",
+        spaced("mann went"),
+        spaced("said to be Ola Nord")
+    );
+    let file = page_with(stream("", content.as_bytes()), &[font], "");
+    assert_eq!(scan(&file, &text_spec()), Verdict::Clean);
+}
+
+#[test]
 fn texts_are_compared_in_nfkc() {
     // The needle in mathematical sans-serif letters (compatibility forms that NFKC folds to the
     // plain letters), in a UTF-16 string.

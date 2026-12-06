@@ -13,7 +13,8 @@
 use std::collections::{HashMap, HashSet};
 
 use partridge_pdftext::carve as pcarve;
-use partridge_pdftext::fold::{could_match, strip_markup};
+use partridge_pdftext::fold::{could_match, split_over, strip_markup, Segment};
+use partridge_pdftext::strings as pstrings;
 use partridge_pdftext::{content, fonts, pdfobj, roles, textdec};
 use partridge_protocol::{CheckSpec, Place, ScrubSet, Unchecked};
 
@@ -79,6 +80,7 @@ pub(crate) fn read(
         index: Index::new(),
         objstm_failed: false,
         unmasked: HashSet::new(),
+        kinds: HashMap::new(),
     };
     // Every object of the body by its number, first; the object streams are decoded with that
     // index (their filters and parameters may be references), and their objects are added to it.
@@ -119,12 +121,6 @@ pub(crate) fn read(
     for (num, value) in &inner {
         reader.index.entry(*num).or_default().push(value.clone());
     }
-    for (_, value) in &inner {
-        reader.walk(value, 0);
-    }
-    for object in &carving.objects {
-        reader.object(file, object, 0);
-    }
     // The trailers: the dictionaries after `trailer`, and those of cross-reference streams.
     let mut trailers: Vec<Dict> = Vec::new();
     let mut from = 0;
@@ -154,10 +150,26 @@ pub(crate) fn read(
     if all_trailers.is_empty() {
         reader.report.stop(Unchecked::BadStructure);
     }
+    facts.encrypted = all_trailers
+        .iter()
+        .any(|t| t.get(b"Encrypt").is_some_and(|v| *v != Obj::Null));
+    // What the structure says each stream is (shared with the verifier: `roles`), and the text
+    // that content streams show, read through their fonts.
+    let streams: HashSet<u32> = carving
+        .objects
+        .iter()
+        .filter(|o| o.data.is_some())
+        .map(|o| o.num)
+        .collect();
+    let read_text = !facts.encrypted && !needles.texts.is_empty();
+    reader.kinds = through_fonts(file, &streams, &mut reader, read_text);
+    for (_, value) in &inner {
+        reader.walk(value, 0);
+    }
+    for object in &carving.objects {
+        reader.object(file, object, 0);
+    }
     for t in &all_trailers {
-        if t.get(b"Encrypt").is_some_and(|v| *v != Obj::Null) {
-            facts.encrypted = true;
-        }
         if spec.scrub.contains(ScrubSet::INFO)
             && t.get(b"Info").is_some_and(|v| !reader.is_empty(v))
         {
@@ -191,15 +203,6 @@ pub(crate) fn read(
             reader.report.found(Place::Revision, None);
         }
     }
-    if !facts.encrypted && !needles.texts.is_empty() {
-        let streams: HashSet<u32> = carving
-            .objects
-            .iter()
-            .filter(|o| o.data.is_some())
-            .map(|o| o.num)
-            .collect();
-        through_fonts(file, &streams, &mut reader);
-    }
     facts
 }
 
@@ -213,45 +216,66 @@ pub(crate) fn read(
 /// check": nothing is passed over in silence. The streams the check's own reader carved
 /// (`carved`) must all be streams that this reader found too: where the two readers disagree on
 /// what is a stream, the check could not check.
-fn through_fonts(file: &[u8], carved: &HashSet<u32>, reader: &mut Reader<'_>) {
+///
+/// The text is read only when `read_text`; the roles are found either way. The kind of every
+/// stream of the file itself is returned by where its data starts, for the check's own reader:
+/// only a stream that is content is parsed as content there (see [`Reader::object`]).
+fn through_fonts(
+    file: &[u8],
+    carved: &HashSet<u32>,
+    reader: &mut Reader<'_>,
+    read_text: bool,
+) -> HashMap<usize, roles::Kind> {
     let mut pass = FontPass {
         reader,
+        read_text,
         resolvers: Vec::new(),
         roles: Vec::new(),
         seen: HashSet::new(),
+        kinds: HashMap::new(),
         out_of_work: false,
     };
     pcarve::carve(file, &mut pass);
-    if carved.iter().any(|n| !pass.seen.contains(n)) {
+    if read_text && carved.iter().any(|n| !pass.seen.contains(n)) {
         pass.reader.report.stop(Unchecked::BadStream);
     }
+    pass.kinds
 }
 
 /// The reading of [`through_fonts`], stream by stream.
 struct FontPass<'p, 'r> {
     reader: &'p mut Reader<'r>,
+    /// The text is read through fonts (else only the roles of the streams are found).
+    read_text: bool,
     /// The fonts of each buffer being read (the file, a file inside one of its streams).
     resolvers: Vec<textdec::Resolver>,
     /// What the structure of each buffer says its streams are.
     roles: Vec<roles::Roles>,
     /// The object numbers of the streams of the file itself that were visited.
     seen: HashSet<u32>,
+    /// The kind of each stream of the file itself, by where its data starts.
+    kinds: HashMap<usize, roles::Kind>,
     out_of_work: bool,
 }
 
 impl pcarve::Visitor for FontPass<'_, '_> {
     fn begin(&mut self, doc: &pdfobj::Doc, _within: &str) {
-        self.resolvers.push(textdec::Resolver::new(doc));
+        if self.read_text {
+            self.resolvers.push(textdec::Resolver::new(doc));
+        }
         self.roles.push(roles::of(doc));
     }
 
     fn stream(&mut self, c: &pcarve::Carved) {
+        let none = roles::Roles::default();
+        let kind = roles::classify(c, self.roles.last().unwrap_or(&none));
         if c.within.is_empty() {
             if let Some((n, _)) = c.obj {
                 self.seen.insert(n);
             }
+            self.kinds.insert(c.body_offset, kind.clone());
         }
-        if c.is_image || self.out_of_work {
+        if !self.read_text || c.is_image || self.out_of_work {
             return;
         }
         if self.reader.budget.spend(1).is_err() {
@@ -259,8 +283,7 @@ impl pcarve::Visitor for FontPass<'_, '_> {
             self.out_of_work = true;
             return;
         }
-        let none = roles::Roles::default();
-        match roles::classify(c, self.roles.last().unwrap_or(&none)) {
+        match kind {
             // Samples, font programs, character maps, metadata and other data, and streams that
             // show no string: the check's own reader searched their bytes.
             roles::Kind::Image | roles::Kind::Data | roles::Kind::Other => {}
@@ -278,7 +301,7 @@ impl pcarve::Visitor for FontPass<'_, '_> {
 
     fn end(&mut self, doc: &pdfobj::Doc, _within: &str) {
         // A page whose contents are several streams: a text object may run over them.
-        if !self.out_of_work {
+        if self.read_text && !self.out_of_work {
             for (page, _) in doc.pages() {
                 let pdfobj::Obj::Array(parts) = doc.dget(&page.value, "Contents") else {
                     continue;
@@ -338,6 +361,7 @@ impl FontPass<'_, '_> {
             for text in texts {
                 self.reader.search_gapped(text, variant.cleared);
             }
+            self.reader.search_split(&variant.segments, variant.cleared);
         }
     }
 }
@@ -390,6 +414,8 @@ struct Reader<'a> {
     /// An object stream could not be read: an object that is not in the index may be in it.
     objstm_failed: bool,
     unmasked: HashSet<Vec<u8>>,
+    /// What the structure says each stream of the file is (`roles`), by where its data starts.
+    kinds: HashMap<usize, roles::Kind>,
 }
 
 /// True for the dictionary of an image that has a mask or is one.
@@ -586,6 +612,12 @@ impl Reader<'_> {
                     // Read above; their data is numbers and objects.
                 } else if dict.is_name(b"Type", b"Metadata") || looks_like_xml(&data) {
                     self.xml(&data);
+                } else if depth == 0 && self.is_not_content(s) {
+                    // A font program, a character map, an ICC profile, an attached file or other
+                    // data (by its role in the structure, or for a stream nothing points to, by
+                    // what it looks like): no reader draws it as content, so it is not parsed as
+                    // content. Its bytes were searched above, and its strings are searched here.
+                    self.strings_of_data(&data);
                 } else {
                     self.content(&data);
                 }
@@ -703,6 +735,71 @@ impl Reader<'_> {
                 self.report.stop(Unchecked::Font);
             }
         }
+    }
+
+    /// Text read through fonts as runs and lines (`segments`): a needle that runs from the end of
+    /// one to the start of another (a line or a column break between its words, a word broken
+    /// with a hyphen) is a finding; one that could run so behind gaps is "could not check".
+    fn search_split(&mut self, segments: &[(usize, Vec<char>)], cleared: bool) {
+        if self.needles.texts.is_empty() || segments.is_empty() {
+            return;
+        }
+        let size: usize = segments.iter().map(|(_, s)| s.len()).sum();
+        if self.budget.spend(size as u64).is_err() {
+            self.report.stop(Unchecked::TooMuchWork);
+            return;
+        }
+        let fold_one = |raw: &[char]| -> Vec<char> {
+            fold_gaps(raw)
+                .into_iter()
+                .map(|c| if c == GAP_MARK { fonts::GAP } else { c })
+                .collect()
+        };
+        let segs: Vec<Segment> = segments
+            .iter()
+            .map(|(line, s)| Segment::of(s, *line, &fold_one))
+            .collect();
+        let needles = self.needles;
+        for needle in &needles.texts {
+            match split_over(&segs, &needle.folded_chars.0, &needle.cuts) {
+                (true, _) => self.report.found(Place::FontText, Some(needle.kind)),
+                (false, true) if !cleared => self.report.stop(Unchecked::Font),
+                _ => {}
+            }
+        }
+    }
+
+    /// The strings of a stream that is not content (a font program, a character map, an attached
+    /// file, other data), read as the verifier reads every stream: every literal and hex string
+    /// that can be read in its bytes, one by one, and the strings of each text object joined.
+    /// Nothing here stops the check: such a stream is not drawn as content, so a string in it that
+    /// does not end is only bytes.
+    fn strings_of_data(&mut self, data: &[u8]) {
+        if self.needles.texts.is_empty() {
+            return;
+        }
+        if self.budget.spend(data.len() as u64).is_err() {
+            self.report.stop(Unchecked::TooMuchWork);
+            return;
+        }
+        for s in pstrings::extract(data, &[]) {
+            self.search_forms(&s.bytes, Place::Stream);
+        }
+        for chain in content::text_chains(data) {
+            for joined in [&chain.joined, &chain.spaced] {
+                self.search_bytes(joined, Place::Stream);
+                self.search_text(&pdfdoc_decode(joined), Place::Stream);
+            }
+        }
+    }
+
+    /// Whether the stream whose data starts at `at` in the file is known not to be content: the
+    /// roles say it is data (or, for a stream nothing points to, it does not look like content).
+    /// A stream the roles do not know is taken as content.
+    fn is_not_content(&self, at: usize) -> bool {
+        self.kinds
+            .get(&at)
+            .is_some_and(|k| !matches!(k, roles::Kind::Content))
     }
 
     /// The bytes of a string or a name, as text in every way a reader may take them.
