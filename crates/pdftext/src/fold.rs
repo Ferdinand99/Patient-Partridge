@@ -390,7 +390,11 @@ const COLUMN_LOOKAHEAD: usize = 64;
 /// - The bottom of a column (a run with no line of its column below it) is followed by the top of
 ///   the next column: the topmost runs of the nearest column to the right, at the line of the bottom
 ///   or above it. (The column of a run is the runs above it, line by line, that start or end within
-///   an em of it; its right edge is the farthest end among them.)
+///   an em of it; its edges are the farthest start and end among them.)
+/// - So is a bottom whose runs below are none of its column: a footer, a merged total row or a
+///   caption under the columns, that reaches into the next column or neither starts nor ends within
+///   an em of the edges of the column. The bottom keeps its link to that line and gains the top of
+///   the next column, as a reader reads the columns first and the line under them after.
 ///
 /// A line end is never joined to the start of a line of another column or of a line further down,
 /// so that words that a reader never reads together (a first name in one row of a table and a
@@ -433,28 +437,41 @@ pub fn reading_order(spots: &[Spot]) -> Vec<Vec<usize>> {
             }
         }
     }
-    // The right edge of the column of each run, from the top down.
+    // The edges of the column of each run, from the top down.
     let same = |a: usize, b: usize| {
         let e = em(a).max(em(b));
         (from(a) - from(b)).abs() <= e || (to(a) - to(b)).abs() <= e
     };
     let mut edge: Vec<f64> = (0..n).map(to).collect();
+    let mut left: Vec<f64> = (0..n).map(from).collect();
     for runs in &lines {
         for &i in runs {
             for &p in &prev[i] {
                 if same(p, i) {
                     edge[i] = edge[i].max(edge[p]);
+                    left[i] = left[i].min(left[p]);
                 }
             }
         }
     }
+    // A run below `s` that starts or ends within an em of the edges of its column, and does not
+    // reach `end` (the start of the next column, where there is one): it is of the column.
+    let of_column = |s: usize, j: usize, end: f64| {
+        let e = em(s).max(em(j));
+        ((from(j) - left[s]).abs() <= e || (to(j) - edge[s]).abs() <= e) && to(j) < end
+    };
     // The bottom of each column, followed by the top of the next column.
     let mut by_from: Vec<usize> = (0..n).collect();
     by_from.sort_by(|a, b| from(*a).total_cmp(&from(*b)).then(a.cmp(b)));
     let froms: Vec<f64> = by_from.iter().map(|i| from(*i)).collect();
     let mut jumps: Vec<(usize, Vec<usize>)> = Vec::new();
     for s in 0..n {
-        if !next[s].is_empty() {
+        // A run of the column that stays within its right edge cannot reach the next column.
+        let within = edge[s] + em(s);
+        if next[s]
+            .iter()
+            .any(|&j| to(j) <= within && of_column(s, j, f64::INFINITY))
+        {
             continue;
         }
         let right = edge[s];
@@ -471,12 +488,15 @@ pub fn reading_order(spots: &[Spot]) -> Vec<Vec<usize>> {
                 tops.push(t);
             }
         }
-        if !tops.is_empty() {
+        let Some(start) = nearest else {
+            continue;
+        };
+        if !next[s].iter().any(|&j| of_column(s, j, start)) {
             jumps.push((s, tops));
         }
     }
     for (s, tops) in jumps {
-        next[s] = tops;
+        next[s].extend(tops);
     }
     next
 }
@@ -1731,6 +1751,53 @@ mod tests {
             (2, 72.0, 95.0),
         ]));
         assert_eq!(gap[0], [2]);
+        // Two columns with a footer under both: the bottom of the left column keeps the footer
+        // and also goes on with the top of the right column; the bottom of the right one keeps
+        // the footer only.
+        let footer = reading_order(&spots(&[
+            (0, 72.0, 240.0),  // 0: left
+            (0, 320.0, 480.0), // 1: right
+            (1, 72.0, 235.0),  // 2: left, the bottom
+            (1, 320.0, 470.0), // 3: right, the bottom
+            (2, 150.0, 500.0), // 4: footer
+        ]));
+        assert_eq!(footer[0], [2]);
+        assert_eq!(footer[2], [4, 1]);
+        assert_eq!(footer[1], [3]);
+        assert_eq!(footer[3], [4]);
+        // A table with a merged total row that starts where the first column starts but reaches
+        // past it: the bottom of the first column goes on with the total and the second column.
+        let total = reading_order(&spots(&[
+            (0, 72.0, 130.0),  // 0: Per Hansen
+            (0, 250.0, 380.0), // 1: Nordmann-utvalget, leder
+            (1, 72.0, 90.0),   // 2: Ola
+            (1, 250.0, 330.0), // 3: til ombygging
+            (2, 72.0, 330.0),  // 4: Totalt ...
+        ]));
+        assert_eq!(total[2], [4, 1]);
+        assert_eq!(total[3], [4]);
+        // A line below that starts or ends at the column's edges, and stays out of the next
+        // column, is the column going on: no jump. A line that does neither (centred) is not of
+        // the column.
+        let more = reading_order(&spots(&[
+            (0, 72.0, 240.0),  // 0: left
+            (0, 320.0, 480.0), // 1: right
+            (1, 72.0, 140.0),  // 2: left, a short line
+            (2, 72.0, 240.0),  // 3: left, a full line
+            (3, 130.0, 190.0), // 4: centred under the left column
+        ]));
+        assert_eq!(more[0], [2]);
+        assert_eq!(more[2], [3]);
+        assert_eq!(more[3], [4, 1]);
+        // The edges of a column are carried down: under an indented line, a short line at the
+        // column's left edge is still the column going on.
+        let indent = reading_order(&spots(&[
+            (0, 72.0, 240.0),  // 0: left
+            (0, 320.0, 480.0), // 1: right
+            (1, 100.0, 240.0), // 2: left, indented
+            (2, 72.0, 150.0),  // 3: left, a short line at the left edge
+        ]));
+        assert_eq!(indent[2], [3]);
         // Where reading stops and starts.
         let segments: Vec<Segment> = table
             .iter()
