@@ -1087,7 +1087,7 @@ fn accents_drawn_as_glyphs_of_their_own_are_read_without_diacritics() {
     assert_eq!(scan(&file, &spec), Verdict::CouldNotCheck(Unchecked::Font));
     // A needle with a stroke letter, the text with the plain letter and a gap: only the reading
     // without diacritics of both can tell that the name may be there.
-    let content = b"BT /F1 14 Tf 72 700 Td [(B) 0 (j) 0 (o) 0 (r) 0 (n) 0 ( ) 0 (\\001) 0 (a) 0 (h) 0 (l)] TJ ET";
+    let content = b"BT /F1 14 Tf 72 700 Td [(B) 0 (j) 0 (o) 0 (r) 0 (n) 0 ( ) 0 (D) 0 (a) 0 (h) 0 (l) 0 (b) 0 (e) 0 (\\001) 0 (g)] TJ ET";
     let file = pdf(
         &[
             b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -1099,7 +1099,7 @@ fn accents_drawn_as_glyphs_of_their_own_are_read_without_diacritics() {
         "",
     );
     let stroke = CheckSpec {
-        needles: vec![Needle::text(NeedleKind::Text, "Bjørn Dahl")],
+        needles: vec![Needle::text(NeedleKind::Text, "Bjørn Dahlberg")],
         ..CheckSpec::default()
     };
     assert_eq!(
