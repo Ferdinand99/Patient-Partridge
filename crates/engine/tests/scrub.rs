@@ -263,11 +263,12 @@ fn documents() -> Vec<(String, Vec<u8>)> {
         for p in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
             let p = p.path();
             if p.extension().is_some_and(|x| x == "pdf") {
+                // With `/` on every system, so that the names below match on Windows too.
                 let name = p
                     .strip_prefix(&base)
                     .unwrap()
                     .to_string_lossy()
-                    .into_owned();
+                    .replace('\\', "/");
                 out.push((name, std::fs::read(&p).unwrap()));
             }
         }
