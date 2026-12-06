@@ -1064,8 +1064,8 @@ fn accents_drawn_as_glyphs_of_their_own_are_read_without_diacritics() {
         ..CheckSpec::default()
     };
     only(scan(&file, &spec), Place::FontText);
-    // The same reading of the needle alone: a needle with a stroke letter is found in text
-    // without it, and in text with a spacing accent in it.
+    // The same reading of the needle alone: a needle with a stroke letter is found in text with
+    // a spacing accent in it, not in text without one (another name).
     let needles = bytes::Needles::prepare(&CheckSpec {
         needles: vec![Needle::text(NeedleKind::Text, "Bjørn Sæther")],
         ..CheckSpec::default()
@@ -1106,16 +1106,14 @@ fn accents_drawn_as_glyphs_of_their_own_are_read_without_diacritics() {
         scan(&file, &stroke),
         Verdict::CouldNotCheck(Unchecked::Font)
     );
-    assert_eq!(needles.find_folded(&bytes::fold("Bjorn Sæther")).len(), 1);
+    let read = |t: &str| bytes::fold_read(&t.chars().collect::<Vec<_>>());
+    assert!(needles.find_folded(&bytes::fold("Bjorn Sæther")).is_empty());
+    assert!(needles.find_read(&read("Bjorn Sæther"), false).is_empty());
     assert_eq!(
-        needles
-            .find_folded(&bytes::fold("Bjo\u{2C6}rn Sæther"))
-            .len(),
+        needles.find_read(&read("Bjo\u{2C6}rn Sæther"), false).len(),
         1
     );
-    assert!(needles
-        .find_folded(&bytes::fold("Bjarne Sæther"))
-        .is_empty());
+    assert!(needles.find_read(&read("Bjarne Sæther"), false).is_empty());
 }
 
 #[test]

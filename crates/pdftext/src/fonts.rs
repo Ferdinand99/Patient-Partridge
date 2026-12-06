@@ -2065,6 +2065,11 @@ pub struct Glyph {
 }
 
 impl Metrics {
+    /// The widths are a lower bound only (a simple font without `/Widths`).
+    pub fn estimated(&self) -> bool {
+        matches!(self.widths, Widths::Estimated(_))
+    }
+
     /// The glyphs of the bytes of a string.
     pub fn glyphs(&self, bytes: &[u8]) -> Vec<Glyph> {
         let mut out = Vec::new();

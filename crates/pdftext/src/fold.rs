@@ -233,16 +233,27 @@ pub fn find_wild(hay: &[char], pat: &[char]) -> Vec<usize> {
 /// stand for up to eight characters in Poppler (`A_B_C...`, `uniXXXXYYYY...`).
 pub const GAP_SPAN: usize = 8;
 
+/// A run of text as a reader reads it (a cell, or a line of a column), and where a reader goes on
+/// after it ends: the indices of the spans that follow it in reading order (see [`reading_order`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Span {
+    pub chars: Vec<char>,
+    pub next: Vec<usize>,
+}
+
 /// A run or a line of text read through fonts, folded as the needles are (a [`GAP`] for a code the
-/// font cannot map), the number of the line of the page it is on, and whether it ended with a
-/// hyphen before it was folded (a word broken at the end of a line).
+/// font cannot map), where it is (`at`: a number of its own among the segments searched together;
+/// the readings of one run share it), the segments a reader goes on with after it ends (`next`:
+/// their `at`), and whether it ended with a hyphen before it was folded (a word broken at the end
+/// of a line).
 ///
 /// A segment may be kept in part only ([`Segment::trim`]): its start and its end, which is all a
 /// search over breaks reads of a segment that is too long to be the middle of a needle.
 #[derive(Debug, Clone, Default)]
 pub struct Segment {
     pub chars: Vec<char>,
-    pub line: usize,
+    pub at: usize,
+    pub next: Vec<usize>,
     pub hyphen: bool,
     /// The segment was trimmed: `chars` is its start (`chars[..head]`) and its end
     /// (`chars[head..]`), which are not next to each other in the text.
@@ -251,9 +262,14 @@ pub struct Segment {
 }
 
 impl Segment {
-    /// The segment of `raw` (a run or line as the font reader gives it) on line `line`, folded
-    /// with `fold`: a hyphen at its end is noted and taken off.
-    pub fn of(raw: &[char], line: usize, fold: &dyn Fn(&[char]) -> Vec<char>) -> Segment {
+    /// The segment of `raw` (a run or line as the font reader gives it) at `at`, followed by the
+    /// segments `next`, folded with `fold`: a hyphen at its end is noted and taken off.
+    pub fn of(
+        raw: &[char],
+        at: usize,
+        next: &[usize],
+        fold: &dyn Fn(&[char]) -> Vec<char>,
+    ) -> Segment {
         let last = raw.iter().rev().find(|c| !c.is_whitespace());
         let hyphen = matches!(last, Some('-' | '\u{2010}' | '\u{2011}' | '\u{AD}'));
         let mut chars = fold(raw);
@@ -265,11 +281,19 @@ impl Segment {
         }
         Segment {
             chars,
-            line,
+            at,
+            next: next.to_vec(),
             hyphen,
             long: false,
             head: 0,
         }
+    }
+
+    /// Moves the segment and the places it links to by `by`, so that the segments of several texts
+    /// can be searched together.
+    pub fn shift(&mut self, by: usize) {
+        self.at += by;
+        self.next.iter_mut().for_each(|n| *n += by);
     }
 
     /// Keeps only what a search over breaks for needles of at most `p` characters reads: the
@@ -313,6 +337,150 @@ impl Segment {
     }
 }
 
+/// The places among `segments` where a reader stops: segments that no segment of theirs is followed
+/// by (the end of the text in reading order: the bottom of the last column, a lone run), and the
+/// places where a reader starts: segments that follow none (the top of the first column). Their
+/// `at`, each once, in order.
+pub fn ends_and_starts(segments: &[Segment]) -> (Vec<usize>, Vec<usize>) {
+    let places: std::collections::BTreeSet<usize> = segments.iter().map(|s| s.at).collect();
+    let mut linked: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut followed: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    for s in segments {
+        for n in &s.next {
+            if places.contains(n) && *n != s.at {
+                linked.insert(s.at);
+                followed.insert(*n);
+            }
+        }
+    }
+    let ends = places
+        .iter()
+        .copied()
+        .filter(|a| !linked.contains(a))
+        .collect();
+    let starts = places
+        .iter()
+        .copied()
+        .filter(|a| !followed.contains(a))
+        .collect();
+    (ends, starts)
+}
+
+/// Where a run of text is drawn, for [`reading_order`]: the number of its line (lines numbered from
+/// the top of the page), and where it starts and ends along the line, with the size of its text (an
+/// em), in the same units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spot {
+    pub line: usize,
+    pub from: f64,
+    pub to: f64,
+    pub em: f64,
+}
+
+/// How many lines down the next line of a column is looked for (past an empty cell, a short gap in a
+/// column); further down, the column has ended.
+const COLUMN_LOOKAHEAD: usize = 64;
+
+/// The order in which a reader reads runs of text (cells, the lines of a column): for each run, the
+/// runs that may follow it (indices into `spots`). Runs are cut where the text jumps forward by an em
+/// or more, so a run is a cell of a table or a line of a column.
+///
+/// - A run is followed by the next line of its column: the runs of the nearest line below it that
+///   overlap it along the line.
+/// - The bottom of a column (a run with no line of its column below it) is followed by the top of
+///   the next column: the topmost runs of the nearest column to the right, at the line of the bottom
+///   or above it. (The column of a run is the runs above it, line by line, that start or end within
+///   an em of it; its right edge is the farthest end among them.)
+///
+/// A line end is never joined to the start of a line of another column or of a line further down,
+/// so that words that a reader never reads together (a first name in one row of a table and a
+/// surname in another, the end of one line and the start of one far below) are not read as a phrase.
+pub fn reading_order(spots: &[Spot]) -> Vec<Vec<usize>> {
+    let n = spots.len();
+    let mut next: Vec<Vec<usize>> = vec![Vec::new(); n];
+    if n < 2 {
+        return next;
+    }
+    let ok = |v: f64| if v.is_finite() { v } else { 0.0 };
+    let from = |i: usize| ok(spots[i].from);
+    let to = |i: usize| ok(spots[i].to).max(from(i));
+    let em = |i: usize| ok(spots[i].em).abs();
+    // The lines from the top, each with its runs.
+    let mut by_line: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (i, s) in spots.iter().enumerate() {
+        by_line.entry(s.line).or_default().push(i);
+    }
+    let lines: Vec<Vec<usize>> = by_line.into_values().collect();
+    let mut line_of = vec![0usize; n];
+    for (l, runs) in lines.iter().enumerate() {
+        for &i in runs {
+            line_of[i] = l;
+        }
+    }
+    let overlap = |a: usize, b: usize| from(a) <= to(b) && from(b) <= to(a);
+    // The next line of each column.
+    let mut prev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for runs in lines.iter().skip(line_of[i] + 1).take(COLUMN_LOOKAHEAD) {
+            let below: Vec<usize> = runs.iter().copied().filter(|&j| overlap(i, j)).collect();
+            if !below.is_empty() {
+                for &j in &below {
+                    prev[j].push(i);
+                }
+                next[i] = below;
+                break;
+            }
+        }
+    }
+    // The right edge of the column of each run, from the top down.
+    let same = |a: usize, b: usize| {
+        let e = em(a).max(em(b));
+        (from(a) - from(b)).abs() <= e || (to(a) - to(b)).abs() <= e
+    };
+    let mut edge: Vec<f64> = (0..n).map(to).collect();
+    for runs in &lines {
+        for &i in runs {
+            for &p in &prev[i] {
+                if same(p, i) {
+                    edge[i] = edge[i].max(edge[p]);
+                }
+            }
+        }
+    }
+    // The bottom of each column, followed by the top of the next column.
+    let mut by_from: Vec<usize> = (0..n).collect();
+    by_from.sort_by(|a, b| from(*a).total_cmp(&from(*b)).then(a.cmp(b)));
+    let froms: Vec<f64> = by_from.iter().map(|i| from(*i)).collect();
+    let mut jumps: Vec<(usize, Vec<usize>)> = Vec::new();
+    for s in 0..n {
+        if !next[s].is_empty() {
+            continue;
+        }
+        let right = edge[s];
+        let first = froms.partition_point(|f| *f <= right);
+        let mut nearest: Option<f64> = None;
+        let mut tops: Vec<usize> = Vec::new();
+        for &t in &by_from[first..] {
+            if nearest.is_some_and(|f| from(t) > f + em(t).max(em(s))) {
+                break;
+            }
+            let top = line_of[t] <= line_of[s] && prev[t].iter().all(|p| from(*p) <= right);
+            if top {
+                nearest.get_or_insert(from(t));
+                tops.push(t);
+            }
+        }
+        if !tops.is_empty() {
+            jumps.push((s, tops));
+        }
+    }
+    for (s, tops) in jumps {
+        next[s] = tops;
+    }
+    next
+}
+
 /// The index (in the order of `it`) of the `n`-th character that is not a [`GAP`].
 fn nth_real<'a>(it: impl Iterator<Item = &'a char>, n: usize) -> Option<usize> {
     let mut seen = 0;
@@ -346,10 +514,21 @@ pub fn written_without_spaces(c: char) -> bool {
     )
 }
 
+/// A word that a producer may break anywhere when it is wider than a line or a cell, without a
+/// hyphen: one with a digit or a punctuation mark in it (an e-mail address, a web address, an
+/// account or case number).
+pub fn breaks_anywhere(word: &str) -> bool {
+    key(word)
+        .chars()
+        .any(|c| c.is_numeric() || c.is_ascii_punctuation())
+}
+
 /// The places where a line or a column may cut a needle, as numbers of its folded characters
-/// before the cut: after each of its words (the words folded one by one with `fold`), and between
-/// any two characters of a needle in a script written without spaces. When the folded words do not
-/// add up to the folded needle, every place.
+/// before the cut: after each of its words (the words folded one by one with `fold`), anywhere
+/// inside a word with a digit or a punctuation mark ([`breaks_anywhere`]), and between any two
+/// characters of a needle in a script written without spaces. When the folded words do not add up
+/// to the folded needle, every place. (A cut joins only parts that a reader reads one after the
+/// other: see [`split_over`].)
 pub fn cuts(text: &str, folded_len: usize, fold: &dyn Fn(&str) -> usize) -> Vec<usize> {
     if text.chars().any(written_without_spaces) {
         return (1..folded_len).collect();
@@ -357,7 +536,11 @@ pub fn cuts(text: &str, folded_len: usize, fold: &dyn Fn(&str) -> usize) -> Vec<
     let mut out = Vec::new();
     let mut at = 0usize;
     for word in text.split_whitespace() {
-        at += fold(word);
+        let len = fold(word);
+        if breaks_anywhere(word) {
+            out.extend(at + 1..at + len);
+        }
+        at += len;
         out.push(at);
     }
     if at != folded_len {
@@ -406,6 +589,24 @@ impl Bits {
         for (a, b) in self.0.iter_mut().zip(&other.0) {
             *a &= *b;
         }
+    }
+
+    /// Adds the states of `other`; whether that added any.
+    fn or(&mut self, other: &Bits) -> bool {
+        let mut grew = false;
+        for (a, b) in self.0.iter_mut().zip(&other.0) {
+            grew |= *b & !*a != 0;
+            *a |= *b;
+        }
+        grew
+    }
+
+    fn unset(&mut self, i: usize) {
+        self.0[i / 64] &= !(1 << (i % 64));
+    }
+
+    fn clear(&mut self) {
+        self.0.iter_mut().for_each(|w| *w = 0);
     }
 }
 
@@ -472,17 +673,16 @@ impl Matcher {
 }
 
 /// How a needle compares with segments of text: (found, possible). Found when the needle runs over
-/// breaks between segments, as a reader that joins the lines and columns reads it: one segment
-/// ends with its first `k` characters, whole segments hold the next parts, and a segment starts with
-/// the rest, each part on another line than the part before it (two parts of one line are read
-/// together in the order of the page already, and the end of a line is not read before its own
-/// start). Every cut is at a place of `cuts`, or anywhere after a segment that ended with a hyphen.
-/// Possible when that holds once each [`GAP`] may stand for none to [`GAP_SPAN`] characters (a code
-/// a font cannot map, at a cut or anywhere in a part).
+/// breaks between segments in the order a reader reads them: one segment ends with its first `k`
+/// characters, whole segments hold the next parts, and a segment starts with the rest, each part a
+/// segment that follows the part before it (`next`: the next line of its column, the top of the
+/// next column, the next page). Every cut is at a place of `cuts`, or anywhere after a segment that
+/// ended with a hyphen. Possible when that holds once each [`GAP`] may stand for none to
+/// [`GAP_SPAN`] characters (a code a font cannot map, at a cut or anywhere in a part).
 ///
 /// Only the start and the end of each segment are read (at most `pat.len()` characters that are not
 /// gaps), and a segment is the middle of a needle only when it is shorter than the needle, so the
-/// work is linear in the number of segments for each step of a chain.
+/// work is linear in the number of segments and links for each step of a chain.
 pub fn split_over(segments: &[Segment], pat: &[char], cuts: &[usize]) -> (bool, bool) {
     let p = pat.len();
     if p < 2 || segments.len() < 2 {
@@ -491,29 +691,37 @@ pub fn split_over(segments: &[Segment], pat: &[char], cuts: &[usize]) -> (bool, 
     let fwd = Matcher::new(pat);
     let reversed: Vec<char> = pat.iter().rev().copied().collect();
     let bwd = Matcher::new(&reversed);
-    let mut at_cut = vec![false; p + 1];
+    // The places a part may end at: the cuts, or anywhere after a hyphen.
+    let (mut at_cut, mut anywhere) = (Bits::new(p), Bits::new(p));
+    for k in 1..p {
+        anywhere.set(k);
+    }
     for k in cuts {
-        if *k < p {
-            at_cut[*k] = true;
+        if (1..p).contains(k) {
+            at_cut.set(*k);
         }
     }
-    // For each k, up to two lines of segments that end a chain of the first k characters:
-    // [as it is, with gaps]. (Two lines are enough: whatever the line of the next part, one of
-    // them is another line.)
-    type Lines = [Option<usize>; 2];
-    fn add(slot: &mut Lines, line: usize) -> bool {
-        if slot[0].is_none() {
-            slot[0] = Some(line);
-            true
-        } else if slot[0] != Some(line) && slot[1].is_none() {
-            slot[1] = Some(line);
-            true
-        } else {
-            false
+    // The places of the segments, and the places each one follows.
+    let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for s in segments {
+        let n = index.len();
+        index.entry(s.at).or_insert(n);
+    }
+    let mut prev: Vec<Vec<usize>> = vec![Vec::new(); index.len()];
+    for s in segments {
+        let a = index[&s.at];
+        for t in &s.next {
+            if let Some(&b) = index.get(t) {
+                if b != a {
+                    prev[b].push(a);
+                }
+            }
         }
     }
-    let other = |slot: &Lines, line: usize| slot.iter().flatten().any(|l| *l != line);
-    let mut reach: Vec<[Lines; 2]> = vec![[[None; 2]; 2]; p + 1];
+    for p in &mut prev {
+        p.sort_unstable();
+        p.dedup();
+    }
     let window = |text: &[char], from_end: bool| -> Vec<char> {
         // The part a head or a tail of the needle can lie in (see `Segment::trim`).
         if from_end {
@@ -524,60 +732,60 @@ pub fn split_over(segments: &[Segment], pat: &[char], cuts: &[usize]) -> (bool, 
             text[..end].iter().rev().copied().collect()
         }
     };
+    // For each place, the `k` such that a chain of the first `k` characters ends at its end:
+    // [as it is, with gaps].
+    let mut reach: Vec<[Bits; 2]> = vec![[Bits::new(p), Bits::new(p)]; index.len()];
+    // The states that enter a place from the places it follows.
+    let entering = |reach: &[[Bits; 2]], a: usize, mode: usize| -> Bits {
+        let mut start = Bits::new(p);
+        for b in &prev[a] {
+            start.or(&reach[*b][mode]);
+        }
+        start
+    };
     // Heads: the end of a segment.
     for s in segments {
-        if s.chars.is_empty() {
+        if s.chars.is_empty() || s.next.is_empty() {
             continue;
         }
         let tail = window(s.end(), true);
-        let gaps = tail.contains(&GAP);
-        let exact = fwd.ends(&tail, false);
-        let wild = if gaps {
+        let mut exact = fwd.ends(&tail, false);
+        let mut wild = if tail.contains(&GAP) {
             fwd.ends(&tail, true)
         } else {
             exact.clone()
         };
-        for k in 1..p {
-            if !(at_cut[k] || s.hyphen) {
-                continue;
-            }
-            if exact.get(k) {
-                add(&mut reach[k][0], s.line);
-            }
-            if wild.get(k) {
-                add(&mut reach[k][1], s.line);
-            }
-        }
+        let allowed = if s.hyphen { &anywhere } else { &at_cut };
+        exact.and(allowed);
+        wild.and(allowed);
+        let a = index[&s.at];
+        reach[a][0].or(&exact);
+        reach[a][1].or(&wild);
     }
     // Middles: whole segments shorter than the needle, chained until nothing new is reached.
-    let middles: Vec<&Segment> = segments
+    let middles: Vec<(&Segment, usize)> = segments
         .iter()
         .filter(|s| {
-            !s.long && !s.chars.is_empty() && s.chars.iter().filter(|c| **c != GAP).count() + 2 <= p
+            !s.long
+                && !s.chars.is_empty()
+                && !s.next.is_empty()
+                && s.chars.iter().filter(|c| **c != GAP).count() + 2 <= p
         })
+        .map(|s| (s, index[&s.at]))
+        .filter(|(_, a)| !prev[*a].is_empty())
         .collect();
     loop {
         let mut changed = false;
-        for m in &middles {
+        for (m, a) in &middles {
             for mode in 0..2 {
-                let wild = mode == 1;
-                let mut start = Bits::new(p);
-                let mut any = false;
-                for (k, r) in reach.iter().enumerate().take(p).skip(1) {
-                    if other(&r[mode], m.line) {
-                        start.set(k);
-                        any = true;
-                    }
-                }
-                if !any {
+                let mut start = entering(&reach, *a, mode);
+                start.and(&anywhere);
+                if start.is_empty() {
                     continue;
                 }
-                let end = fwd.through(&start, &m.chars, wild);
-                for k2 in 1..p {
-                    if end.get(k2) && (at_cut[k2] || m.hyphen) {
-                        changed |= add(&mut reach[k2][mode], m.line);
-                    }
-                }
+                let mut end = fwd.through(&start, &m.chars, mode == 1);
+                end.and(if m.hyphen { &anywhere } else { &at_cut });
+                changed |= reach[*a][mode].or(&end);
             }
         }
         if !changed {
@@ -587,23 +795,27 @@ pub fn split_over(segments: &[Segment], pat: &[char], cuts: &[usize]) -> (bool, 
     // Tails: the start of a segment holds the rest of the needle.
     let (mut found, mut possible) = (false, false);
     for s in segments {
-        if s.chars.is_empty() {
+        let a = index[&s.at];
+        if s.chars.is_empty() || prev[a].is_empty() {
+            continue;
+        }
+        let (into, into_wild) = (entering(&reach, a, 0), entering(&reach, a, 1));
+        if into.is_empty() && into_wild.is_empty() {
             continue;
         }
         let head = window(s.start(), false);
-        let gaps = head.contains(&GAP);
         let exact = bwd.ends(&head, false);
-        let wild = if gaps {
+        let wild = if head.contains(&GAP) {
             bwd.ends(&head, true)
         } else {
             exact.clone()
         };
         for m in 1..p {
             let k = p - m;
-            if exact.get(m) && other(&reach[k][0], s.line) {
+            if exact.get(m) && into.get(k) {
                 found = true;
             }
-            if wild.get(m) && other(&reach[k][1], s.line) {
+            if wild.get(m) && into_wild.get(k) {
                 possible = true;
             }
         }
@@ -614,7 +826,7 @@ pub fn split_over(segments: &[Segment], pat: &[char], cuts: &[usize]) -> (bool, 
     (found, possible || found)
 }
 
-/// The combining mark of a spacing accent (a glyph of its own that a producer draws over or under a
+// The combining mark of a spacing accent (a glyph of its own that a producer draws over or under a
 /// letter, as TeX's OT1 encoding and old producers build accented letters), as Poppler turns an
 /// accent over a letter into the combining mark of that letter.
 pub fn spacing_accent(c: char) -> Option<char> {
@@ -859,6 +1071,124 @@ pub fn is_diacritic(c: char) -> bool {
         || unstroked(c).is_some()
 }
 
+/// A character that the reading without diacritics takes out of a text: a combining mark, a
+/// spacing accent, a spacing modifier symbol.
+fn dropped_mark(c: char) -> bool {
+    is_mark(c) || spacing_accent(c).is_some() || matches!(c as u32, 0x2C2..=0x2DF | 0x2E5..=0x2FF)
+}
+
+/// Whether `pat` (a needle folded with [`key`], white space out, and read without diacritics:
+/// [`bare`]) is in `text` (a text read through fonts, folded with [`key`], white space kept, a code
+/// its font cannot map as a [`GAP`]) read without diacritics, where that reading can only be an
+/// accent that a producer drew as a glyph of its own:
+///
+/// - the match is whole tokens: before and after it lies white space, a character that is not a
+///   letter or a digit, or the end of the text ("René" is not found in "Irene");
+/// - a spacing accent, a combining mark or a spacing modifier lies inside the match, or right
+///   before or after it with no white space between ("Hågen" is not found in "Hagen").
+///
+/// With `wild`, a gap may stand for none to [`GAP_SPAN`] characters of the needle, and for such a
+/// mark.
+pub fn bare_match(text: &[char], pat: &[char], wild: bool) -> bool {
+    let p = pat.len();
+    if p == 0 || !text.iter().any(|c| dropped_mark(*c) || wild && *c == GAP) {
+        return false;
+    }
+    /// A character the reading keeps, and what lies around it.
+    struct Kept {
+        c: char,
+        /// A token starts here.
+        start: bool,
+        /// A token ends here.
+        end: bool,
+        /// A mark lies between the character kept before and this one.
+        mark_before: bool,
+        /// Marks lie right before this one.
+        attached_before: bool,
+        /// Marks lie right after this one.
+        attached_after: bool,
+        /// The character kept before lies right before this one (no white space between).
+        joined: bool,
+    }
+    let mut kept: Vec<Kept> = Vec::with_capacity(text.len());
+    let mut last: Option<char> = None;
+    let (mut marks, mut attached, mut adjacent) = (false, false, false);
+    for (i, &c) in text.iter().enumerate() {
+        // A spacing accent in the folded form is a space and a combining mark: the space is part
+        // of the accent.
+        if c.is_whitespace() && text.get(i + 1).is_some_and(|n| dropped_mark(*n)) {
+            continue;
+        }
+        if dropped_mark(c) {
+            marks = true;
+            attached = true;
+            if adjacent {
+                if let Some(k) = kept.last_mut() {
+                    k.attached_after = true;
+                }
+            }
+            continue;
+        }
+        if adjacent {
+            if let Some(k) = kept.last_mut() {
+                k.end = !c.is_alphanumeric();
+            }
+        }
+        if c.is_whitespace() {
+            (attached, adjacent) = (false, false);
+            last = Some(c);
+            continue;
+        }
+        kept.push(Kept {
+            c: unstroked(c).unwrap_or(c),
+            start: last.is_none_or(|l| !l.is_alphanumeric()),
+            end: true,
+            mark_before: marks,
+            attached_before: attached,
+            attached_after: false,
+            joined: adjacent,
+        });
+        (marks, attached, adjacent) = (false, false, true);
+        last = Some(c);
+    }
+    let m = Matcher::new(pat);
+    // The states of matches with no mark inside yet, and of those with one.
+    let (mut plain, mut marked) = (Bits::new(p), Bits::new(p));
+    for k in &kept {
+        if !k.joined {
+            // A whole match ended at the token before.
+            plain.unset(p);
+            marked.unset(p);
+        }
+        if k.mark_before {
+            marked.or(&plain);
+            plain.clear();
+        }
+        if k.start {
+            if k.attached_before {
+                marked.set(0);
+            } else {
+                plain.set(0);
+            }
+        }
+        if plain.is_empty() && marked.is_empty() {
+            continue;
+        }
+        let stepped = m.step(&plain, k.c, wild);
+        marked = m.step(&marked, k.c, wild);
+        if wild && k.c == GAP {
+            marked.or(&stepped);
+            plain.clear();
+        } else {
+            plain = stepped;
+        }
+        if k.end && (marked.get(p) || plain.get(p) && k.attached_after) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether `pat` could be in `hay`, if every [`GAP`] stood for 0 to [`GAP_SPAN`]
 /// characters of the pattern. It is false when there is no gap. This is what decides between
 /// "the text does not hold the phrase" and "the text may hold it, but a font hides it".
@@ -1029,17 +1359,39 @@ mod tests {
         }
     }
 
-    fn segs(texts: &[&str]) -> Vec<Segment> {
-        let fold = |raw: &[char]| {
-            strip_norm(&raw.iter().collect::<String>())
-                .chars()
-                .collect()
-        };
+    fn fold_raw(raw: &[char]) -> Vec<char> {
+        strip_norm(&raw.iter().collect::<String>())
+            .chars()
+            .collect()
+    }
+
+    /// Segments of `texts` with the links given: `(text, the indices that follow it)`.
+    fn linked(texts: &[(&str, &[usize])]) -> Vec<Segment> {
         texts
             .iter()
             .enumerate()
-            .map(|(line, t)| Segment::of(&t.chars().collect::<Vec<_>>(), line, &fold))
+            .map(|(at, (t, next))| Segment::of(&t.chars().collect::<Vec<_>>(), at, next, &fold_raw))
             .collect()
+    }
+
+    /// Segments of `texts`, each followed by the next one: lines a reader reads one after the
+    /// other.
+    fn segs(texts: &[&str]) -> Vec<Segment> {
+        let next: Vec<Vec<usize>> = (0..texts.len())
+            .map(|i| {
+                if i + 1 < texts.len() {
+                    vec![i + 1]
+                } else {
+                    vec![]
+                }
+            })
+            .collect();
+        let pairs: Vec<(&str, &[usize])> = texts
+            .iter()
+            .zip(&next)
+            .map(|(t, n)| (*t, n.as_slice()))
+            .collect();
+        linked(&pairs)
     }
 
     fn needle(text: &str) -> (Vec<char>, Vec<usize>) {
@@ -1049,18 +1401,44 @@ mod tests {
     }
 
     #[test]
-    fn a_needle_cut_by_a_column_break_is_found_between_its_words() {
+    fn a_needle_cut_by_a_line_break_is_found_between_its_words() {
         let (pat, c) = needle("Ola Nordmann");
         assert_eq!(c, [3]);
         let found = |texts: &[&str]| split_over(&segs(texts), &pat, &c);
-        // The end of one run and the start of another, in either order of the runs.
-        assert_eq!(
-            found(&["Nordmann went home", "x", "said to be Ola"]),
-            (true, true)
-        );
         assert_eq!(
             found(&["said to be Ola ", "Nordmann went home"]),
             (true, true)
+        );
+        // In any order of the stream, as long as a reader reads the one after the other.
+        assert_eq!(
+            split_over(
+                &linked(&[
+                    ("Nordmann went home", &[]),
+                    ("x", &[]),
+                    ("said to be Ola", &[0])
+                ]),
+                &pat,
+                &c
+            ),
+            (true, true)
+        );
+        // Not when the reader does not go on from the one to the other: a line far below, a
+        // row of a table that another row follows, the line before.
+        assert_eq!(
+            split_over(
+                &linked(&[
+                    ("said to be Ola", &[1]),
+                    ("x", &[]),
+                    ("Nordmann went home", &[])
+                ]),
+                &pat,
+                &c
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            found(&["Nordmann went home", "said to be Ola"]),
+            (false, false)
         );
         // Not at the right ends.
         assert_eq!(found(&["Ola was here", "and Nordmann"]), (false, false));
@@ -1079,17 +1457,14 @@ mod tests {
             found(&["said to be O\u{FFFD}a", "Nordmann went home"]),
             (false, true)
         );
-        // The end of a line is not read before its own start, nor before another part of it.
+        // One line is not read over a break of its own.
         let (rev, rc) = needle("Nordmann Ola");
         assert_eq!(
             split_over(&segs(&["Ola Nordmann"]), &rev, &rc),
             (false, false)
         );
-        let mut same = segs(&["Ola", "Nordmann", "Ola Nordmann"]);
-        same.iter_mut().for_each(|s| s.line = 0);
-        assert_eq!(split_over(&same, &rev, &rc), (false, false));
-        same[1].line = 1;
-        assert_eq!(split_over(&same, &rev, &rc), (true, true));
+        let looped = linked(&[("Ola Nordmann", &[0]), ("x", &[])]);
+        assert_eq!(split_over(&looped, &rev, &rc), (false, false));
     }
 
     #[test]
@@ -1105,39 +1480,112 @@ mod tests {
     }
 
     #[test]
+    fn a_word_with_digits_or_punctuation_may_be_cut_anywhere() {
+        // An e-mail address, an account number: every place inside the word.
+        let (pat, c) = needle("ola.nordmann@example.com");
+        assert_eq!(c, (1..pat.len()).collect::<Vec<_>>());
+        assert_eq!(
+            split_over(
+                &segs(&["skriv til ola.nordmann@exam", "ple.com i dag"]),
+                &pat,
+                &c
+            ),
+            (true, true)
+        );
+        let (pat, c) = needle("86011117947");
+        assert_eq!(
+            split_over(&segs(&["fra konto 8601", "1117947 den 3. mars"]), &pat, &c),
+            (true, true)
+        );
+        // Only between parts a reader reads one after the other.
+        assert_eq!(
+            split_over(
+                &linked(&[("fra konto 8601", &[]), ("1117947 den 3. mars", &[])]),
+                &pat,
+                &c
+            ),
+            (false, false)
+        );
+        // Words of letters only are cut after the word, and inside a word with a digit only.
+        let (pat, c) = needle("Ola Nordmann 4711");
+        assert_eq!(c, [3, 11, 12, 13, 14]);
+        assert_eq!(
+            split_over(
+                &segs(&["said to be Ola Nordmann 47", "11 went home"]),
+                &pat,
+                &c
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            split_over(&segs(&["said to be Ola Nord", "mann 4711"]), &pat, &c),
+            (false, false)
+        );
+        assert!(breaks_anywhere("a.b") && breaks_anywhere("x1") && !breaks_anywhere("Ola"));
+    }
+
+    #[test]
     fn a_needle_may_run_over_any_number_of_breaks() {
         let (pat, c) = needle("Ola Nordmann Hansen");
-        let found = |texts: &[&str]| split_over(&segs(texts), &pat, &c);
         // Three lines of a narrow cell, drawn line by line across the table: the middle line is
-        // a segment of its own, whole.
+        // a segment of its own, whole, and each line of the cell follows the one above it.
         assert_eq!(
-            found(&[
-                "Ola",
-                "Alpha beta gamma",
-                "Nordmann",
-                "delta epsilon",
-                "Hansen",
-                "zeta"
-            ]),
+            split_over(
+                &linked(&[
+                    ("Ola", &[2]),
+                    ("Alpha beta gamma", &[3]),
+                    ("Nordmann", &[4]),
+                    ("delta epsilon", &[5]),
+                    ("Hansen", &[]),
+                    ("zeta", &[]),
+                ]),
+                &pat,
+                &c
+            ),
             (true, true)
         );
         // In any order of the stream.
         assert_eq!(
-            found(&["Hansen went", "Nordmann", "said to be Ola"]),
+            split_over(
+                &linked(&[
+                    ("Hansen went", &[]),
+                    ("Nordmann", &[0]),
+                    ("said to be Ola", &[1])
+                ]),
+                &pat,
+                &c
+            ),
             (true, true)
         );
         // The middle must be the whole segment.
         assert_eq!(
-            found(&["said to be Ola", "Nordmann x", "Hansen went"]),
+            split_over(
+                &segs(&["said to be Ola", "Nordmann x", "Hansen went"]),
+                &pat,
+                &c
+            ),
             (false, false)
         );
-        // Each part on another line than the part before it.
-        let mut same = segs(&["Ola", "Nordmann", "Hansen"]);
-        same[1].line = 0;
-        assert_eq!(split_over(&same, &pat, &c), (false, false));
+        // Each part follows the part before it.
+        assert_eq!(
+            split_over(
+                &linked(&[("Ola", &[1]), ("Nordmann", &[]), ("Hansen", &[])]),
+                &pat,
+                &c
+            ),
+            (false, false)
+        );
+        assert_eq!(
+            split_over(
+                &linked(&[("Ola", &[2]), ("Nordmann", &[]), ("Hansen", &[1])]),
+                &pat,
+                &c
+            ),
+            (false, false)
+        );
         // A middle broken with a hyphen may be cut anywhere.
         assert_eq!(
-            found(&["said to be Ola", "Nord-", "mann Hansen"]),
+            split_over(&segs(&["said to be Ola", "Nord-", "mann Hansen"]), &pat, &c),
             (true, true)
         );
         // Four parts.
@@ -1150,10 +1598,15 @@ mod tests {
             ),
             (true, true)
         );
-        // The middles in the opposite order of the needle: one is reached only after the other.
+        // The middles in the opposite order of the stream: one is reached only after the other.
         assert_eq!(
             split_over(
-                &segs(&["Berg y", "Hansen", "Nordmann", "x Ola"]),
+                &linked(&[
+                    ("Berg y", &[]),
+                    ("Hansen", &[0]),
+                    ("Nordmann", &[1]),
+                    ("x Ola", &[2])
+                ]),
                 &pat4,
                 &c4
             ),
@@ -1213,6 +1666,79 @@ mod tests {
         assert_eq!(split_over(&t, &pat3, &c3), (false, false));
     }
 
+    /// Runs on lines, `(line, from, to)` in points, text of 12 points.
+    fn spots(runs: &[(usize, f64, f64)]) -> Vec<Spot> {
+        runs.iter()
+            .map(|(line, from, to)| Spot {
+                line: *line,
+                from: *from,
+                to: *to,
+                em: 12.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_reader_goes_on_with_the_next_line_of_the_column_and_then_the_next_column() {
+        // Prose: each line is followed by the line below, and only by it.
+        let prose = reading_order(&spots(&[
+            (0, 72.0, 300.0),
+            (1, 72.0, 280.0),
+            (2, 72.0, 310.0),
+        ]));
+        assert_eq!(prose, [vec![1], vec![2], vec![]]);
+        // Two columns with a heading over both: down the left column, then the top of the
+        // right one (not the heading, not a line of the right column further down).
+        let two = reading_order(&spots(&[
+            (0, 150.0, 450.0), // 0: heading
+            (1, 72.0, 290.0),  // 1: left
+            (1, 320.0, 540.0), // 2: right
+            (2, 72.0, 285.0),  // 3: left
+            (2, 320.0, 530.0), // 4: right
+            (3, 72.0, 120.0),  // 5: left, a short last line
+            (3, 320.0, 540.0), // 6: right
+        ]));
+        assert_eq!(two[0], [1, 2]);
+        assert_eq!(two[1], [3]);
+        assert_eq!(two[3], [5]);
+        assert_eq!(two[5], [2]);
+        assert_eq!(two[2], [4]);
+        assert_eq!(two[6], Vec::<usize>::new());
+        // A table, first name, surname and phone in cells of their own: each cell is followed by
+        // the cell below it, the bottom of a column by the top of the next column. A first name
+        // is never followed by the surname of another row.
+        let table = reading_order(&spots(&[
+            (0, 72.0, 90.0),   // 0: Ola
+            (0, 192.0, 220.0), // 1: Berg
+            (0, 312.0, 370.0), // 2: 22 33 44 55
+            (1, 72.0, 95.0),   // 3: Kari
+            (1, 192.0, 245.0), // 4: Nordmann
+            (1, 312.0, 370.0), // 5: 91 12 34 56
+            (2, 72.0, 90.0),   // 6: Per
+            (2, 192.0, 230.0), // 7: Hansen
+            (2, 312.0, 370.0), // 8: 47 11 22 33
+        ]));
+        assert_eq!(table[0], [3]);
+        assert_eq!(table[3], [6]);
+        assert_eq!(table[6], [1]);
+        assert_eq!(table[1], [4]);
+        assert_eq!(table[7], [2]);
+        assert_eq!(table[8], Vec::<usize>::new());
+        // A column skips a line where it has no cell.
+        let gap = reading_order(&spots(&[
+            (0, 72.0, 90.0),
+            (1, 200.0, 260.0),
+            (2, 72.0, 95.0),
+        ]));
+        assert_eq!(gap[0], [2]);
+        // Where reading stops and starts.
+        let segments: Vec<Segment> = table
+            .iter()
+            .enumerate()
+            .map(|(at, next)| Segment::of(&['x'], at, next, &fold_raw))
+            .collect();
+        assert_eq!(ends_and_starts(&segments), (vec![8], vec![0]));
+    }
     #[test]
     fn spacing_accents_are_joined_to_the_letter_before_or_after() {
         let readings = |t: &str| -> Vec<String> {
@@ -1290,6 +1816,42 @@ mod tests {
         assert_eq!(b("Łódź"), "lodz");
         assert!(has_diacritics(&['o', '\u{2C7}']));
         assert!(!has_diacritics(&['o', 'l', 'a']));
+    }
+
+    #[test]
+    fn the_reading_without_diacritics_needs_whole_tokens_and_a_mark_in_them() {
+        let k = |t: &str| -> Vec<char> { key(t).chars().collect() };
+        let pat = |t: &str| -> Vec<char> { bare(&strip_norm(t).chars().collect::<Vec<_>>()) };
+        let m = |text: &str, needle: &str| bare_match(&k(text), &pat(needle), false);
+        // An accent drawn as a glyph of its own, before or after its letter (TeX draws it first),
+        // or apart from it.
+        assert!(m("by J\u{B4}er\u{2C6}ome Dahl", "Jérôme"));
+        assert!(m("Benoi\u{2C6}t Dahl", "Benoît Dahl"));
+        assert!(m("Rene\u{B4} was here", "René"));
+        assert!(m("Gise ` le", "Gisèle"));
+        assert!(m("(Ren\u{301}e)", "René"));
+        // A needle without diacritics, the text with a stray accent.
+        assert!(m("J\u{B4}erome", "Jerome"));
+        // Not inside other words, and not without a mark.
+        assert!(!m("Irene and the serene garden, Ire\u{B4}ne", "René"));
+        assert!(!m("Kari Hagen was there", "Hågen"));
+        assert!(!m("The principal sent the capital report", "Pål"));
+        assert!(!m("Please release the case /BaseFont", "Åse"));
+        assert!(!m("Report by Sorensen", "Søren"));
+        assert!(!m("Zoe", "Zoë"));
+        assert!(!m("Bjorn Dahl", "Bjørn Dahl"));
+        // A mark elsewhere in the text is not inside the match.
+        assert!(!m("Hagen and Jos\u{B4}e", "Hågen"));
+        assert!(!m("Hagen \u{B4}", "Hågen"));
+        // With gaps: a gap may stand for letters and for the mark.
+        let gap: Vec<char> = k(&format!("Bjorn Dahlbe{GAP}g"));
+        assert!(bare_match(&gap, &pat("Bjørn Dahlberg"), true));
+        assert!(!bare_match(&gap, &pat("Bjørn Dahlberg"), false));
+        assert!(!bare_match(
+            &k(&format!("Bjorn Dahlberg {GAP}")),
+            &pat("Bjørn Dahlberg"),
+            true
+        ));
     }
 
     #[test]

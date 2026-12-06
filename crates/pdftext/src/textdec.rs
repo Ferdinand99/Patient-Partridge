@@ -46,6 +46,14 @@ pub enum Piece {
     Unordered {
         font: String,
     },
+    /// Where the pen is after the string before: the end of the run so far on the page (after the
+    /// matrix of the page), in hundredths of a point; `sure`: the widths of the font are known (else
+    /// the place is a lower bound).
+    Pen {
+        x: i64,
+        y: i64,
+        sure: bool,
+    },
 }
 
 /// The graphics state that the text position depends on.
@@ -140,6 +148,14 @@ fn pieces_with(data: &[u8], metrics: &mut dyn FnMut(&str) -> Option<Metrics>) ->
             size: hundredths(gs.size.abs() * scale),
             dx: thousandths(dx),
             dy: thousandths(dy),
+        }
+    };
+    let pen = |tm: &Matrix, adv: f64, gs: &TextState, sure: bool| -> Piece {
+        let m = mul(&mul(&[1.0, 0.0, 0.0, 1.0, adv, 0.0], tm), &gs.ctm);
+        Piece::Pen {
+            x: hundredths(m[4]),
+            y: hundredths(m[5]),
+            sure,
         }
     };
     for_each_op(data, &mut |op: &Op| match op.name {
@@ -262,6 +278,7 @@ fn pieces_with(data: &[u8], metrics: &mut dyn FnMut(&str) -> Option<Metrics>) ->
                                         font: gs.font.clone(),
                                         bytes,
                                     });
+                                    out.push(pen(&tm, adv, &gs, !m.estimated()));
                                 } else {
                                     // The pen moves back inside the string: each glyph is a run
                                     // of its own, at its own place.
@@ -275,6 +292,7 @@ fn pieces_with(data: &[u8], metrics: &mut dyn FnMut(&str) -> Option<Metrics>) ->
                                         });
                                         adv += a;
                                         pos += g.len;
+                                        out.push(pen(&tm, adv, &gs, !m.estimated()));
                                     }
                                     // What comes next starts where the pen is now, which may
                                     // be far to the left of the last glyph: a run of its own.
@@ -307,6 +325,7 @@ fn pieces_with(data: &[u8], metrics: &mut dyn FnMut(&str) -> Option<Metrics>) ->
                                     font: gs.font.clone(),
                                     bytes,
                                 });
+                                out.push(pen(&tm, adv, &gs, false));
                             }
                         },
                         ShownItem::Kern(k) => {
@@ -359,6 +378,9 @@ struct Group {
     size: i64,
     /// The direction of the text on the page (thousandths of a unit vector).
     dir: (i64, i64),
+    /// Where the run ends (where the pen is after its last string), when the widths of its fonts
+    /// are known.
+    end: Option<(i64, i64)>,
     text: Vec<char>,
     /// `starts[i]`: `text[i]` is the first character of a glyph (or a space). As long as `text`, or
     /// empty (every character a glyph of its own).
@@ -373,6 +395,7 @@ impl Group {
             y: self.y,
             size: self.size,
             dir: self.dir,
+            end: self.end,
             text: Vec::new(),
             starts: Vec::new(),
         }
@@ -472,27 +495,75 @@ fn lines(groups: &[Group]) -> Vec<Vec<usize>> {
     order
 }
 
-/// The runs of text and the lines of the page, each with the number of its line: where a line or a
-/// column ends, a reader goes on with the start of another line, so a phrase may run from the end of
-/// one of these to the start of one on another line (see [`crate::fold::split_over`]).
-fn segments(groups: &[Group], post: Post) -> Vec<(usize, Vec<char>)> {
+/// The cells of the page and the lines of its columns, in the order a reader reads them: the runs
+/// of each line joined where the gap between them is less than an em (the words of a line), cut
+/// where it is an em or more (the cells of a table row, the columns of a page). Each with the
+/// cells that follow it in reading order (see [`fold::reading_order`]): where a line or a column
+/// ends, a reader goes on with the next line of the column, or the top of the next column, so a
+/// phrase may run from the end of one of these to the start of the next (see
+/// [`crate::fold::split_over`]).
+fn segments(groups: &[Group], post: Post) -> Vec<fold::Span> {
     let live: Vec<&Group> = groups
         .iter()
         .filter(|g| g.text.iter().any(|c| *c != ' '))
         .collect();
     let owned: Vec<Group> = live.iter().map(|g| g.place()).collect();
-    let mut out: Vec<(usize, Vec<char>)> = Vec::new();
+    let mut chunks: Vec<(Vec<usize>, fold::Spot)> = Vec::new();
     for (n, line) in lines(&owned).into_iter().enumerate() {
-        // Each run with the number of its line, and the line itself when it has more than one.
+        let (dx, dy) = match owned[line[0]].dir {
+            (0, 0) => (1000.0, 0.0),
+            (x, y) => (x as f64, y as f64),
+        };
+        // Along the line, in hundredths of a point.
+        let along = |x: i64, y: i64| (x as f64 * dx + y as f64 * dy) / 1000.0;
+        let start = |i: usize| along(owned[i].x, owned[i].y);
+        // Where the pen ends; where the widths of a font are not known, a glyph is taken to be
+        // half an em wide.
+        let end = |i: usize| {
+            let glyphs = live[i].text.iter().filter(|c| **c != ' ').count();
+            let guess = start(i) + glyphs as f64 * owned[i].size.abs() as f64 / 2.0;
+            owned[i]
+                .end
+                .map_or(guess, |(x, y)| along(x, y))
+                .max(start(i))
+        };
+        let mut chunk: Vec<usize> = Vec::new();
+        let mut spot = fold::Spot {
+            line: n,
+            from: 0.0,
+            to: 0.0,
+            em: 0.0,
+        };
         for &i in &line {
-            out.push((n, joined(&live, &[i], post)));
+            let em = owned[i].size.abs() as f64;
+            if let Some(&last) = chunk.last() {
+                let gap = start(i) - end(last);
+                if gap >= em.max(owned[last].size.abs() as f64) && em > 0.0 {
+                    chunks.push((std::mem::take(&mut chunk), spot));
+                }
+            }
+            if chunk.is_empty() {
+                spot.from = start(i);
+                spot.to = end(i);
+                spot.em = em;
+            }
+            spot.to = spot.to.max(end(i));
+            spot.em = spot.em.max(em);
+            chunk.push(i);
         }
-        if line.len() < 2 {
-            continue;
+        if !chunk.is_empty() {
+            chunks.push((chunk, spot));
         }
-        out.push((n, joined(&live, &line, post)));
     }
-    out
+    let spots: Vec<fold::Spot> = chunks.iter().map(|(_, s)| *s).collect();
+    fold::reading_order(&spots)
+        .into_iter()
+        .zip(&chunks)
+        .map(|(next, (idx, _))| fold::Span {
+            chars: joined(&live, idx, post),
+            next,
+        })
+        .collect()
 }
 
 /// The runs of text in reading order, joined with a space, each line through `post`. For the
@@ -755,9 +826,10 @@ pub struct Variant {
     /// The same text with its runs sorted by position on the page (lines from the top, then from
     /// the left). `None` when that is the order of the stream.
     pub ordered: Option<Vec<char>>,
-    /// The runs of text and the lines of the page, each on its own (see [`segments`]): a phrase
-    /// may run from the end of one to the start of one on another line (a line or a column break).
-    pub segments: Vec<(usize, Vec<char>)>,
+    /// The cells and the lines of the columns of the page, each with the ones that follow it in
+    /// reading order (see [`segments`]): a phrase may run from the end of one to the start of the
+    /// next (a line or a column break).
+    pub segments: Vec<fold::Span>,
     /// The reading has no gap. (A gap is never cleared by another reading: a code that this way of
     /// reading leaves unmapped may hide a phrase, whatever another way says.)
     pub cleared: bool,
@@ -835,7 +907,7 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
         .iter()
         .map(|p| match p {
             Piece::Show { bytes, .. } => bytes.len() + 1,
-            Piece::Sep | Piece::Pos { .. } | Piece::Unordered { .. } => 1,
+            Piece::Sep | Piece::Pos { .. } | Piece::Unordered { .. } | Piece::Pen { .. } => 1,
         })
         .sum();
     let allowed = (MAX_CHARS / 2 / size.max(1)).clamp(1, MAX_COMBINATIONS);
@@ -868,6 +940,7 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
             y: 0,
             size: 0,
             dir: (1000, 0),
+            end: None,
             text: Vec::new(),
             starts: Vec::new(),
         }];
@@ -885,10 +958,16 @@ pub fn decode(doc: &Doc, res: &Resolver, entry: Option<&Entry>, pieces: &[Piece]
                     y: *y,
                     size: *size,
                     dir: (*dx, *dy),
+                    end: None,
                     text: Vec::new(),
                     starts: Vec::new(),
                 }),
                 Piece::Unordered { .. } => {}
+                Piece::Pen { x, y, sure } => {
+                    if let Some(g) = groups.last_mut() {
+                        g.end = sure.then_some((*x, *y));
+                    }
+                }
                 Piece::Show { font, bytes } => {
                     let (mut chars, mut marks) = (Vec::new(), Vec::new());
                     match pick.get(font.as_str()).copied().flatten() {
@@ -983,7 +1062,7 @@ mod tests {
                     Some(format!("{font}:{}", String::from_utf8_lossy(bytes)))
                 }
                 Piece::Sep => Some("_".into()),
-                Piece::Pos { .. } | Piece::Unordered { .. } => None,
+                Piece::Pos { .. } | Piece::Unordered { .. } | Piece::Pen { .. } => None,
             })
             .collect();
         assert_eq!(
@@ -1016,6 +1095,7 @@ mod tests {
                     y: *y * 100,
                     size: 1200,
                     dir: (1000, 0),
+                    end: None,
                     text: t.chars().collect(),
                     starts: Vec::new(),
                 })
@@ -1087,13 +1167,45 @@ mod tests {
             )],
             b"BT /F1 12 Tf 72 700 Td [(Navn: Ola) -16000 (Merknad: sokte om stotte)] TJ 0 -14 Td [(Nordmann) -19800 (til ombygging)] TJ ET",
         );
-        let segs: Vec<(usize, String)> = d.variants[0]
+        let segs: Vec<String> = d.variants[0]
             .segments
             .iter()
-            .map(|(l, s)| (*l, s.iter().collect::<String>().trim().to_owned()))
+            .map(|s| s.chars.iter().collect::<String>().trim().to_owned())
             .collect();
-        assert!(segs.contains(&(0, "Navn: Ola".to_owned())), "{segs:?}");
-        assert!(segs.contains(&(1, "Nordmann".to_owned())), "{segs:?}");
+        let at = |t: &str| segs.iter().position(|s| s == t);
+        let (ola, nordmann) = (at("Navn: Ola").unwrap(), at("Nordmann").unwrap());
+        assert_eq!(d.variants[0].segments[ola].next, [nordmann], "{segs:?}");
+        // The cell to the right is followed by the cell below it, not by the next row's first.
+        let right = at("Merknad: sokte om stotte").unwrap();
+        assert_eq!(
+            d.variants[0].segments[right].next,
+            [at("til ombygging").unwrap()],
+            "{segs:?}"
+        );
+    }
+
+    #[test]
+    fn the_words_of_a_line_are_one_segment_and_each_line_is_followed_by_the_next() {
+        // Each word placed on its own (as OCR layers and some producers do): the words of a line
+        // are one segment, and a line is followed by the line below it, never by a line further
+        // down.
+        let d = decoded(
+            &[(
+                7,
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            )],
+            b"BT /F1 12 Tf 1 0 0 1 72 700 Tm (opened) Tj 1 0 0 1 112 700 Tm (by) Tj 1 0 0 1 128 700 Tm (Ola) Tj 1 0 0 1 72 686 Tm (who) Tj 1 0 0 1 100 686 Tm (came) Tj 1 0 0 1 72 672 Tm (Nordmann) Tj 1 0 0 1 130 672 Tm (read) Tj ET",
+        );
+        let v = &d.variants[0];
+        let segs: Vec<String> = v
+            .segments
+            .iter()
+            .map(|s| s.chars.iter().collect::<String>().trim().to_owned())
+            .collect();
+        assert_eq!(segs, ["opened by Ola", "who came", "Nordmann read"]);
+        assert_eq!(v.segments[0].next, [1]);
+        assert_eq!(v.segments[1].next, [2]);
+        assert!(v.segments[2].next.is_empty());
     }
 
     #[test]
@@ -1192,6 +1304,7 @@ mod tests {
             size: 1200,
             // Text that runs up the page.
             dir: (0, 1000),
+            end: None,
             text: t.chars().collect(),
             starts: Vec::new(),
         };
@@ -1204,6 +1317,7 @@ mod tests {
         // order of the stream here.
         let flat = |x: i64, y: i64, t: &str| Group {
             dir: (1000, 0),
+            end: None,
             ..turned(x, y, t)
         };
         assert_eq!(
@@ -1223,6 +1337,7 @@ mod tests {
             y: y * 100,
             size: 1200,
             dir,
+            end: None,
             text: t.chars().collect(),
             starts: Vec::new(),
         };
@@ -1472,20 +1587,19 @@ mod tests {
         let v = &d.variants[0];
         let text = |c: &[char]| c.iter().collect::<String>();
         assert!(!text(&v.text).replace(' ', "").contains("OlaNordmann"));
-        let segs: Vec<String> = v.segments.iter().map(|(_, s)| text(s)).collect();
-        assert!(
-            segs.iter().any(|s| s.trim_end().ends_with("Ola")),
+        let segs: Vec<String> = v.segments.iter().map(|s| text(&s.chars)).collect();
+        let at = |t: &str| segs.iter().position(|s| s.trim() == t).unwrap();
+        // The bottom of the left column is followed by the top of the right one, and only by it.
+        assert_eq!(
+            v.segments[at("said to be Ola")].next,
+            [at("Nordmann went home after")],
             "{segs:?}"
         );
-        assert!(
-            segs.iter().any(|s| s.trim_start().starts_with("Nordmann")),
+        assert_eq!(
+            v.segments[at("This is a story about")].next,
+            [at("said to be Ola")],
             "{segs:?}"
         );
-        // The lines of the page are segments too (two runs on one line).
-        assert!(
-            segs.iter()
-                .any(|s| s.contains("This is a story about") && s.contains("Nordmann")),
-            "{segs:?}"
-        );
+        assert!(v.segments[at("the long day at work")].next.is_empty());
     }
 }

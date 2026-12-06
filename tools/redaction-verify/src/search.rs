@@ -9,7 +9,7 @@ pub use partridge_pdftext::fold::{
     could_match, dehyphenate, find_wild, fold_norm, fold_space, is_invisible, key, lang_variants,
     markup_attributes, norm, strip_markup, strip_norm, GAP_SPAN,
 };
-use partridge_pdftext::fold::{is_blank, split_over, strip_key, Segment};
+use partridge_pdftext::fold::{is_blank, split_over, strip_key, Segment, Span};
 
 /// Which switches of the search are on. A test turns one off to show that the hit disappears
 /// with it.
@@ -609,11 +609,12 @@ impl NeedleSet {
         }
     }
 
-    /// Searches the runs and lines of text read through fonts (see `textdec::Variant::segments`)
-    /// for a phrase that runs from the end of one to the start of another: a line or a column
-    /// break between its words, or a word broken with a hyphen at the end of a line. Compared with
-    /// white space taken out. `possible` as in [`NeedleSet::search_decoded_wild`].
-    pub fn search_across_breaks(&self, segments: &[(usize, Vec<char>)]) -> DecodedSearch {
+    /// Searches the cells and lines of text read through fonts (see `textdec::Variant::segments`)
+    /// for a phrase that runs from the end of one to the start of the next in reading order: a
+    /// line or a column break between its words, a word broken with a hyphen at the end of a line,
+    /// a word with digits or punctuation broken anywhere. Compared with white space taken out.
+    /// `possible` as in [`NeedleSet::search_decoded_wild`].
+    pub fn search_across_breaks(&self, segments: &[Span]) -> DecodedSearch {
         let marker = '\u{FDD0}';
         let fold = |raw: &[char]| -> Vec<char> {
             let joined: String = raw
@@ -627,7 +628,8 @@ impl NeedleSet {
         };
         let segs: Vec<Segment> = segments
             .iter()
-            .map(|(line, s)| Segment::of(s, *line, &fold))
+            .enumerate()
+            .map(|(at, s)| Segment::of(&s.chars, at, &s.next, &fold))
             .collect();
         let mut hits = Vec::new();
         let mut possible = Vec::new();

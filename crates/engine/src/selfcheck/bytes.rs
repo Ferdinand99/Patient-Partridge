@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use partridge_protocol::{wipe_bytes, CheckSpec, NeedleKind, Unchecked};
 
 use crate::metadata::{is_delimiter, is_space, name, skip_space, token};
-use partridge_pdftext::fold::{split_over, strip_norm, Segment};
+use partridge_pdftext::fold::{bare_match, split_over, strip_norm, Segment};
 
 /// Bytes that are overwritten with zeros when they are dropped.
 pub(crate) struct Secret(pub Vec<u8>);
@@ -53,16 +53,13 @@ pub(crate) struct TextNeedle {
     /// The same, as characters (for the search with gaps), made once.
     pub folded_chars: SecretChars,
     /// Where a line or a column break may cut the folded needle (see
-    /// `partridge_pdftext::fold::cuts`): after each of its words.
+    /// `partridge_pdftext::fold::cuts`): after each of its words, and anywhere inside a word with
+    /// a digit or a punctuation mark.
     pub cuts: Vec<usize>,
-    /// The folded needle with its diacritics taken out (`partridge_pdftext::fold::bare`): an extra
-    /// reading, compared with the same reading of every text, so that an accent drawn as a glyph
-    /// of its own cannot hide a name. Empty when nothing is left of it.
-    pub bare: SecretText,
-    /// The same, as characters.
+    /// The folded needle with its diacritics taken out (`partridge_pdftext::fold::bare`): compared
+    /// with text read through fonts that has an accent drawn as a glyph of its own in it (see
+    /// [`Needles::find_read`]). Empty when nothing is left of it.
     pub bare_chars: SecretChars,
-    /// The cuts of the bare needle.
-    pub bare_cuts: Vec<usize>,
 }
 
 /// An image needle: the SHA-256 of the data or the samples of an image.
@@ -113,20 +110,13 @@ impl Needles {
                 w.0.chars().count()
             });
             let bare_chars = SecretChars(partridge_pdftext::fold::bare(&chars));
-            let bare = SecretText(bare_chars.0.iter().collect());
-            let bare_cuts = partridge_pdftext::fold::cuts(text, bare_chars.0.len(), &|word| {
-                let w = SecretChars(fold_secret(word).chars().collect());
-                SecretChars(partridge_pdftext::fold::bare(&w.0)).0.len()
-            });
             texts.push(TextNeedle {
                 kind: needle.kind,
                 forms: encodings(text),
                 folded,
                 folded_chars: SecretChars(chars),
                 cuts,
-                bare,
                 bare_chars,
-                bare_cuts,
             });
         }
         let mut first = vec![Vec::new(); 256];
@@ -178,54 +168,37 @@ impl Needles {
         Ok(found)
     }
 
-    /// The text needles whose folded form is in `folded` (a text already folded with [`fold`]), as
-    /// it is or with the diacritics of both taken out (`partridge_pdftext::fold::bare`).
+    /// The text needles whose folded form is in `folded` (a text already folded with [`fold`]).
     pub fn find_folded(&self, folded: &str) -> BTreeSet<usize> {
-        let bare: Option<SecretText> = folded
-            .chars()
-            .any(partridge_pdftext::fold::is_diacritic)
-            .then(|| {
-                let chars: Vec<char> = folded.chars().collect();
-                let b = SecretText(partridge_pdftext::fold::bare(&chars).into_iter().collect());
-                partridge_pdftext::fold::wipe_chars(chars);
-                b
-            });
-        let bare_text = bare.as_ref().map_or(folded, |b| b.0.as_str());
         self.texts
             .iter()
             .enumerate()
-            .filter(|(_, n)| {
-                !n.folded.0.is_empty() && folded.contains(n.folded.0.as_str())
-                    || !n.bare.0.is_empty()
-                        && (bare.is_some() || n.bare.0 != n.folded.0)
-                        && bare_text.contains(n.bare.0.as_str())
-            })
+            .filter(|(_, n)| !n.folded.0.is_empty() && folded.contains(n.folded.0.as_str()))
             .map(|(i, _)| i)
             .collect()
     }
 
-    /// The text needles that run over breaks between `segs` (runs, cells, lines and pages of text,
-    /// folded as the needles are; `bare`: the same without diacritics, where that differs), by
-    /// index: (found, possible behind gaps). See `partridge_pdftext::fold::split_over`.
-    pub fn find_split(
-        &self,
-        segs: &[Segment],
-        bare: Option<&[Segment]>,
-    ) -> (BTreeSet<usize>, BTreeSet<usize>) {
+    /// The text needles found in `read` (a text read through fonts, folded with [`fold_read`]) by
+    /// the reading without diacritics: as whole words, with an accent drawn as a glyph of its own
+    /// (a spacing accent, a stray combining mark) inside the match, and, `wild`, with each gap
+    /// standing for none to a few characters or for such an accent. See
+    /// `partridge_pdftext::fold::bare_match`.
+    pub fn find_read(&self, read: &[char], wild: bool) -> BTreeSet<usize> {
+        self.texts
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| bare_match(read, &n.bare_chars.0, wild))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The text needles that run over breaks between `segs` (cells, lines and pages of text read
+    /// through fonts, folded as the needles are, each with the segments a reader reads after it),
+    /// by index: (found, possible behind gaps). See `partridge_pdftext::fold::split_over`.
+    pub fn find_split(&self, segs: &[Segment]) -> (BTreeSet<usize>, BTreeSet<usize>) {
         let (mut found, mut possible) = (BTreeSet::new(), BTreeSet::new());
         for (i, needle) in self.texts.iter().enumerate() {
-            let mut r = split_over(segs, &needle.folded_chars.0, &needle.cuts);
-            if !r.0
-                && !needle.bare_chars.0.is_empty()
-                && (bare.is_some() || needle.bare_chars.0 != needle.folded_chars.0)
-            {
-                let b = split_over(
-                    bare.unwrap_or(segs),
-                    &needle.bare_chars.0,
-                    &needle.bare_cuts,
-                );
-                r = (r.0 || b.0, r.1 || b.1);
-            }
+            let r = split_over(segs, &needle.folded_chars.0, &needle.cuts);
             if r.0 {
                 found.insert(i);
             } else if r.1 {
@@ -235,11 +208,11 @@ impl Needles {
         (found, possible)
     }
 
-    /// The longest needle, in folded characters (as it is or bare).
+    /// The longest needle, in folded characters.
     pub fn longest(&self) -> usize {
         self.texts
             .iter()
-            .map(|n| n.folded_chars.0.len().max(n.bare_chars.0.len()))
+            .map(|n| n.folded_chars.0.len())
             .max()
             .unwrap_or(0)
     }
@@ -437,9 +410,11 @@ fn pdfdoc_encode(text: &str, chars: usize) -> Option<Vec<u8>> {
 /// Text in the form in which the check compares it: the form of the shared folding
 /// (`partridge_pdftext::fold::strip_norm`: invisible characters out, NFKC, case folded, white space
 /// and the hyphens inside words out), the form in which the verifier compares texts too, with more
-/// taken out of it: every hyphen, the marks that combine with a letter, controls and replacement
-/// characters. Taking the same characters out of the needle and of the text can only find more,
-/// never less: whatever the verifier finds in the shared form is found here.
+/// taken out of it: every hyphen, controls and replacement characters. Taking the same characters
+/// out of the needle and of the text can only find more, never less: whatever the verifier finds in
+/// the shared form is found here. The marks that combine with a letter are kept, as the verifier
+/// keeps them: "Åse" is not "ase", and "René" is not in "Irene". (Text read through fonts is also
+/// read without diacritics, where an accent is drawn as a glyph of its own: [`fold_read`].)
 pub(crate) fn fold(text: &str) -> String {
     strip_norm(text)
         .chars()
@@ -455,6 +430,37 @@ fn fold_secret(text: &str) -> String {
     out.extend(stripped.chars().filter(|c| !drops_out(*c)));
     partridge_pdftext::fold::wipe_string(stripped);
     out
+}
+
+/// [`fold`] of a text read through fonts for the reading without diacritics
+/// (`partridge_pdftext::fold::bare_match`): its white space and its diacritics are kept, so that
+/// words and the accents drawn as glyphs of their own can be told apart; a gap is kept as
+/// `partridge_pdftext::fonts::GAP`.
+pub(crate) fn fold_read(text: &[char]) -> Vec<char> {
+    let joined: String = text
+        .iter()
+        .map(|c| {
+            if *c == partridge_pdftext::fonts::GAP {
+                GAP_MARK
+            } else {
+                *c
+            }
+        })
+        .collect();
+    let folded = SecretText(partridge_pdftext::fold::key(&joined));
+    drop(SecretText(joined));
+    folded
+        .0
+        .chars()
+        .filter(|c| c.is_whitespace() || !drops_out(*c))
+        .map(|c| {
+            if c == GAP_MARK {
+                partridge_pdftext::fonts::GAP
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// The marker that stands for a gap (a code a font cannot map) while a text is folded.
@@ -487,7 +493,6 @@ fn drops_out(c: char) -> bool {
             '-' | '\u{00AD}'
                 | '\u{2010}'
                 | '\u{2011}'
-                | '\u{0300}'..='\u{036F}'
                 | '\u{180E}'
                 | '\u{200B}'..='\u{200F}'
                 | '\u{202A}'..='\u{202E}'
@@ -1410,9 +1415,10 @@ mod tests {
         assert_eq!(fold("Ola\u{00AD} Nord-\nmann"), "olanordmann");
         assert_eq!(fold("\u{FB01}ne \u{FF2F}la"), "fineola");
         assert_eq!(fold("Ola\u{200B}Nordmann\u{FEFF}"), "olanordmann");
-        // Marks that combine with a letter are taken out (after NFKC and decomposition).
-        assert_eq!(fold("ÅSE"), "ase");
-        assert_eq!(fold("A\u{30A}se"), "ase");
+        // Marks that combine with a letter are kept, after NFKC and decomposition, as the
+        // verifier keeps them: "Åse" is not "ase" (a PDF key holds that), whichever form it has.
+        assert_eq!(fold("ÅSE"), fold("A\u{30A}se"));
+        assert_ne!(fold("ÅSE"), "ase");
         assert_eq!(fold(" - "), "");
     }
 

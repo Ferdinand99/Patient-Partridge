@@ -19,8 +19,8 @@ use pdfium_render::prelude::*;
 
 use partridge_pdftext::fold::{self as pfold, Segment};
 
-use super::bytes::{fold, Needles};
-use super::structure::Facts;
+use super::bytes::{fold, fold_read, Needles, SecretChars};
+use super::structure::{join_ends, Facts};
 use super::Report;
 
 // `FPDF_PAGEOBJ_*`.
@@ -343,13 +343,13 @@ fn flattened(
     }
 }
 
-/// What one page leaves for the next: its cells and lines of text, folded and trimmed (see
-/// [`page_extras`]), and how many lines they are on.
+/// What one page leaves for the next: its cells of text, folded and trimmed, in reading order (see
+/// [`page_extras`]), how many they are, and where reading stops on the page.
 #[derive(Default)]
 pub(crate) struct Carry {
     segs: Vec<Segment>,
-    bare: Vec<Segment>,
-    lines: usize,
+    places: usize,
+    ends: Vec<usize>,
 }
 
 /// The text of the page, and the characters that meet a region. `carry` holds the cells and lines
@@ -381,7 +381,13 @@ fn page_text(
             buffer.truncate((got as usize).saturating_sub(1).min(n as usize));
             let mut plain = String::from_utf16_lossy(&buffer);
             let folded = fold(&plain);
-            for i in needles.find_folded(&folded) {
+            let read = {
+                let all = SecretChars(plain.chars().collect());
+                SecretChars(fold_read(&all.0))
+            };
+            let mut found = needles.find_folded(&folded);
+            found.extend(needles.find_read(&read.0, false));
+            for i in found {
                 report.found(Place::PageText, Some(needles.texts[i].kind));
             }
             drop(super::bytes::SecretText(std::mem::take(&mut plain)));
@@ -424,22 +430,47 @@ fn page_text(
 }
 
 /// One character of a PDFium text page: where its glyph is drawn (its origin, its loose box along
-/// the line) and the size of its font.
+/// the line), and the size its text is drawn at on the page (an em).
 struct PageChar {
     c: char,
     origin: (f64, f64),
     left: f32,
     right: f32,
-    size: f64,
+    em: f32,
+}
+
+/// The size a character is drawn at on the page: the height of its loose box (the ascent and the
+/// descent of its font at the size it is drawn at, after the text matrix and the page matrix), or,
+/// where PDFium gives no such box, the size of its font. (`FPDFText_GetFontSize` is the size `Tf`
+/// sets: 1 in every file that sets the size in the text matrix, as Cairo does.)
+fn drawn_size(r: &FS_RECTF, font_size: f64) -> f32 {
+    let height = (r.top - r.bottom).abs();
+    if height.is_finite() && height > 0.0 {
+        height
+    } else if font_size.is_finite() {
+        font_size.abs() as f32
+    } else {
+        0.0
+    }
+}
+
+/// A cell of a page: its characters, the number of the PDFium line it is on, and where it is.
+struct Cell {
+    chars: Vec<char>,
+    line: usize,
+    from: f32,
+    to: f32,
+    em: f32,
+    y: f64,
 }
 
 /// The text of a page read in two more ways than in one piece:
 ///
-/// - by cells and lines: a cell ends where the next glyph starts an em or more to the right of the
-///   one before, a line where PDFium ends a line. A needle that runs from the end of one to the
-///   start of others on other lines (a table drawn row by row, three lines of a narrow cell, a
-///   page break: the cells and lines of the page before, in `carry`, are searched with these) is
-///   found, as a reader that joins lines and columns reads it;
+/// - by cells, in reading order: a cell ends where the next glyph starts an em or more to the right
+///   of the one before (an em is the size the glyph is drawn at), or where PDFium ends a line. A
+///   needle that runs from the end of one cell to the start of the cells a reader reads after it
+///   (the next line of its column, the top of the next column, the top of the next page: the cells
+///   of the page before are in `carry`) is found, as a reader that joins lines and columns reads it;
 /// - each line with its right-to-left stretches turned around, glyph by glyph (the characters of
 ///   one glyph share an origin): text drawn in visual order that PDFium did not reorder.
 fn page_extras(
@@ -459,61 +490,88 @@ fn page_extras(
         let size = unsafe { b.FPDFText_GetFontSize(text, i) };
         let mut r = FS_RECTF {
             left: f32::NAN,
-            top: 0.0,
+            top: f32::NAN,
             right: f32::NAN,
-            bottom: 0.0,
+            bottom: f32::NAN,
         };
         if !b.is_true(unsafe { b.FPDFText_GetLooseCharBox(text, i, &mut r) }) {
             r.left = f32::NAN;
             r.right = f32::NAN;
+            r.top = f32::NAN;
         }
         chars.push(PageChar {
             c: char::from_u32(code).unwrap_or('\u{FFFD}'),
             origin: if placed { (x, y) } else { (f64::NAN, f64::NAN) },
             left: r.left,
             right: r.right,
-            size: if size.is_finite() { size } else { 0.0 },
+            em: drawn_size(&r, size),
         });
     }
-    // Cells and lines, and the lines with the starts of their glyphs.
-    let mut raw: Vec<(usize, Vec<char>)> = Vec::new();
+    // Cells, and the lines with the starts of their glyphs.
+    let mut cells: Vec<Cell> = Vec::new();
     let mut lines: Vec<(Vec<char>, Vec<bool>)> = Vec::new();
-    let (mut cell, mut line_text, mut starts) = (Vec::new(), Vec::new(), Vec::new());
+    let mut cell = Cell {
+        chars: Vec::new(),
+        line: 0,
+        from: f32::NAN,
+        to: f32::NAN,
+        em: 0.0,
+        y: f64::NAN,
+    };
+    let (mut line_text, mut starts) = (Vec::new(), Vec::new());
     let mut line = 0usize;
     let mut last: Option<&PageChar> = None;
+    let close = |cell: &mut Cell, line: usize, cells: &mut Vec<Cell>| {
+        let done = std::mem::replace(
+            cell,
+            Cell {
+                chars: Vec::new(),
+                line,
+                from: f32::NAN,
+                to: f32::NAN,
+                em: 0.0,
+                y: f64::NAN,
+            },
+        );
+        if done.chars.iter().any(|c| !c.is_whitespace()) {
+            cells.push(done);
+        }
+    };
     for ch in &chars {
         if ch.c == '\n' || ch.c == '\r' {
-            if !cell.is_empty() {
-                raw.push((line, std::mem::take(&mut cell)));
-            }
+            close(&mut cell, line + 1, &mut cells);
             if !line_text.is_empty() {
                 lines.push((std::mem::take(&mut line_text), std::mem::take(&mut starts)));
                 line += 1;
             }
+            cell.line = line;
             last = None;
             continue;
         }
         let mut start = true;
         if !ch.c.is_whitespace() {
             if let Some(prev) = last {
-                let em = prev.size.max(ch.size).max(1.0) as f32;
-                if ch.left - prev.right >= em && !cell.is_empty() {
-                    raw.push((line, std::mem::take(&mut cell)));
+                let em = prev.em.max(ch.em).max(1.0);
+                if ch.left - prev.right >= em && !cell.chars.is_empty() {
+                    close(&mut cell, line, &mut cells);
                 }
                 start = prev.origin != ch.origin || ch.origin.0.is_nan();
             }
+            if cell.from.is_nan() {
+                cell.from = ch.left;
+                cell.y = ch.origin.1;
+            }
+            cell.to = ch.right;
+            cell.em = cell.em.max(ch.em);
             last = Some(ch);
         }
-        cell.push(ch.c);
+        cell.chars.push(ch.c);
         line_text.push(ch.c);
         starts.push(start);
     }
-    if !cell.is_empty() {
-        raw.push((line, cell));
-    }
+    close(&mut cell, line, &mut cells);
     if !line_text.is_empty() {
         lines.push((line_text, starts));
-        line += 1;
     }
     // Right to left.
     let mut turned: Vec<char> = Vec::new();
@@ -536,54 +594,98 @@ fn page_extras(
     }
     if !turned.is_empty() {
         let folded = fold(&turned.iter().collect::<String>());
-        for i in needles.find_folded(&folded) {
+        let read = SecretChars(fold_read(&turned));
+        let mut found = needles.find_folded(&folded);
+        found.extend(needles.find_read(&read.0, false));
+        for i in found {
             report.found(Place::PageText, Some(needles.texts[i].kind));
         }
         drop(super::bytes::SecretText(folded));
+        drop(SecretChars(turned));
     }
-    // Over breaks, with the page before.
+    // Over breaks, in reading order, with the page before.
     let fold_one =
         |r: &[char]| -> Vec<char> { fold(&r.iter().collect::<String>()).chars().collect() };
-    let segs: Vec<Segment> = raw
+    let next = pfold::reading_order(&cell_spots(&cells));
+    let segs: Vec<Segment> = cells
         .iter()
-        .map(|(l, t)| Segment::of(t, *l, &fold_one))
+        .zip(&next)
+        .enumerate()
+        .map(|(at, (c, n))| Segment::of(&c.chars, at, n, &fold_one))
         .collect();
-    let bare: Vec<Segment> = segs
-        .iter()
-        .map(|s| {
-            let mut b = s.clone();
-            b.chars = pfold::bare(&s.chars);
-            b
-        })
-        .collect();
-    let base = carry.lines;
-    let mut pool_segs = carry.segs.clone();
-    let mut pool_bare = carry.bare.clone();
-    for (from, into) in [(&segs, &mut pool_segs), (&bare, &mut pool_bare)] {
-        into.extend(from.iter().map(|s| {
-            let mut s = s.clone();
-            s.line += base;
-            s
-        }));
-    }
-    let (found, _) = needles.find_split(&pool_segs, Some(&pool_bare));
+    let (ends, starts) = pfold::ends_and_starts(&segs);
+    let base = carry.places;
+    let mut pool = carry.segs.clone();
+    pool.extend(segs.iter().map(|s| {
+        let mut s = s.clone();
+        s.shift(base);
+        s
+    }));
+    join_ends(
+        &mut pool,
+        &[
+            (false, carry.ends.clone(), Vec::new()),
+            (true, Vec::new(), starts.iter().map(|a| a + base).collect()),
+        ],
+    );
+    let (found, _) = needles.find_split(&pool);
     for i in found {
         report.found(Place::PageText, Some(needles.texts[i].kind));
     }
     let keep = needles.longest();
-    let trimmed = |v: Vec<Segment>| -> Vec<Segment> {
-        v.into_iter()
+    *carry = Carry {
+        places: segs.len(),
+        segs: segs
+            .into_iter()
             .map(|mut s| {
                 s.trim(keep);
                 s
             })
-            .collect()
+            .collect(),
+        ends,
     };
-    *carry = Carry {
-        segs: trimmed(segs),
-        bare: trimmed(bare),
-        lines: line.max(1),
-    };
+}
+
+/// Where the cells of a page are, for `partridge_pdftext::fold::reading_order`: their lines
+/// numbered from the top of the page (PDFium's lines by the height of their first glyph, lines less
+/// than a third of an em apart as one; in PDFium's order where a glyph has no place), and where
+/// they start and end along the line.
+fn cell_spots(cells: &[Cell]) -> Vec<pfold::Spot> {
+    // The height of each PDFium line, and its em.
+    let mut heights: std::collections::BTreeMap<usize, (f64, f32)> =
+        std::collections::BTreeMap::new();
+    for c in cells {
+        let h = heights.entry(c.line).or_insert((c.y, c.em));
+        h.1 = h.1.max(c.em);
+    }
+    let placed = heights.values().all(|(y, _)| y.is_finite());
+    let mut rank: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    if placed {
+        let mut order: Vec<(usize, f64, f32)> =
+            heights.iter().map(|(l, (y, em))| (*l, *y, *em)).collect();
+        order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut r = 0usize;
+        for (i, (l, y, em)) in order.iter().enumerate() {
+            if i > 0 {
+                let (_, py, pem) = order[i - 1];
+                if py - y > f64::from(em.max(pem)) / 3.0 {
+                    r += 1;
+                }
+            }
+            rank.insert(*l, r);
+        }
+    } else {
+        rank.extend(heights.keys().map(|l| (*l, *l)));
+    }
+    cells
+        .iter()
+        .map(|c| pfold::Spot {
+            line: rank.get(&c.line).copied().unwrap_or(c.line),
+            from: f64::from(c.from),
+            to: f64::from(c.to),
+            em: f64::from(c.em),
+        })
+        .collect()
 }
 
 /// The units of a UTF-16 buffer as bytes, to overwrite them.

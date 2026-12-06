@@ -20,8 +20,8 @@ use partridge_pdftext::{content, fonts, pdfobj, roles, textdec};
 use partridge_protocol::{CheckSpec, Place, ScrubSet, Unchecked};
 
 use super::bytes::{
-    carve, decode, find, fold, fold_gaps, literal_string, parse_value, pdfdoc_decode, Budget,
-    Carved, Decoded, Dict, Needles, Obj, GAP_MARK,
+    carve, decode, find, fold, fold_gaps, fold_read, literal_string, parse_value, pdfdoc_decode,
+    Budget, Carved, Decoded, Dict, Needles, Obj, SecretChars, GAP_MARK,
 };
 use super::Report;
 use crate::metadata::{is_space, skip_space, token};
@@ -254,16 +254,14 @@ enum Source {
     Page(u32),
 }
 
-/// The runs and lines of every reading of one content stream, folded and trimmed (see
+/// The cells and lines of every reading of one content stream, folded and trimmed (see
 /// [`folded_segments`]), kept to search them together with the streams drawn on the same page and
 /// the page after it.
 #[derive(Default)]
 struct Pooled {
     segs: Vec<Segment>,
-    /// Their reading without diacritics, where it differs.
-    bare: Vec<Segment>,
-    /// The number of their lines (one more than the highest).
-    lines: usize,
+    /// The number of their places (one more than the highest `at`).
+    places: usize,
     /// Every reading is without gaps.
     cleared: bool,
 }
@@ -399,8 +397,7 @@ impl FontPass<'_, '_> {
             cleared: true,
             ..Pooled::default()
         };
-        let mut seen: HashSet<(usize, Vec<char>, bool)> = HashSet::new();
-        let mut seen_bare: HashSet<(usize, Vec<char>, bool)> = HashSet::new();
+        let mut seen: HashSet<(usize, Vec<char>, bool, Vec<usize>)> = HashSet::new();
         for variant in &read.variants {
             let mut texts: Vec<&[char]> = vec![&variant.text];
             if let Some(o) = &variant.ordered {
@@ -409,29 +406,22 @@ impl FontPass<'_, '_> {
             for text in texts {
                 self.reader.search_gapped(text, variant.cleared);
             }
-            let size: usize = variant.segments.iter().map(|(_, s)| s.len()).sum();
+            let size: usize = variant.segments.iter().map(|s| s.chars.len()).sum();
             if self.reader.budget.spend(size as u64).is_err() {
                 self.reader.report.stop(Unchecked::TooMuchWork);
                 continue;
             }
-            let (segs, bare) = folded_segments(&variant.segments);
-            self.reader
-                .search_segments(&segs, bare.as_deref(), variant.cleared);
+            let segs = folded_segments(&variant.segments);
+            self.reader.search_segments(&segs, variant.cleared);
             if source.is_none() || self.reader.needles.texts.is_empty() {
                 continue;
             }
             pooled.cleared &= variant.cleared;
-            let bare = bare.unwrap_or_else(|| segs.clone());
-            for (from, into, seen) in [
-                (segs, &mut pooled.segs, &mut seen),
-                (bare, &mut pooled.bare, &mut seen_bare),
-            ] {
-                for mut s in from {
-                    pooled.lines = pooled.lines.max(s.line + 1);
-                    if seen.insert((s.line, s.chars.clone(), s.hyphen)) {
-                        s.trim(self.keep);
-                        into.push(s);
-                    }
+            for mut s in segs {
+                pooled.places = pooled.places.max(s.at + 1);
+                if seen.insert((s.at, s.chars.clone(), s.hyphen, s.next.clone())) {
+                    s.trim(self.keep);
+                    pooled.segs.push(s);
                 }
             }
         }
@@ -442,14 +432,12 @@ impl FontPass<'_, '_> {
                     ..Pooled::default()
                 });
                 // Another copy of the same object (an older revision): read beside it.
-                let base = slot.lines;
-                for (from, into) in [(pooled.segs, &mut slot.segs), (pooled.bare, &mut slot.bare)] {
-                    into.extend(from.into_iter().map(|mut s| {
-                        s.line += base;
-                        s
-                    }));
-                }
-                slot.lines += pooled.lines;
+                let base = slot.places;
+                slot.segs.extend(pooled.segs.into_iter().map(|mut s| {
+                    s.shift(base);
+                    s
+                }));
+                slot.places += pooled.places;
                 slot.cleared &= pooled.cleared;
             }
         }
@@ -457,8 +445,10 @@ impl FontPass<'_, '_> {
 
     /// A phrase may run from one content stream into another drawn on the same page (the streams
     /// of its contents, the forms it draws) and from the end of a page to the start of the next:
-    /// the runs and lines of all the streams of a page and of the page after it are searched
-    /// together, each stream with lines of its own.
+    /// the cells and lines of all the streams of a page and of the page after it are searched
+    /// together, each stream in its own reading order, where a stream ends (the bottom of its last
+    /// column) followed by where another stream of the page starts (the top of its first column),
+    /// and where a stream of the page ends followed by where a stream of the next page starts.
     fn across_streams(&mut self, doc: &pdfobj::Doc) {
         if self.reader.needles.texts.is_empty() {
             return;
@@ -479,13 +469,14 @@ impl FontPass<'_, '_> {
                     .collect()
             })
             .collect();
-        let mut pools: Vec<Vec<Source>> = Vec::new();
+        // Each pool: the streams of a page, then those of the next page (`true`).
+        let mut pools: Vec<Vec<(Source, bool)>> = Vec::new();
         for (i, own) in pages.iter().enumerate() {
-            let mut pool = own.clone();
+            let mut pool: Vec<(Source, bool)> = own.iter().map(|s| (*s, false)).collect();
             if let Some(next) = pages.get(i + 1) {
                 for s in next {
-                    if !pool.contains(s) {
-                        pool.push(*s);
+                    if !pool.iter().any(|(p, _)| p == s) {
+                        pool.push((*s, true));
                     }
                 }
             }
@@ -497,23 +488,52 @@ impl FontPass<'_, '_> {
             let Some(map) = self.pooled.last() else {
                 return;
             };
-            let (mut segs, mut bare) = (Vec::new(), Vec::new());
+            let mut segs: Vec<Segment> = Vec::new();
+            // For each stream: on the next page, where it ends, where it starts.
+            let mut parts: Vec<(bool, Vec<usize>, Vec<usize>)> = Vec::new();
             let (mut base, mut cleared) = (0usize, true);
-            for source in &pool {
+            for (source, later) in &pool {
                 let Some(p) = map.get(source) else {
                     continue;
                 };
-                for (from, into) in [(&p.segs, &mut segs), (&p.bare, &mut bare)] {
-                    into.extend(from.iter().map(|s| {
-                        let mut s = s.clone();
-                        s.line += base;
-                        s
-                    }));
-                }
-                base += p.lines;
+                let (ends, starts) = pfold::ends_and_starts(&p.segs);
+                parts.push((
+                    *later,
+                    ends.into_iter().map(|a| a + base).collect(),
+                    starts.into_iter().map(|a| a + base).collect(),
+                ));
+                segs.extend(p.segs.iter().map(|s| {
+                    let mut s = s.clone();
+                    s.shift(base);
+                    s
+                }));
+                base += p.places;
                 cleared &= p.cleared;
             }
-            self.reader.search_segments(&segs, Some(&bare), cleared);
+            join_ends(&mut segs, &parts);
+            self.reader.search_segments(&segs, cleared);
+        }
+    }
+}
+
+/// Links the end of each part of `segs` to the start of every other part that a reader may read
+/// after it: another stream of the same page, a stream of the next page (`parts`: whether the part
+/// is on the next page, where it ends, where it starts).
+pub(crate) fn join_ends(segs: &mut [Segment], parts: &[(bool, Vec<usize>, Vec<usize>)]) {
+    let mut add: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (i, (later_a, ends, _)) in parts.iter().enumerate() {
+        for (j, (later_b, _, starts)) in parts.iter().enumerate() {
+            if i == j || *later_a && !*later_b {
+                continue;
+            }
+            for e in ends {
+                add.entry(*e).or_default().extend(starts.iter().copied());
+            }
+        }
+    }
+    for s in segs.iter_mut() {
+        if let Some(more) = add.get(&s.at) {
+            s.next.extend(more.iter().copied());
         }
     }
 }
@@ -568,32 +588,20 @@ fn page_sources(doc: &pdfobj::Doc, page: &pdfobj::Entry, inherited: &pdfobj::Obj
 /// How deep forms inside forms are followed when the streams of a page are joined.
 const MAX_FORM_DEPTH: usize = 8;
 
-/// The runs and lines of a reading (see `textdec::Variant::segments`) folded as the needles are (a
-/// gap kept as `fonts::GAP`), and their reading without diacritics where it differs.
-fn folded_segments(segments: &[(usize, Vec<char>)]) -> (Vec<Segment>, Option<Vec<Segment>>) {
+/// The cells and lines of a reading (see `textdec::Variant::segments`) folded as the needles are (a
+/// gap kept as `fonts::GAP`), each at its index, followed by the ones a reader reads after it.
+fn folded_segments(segments: &[pfold::Span]) -> Vec<Segment> {
     let fold_one = |raw: &[char]| -> Vec<char> {
         fold_gaps(raw)
             .into_iter()
             .map(|c| if c == GAP_MARK { fonts::GAP } else { c })
             .collect()
     };
-    let segs: Vec<Segment> = segments
+    segments
         .iter()
-        .map(|(line, s)| Segment::of(s, *line, &fold_one))
-        .collect();
-    let bare = segs
-        .iter()
-        .any(|s| pfold::has_diacritics(&s.chars))
-        .then(|| {
-            segs.iter()
-                .map(|s| {
-                    let mut b = s.clone();
-                    b.chars = pfold::bare(&s.chars);
-                    b
-                })
-                .collect()
-        });
-    (segs, bare)
+        .enumerate()
+        .map(|(at, s)| Segment::of(&s.chars, at, &s.next, &fold_one))
+        .collect()
 }
 
 /// The objects of an object stream, by their numbers, in its order.
@@ -942,11 +950,13 @@ impl Reader<'_> {
         }
         let plain: String = folded.iter().filter(|c| **c != GAP_MARK).collect();
         let exact: String = folded.iter().collect();
-        let mut found_any = Vec::new();
-        for i in self.needles.find_folded(&exact) {
-            found_any.push(i);
+        // The reading without diacritics, where an accent is drawn as a glyph of its own.
+        let read = SecretChars(fold_read(text));
+        let mut found_any = self.needles.find_folded(&exact);
+        found_any.extend(self.needles.find_read(&read.0, false));
+        for i in &found_any {
             self.report
-                .found(Place::FontText, Some(self.needles.texts[i].kind));
+                .found(Place::FontText, Some(self.needles.texts[*i].kind));
         }
         if cleared || !folded.contains(&GAP_MARK) {
             return;
@@ -955,29 +965,26 @@ impl Reader<'_> {
             .iter()
             .map(|c| if *c == GAP_MARK { fonts::GAP } else { *c })
             .collect();
-        let gapped_bare = pfold::bare(&gapped);
-        let plain_bare: String = gapped_bare.iter().filter(|c| **c != fonts::GAP).collect();
+        let wild = self.needles.find_read(&read.0, true);
         for (i, needle) in self.needles.texts.iter().enumerate() {
             if found_any.contains(&i) {
                 continue;
             }
-            let bare = !needle.bare_chars.0.is_empty()
-                && (could_match(&gapped_bare, &needle.bare_chars.0)
-                    || plain_bare.contains(needle.bare.0.as_str()));
             if could_match(&gapped, &needle.folded_chars.0)
                 || plain.contains(needle.folded.0.as_str())
-                || bare
+                || wild.contains(&i)
             {
                 self.report.stop(Unchecked::Font);
             }
         }
     }
 
-    /// Text read through fonts as runs and lines, folded already (`bare`: their reading without
-    /// diacritics, where it differs): a needle that runs from the end of one to the start of
-    /// others (a line, a column or a page break between its words, a word broken with a hyphen) is
-    /// a finding; one that could run so behind gaps is "could not check".
-    fn search_segments(&mut self, segs: &[Segment], bare: Option<&[Segment]>, cleared: bool) {
+    /// Text read through fonts as cells and lines, folded already, each with the ones a reader
+    /// reads after it: a needle that runs from the end of one to the start of the next (a line, a
+    /// column or a page break between its words, a word broken with a hyphen, a word with digits or
+    /// punctuation broken anywhere) is a finding; one that could run so behind gaps is "could not
+    /// check".
+    fn search_segments(&mut self, segs: &[Segment], cleared: bool) {
         if self.needles.texts.is_empty() || segs.len() < 2 {
             return;
         }
@@ -993,7 +1000,7 @@ impl Reader<'_> {
             self.report.stop(Unchecked::TooMuchWork);
             return;
         }
-        let (found, possible) = needles.find_split(segs, bare);
+        let (found, possible) = needles.find_split(segs);
         for i in found {
             self.report
                 .found(Place::FontText, Some(needles.texts[i].kind));

@@ -306,6 +306,50 @@ fn a_name_over_three_rows_of_a_table_drawn_row_by_row_is_read() {
 }
 
 #[test]
+fn an_address_broken_without_a_hyphen_in_a_cell_drawn_row_by_row_is_read() {
+    // A narrow cell, the table drawn line by line across both cells: the address breaks inside
+    // the cell, and its two parts are the lines of the cell, one under the other.
+    let file = page_file(
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+        "",
+        "BT /F1 12 Tf 72 700 Td (ola.nordmann@) Tj 228 0 Td (Alpha beta gamma) Tj -228 -14 Td (example.com) Tj 228 0 Td (delta epsilon) Tj ET",
+    );
+    let r = cli(
+        &file,
+        Some(r#"{"text":["ola.nordmann@example.com"]}"#),
+        &["--only", "decode"],
+        &[],
+    );
+    assert_eq!(r.code, 1, "{}", r.out);
+}
+
+#[test]
+fn words_that_no_reader_reads_one_after_the_other_are_not_a_phrase() {
+    // A name list as a table, first and last name in cells of their own: "Ola" and "Nordmann"
+    // stand in different rows. And prose where "Ola" ends a line and "Nordmann" starts one far
+    // below.
+    for shown in [
+        "BT /F1 11 Tf 72 700 Td (Ola) Tj 120 0 Td (Berg) Tj -120 -14 Td (Kari) Tj 120 0 Td (Nordmann) Tj ET",
+        "BT /F1 12 Tf 72 700 Td (The meeting was opened by Ola) Tj 0 -14 Td (who welcomed everyone.) Tj 0 -14 Td (Nordmann read them aloud.) Tj ET",
+    ] {
+        let file = page_file(
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            "",
+            shown,
+        );
+        let r = cli(
+            &file,
+            Some(r#"{"text":["Ola Nordmann"]}"#),
+            &["--only", "decode"],
+            &[],
+        );
+        // Not found (exit 1); the hand-made file is outside the profile (exit 2).
+        assert_eq!(r.code, 2, "{shown}: {}", r.out);
+        assert!(!r.out.contains("over a line or a column break"), "{}", r.out);
+    }
+}
+
+#[test]
 fn an_accent_drawn_as_a_glyph_of_its_own_is_joined_to_its_letter() {
     // A grave (U+0060) drawn after the a it sits over, as Poppler joins it: "Nordmànn".
     let file = page_file(
