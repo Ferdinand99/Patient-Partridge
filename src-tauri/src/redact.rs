@@ -58,10 +58,11 @@ impl Redactions {
     /// check for a spec when they start, so a redaction applied before its `put` could be written
     /// in that window without the check.
     ///
-    /// A spec that would grow past what one check carries (the caps of the protocol: needles,
-    /// regions) is refused here, with the code `redaction_spec_full`, and the held spec stays as it
-    /// was: the person is told before the redaction is applied, instead of every later save of the
-    /// document failing.
+    /// A spec that one check cannot carry is refused here, and the held spec stays as it was: the
+    /// person is told before the redaction is applied, instead of every later save of the document
+    /// failing. Each reason has its own code: `redaction_spec_full` (more needles or regions than
+    /// one check carries; save, then redact further), `redaction_spec_empty` (nothing to look for)
+    /// and `redaction_spec_invalid` (a text or a region the check cannot take).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn put(&self, doc: u64, spec: CheckSpec) -> Result<(), CommandError> {
         let mut all = self.lock();
@@ -70,12 +71,7 @@ impl Redactions {
             None => spec,
         };
         if let Err(e) = check_spec_ok(&merged) {
-            return Err(CommandError {
-                code: "redaction_spec_full".into(),
-                message: format!(
-                    "this redaction cannot be added to the ones already marked in the document ({e}); save the document first, then redact further"
-                ),
-            });
+            return Err(spec_refused(&merged, &e.to_string()));
         }
         all.insert(doc, merged);
         Ok(())
@@ -95,6 +91,30 @@ impl Redactions {
     /// Whether `doc` is in a redaction session.
     pub fn holds(&self, doc: u64) -> bool {
         self.lock().contains_key(&doc)
+    }
+}
+
+/// The error of a spec that `check_spec_ok` refused, by its reason.
+fn spec_refused(spec: &CheckSpec, why: &str) -> CommandError {
+    if spec.is_empty() {
+        CommandError {
+            code: "redaction_spec_empty".into(),
+            message: format!("the redaction has nothing to remove ({why})"),
+        }
+    } else if spec.needles.len() > partridge_protocol::MAX_NEEDLES
+        || spec.regions.len() > partridge_protocol::MAX_CHECK_REGIONS
+    {
+        CommandError {
+            code: "redaction_spec_full".into(),
+            message: format!(
+                "this redaction cannot be added to the ones already marked in the document ({why}); save the document first, then redact further"
+            ),
+        }
+    } else {
+        CommandError {
+            code: "redaction_spec_invalid".into(),
+            message: format!("the redaction cannot be checked ({why})"),
+        }
     }
 }
 
@@ -314,5 +334,32 @@ mod tests {
         // A needle that is held already adds nothing, so it is taken.
         assert!(r.put(1, one(3)).is_ok());
         assert_eq!(r.get(1).unwrap().needles.len(), 256);
+    }
+
+    #[test]
+    fn each_refusal_of_a_spec_has_its_own_code() {
+        let r = Redactions::default();
+        // Nothing to look for.
+        let e = r.put(1, CheckSpec::default()).unwrap_err();
+        assert_eq!(e.code, "redaction_spec_empty");
+        // A text the check cannot take (blank).
+        let blank = CheckSpec {
+            needles: vec![Needle::text(NeedleKind::Text, "   ")],
+            ..CheckSpec::default()
+        };
+        let e = r.put(1, blank).unwrap_err();
+        assert_eq!(e.code, "redaction_spec_invalid");
+        // A region that is no box.
+        let flat = CheckSpec {
+            regions: vec![partridge_protocol::CheckRegion {
+                page: 0,
+                rect: [10.0, 10.0, 10.0, 20.0],
+                fill: [0, 0, 0],
+            }],
+            ..CheckSpec::default()
+        };
+        let e = r.put(1, flat).unwrap_err();
+        assert_eq!(e.code, "redaction_spec_invalid");
+        assert!(r.get(1).is_none());
     }
 }
