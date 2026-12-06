@@ -329,6 +329,27 @@ mod tests {
                 "{round}: {buf:?}"
             );
         }
+        // Strings that close just inside and just outside the limit of MAX_STRING bytes from
+        // their `(`, plain, nested, and with an escape or a backslash next to the closing `)`.
+        for gap in MAX_STRING - 4..=MAX_STRING + 1 {
+            for (head, tail) in [
+                (&b"("[..], &b")"[..]),
+                (b"((", b"))"),
+                (b"(\\)", b")"),
+                (b"(", b"\\\\)"),
+                (b"x((", b")y)"),
+            ] {
+                let mut buf = head.to_vec();
+                buf.resize(gap.saturating_sub(tail.len()).max(head.len()), b'a');
+                buf.extend_from_slice(tail);
+                buf.extend_from_slice(b" (short) ");
+                assert_eq!(
+                    extract(&buf, &[]),
+                    extract_from_each(&buf),
+                    "{gap} {head:?} {tail:?}"
+                );
+            }
+        }
         // A buffer of nothing but open parentheses takes one pass, not one per parenthesis.
         let buf = vec![b'('; 4 << 20];
         let start = std::time::Instant::now();
