@@ -237,7 +237,6 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "Et brev fra kontoret",
             "finansavdelingen",
             "informasjonsforvaltningsavdelingen",
-            "Ingrid Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "office",
@@ -256,7 +255,6 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "Et brev fra kontoret",
             "finansavdelingen",
             "informasjonsforvaltningsavdelingen",
-            "Ingrid Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "office",
@@ -275,7 +273,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "Et brev fra kontoret",
             "finansavdelingen",
             "informasjonsforvaltningsavdelingen",
-            "Ingrid Johansen",
+            "Ingrid Marie Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "office",
@@ -293,7 +291,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "Et brev fra kontoret",
             "finansavdelingen",
             "informasjonsforvaltningsavdelingen",
-            "Ingrid Johansen",
+            "Ingrid Marie Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "Ole Kristian Dahl",
@@ -311,7 +309,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "Et brev fra kontoret",
             "finansavdelingen",
             "informasjonsforvaltningsavdelingen",
-            "Ingrid Johansen",
+            "Ingrid Marie Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "Nils Berg",
@@ -332,7 +330,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "Et brev fra kontoret",
             "finansavdelingen",
             "informasjonsforvaltningsavdelingen",
-            "Ingrid Johansen",
+            "Ingrid Marie Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "Nils Berg",
@@ -346,7 +344,6 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
         Quirk::DocChecksum,
         &[
             "brev fra kontoret",
-            "Et brev fra kontoret",
             "finansavdelingen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
@@ -362,7 +359,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "Et brev fra kontoret",
             "finansavdelingen",
             "informasjonsforvaltningsavdelingen",
-            "Ingrid Johansen",
+            "Ingrid Marie Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "konfidensielt",
@@ -400,7 +397,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "Et brev fra kontoret",
             "finansavdelingen",
             "informasjonsforvaltningsavdelingen",
-            "Ingrid Johansen",
+            "Ingrid Marie Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "konfidensielt",
@@ -422,7 +419,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "Et brev fra kontoret",
             "finansavdelingen",
             "informasjonsforvaltningsavdelingen",
-            "Ingrid Johansen",
+            "Ingrid Marie Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "konfidensielt",
@@ -514,7 +511,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "brev fra kontoret",
             "Et brev fra kontoret",
             "finansavdelingen",
-            "Ingrid Johansen",
+            "Ingrid Marie Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "office",
@@ -531,7 +528,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "Et brev fra kontoret",
             "finansavdelingen",
             "informasjonsforvaltningsavdelingen",
-            "Ingrid Johansen",
+            "Ingrid Marie Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "Nils Berg",
@@ -549,7 +546,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "Et brev fra kontoret",
             "finansavdelingen",
             "informasjonsforvaltningsavdelingen",
-            "Ingrid Johansen",
+            "Ingrid Marie Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "Nils Berg",
@@ -561,11 +558,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
     (
         "tex-twocol.pdf",
         Quirk::None,
-        &[
-            "brev fra kontoret",
-            "Et brev fra kontoret",
-            "Solveig Margrethe Lund",
-        ],
+        &["brev fra kontoret", "Solveig Margrethe Lund"],
     ),
     (
         "tex-xelatex.pdf",
@@ -575,7 +568,7 @@ const PRODUCERS: [(&str, Quirk, &[&str]); 23] = [
             "brev fra kontoret",
             "Et brev fra kontoret",
             "finansavdelingen",
-            "Ingrid Johansen",
+            "Ingrid Marie Johansen",
             "Ingrid Marie Johansen",
             "Kari Hansen",
             "office",
@@ -798,6 +791,29 @@ fn judge_with(name: &str, copy: &[u8], present: &[&str]) -> Vec<String> {
     wrong
 }
 
+/// Words of a file that a reader reads one after the other but never as one phrase: "Ingrid" and
+/// "Johansen" are the first and the last of three lines of a narrow cell ("Ingrid / Marie /
+/// Johansen"), and "Et" stands in no cell or line before "brev fra kontoret" in the Calc sheet and
+/// the two-column TeX file. The verifier gives exit 0 for each on the engine's copy; the self-check
+/// must call them clean (a correct redaction must not be refused).
+const NOT_PHRASES: [(&str, &str); 15] = [
+    ("chromium-headerfooter.pdf", "Ingrid Johansen"),
+    ("chromium-no-cjk.pdf", "Ingrid Johansen"),
+    ("chromium.pdf", "Ingrid Johansen"),
+    ("gs10-chromium.pdf", "Ingrid Johansen"),
+    ("gs10-lo-writer.pdf", "Ingrid Johansen"),
+    ("gs10-pdflatex.pdf", "Ingrid Johansen"),
+    ("lo-calc.pdf", "Et brev fra kontoret"),
+    ("lo-from-docx.pdf", "Ingrid Johansen"),
+    ("lo-writer-rich-tagged.pdf", "Ingrid Johansen"),
+    ("lo-writer-rich.pdf", "Ingrid Johansen"),
+    ("tex-lualatex.pdf", "Ingrid Johansen"),
+    ("tex-pdflatex-ot1.pdf", "Ingrid Johansen"),
+    ("tex-pdflatex.pdf", "Ingrid Johansen"),
+    ("tex-twocol.pdf", "Et brev fra kontoret"),
+    ("tex-xelatex.pdf", "Ingrid Johansen"),
+];
+
 fn producer_file(name: &str) -> Vec<u8> {
     std::fs::read(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -840,6 +856,16 @@ fn documents_of_more_producers_are_clean_and_their_text_is_found() {
         let problems = partridge_pdftext::canon::problems(&copy);
         assert!(problems.is_empty(), "{name} ({quirk:?}): {problems:?}");
         wrong.extend(judge_with(name, &copy, present));
+        for (_, absent) in NOT_PHRASES.iter().filter(|(f, _)| *f == name) {
+            let s = scan(&copy, &text(absent));
+            let full = full_check(&copy, text(absent));
+            println!("REAL {name}: not a phrase {absent:?}: scan={s:?} check={full:?}");
+            if !s.is_clean() || !full.is_clean() {
+                wrong.push(format!(
+                    "{name}: {absent:?} is no phrase of it, but scan={s:?} check={full:?}"
+                ));
+            }
+        }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
