@@ -647,3 +647,27 @@ fn a_typed_group_named_only_by_the_resources_is_cut_too() {
     let out = apply(&file(&objs, "", false, &[]), &ScrubSet::NONE).unwrap();
     assert!(!out.windows(21).any(|w| w == b"SecretOnlyInResources"));
 }
+
+/// Found by the fuzz target: a font program that holds `G\0 0 obj` (the word, but no object
+/// header that can be read). The self-check reads data that holds `obj` as a file inside the file
+/// and cannot place that word, so the profile refuses it and the scrub with it, instead of giving
+/// back a file the self-check cannot judge.
+#[test]
+fn a_font_program_that_holds_the_word_obj_is_refused() {
+    let data = include_bytes!("../../tests/fixtures/scrub/fuzz-obj-word.bin");
+    let (head, file) = data.split_first_chunk::<4>().unwrap();
+    let set = ScrubSet::from_bits(u32::from_le_bytes(*head) & ScrubSet::ALL.bits()).unwrap();
+    match apply(file, &set) {
+        Err(ScrubError::Unchecked(p)) => {
+            assert!(p.iter().any(|x| x.contains("the word obj")), "{p:?}")
+        }
+        Err(other) => panic!("{other:?}"),
+        Ok(out) => {
+            let emptied = CheckSpec {
+                scrub: set.union(ScrubSet::REQUIRED),
+                ..CheckSpec::default()
+            };
+            assert_eq!(selfcheck::scan(&out, &emptied), Verdict::Clean);
+        }
+    }
+}

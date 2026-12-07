@@ -1109,6 +1109,11 @@ impl Checker<'_> {
                         "{at} holds {what}, the syntax of a file, which the scans of the other layers could take for a part of this one"
                     ));
                 }
+                if obj_word(&d.0) {
+                    self.problem(format!(
+                        "{at} holds the word obj where no object header can be read, which the scans of the other layers cannot place (they read every such word in data as the start of an object)"
+                    ));
+                }
                 Some(d)
             }
             Err(why) => {
@@ -3198,6 +3203,22 @@ fn structure_keywords(d: &[u8]) -> Vec<&'static str> {
     out
 }
 
+/// Whether decoded data holds `obj` as a word (followed by white space, a delimiter or the end, and
+/// not the end of `endobj`) that is not the end of an object header [`structure_keywords`] finds.
+/// The self-check reads stream data that holds `obj` as a file inside the file, and every such word
+/// is to it an object header: one whose number it cannot read leaves the file unchecked.
+fn obj_word(d: &[u8]) -> bool {
+    if structure_keywords(d).contains(&"an object header (N G obj)") {
+        return false;
+    }
+    crate::find::find_all(d, b"obj").into_iter().any(|p| {
+        let word = d
+            .get(p + 3)
+            .is_none_or(|c| crate::strings::is_space(*c) || crate::strings::is_delim(*c));
+        word && !(p >= 3 && &d[p - 3..p] == b"end")
+    })
+}
+
 /// An inline image inside the profile: 8-bit gray or RGB (or a 1-bit stencil), no `/Decode`, no
 /// filter or Flate, data as long as the image.
 fn inline_image(dict: &[u8], data: &[u8]) -> Result<(), String> {
@@ -3528,6 +3549,11 @@ mod tests {
             assert!(all.contains(&want), "{want}: {all:?}");
         }
         assert!(structure_keywords(b"0 g 1 0 0 1 0 0 cm (upstream) Tj").is_empty());
+        // The word `obj` with no header that can be read: the self-check cannot place it.
+        assert!(obj_word(b"\x02G\0 0 obj\n"));
+        assert!(obj_word(b"obj"));
+        assert!(!obj_word(b"(upstream objects) Tj endobj"));
+        assert!(!obj_word(b"3 0 obj << >>"));
         // A character map with %%EOF in the middle, and the syntax of objects after it.
         let cmap = b"begincmap 1 beginbfchar <01> <0041> endbfchar endcmap\n%%EOF\n3 0 obj << >>\ntrailer << /Root 1 0 R >>\n";
         let mut objs = page(b"BT /F2 12 Tf 300 500 Td <01> Tj ET");

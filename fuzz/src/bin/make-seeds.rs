@@ -1530,6 +1530,14 @@ fn main() {
         seed.extend_from_slice(&case.pdf);
         write(&dir, "scrub", &case.name.replace('.', "_"), &seed);
     }
+    // What the target found before, so that every run starts from it: a font program that holds
+    // the word `obj` with no header that can be read.
+    write(
+        &dir,
+        "scrub",
+        "found_obj_word_in_font",
+        include_bytes!("../../../crates/engine/tests/fixtures/scrub/fuzz-obj-word.bin"),
+    );
 
     for (name, bytes) in &metadata_seeds {
         write(&dir, "metadata_check", &format!("{name}.pdf"), bytes);
