@@ -817,14 +817,14 @@ fn dictionaries_found_by_their_place_keep_only_their_keys() {
                 &[
                     (
                         10,
-                        v("<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Lock << /Type /SigFieldLock /Action /Include /Fields [(SecretLocked)] >> /SV 11 0 R /Rect [100 100 200 120] /P 3 0 R /AP << /N 12 0 R >> >>"),
+                        v("<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Lock << /Type /SigFieldLock /Action /Include /Fields [(Locked)] /AcmeNote (PrivateLockKey) >> /SV 11 0 R /Rect [100 100 200 120] /P 3 0 R /AP << /N 12 0 R >> >>"),
                     ),
-                    (11, v("<< /Type /SV /Reasons [(SecretReason)] >>")),
+                    (11, v("<< /Type /SV /Reasons [(Reason)] /AcmeNote (PrivateSeedKey) >>")),
                     (12, form("0 g 0 0 10 10 re f")),
                 ],
             ),
-            "Secret",
-            "(sig)",
+            "Private",
+            "(Reason)",
         ),
         (
             "a layer of no type in place",
@@ -872,6 +872,36 @@ fn dictionaries_found_by_their_place_keep_only_their_keys() {
         assert!(!text.contains(secret), "{name}: {text}");
         assert!(text.contains(kept), "{name}: {kept} is gone: {text}");
     }
+}
+
+/// The seed value and the lock of a signature field are what the author of the form asks of a
+/// signature, not what was typed: they stay with "what was typed or chosen" (cut to their lists),
+/// and go with "signature fields", with the field.
+#[test]
+fn a_seed_value_and_a_lock_go_with_the_signature_fields_only() {
+    let objs = doc(
+        " /AcroForm << /Fields [10 0 R] /SigFlags 3 >>",
+        " /Annots [10 0 R]",
+        TEXT,
+        &[
+            (
+                10,
+                v("<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Lock << /Type /SigFieldLock /Action /Include /Fields [(Locked)] >> /SV << /Type /SV /Reasons [(Reason)] >> /Rect [100 100 200 120] /P 3 0 R >>"),
+            ),
+        ],
+    );
+    let raw = file(&objs, "", false, &[]);
+    let text = String::from_utf8_lossy(&apply(&raw, &ScrubSet::FIELD_VALUES).unwrap()).into_owned();
+    assert!(text.contains("/SV") && text.contains("(Reason)"), "{text}");
+    assert!(
+        text.contains("/Lock") && text.contains("(Locked)"),
+        "{text}"
+    );
+    let text = String::from_utf8_lossy(&apply(&raw, &ScrubSet::SIGNATURES).unwrap()).into_owned();
+    assert!(
+        !text.contains("(Reason)") && !text.contains("(Locked)"),
+        "{text}"
+    );
 }
 
 /// The actions of a navigation node are actions like any other: with "scripts", a script goes.

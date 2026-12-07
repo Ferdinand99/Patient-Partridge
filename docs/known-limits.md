@@ -166,6 +166,8 @@ What it removes and how is in [redaction.md](redaction.md). Its edges:
 - *Counts.* The box counts what a person counts (entries of the document properties, bookmarks, named destinations, threads, thumbnails, attached files, comments, fields (a field with several widgets, such as a group of radio buttons, counts once), signature fields, multimedia); for XMP, the structure, page labels, private data and scripts it says only whether they are there. Earlier versions of the file are not counted: the engine reads the document as it is now, and any save drops them.
 - *Colour profiles of images.* An ICC profile in a JPEG stays when its header is that of a profile: it gives the colours. Its text tags (a description, a copyright) stay with it; they name the profile, not the document.
 - *Destinations of other files.* A go-to action into another file (`/GoToR`) keeps the name of its destination.
+- *Text that names an `.obj` file.* A stream whose data holds the word `obj` where no object header can be read (drawn text such as `(Export model.obj to Blender) Tj`, a Wavefront file name, a build folder `obj/`) is refused, by the removal and by any checked save: the check reads every such word in stream data as the start of an object and cannot place it. Text such as "objects" is not affected.
+- *Seed values and locks of signature fields.* "What was typed or chosen" keeps them (they are what the form asks of a signature); "Signature fields" removes them with the field. A field that keeps one is still not signed here (see [Signing with a certificate](#signing-with-a-certificate)).
 
 ## Quitting with unsaved changes
 

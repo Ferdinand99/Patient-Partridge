@@ -932,9 +932,13 @@ impl<'g> Scrubber<'g> {
                     self.takes(ScrubSet::RICH_TEXT) | self.takes(ScrubSet::FIELD_VALUES)
                 }
                 "V" | "DV" | "I" if field => self.takes(ScrubSet::FIELD_VALUES),
-                // The seed value of a signature field (what a signature made in it must be: its
-                // signers, reasons, certificates) and its lock (the fields it locks).
-                "SV" | "Lock" if field => self.takes(ScrubSet::FIELD_VALUES),
+                // The information of an article thread (its title, author, dates, producer): the
+                // document's properties for that thread. No other `/I` holds a dictionary.
+                "I" if g.resolve(v).is_dict() => self.takes(ScrubSet::INFO),
+                // The seed value (`/SV`) and the lock (`/Lock`) of a signature field are not what
+                // was typed or chosen: they are what the author of the form asks of a signature
+                // made in it. They stay, cut to their lists (below), and go with the field when
+                // the signature fields go.
                 "Opt" if field && button => self.takes(ScrubSet::FIELD_VALUES),
                 // An appearance that a free text comment that goes drew with as well.
                 "AP" if annot

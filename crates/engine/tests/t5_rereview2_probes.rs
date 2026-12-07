@@ -755,12 +755,23 @@ fn s05_field_tree_edge_cases() {
         ScrubSet::SIGNATURES,
         "SecretSeedName",
     ));
-    results.push(variant(
-        "s05h signature field with /Lock and /SV (field_values: refused or gone)",
-        &g,
-        ScrubSet::FIELD_VALUES,
-        "SecretSeedName",
-    ));
+    // h: with "what was typed or chosen" the seed value and the lock stay, in their roles: they
+    // are what the form asks of a signature, not what was typed (fix round 4, m3-E). The file is
+    // inside the profile and the save check is clean; "signature fields" (g) removes them.
+    match scrubbed2(&g, ScrubSet::FIELD_VALUES) {
+        Err(code) => println!("PROBE s05h: scrub refused ({code:?}) - fail closed"),
+        Ok((out, _, _)) => {
+            let profile = canon::problems(&out);
+            let save = short(&scan(&out, &held(ScrubSet::FIELD_VALUES)));
+            println!(
+                "PROBE s05h signature field with /Lock and /SV (field_values: kept in role): profile problems {}; save check {save}",
+                profile.len()
+            );
+            assert!(profile.is_empty(), "{profile:?}");
+            assert_eq!(save, "Clean");
+            assert!(contains(&out, b"/SV") && contains(&out, b"/Lock"));
+        }
+    }
     all_safe(results);
 }
 

@@ -945,7 +945,9 @@ fn form_rules(reader: &mut Reader<'_>, trailers: &[&Dict]) {
         let Some(node) = tree.node(n) else { continue };
         for d in form::FormGraph::dicts(&g, n) {
             if set.contains(ScrubSet::FIELD_VALUES) {
-                for key in [&b"V"[..], b"DV", b"RV", b"I", b"SV", b"Lock"] {
+                // Not `/SV` and `/Lock`: what a signature field asks of a signature stays with
+                // the field (it goes with the signature fields).
+                for key in [&b"V"[..], b"DV", b"RV", b"I"] {
                     if nonempty(d.get(key)) {
                         found += 1;
                     }
@@ -988,6 +990,18 @@ impl Reader<'_> {
                 None => !self.objstm_failed,
             },
             v => is_empty_direct(v),
+        }
+    }
+
+    /// Whether a value is a dictionary, or a reference to an object some copy of which is one.
+    fn is_dict(&self, value: &Obj) -> bool {
+        match value {
+            Obj::Dict(_) => true,
+            Obj::Ref(n, _) => self
+                .index
+                .get(n)
+                .is_some_and(|copies| copies.iter().any(|c| matches!(c, Obj::Dict(_)))),
+            _ => false,
         }
     }
 
@@ -1355,6 +1369,16 @@ impl Reader<'_> {
                 {
                     self.report.found(Place::Scrub, None);
                 }
+            }
+            // The information of an article thread goes with the document's properties (no `/I`
+            // but a thread's holds a dictionary).
+            if key.as_slice() == b"I"
+                && !field
+                && self.spec.scrub.contains(ScrubSet::INFO)
+                && self.is_dict(value)
+                && !self.is_empty(value)
+            {
+                self.report.found(Place::Scrub, None);
             }
             if let Some(part) = scrubbed_entry(dict, key) {
                 if self.spec.scrub.contains(part) && !self.is_empty(value) {
