@@ -1538,6 +1538,13 @@ fn main() {
         "found_obj_word_in_font",
         include_bytes!("../../../crates/engine/tests/fixtures/scrub/fuzz-obj-word.bin"),
     );
+    // A radio button whose off appearance names an object the file does not have.
+    write(
+        &dir,
+        "scrub",
+        "found_off_state_of_nothing",
+        include_bytes!("../../../crates/engine/tests/fixtures/scrub/fuzz-off-state.bin"),
+    );
 
     for (name, bytes) in &metadata_seeds {
         write(&dir, "metadata_check", &format!("{name}.pdf"), bytes);

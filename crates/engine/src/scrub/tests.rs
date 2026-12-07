@@ -936,3 +936,19 @@ fn a_dictionary_that_no_role_reads_refuses_the_scrub() {
         other => panic!("{other:?}"),
     }
 }
+
+/// Found by the fuzz target: a radio button whose off appearance names an object the file does not
+/// have. That entry is null and goes, so the state is not set to off (it would name an appearance
+/// that is not there), and a second scrub gives the same bytes.
+#[test]
+fn an_off_appearance_that_names_nothing_is_no_off_state() {
+    let data = include_bytes!("../../tests/fixtures/scrub/fuzz-off-state.bin");
+    let (head, file) = data.split_first_chunk::<4>().unwrap();
+    let set = ScrubSet::from_bits(u32::from_le_bytes(*head) & ScrubSet::ALL.bits()).unwrap();
+    let out = apply(file, &set).unwrap();
+    assert_eq!(
+        apply(&out, &set).unwrap(),
+        out,
+        "a second scrub changed the bytes"
+    );
+}

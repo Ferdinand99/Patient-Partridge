@@ -1012,10 +1012,15 @@ impl<'g> Scrubber<'g> {
                     && button
                     && !push_button =>
                 {
-                    // The state that shows the value: off, when the appearance has one.
+                    // The state that shows the value: off, when the appearance has one that the
+                    // rewrite keeps (an entry that names nothing is null, and goes).
+                    let kept = |v: &Obj| {
+                        !matches!(g.resolve(v), Obj::Null)
+                            && !matches!(v, Obj::Ref(n) if self.dropped.contains(n))
+                    };
                     let off = matches!(
                         g.get(g.get(whole, "AP"), "N"),
-                        Obj::Dict(states) if states.iter().any(|(s, _)| s == "Off")
+                        Obj::Dict(states) if states.iter().any(|(s, v)| s == "Off" && kept(v))
                     );
                     if !off {
                         continue;
