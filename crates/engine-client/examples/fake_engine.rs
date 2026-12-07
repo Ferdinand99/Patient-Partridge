@@ -536,6 +536,15 @@ fn main() {
                     message: "this stand-in has no form designer".into(),
                 },
             ),
+            // The picture tools have a stand-in of their own (fake_edit_engine).
+            RequestBody::Edit(_) => reply(
+                &mut output,
+                id,
+                ResponseBody::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: "this stand-in has no picture tools".into(),
+                },
+            ),
             RequestBody::Redact(_) => {
                 use partridge_protocol::{
                     Finding, NeedleKind, Place, RedactResponse, Unchecked, Verdict,

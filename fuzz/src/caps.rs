@@ -45,6 +45,7 @@ pub fn check_request_caps(request: &Request) {
         RequestBody::Author(request) => crate::author::check_author_request_caps(request),
         RequestBody::Sign(request) => crate::sign::check_sign_request_caps(request),
         RequestBody::Redact(request) => crate::redact::check_redact_request_caps(request),
+        RequestBody::Edit(request) => crate::edit::check_edit_request_caps(request),
         RequestBody::SetFormField { name, value, .. } => {
             assert!(
                 name.len() <= MAX_FORM_NAME,
@@ -144,6 +145,7 @@ pub fn check_response_caps(response: &Response) {
         ResponseBody::Author(response) => crate::author::check_author_response_caps(response),
         ResponseBody::Sign(response) => crate::sign::check_sign_response_caps(response),
         ResponseBody::Redact(response) => crate::redact::check_redact_response_caps(response),
+        ResponseBody::Edit(response) => crate::edit::check_edit_response_caps(response),
         ResponseBody::Closed
         | ResponseBody::DocInfo { .. }
         | ResponseBody::Progress { .. }

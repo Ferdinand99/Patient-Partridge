@@ -1147,6 +1147,9 @@ fn main() {
     // Signing with a certificate: messages, certificate files and files that PDFium wrote.
     partridge_fuzz::write_sign_seeds(&dir);
 
+    // The picture tools: messages for the decoders, JPEG files and scripts.
+    partridge_fuzz::write_edit_seeds(&dir);
+
     // Decoders: one valid message of every kind.
     for (name, request) in requests().into_iter().chain(author_requests()) {
         write(&dir, "protocol_request_decode", name, &request.encode());
