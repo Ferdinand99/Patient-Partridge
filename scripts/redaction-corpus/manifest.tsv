@@ -184,6 +184,7 @@ orphan-object.compressed	corpus	gone	clean	clean	clean	valid	ok	-
 orphan-in-update.plain	corpus	gone	clean	clean	clean	valid	ok	-
 linearized-damaged.plain	corpus	leak	clean	clean	clean	damaged	ok	text#0@read through its fonts;rule:text inside a redaction region
 encrypted.plain	corpus	leak	refuse	refuse	refuse	valid	ok	metadata#0;rule:/Metadata is present
+flatten-shared-resources.plain	corpus	leak	clean	clean	clean	valid	ok	text#0;image-sha256#0
 image-two-colours.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
 image-two-colours.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
 image-two-colours.objstm	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank

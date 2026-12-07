@@ -42,7 +42,7 @@
 //!   held to the column `scrub` of the manifest. A file the engine refuses to scrub (encrypted, or
 //!   holding what the check cannot read) is `refused`. CI runs this mode next to passthrough.
 //! - `flatten`: every page is made flat (`Redact(Flatten)` at 150 dpi in colour, with the regions of
-//!   the case burned into the images), then the hidden data is removed as in `scrub`, and the file
+//!   the case burned into the images; only the pages a case names in `Marks::flatten_pages`), then the hidden data is removed as in `scrub`, and the file
 //!   is saved with its self-check against every mark of the case and the scrub
 //!   (`Marks::flatten_marks`). The outputs are held to the column `flatten` of the manifest: the
 //!   verifier must give exit 0 with the needles and the regions. A file the engine refuses to
@@ -149,8 +149,14 @@ fn redact(
             // Made flat first: the pages' own images and annotations go with them, so a file whose
             // pages hold what the scrub alone refuses (an image in JPEG 2000, an unapplied
             // redaction annotation) can be scrubbed after.
+            // Every page, or those the case names (a case about what a page that stays keeps).
+            let only = &marks.flatten_pages;
             let spec = FlattenSpec {
-                pages: (0..pages as u32).collect(),
+                pages: if only.is_empty() {
+                    (0..pages as u32).collect()
+                } else {
+                    only.clone()
+                },
                 dpi: FLATTEN_DEFAULT_DPI,
                 gray: false,
                 burn: marks.check_spec().regions,
