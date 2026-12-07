@@ -141,14 +141,14 @@ jobs:
       - name: Check that fuzz/Cargo.lock is up to date
         working-directory: fuzz
         run: cargo metadata --locked --format-version 1 > /dev/null
-      # The engine target loads the PDFium build pinned in pdfium.lock.json. The download is
+      # The engine targets load the PDFium build pinned in pdfium.lock.json. The download is
       # checked against the pinned SHA-256 before it is unpacked.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        if: matrix.target == 'engine_open_render'
+        if: matrix.target == 'engine_open_render' || matrix.target == 'edit_image'
         with:
           node-version: 22
       - name: Fetch PDFium
-        if: matrix.target == 'engine_open_render'
+        if: matrix.target == 'engine_open_render' || matrix.target == 'edit_image'
         run: node scripts/fetch-pdfium.mjs
       - name: Fuzz ${{ matrix.target }} for ${{ env.SECONDS_PER_TARGET }} seconds
         working-directory: fuzz
