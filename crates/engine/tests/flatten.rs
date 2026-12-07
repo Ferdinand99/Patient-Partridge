@@ -204,8 +204,11 @@ fn what_was_on_a_flat_page_is_in_no_layer_of_the_file() {
     assert!(kit::text_in_file(&out, "/AcroForm"));
 }
 
+/// One widget that both pages list: the flat page drew it, so it is held to the page that stays
+/// (named as an annotation there), and taking the offer takes it out of the file, or both pages
+/// made flat take it with them.
 #[test]
-fn a_widget_that_a_page_which_stays_also_lists_stays() {
+fn a_widget_that_a_page_which_stays_also_lists_is_named_with_that_page() {
     let look = s(
         "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 3 0 R >> >>",
         b"/Tx BMC BT /F1 10 Tf 2 5 Td (Listed Twice) Tj ET EMC",
@@ -225,11 +228,41 @@ fn a_widget_that_a_page_which_stays_also_lists_stays() {
     let mut guard = engine();
     let e = &mut guard.0;
     let doc = open(e, &raw, None).unwrap();
-    flatten(e, doc, spec(vec![0])).unwrap();
+    match ask(
+        e,
+        RequestBody::Redact(RedactRequest::Flatten {
+            doc,
+            spec: spec(vec![0]),
+        }),
+    ) {
+        ResponseBody::Redact(RedactResponse::FlattenShared(s)) => {
+            assert_eq!((s.pages, s.annotation_pages), (vec![], vec![1]));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Nothing changed.
+    assert!(kit::text_in_file(&save_all(e, doc), "Listed Twice"));
+    // The offer: the widget goes with the flat page.
+    let report = flatten(
+        e,
+        doc,
+        FlattenSpec {
+            drop_shared: true,
+            ..spec(vec![0])
+        },
+    )
+    .unwrap();
+    assert_eq!(report.pages, 1);
     let out = save_all(e, doc);
     let _ = ask(e, RequestBody::Close { doc });
-    assert!(kit::text_in_file(&out, "Listed Twice"));
-    assert_eq!(String::from_utf8_lossy(&out).matches("/Widget").count(), 1);
+    assert!(!kit::text_in_file(&out, "Listed Twice"));
+    assert!(!String::from_utf8_lossy(&out).contains("/Widget"));
+    // Or both pages flat.
+    let doc = open(e, &raw, None).unwrap();
+    flatten(e, doc, spec(vec![0, 1])).unwrap();
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    assert!(!kit::text_in_file(&out, "Listed Twice"));
 }
 
 #[test]

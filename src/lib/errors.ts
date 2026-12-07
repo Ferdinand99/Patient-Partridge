@@ -109,6 +109,12 @@ export function describeError(error: AppErrorLike, fileName?: string): Described
         detail: `${file} holds something beside its pages that the check before saving does not read. Remove hidden data first, then turn the pages into images. No page was changed.`,
         action: "none",
       };
+    case "flatten_shared_document":
+      return {
+        title: "Something else holds what these pages draw",
+        detail: `Something in ${file} beside its pages and annotations (a bookmark, a named destination, a form field or a layer) holds what the pages to turn into images draw, so it would stay in the file. Remove hidden data first (bookmarks, destinations, form fields), then turn the pages into images. No page was changed.`,
+        action: "none",
+      };
     case "flatten_invalid":
       return {
         title: "The pages could not be turned into images",

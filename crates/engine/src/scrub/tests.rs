@@ -1499,3 +1499,506 @@ fn the_image_of_a_flat_page_must_be_whole() {
     // The image checked, and the image written.
     assert!(steps >= 2, "{steps}");
 }
+
+// ---- Pages made flat: what stays of what they drew (closed world, `gate::shared`).
+
+/// Page 0 (made flat) and page 1 (stays), each with its resources (`res0`, `res1`), content
+/// (`c0`, `c1`) and more keys (`p0`, `p1`); page 1's `/Contents` is `contents1`. The form 31 draws
+/// [`ONLY_FLAT`].
+#[allow(clippy::too_many_arguments)]
+fn flat_case(
+    catalog: &str,
+    res0: &str,
+    p0: &str,
+    c0: &[u8],
+    res1: &str,
+    p1: &str,
+    contents1: &str,
+    c1: &[u8],
+    extra: &[(u32, partridge_testkit::scrub::O)],
+) -> Vec<u8> {
+    let mut objs = vec![
+        (1, v(&format!("<< /Type /Catalog /Pages 2 0 R{catalog} >>"))),
+        (2, v("<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>")),
+        (3, v(FONT)),
+        (
+            4,
+            v(&format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << {res0} >> /Contents 5 0 R{p0} >>")),
+        ),
+        (5, s("", c0)),
+        (
+            6,
+            v(&format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << {res1} >> /Contents {contents1}{p1} >>")),
+        ),
+        (7, s("", c1)),
+        (
+            31,
+            s(
+                "/Type /XObject /Subtype /Form /BBox [0 0 300 50] /Resources << /Font << /F1 3 0 R >> >>",
+                format!("BT /F1 14 Tf 5 20 Td ({ONLY_FLAT}) Tj ET").as_bytes(),
+            ),
+        ),
+    ];
+    objs.extend(extra.iter().cloned());
+    file(&objs, "", false, &[])
+}
+
+/// What `gate::shared` finds when page 0 of `raw` is made flat.
+fn shared_of(raw: &[u8]) -> gate::Shared {
+    let flats = [flat0()];
+    let src = read::read(raw).unwrap();
+    let g = keys::Graph::load(&src).unwrap();
+    let mut s = keys::Scrubber::with_flats(&g, ScrubSet::REQUIRED, &flats);
+    s.read_usage(&src);
+    s.run().unwrap();
+    gate::shared(&src, &g, &s, write::info_object(&g, &s, ScrubSet::REQUIRED))
+}
+
+const F1: &str = "/Font << /F1 3 0 R >>";
+const DRAWS_FORM: &str = "/Font << /F1 3 0 R >> /XObject << /FmS 31 0 R >>";
+const FORM_ON_0: &[u8] = b"q 1 0 0 1 50 200 cm /FmS Do Q";
+
+/// A case of what stays: its name, its file, the pages and annotation pages named, and whether the
+/// document holds it.
+type HeldCase = (&'static str, Vec<u8>, Vec<u32>, Vec<u32>, bool);
+
+/// Whatever way a page or an annotation that stays reaches what the flat page drew, it is named;
+/// what only the document reaches refuses plainly.
+#[test]
+fn what_stays_of_a_flat_page_is_held_to_the_pages_and_annotations_that_keep_it() {
+    let widget = |n: u32, extra: &str, ap: &str| {
+        (
+            n,
+            v(&format!("<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (b{n}) /Rect [40 40 140 60]{extra} /AP << /N {ap} >> >>")),
+        )
+    };
+    let look = (
+        25,
+        s(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 20]",
+            b"0 0 1 rg 0 0 10 10 re f",
+        ),
+    );
+    let gs = |n: u32| format!("/Font << /F1 3 0 R >> /ExtGState << /G{n} {n} 0 R >>");
+    let image = |n: u32, mask: &str| {
+        (
+            n,
+            s(
+                &format!("/Type /XObject /Subtype /Image /Width 16 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8{mask}"),
+                &[9u8; 16],
+            ),
+        )
+    };
+    let mask = (
+        45,
+        s(
+            "/Type /XObject /Subtype /Image /Width 16 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            ONLY_FLAT.as_bytes(),
+        ),
+    );
+    let t3 = |procs: &str| {
+        (
+            46,
+            v(&format!("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 300 50] /FontMatrix [1 0 0 1 0 0] /CharProcs << {procs} >> /Encoding << /Type /Encoding /Differences [97 /a /b] >> /FirstChar 97 /LastChar 98 /Widths [300 10] /Resources << /XObject << /FmS 31 0 R >> >> >>")),
+        )
+    };
+    let fields = |n: u32| format!(" /AcroForm << /Fields [{n} 0 R] >>");
+    // (name, file, pages, annotation pages, document)
+    let cases: Vec<HeldCase> = vec![
+        (
+            "the group of a soft mask in a graphics state both pages use",
+            flat_case(
+                "",
+                &gs(41),
+                "",
+                b"/G41 gs 0 0 9 9 re f",
+                &gs(41),
+                "",
+                "7 0 R",
+                b"/G41 gs 0 0 9 9 re f",
+                &[(
+                    41,
+                    v("<< /Type /ExtGState /SMask << /S /Luminosity /G 31 0 R >> >>"),
+                )],
+            ),
+            vec![1],
+            vec![],
+            false,
+        ),
+        (
+            "the soft mask of two images",
+            flat_case(
+                "",
+                "/XObject << /I1 43 0 R >>",
+                "",
+                b"/I1 Do",
+                "/XObject << /I2 44 0 R >>",
+                "",
+                "7 0 R",
+                b"/I2 Do",
+                &[
+                    image(43, " /SMask 45 0 R"),
+                    image(44, " /SMask 45 0 R"),
+                    mask.clone(),
+                ],
+            ),
+            vec![1],
+            vec![],
+            false,
+        ),
+        (
+            "the stencil mask of two images",
+            flat_case(
+                "",
+                "/XObject << /I1 43 0 R >>",
+                "",
+                b"/I1 Do",
+                "/XObject << /I2 44 0 R >>",
+                "",
+                "7 0 R",
+                b"/I2 Do",
+                &[
+                    image(43, " /Mask 45 0 R"),
+                    image(44, " /Mask 45 0 R"),
+                    mask.clone(),
+                ],
+            ),
+            vec![1],
+            vec![],
+            false,
+        ),
+        (
+            "the content of page 0 merged into page 1's",
+            flat_case(
+                "",
+                DRAWS_FORM,
+                "",
+                FORM_ON_0,
+                F1,
+                "",
+                "[5 0 R 7 0 R]",
+                b"",
+                &[],
+            ),
+            vec![1],
+            vec![],
+            false,
+        ),
+        (
+            "a glyph of a Type 3 font both pages use",
+            flat_case(
+                "",
+                "/Font << /T3 46 0 R >>",
+                "",
+                b"BT /T3 1 Tf (a) Tj ET",
+                "/Font << /T3 46 0 R >>",
+                "",
+                "7 0 R",
+                b"BT /T3 1 Tf (b) Tj ET",
+                &[
+                    t3("/a 47 0 R /b 48 0 R"),
+                    (47, s("", b"300 0 0 0 300 50 d1 /FmS Do")),
+                    (48, s("", b"10 0 0 0 10 10 d1 0 0 10 10 re f")),
+                ],
+            ),
+            vec![1],
+            vec![],
+            false,
+        ),
+        (
+            "the rollover icon of a button on page 1",
+            flat_case(
+                &fields(24),
+                DRAWS_FORM,
+                "",
+                FORM_ON_0,
+                F1,
+                " /Annots [24 0 R]",
+                "7 0 R",
+                b"",
+                &[
+                    widget(24, " /P 6 0 R /MK << /RI 31 0 R >>", "25 0 R"),
+                    look.clone(),
+                ],
+            ),
+            vec![],
+            vec![1],
+            false,
+        ),
+        (
+            "a widget in no page's list, on page 1 by /P",
+            flat_case(
+                &fields(24),
+                DRAWS_FORM,
+                "",
+                FORM_ON_0,
+                F1,
+                "",
+                "7 0 R",
+                b"",
+                &[widget(24, " /P 6 0 R", "31 0 R")],
+            ),
+            vec![],
+            vec![1],
+            false,
+        ),
+        (
+            "a widget in no page's list and on no page",
+            flat_case(
+                &fields(24),
+                DRAWS_FORM,
+                "",
+                FORM_ON_0,
+                F1,
+                "",
+                "7 0 R",
+                b"",
+                &[widget(24, "", "31 0 R")],
+            ),
+            vec![],
+            vec![],
+            true,
+        ),
+        (
+            "a widget both pages list",
+            flat_case(
+                &fields(24),
+                F1,
+                " /Annots [24 0 R]",
+                b"",
+                F1,
+                " /Annots [24 0 R]",
+                "7 0 R",
+                b"",
+                &[widget(24, "", "25 0 R"), look.clone()],
+            ),
+            vec![],
+            vec![1],
+            false,
+        ),
+        (
+            "the form named only by the /P of an annotation that stays (a way back holds nothing)",
+            flat_case(
+                "",
+                DRAWS_FORM,
+                "",
+                FORM_ON_0,
+                F1,
+                " /Annots [26 0 R]",
+                "7 0 R",
+                b"",
+                &[(
+                    26,
+                    v("<< /Type /Annot /Subtype /Square /Rect [0 0 9 9] /P 31 0 R >>"),
+                )],
+            ),
+            vec![],
+            vec![],
+            true,
+        ),
+        (
+            "an outline item that names the form",
+            flat_case(
+                " /Outlines 60 0 R",
+                DRAWS_FORM,
+                "",
+                FORM_ON_0,
+                F1,
+                "",
+                "7 0 R",
+                b"",
+                &[
+                    (
+                        60,
+                        v("<< /Type /Outlines /First 61 0 R /Last 61 0 R /Count 1 >>"),
+                    ),
+                    (61, v("<< /Title (x) /Parent 60 0 R /Dest [31 0 R /Fit] >>")),
+                ],
+            ),
+            vec![],
+            vec![],
+            true,
+        ),
+    ];
+    for (name, raw, pages, annotation_pages, document) in cases {
+        assert!(partridge_testkit::text_in_file(&raw, ONLY_FLAT), "{name}");
+        let found = shared_of(&raw);
+        assert_eq!(
+            (found.pages, found.annotation_pages, found.document),
+            (pages, annotation_pages, document),
+            "{name}"
+        );
+    }
+}
+
+/// What a flat page shares with every page and draws nothing of its own is not held to anyone:
+/// fonts that are not Type 3 (and what they name, also written in place), graphics states without
+/// a drawing, colour spaces, layers (named by `/Properties` or by `/OC`), `/ProcSet`, groups, the
+/// beads of a thread, a resource the flat page (or a form it draws) names but does not use, a Type 3 font's dictionary alone, and a field whose widgets each have their own
+/// look.
+#[test]
+fn what_every_page_shares_and_draws_nothing_of_is_held_to_no_one() {
+    let res = |xobjects: &str| {
+        format!("/Font << /F1 3 0 R /F2 49 0 R /F3 << /Type /Font /Subtype /TrueType /BaseFont /Embedded /FontDescriptor 50 0 R >> >> /ExtGState << /G1 41 0 R >> /ColorSpace << /C1 42 0 R >> /Properties << /L1 43 0 R >> /ProcSet 44 0 R /XObject << {xobjects} >>")
+    };
+    let ops = |draws: &str| {
+        format!("/G1 gs /C1 cs 1 sc 0 0 9 9 re f /OC /L1 BDC 0 0 1 1 re f EMC BT /F1 9 Tf (x) Tj /F2 9 Tf (y) Tj /F3 9 Tf (z) Tj ET {draws}")
+    };
+    let image = |oc: &str| {
+        s(
+            &format!("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8{oc}"),
+            &[7],
+        )
+    };
+    let common = |n: u32| -> Vec<(u32, partridge_testkit::scrub::O)> {
+        vec![
+            (41, v("<< /Type /ExtGState /CA 0.5 /ca 0.5 >>")),
+            (42, v("[/ICCBased 45 0 R]")),
+            (45, s("/N 1", b"profile bytes")),
+            (43, v("<< /Type /OCG /Name (Layer) >>")),
+            (44, v("[/PDF /Text]")),
+            (46, v("<< /S /Transparency /CS 42 0 R >>")),
+            (
+                49,
+                v("<< /Type /Font /Subtype /TrueType /BaseFont /Embedded /FontDescriptor 50 0 R >>"),
+            ),
+            (
+                50,
+                v("<< /Type /FontDescriptor /FontName /Embedded /Flags 32 /FontFile2 51 0 R >>"),
+            ),
+            (51, s("", &[0u8, 1, 0, 0])),
+            (52 + n, v("<< /T 60 0 R /P 4 0 R /N 53 0 R /V 53 0 R /R [0 0 9 9] >>")),
+            // An image of each page in the layer; a form of page 0 whose resources name the
+            // image only page 1 draws (its content does not).
+            (54, image(" /OC 43 0 R")),
+            (55, image(" /OC 43 0 R")),
+            (
+                56,
+                s(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources << /XObject << /Im 57 0 R >> >>",
+                    b"0 g 0 0 1 1 re f",
+                ),
+            ),
+            (57, image("")),
+        ]
+    };
+    let mut extra = common(0);
+    extra.extend([
+        (
+            53,
+            v("<< /T 60 0 R /P 6 0 R /N 52 0 R /V 52 0 R /R [0 0 9 9] >>"),
+        ),
+        (60, v("<< /Type /Thread /F 52 0 R >>")),
+    ]);
+    let catalog = " /OCProperties << /OCGs [43 0 R] /D << /Order [43 0 R] >> >> /Threads [60 0 R]";
+    let raw = flat_case(
+        catalog,
+        &res("/I 54 0 R /Fm 56 0 R"),
+        " /Group 46 0 R /B [52 0 R]",
+        ops("/I Do /Fm Do").as_bytes(),
+        &res("/I 55 0 R /Im 57 0 R"),
+        " /Group 46 0 R /B [53 0 R]",
+        "7 0 R",
+        ops("/I Do /Im Do").as_bytes(),
+        &extra,
+    );
+    assert!(shared_of(&raw).is_empty(), "{:?}", shared_of(&raw));
+    // A resource the flat page names but does not draw, which page 1 draws.
+    let raw = flat_case(
+        "",
+        DRAWS_FORM,
+        "",
+        b"BT /F1 9 Tf (x) Tj ET",
+        DRAWS_FORM,
+        "",
+        "7 0 R",
+        FORM_ON_0,
+        &[],
+    );
+    assert!(shared_of(&raw).is_empty(), "{:?}", shared_of(&raw));
+    // A Type 3 font both pages use whose glyphs are no objects of their own: its dictionary alone.
+    let raw = flat_case(
+        "",
+        "/Font << /T3 46 0 R >>",
+        "",
+        b"BT /T3 1 Tf (a) Tj ET",
+        "/Font << /T3 46 0 R >>",
+        "",
+        "7 0 R",
+        b"BT /T3 1 Tf (a) Tj ET",
+        &[(
+            46,
+            v("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /CharProcs << >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1] >>"),
+        )],
+    );
+    assert!(shared_of(&raw).is_empty(), "{:?}", shared_of(&raw));
+    // One field, a widget on each page with a look of its own: the way up to the field and down
+    // to the other widget is no drawing of the flat page.
+    let raw = flat_case(
+        " /AcroForm << /Fields [20 0 R] >>",
+        F1,
+        " /Annots [21 0 R]",
+        b"",
+        F1,
+        " /Annots [22 0 R]",
+        "7 0 R",
+        b"",
+        &[
+            (20, v("<< /FT /Tx /T (both) /V (Shared) /Kids [21 0 R 22 0 R] >>")),
+            (
+                21,
+                v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [0 0 9 9] /P 4 0 R /AP << /N 31 0 R >> >>"),
+            ),
+            (
+                22,
+                v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [0 0 9 9] /P 6 0 R /AP << /N 23 0 R >> >>"),
+            ),
+            (23, s("/Type /XObject /Subtype /Form /BBox [0 0 9 9]", b"0 g 0 0 9 9 re f")),
+        ],
+    );
+    assert!(shared_of(&raw).is_empty(), "{:?}", shared_of(&raw));
+}
+
+/// The answers of a flatten: named pages or annotations refuse it with the offer, taking the offer
+/// for annotations writes the file without them, and what the document holds refuses it plainly.
+#[test]
+fn a_flatten_refuses_what_stays_of_its_pages_and_takes_the_annotations_on_the_offer() {
+    let widget = |p: &str| {
+        flat_case(
+            " /AcroForm << /Fields [24 0 R] >>",
+            DRAWS_FORM,
+            "",
+            FORM_ON_0,
+            F1,
+            "",
+            "7 0 R",
+            KEPT_PAGE,
+            &[(
+                24,
+                v(&format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (u) /Rect [0 0 9 9]{p} /AP << /N 31 0 R >> >>")),
+            )],
+        )
+    };
+    let run = |raw: &[u8], drop: bool| {
+        apply_flat_with(raw, ScrubSet::REQUIRED, &[flat0()], None, drop, &mut |_| {})
+    };
+    assert_eq!(
+        run(&widget(" /P 6 0 R"), false).err(),
+        Some(ScrubError::Shared {
+            pages: vec![],
+            annotation_pages: vec![1]
+        })
+    );
+    let (out, _, drops) = run(&widget(" /P 6 0 R"), true).unwrap();
+    assert_eq!(drops.shared, 1);
+    assert!(!partridge_testkit::text_in_file(&out, ONLY_FLAT));
+    assert!(partridge_testkit::text_in_file(&out, "Kept page"));
+    assert_eq!(
+        run(&widget(""), true).err(),
+        Some(ScrubError::SharedDocument)
+    );
+    assert_eq!(
+        ScrubError::SharedDocument.into_failure().0,
+        partridge_protocol::ErrorCode::FlattenSharedDocument
+    );
+}

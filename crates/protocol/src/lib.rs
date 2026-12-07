@@ -325,6 +325,10 @@ pub enum ErrorCode {
     /// A page of a flat copy has a size of its user space unit (`/UserUnit`) that is not a number
     /// from 0.01 to 75 000 (readers take such a page in sizes of their own), so no copy was made.
     FlattenUserUnit = 106,
+    /// Something of the document beside its pages and annotations (an outline, a named destination,
+    /// a node of the form, the catalog) holds what the pages to make flat drew: it could be neither
+    /// made flat nor taken out with them, so nothing was made flat.
+    FlattenSharedDocument = 107,
 }
 
 impl ErrorCode {
@@ -376,6 +380,7 @@ impl ErrorCode {
             104 => ErrorCode::FlattenFailed,
             105 => ErrorCode::FlattenNeedsScrub,
             106 => ErrorCode::FlattenUserUnit,
+            107 => ErrorCode::FlattenSharedDocument,
             _ => return None,
         })
     }
@@ -429,6 +434,7 @@ impl ErrorCode {
             ErrorCode::FlattenFailed => "flatten_failed",
             ErrorCode::FlattenNeedsScrub => "flatten_needs_scrub",
             ErrorCode::FlattenUserUnit => "flatten_user_unit",
+            ErrorCode::FlattenSharedDocument => "flatten_shared_document",
         }
     }
 }

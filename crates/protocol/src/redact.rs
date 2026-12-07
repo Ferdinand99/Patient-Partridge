@@ -698,20 +698,22 @@ pub struct FlattenSpec {
     /// meets it grown by 1 pt. In grey, a box's colour must be a grey.
     pub burn: Vec<CheckRegion>,
     pub into_new: bool,
-    /// Take out, with the pages, the annotations of other pages whose appearance draws what the
-    /// pages drew (the answer [`RedactResponse::FlattenShared`] names their pages).
+    /// Take out, with the pages, the annotations that stay and hold what the pages drew (the answer
+    /// [`RedactResponse::FlattenShared`] names their pages).
     pub drop_shared: bool,
 }
 
-/// Why pages were not made flat: pages that stay, or annotations on them, draw what the pages to
-/// make flat drew (a content stream, a form, an image or a pattern), whether they show it or not.
+/// Why pages were not made flat: pages that stay, or annotations that stay, hold what the pages to
+/// make flat drew (a content stream, a form, an image or its mask, a pattern, a glyph of a Type 3
+/// font, an annotation or its appearance), whether they show it or not.
 /// Making those pages flat too (`pages`), or taking those annotations out
 /// ([`FlattenSpec::drop_shared`], `annotation_pages`), lets the flatten go. Nothing was changed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FlattenShared {
-    /// The pages (from 0, in order) whose content draws it.
+    /// The pages (from 0, in order) that hold it.
     pub pages: Vec<u32>,
-    /// The pages (from 0, in order) with an annotation whose appearance draws it.
+    /// The pages (from 0, in order) of the annotations that hold it (a page that lists one, or the
+    /// page its `/P` names).
     pub annotation_pages: Vec<u32>,
 }
 

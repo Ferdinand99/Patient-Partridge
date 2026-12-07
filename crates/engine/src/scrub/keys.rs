@@ -1712,7 +1712,7 @@ fn type3_glyphs(g: &Graph, v: &Obj, depth: usize, out: &mut Vec<u32>) {
 }
 
 /// What a page made flat keeps of its own dictionary.
-const FLAT_PAGE_KEYS: [&str; 9] = [
+pub(super) const FLAT_PAGE_KEYS: [&str; 9] = [
     "Type", "Parent", "MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox", "Rotate", "UserUnit",
 ];
 

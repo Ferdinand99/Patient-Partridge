@@ -52,13 +52,18 @@ pub enum ScrubError {
     Unchecked(Vec<String>),
     /// The result would be bigger than a save may be.
     TooLarge,
-    /// Pages are made flat, and pages that stay (from 0), or annotations on pages that stay, draw
-    /// what they drew (see `gate::shared`): the flatten is refused, so that they are made flat too
-    /// or taken out, never kept with it.
+    /// Pages are made flat, and pages that stay (from 0), or annotations that stay (by their
+    /// pages), hold what they drew (see `gate::shared`): the flatten is refused, so that they are
+    /// made flat too or taken out, never kept with it.
     Shared {
         pages: Vec<u32>,
         annotation_pages: Vec<u32>,
     },
+    /// Pages are made flat, and something that is neither a page nor an annotation that stays (an
+    /// outline, a named destination, a node of the form, the catalog) holds what they drew (see
+    /// `gate::shared`): it can be neither made flat nor taken out with them, so the flatten is
+    /// refused.
+    SharedDocument,
 }
 
 impl ScrubError {
@@ -85,6 +90,11 @@ impl ScrubError {
             ScrubError::Shared { .. } => (
                 ErrorCode::FlattenFailed,
                 "pages that stay draw what the pages to make flat drew, so nothing was changed"
+                    .to_string(),
+            ),
+            ScrubError::SharedDocument => (
+                ErrorCode::FlattenSharedDocument,
+                "something of the document beside its pages and annotations (a bookmark, a named destination, a form field, a layer) holds what the pages to make flat drew, so it would stay in the file; nothing was changed"
                     .to_string(),
             ),
         }
@@ -242,10 +252,11 @@ pub fn apply_flat(
     flat_inner(bytes, set, flats, pages, false, progress, None)
 }
 
-/// [`apply_flat`]. Pages that stay and draw what the flat pages drew (their content streams, or a
-/// form, an image or a pattern their content draws; shown or not) refuse it
-/// ([`ScrubError::Shared`], naming them), and so do annotations on such pages whose appearance
-/// draws it, unless `drop_shared` takes those annotations out with the flat pages.
+/// [`apply_flat`]. Anything the flat pages drew (but fonts that are not Type 3) that is still to be
+/// written refuses it: held by pages that stay (shown or not) or annotations that stay (hidden or
+/// not, listed by a page or not), it is refused naming them ([`ScrubError::Shared`]), unless
+/// `drop_shared` takes those annotations out with the flat pages; held by anything else, it is
+/// refused plainly ([`ScrubError::SharedDocument`]). See `gate::shared`.
 pub fn apply_flat_with(
     bytes: &[u8],
     set: ScrubSet,
@@ -259,7 +270,8 @@ pub fn apply_flat_with(
 
 /// What the last check of [`apply_flat`] finds, without refusing: the objects of the input that
 /// only the flat pages used and that would be written (empty when the write is sound). For the fuzz
-/// target and the tests, which hold the rules of the scrub to that check.
+/// target and the tests, which hold the rules of the scrub to that check: what pages that stay
+/// share with the flat pages ([`ScrubError::Shared`]) does not refuse it.
 pub fn flat_leftovers(
     bytes: &[u8],
     set: ScrubSet,
@@ -315,16 +327,20 @@ fn flat_inner(
         s.read_usage(&src);
     }
     s.run()?;
-    if !flats.is_empty() {
-        // What pages that stay draw of what the flat pages drew: refused, never kept with them.
-        let mut shared = gate::shared(&src, &g, &s);
-        if drop_shared && !shared.annotations.is_empty() {
-            // The annotations that draw it go with the flat pages: the scrub again, without them.
+    // What stays of what the flat pages drew: refused, never kept with them. (Not when only the
+    // last check's findings are asked for: the rules are held to that check on every file.)
+    if !flats.is_empty() && leftovers_found.is_none() {
+        let mut shared = gate::shared(&src, &g, &s, write::info_object(&g, &s, set));
+        if drop_shared && !shared.document && !shared.annotations.is_empty() {
+            // The annotations that hold it go with the flat pages: the scrub again, without them.
             s = keys::Scrubber::with_flats(&g, set, flats);
             s.also_drop(&shared.annotations);
             s.read_usage(&src);
             s.run()?;
-            shared = gate::shared(&src, &g, &s);
+            shared = gate::shared(&src, &g, &s, write::info_object(&g, &s, set));
+        }
+        if shared.document {
+            return Err(ScrubError::SharedDocument);
         }
         if !shared.is_empty() {
             return Err(ScrubError::Shared {

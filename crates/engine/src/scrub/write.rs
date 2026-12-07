@@ -90,6 +90,16 @@ fn collect_refs(v: &Obj, out: &mut Vec<u32>) {
     }
 }
 
+/// The document information that is written (an object of its own), if any.
+pub(super) fn info_object(g: &Graph, s: &Scrubber<'_>, set: ScrubSet) -> Option<u32> {
+    match g.trailer.get("Info") {
+        Some(Obj::Ref(n)) if !set.contains(ScrubSet::INFO) && kept(s, *n) => {
+            s.out.get(n).filter(|v| v.is_dict()).map(|_| *n)
+        }
+        _ => None,
+    }
+}
+
 /// Writes the scrubbed document. With pages made flat, what is to be written is held to the last
 /// check of a flatten first (see `gate`): when `leftovers` is given, what that check finds is put
 /// there instead of refusing the write.
@@ -101,12 +111,7 @@ pub fn write(
     progress: &mut dyn FnMut(u32),
     leftovers: Option<&mut Vec<u32>>,
 ) -> Result<Written, ScrubError> {
-    let info = match g.trailer.get("Info") {
-        Some(Obj::Ref(n)) if !set.contains(ScrubSet::INFO) && kept(s, *n) => {
-            s.out.get(n).filter(|v| v.is_dict()).map(|_| *n)
-        }
-        _ => None,
-    };
+    let info = info_object(g, s, set);
     let mut w = Writer {
         src,
         g,
