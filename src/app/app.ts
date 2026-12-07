@@ -3,7 +3,7 @@
 // storage) comes in through `AppDeps`, so tests can run the whole flow with fakes.
 
 import type { CertSignApi, OpenedDocument, OutlineEntry, SavedFile, SavedPosition, ScrubApi } from "../lib/api";
-import { askScrub, scrubSummary } from "./scrubdialog";
+import { askScrub, scrubSummary, STAYS_ACTIVE } from "./scrubdialog";
 import { CERT_WORDS, type SignedFile } from "../lib/certsign";
 import type { SignaturesInfo, StaleReason } from "../lib/signatures";
 import { PALETTE, PEN_WIDTHS, type Annotation, type Tool } from "../lib/annotations";
@@ -195,6 +195,12 @@ interface Tab {
    * until the file is opened again, because any change would break the signature.
    */
   signedHere: boolean;
+  /**
+   * True once hidden data was removed from the document: until it is closed every save removes the
+   * same kinds again (the engine and the check of the save hold them), which a line under the
+   * toolbar says.
+   */
+  scrubbed: boolean;
 }
 
 /**
@@ -1090,6 +1096,7 @@ export class App {
       fontsTold: false,
       pinAsked: false,
       signedHere: false,
+      scrubbed: false,
     };
     tab.view = new DocumentView(
       { doc: opened.doc, pages: opened.pages },
@@ -2340,11 +2347,13 @@ export class App {
     if (!active) {
       this.pageInput.value = "";
       this.pageTotal.textContent = "";
+      this.syncScrubLine();
       this.drawTitle();
       this.buildZoomOptions(null);
       return;
     }
     this.pageTotal.textContent = `/ ${active.view.pageCount}`;
+    this.syncScrubLine();
     this.drawTitle();
     this.showZoom(active.view.zoomValue, active.view.zoomMode);
     this.showCurrentPage();
@@ -2396,6 +2405,16 @@ export class App {
 
   private scrubOpen = false;
 
+  /** The line under the toolbar that says that hidden-data removal stays active for the document in front. */
+  private syncScrubLine(): void {
+    const line = this.root.getElementById("scrub-line");
+    if (!line) return;
+    const on = this.active?.scrubbed ?? false;
+    line.hidden = !on;
+    const text = this.root.getElementById("scrub-text");
+    if (text && on) text.textContent = `Hidden data was removed from this document. ${STAYS_ACTIVE}`;
+  }
+
   /**
    * Removes hidden data from the document in front ("Fjern skjulte data"): the engine counts what
    * the document holds, the person ticks what goes, and the engine takes it out in one rewrite of
@@ -2441,6 +2460,8 @@ export class App {
       // The engine loaded the document anew: a step back would bring the data back.
       tab.history.reset();
       tab.history.markUnsaved();
+      tab.scrubbed = true;
+      this.syncScrubLine();
       this.applyPages(tab.doc, tab.sidebarDoc.pages);
       this.announce(scrubSummary(report));
       await showNotice(this.noticeLayer, {

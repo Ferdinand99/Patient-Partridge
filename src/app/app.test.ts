@@ -4065,6 +4065,10 @@ describe("App: removing hidden data", () => {
     await flush();
     // Changed, and the change before it cannot be taken back.
     expect(saveButton().disabled).toBe(false);
+    // A line says that the removal stays active until the document is closed.
+    const line = document.getElementById("scrub-line") as HTMLElement;
+    expect(line.hidden).toBe(false);
+    expect(line.textContent).toMatch(/every save removes the chosen kinds again/);
     key("z", { ctrlKey: true });
     await flush();
     expect(undo).not.toHaveBeenCalled();

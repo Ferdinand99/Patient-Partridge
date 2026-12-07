@@ -374,3 +374,55 @@ fn font_programs_marked_as_streams_are_inside_the_profile_once_scrubbed() {
     );
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Every place of the scrub (the cases of `partridge_testkit::scrub`), in every way a file can hold
+/// it: in the clear, compressed, in an update, only in a revision an update replaced, and with
+/// object streams and a cross-reference stream. Through the engine: the secret is gone from the
+/// saved file, the file is inside the profile, and the check a scrub-only session makes at the save
+/// is clean.
+#[test]
+fn every_place_in_every_variant_is_gone_through_the_engine() {
+    use partridge_testkit::scrub::{cases, engine_variants};
+    let mut wrong = Vec::new();
+    let mut runs = 0;
+    for c in cases() {
+        let held = CheckSpec {
+            scrub: c.place.union(ScrubSet::REQUIRED),
+            ..CheckSpec::default()
+        };
+        let secret = CheckSpec {
+            needles: vec![Needle::text(NeedleKind::Metadata, c.needle)],
+            ..CheckSpec::default()
+        };
+        for (variant, bytes) in engine_variants(&c) {
+            runs += 1;
+            let at = format!("{} ({variant})", c.name);
+            if scan(&bytes, &secret).is_clean() {
+                wrong.push(format!("{at}: the input does not hold its secret"));
+                continue;
+            }
+            let out = match scrubbed(&bytes, c.place) {
+                Ok(out) => out,
+                Err(code) => {
+                    wrong.push(format!("{at}: refused ({code:?})"));
+                    continue;
+                }
+            };
+            let problems = canon::problems(&out);
+            let gone = scan(&out, &secret);
+            let save = scan(&out, &held);
+            let full = full_check(&out, secret.clone());
+            println!(
+                "MATRIX {at}: profile={} secret={gone:?} save={save:?} full={full:?}",
+                problems.len()
+            );
+            if !problems.is_empty() || !gone.is_clean() || !save.is_clean() || !full.is_clean() {
+                wrong.push(format!(
+                    "{at}: profile={problems:?} secret={gone:?} save={save:?} full={full:?}"
+                ));
+            }
+        }
+    }
+    assert!(runs >= 120, "only {runs} runs");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

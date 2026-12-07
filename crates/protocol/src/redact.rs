@@ -728,7 +728,7 @@ fn region_is_valid(r: &CheckRegion) -> bool {
 }
 
 fn get_spec(r: &mut Reader<'_>) -> Result<CheckSpec, ProtocolError> {
-    let scrub = ScrubSet::from_bits(r.u32()?).ok_or(ProtocolError::InvalidLength)?;
+    let scrub = scrub_set(r.u32()?)?;
     let count = r.u32()? as usize;
     if count > MAX_NEEDLES || count > r.remaining() / NEEDLE_MIN {
         return Err(ProtocolError::InvalidLength);
@@ -778,6 +778,13 @@ fn get_spec(r: &mut Reader<'_>) -> Result<CheckSpec, ProtocolError> {
         return Err(ProtocolError::InvalidLength);
     }
     Ok(spec)
+}
+
+/// The set of these bits; a bit that is no place is an unknown value (its number).
+fn scrub_set(bits: u32) -> Result<ScrubSet, ProtocolError> {
+    ScrubSet::from_bits(bits).ok_or(ProtocolError::UnknownValue(
+        (bits & !ScrubSet::ALL.bits()).trailing_zeros() as u8,
+    ))
 }
 
 fn put_report(out: &mut Vec<u8>, report: &ScrubReport) {
@@ -930,7 +937,7 @@ impl RedactRequest {
             TAG_SURVEY => RedactRequest::Survey { doc: r.u32()? },
             TAG_SCRUB => RedactRequest::Scrub {
                 doc: r.u32()?,
-                set: ScrubSet::from_bits(r.u32()?).ok_or(ProtocolError::InvalidLength)?,
+                set: scrub_set(r.u32()?)?,
             },
             other => return Err(ProtocolError::UnknownTag(other)),
         })

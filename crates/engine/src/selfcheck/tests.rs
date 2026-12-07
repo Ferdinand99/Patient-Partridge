@@ -583,7 +583,8 @@ fn every_place_of_the_scrub_is_checked() {
         let file = page_with(plain_page(), &[dict.as_bytes().to_vec()], "");
         only(scan(&file, &scrub(set)), Place::Scrub);
         // Another part of the scrub does not look at it.
-        let other = ScrubSet::ALL;
+        // (The whole form finds every field, so it is left out for the fields.)
+        let other = ScrubSet::ALL.without(ScrubSet::FORM);
         let others =
             ScrubSet::from_bits(other.bits() & !set.bits() & !ScrubSet::ONE_REVISION.bits())
                 .unwrap();

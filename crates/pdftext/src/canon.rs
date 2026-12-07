@@ -681,8 +681,9 @@ fn coding(doc: &Doc, dict: &Obj, allow_dct: bool) -> Result<Coding, String> {
     }
 }
 
-/// The JPEG segments of the image only: no application segment other than JFIF and Adobe, no
-/// comment, nothing after the end.
+/// The JPEG segments of the image only: no application segment other than the bare JFIF header
+/// (no thumbnail: its size is 0 by 0 and nothing follows it), Adobe's header of 12 bytes and an ICC
+/// profile (`ICC_PROFILE`), no comment, nothing after the end.
 fn jpeg_segments(d: &[u8]) -> Result<(), String> {
     if !d.starts_with(&[0xFF, 0xD8]) {
         return Err("its JPEG data does not start with a start-of-image marker".to_owned());
@@ -711,7 +712,7 @@ fn jpeg_segments(d: &[u8]) -> Result<(), String> {
                 };
             }
             0xD0..=0xD7 => continue,
-            0xC0 | 0xC1 | 0xC2 | 0xC4 | 0xDB | 0xDD | 0xE0 | 0xEE | 0xDA => {
+            0xC0 | 0xC1 | 0xC2 | 0xC4 | 0xDB | 0xDD | 0xE0 | 0xE2 | 0xEE | 0xDA => {
                 let len = usize::from(*d.get(i).ok_or("its JPEG data ends in a segment")?) << 8
                     | usize::from(*d.get(i + 1).ok_or("its JPEG data ends in a segment")?);
                 if len < 2 || i + len > d.len() {
@@ -720,8 +721,23 @@ fn jpeg_segments(d: &[u8]) -> Result<(), String> {
                 if m == 0xE0 && !d[i + 2..].starts_with(b"JFIF\0") {
                     return Err("its JPEG data has an APP0 segment that is not JFIF".to_owned());
                 }
-                if m == 0xEE && !d[i + 2..].starts_with(b"Adobe") {
-                    return Err("its JPEG data has an APP14 segment that is not Adobe's".to_owned());
+                // A JFIF header of 14 bytes whose thumbnail is 0 by 0: a thumbnail (or anything
+                // after the header) can show the picture as it was.
+                if m == 0xE0 && (len != 16 || d[i + 14] != 0 || d[i + 15] != 0) {
+                    return Err(
+                        "its JPEG data has a JFIF header with a thumbnail or more data".to_owned(),
+                    );
+                }
+                if m == 0xEE && (!d[i + 2..].starts_with(b"Adobe") || len != 14) {
+                    return Err(
+                        "its JPEG data has an APP14 segment that is not Adobe's header alone"
+                            .to_owned(),
+                    );
+                }
+                if m == 0xE2 && !d[i + 2..].starts_with(b"ICC_PROFILE\0") {
+                    return Err(
+                        "its JPEG data has an APP2 segment that is not an ICC profile".to_owned(),
+                    );
                 }
                 i += len;
                 if m == 0xDA {
@@ -3447,6 +3463,28 @@ mod tests {
         assert!(jpeg_segments(&exif).is_err());
         let tail = [0xFF, 0xD8, 0xFF, 0xD9, 0x00];
         assert!(jpeg_segments(&tail).is_err());
+        let with = |seg: &[u8]| {
+            let mut j = vec![0xFF, 0xD8];
+            j.extend_from_slice(seg);
+            j.extend_from_slice(&[0xFF, 0xD9]);
+            j
+        };
+        // The bare JFIF header passes; one with a thumbnail, or longer, does not.
+        let bare = b"\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+        assert!(jpeg_segments(&with(bare)).is_ok());
+        let thumb = b"\xFF\xE0\x00\x13JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x01\x01ABC";
+        assert!(jpeg_segments(&with(thumb)).is_err());
+        let declared = b"\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x01\x01";
+        assert!(jpeg_segments(&with(declared)).is_err());
+        let jfxx = b"\xFF\xE0\x00\x08JFXX\x00\x13";
+        assert!(jpeg_segments(&with(jfxx)).is_err());
+        // Adobe's header alone; an ICC profile.
+        let adobe = b"\xFF\xEE\x00\x0EAdobe\x00\x64\x00\x00\x00\x00\x01";
+        assert!(jpeg_segments(&with(adobe)).is_ok());
+        let adobe_more = b"\xFF\xEE\x00\x10Adobe\x00\x64\x00\x00\x00\x00\x01ab";
+        assert!(jpeg_segments(&with(adobe_more)).is_err());
+        assert!(jpeg_segments(&with(b"\xFF\xE2\x00\x10ICC_PROFILE\x00\x01\x01")).is_ok());
+        assert!(jpeg_segments(&with(b"\xFF\xE2\x00\x06MPF\x00")).is_err());
     }
     /// A JPEG of 150 bytes or so that declares `w` x `h` samples of `comps` components: one table,
     /// one-bit Huffman codes, and the scan cut short by its end (a decoder fills the rest).

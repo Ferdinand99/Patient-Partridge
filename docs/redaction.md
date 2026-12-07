@@ -12,13 +12,24 @@ limits are also in [known-limits.md](known-limits.md#removing-hidden-data).
 
 ## Using it
 
-**Remove hidden data…** in the menu opens a box that lists every kind of data with how many of it the
-document holds. Some kinds are always removed (they are ticked and fixed); the person chooses the
-rest. The document data and the structure are ticked to begin with; the form, the signatures and
-what comments say are not. **Remove** takes the ticked kinds out of the document in the engine.
-The pages look the same. The document then counts as changed, and Undo cannot bring what was
-removed back (the steps before the removal are gone). Saving writes the file; every save of the
-document from then on is checked first (below), and a file that does not pass is not written.
+**Remove hidden data…** in the menu opens a box that lists every kind of data with how much of it the
+document holds: a number for what a person counts (entries of the document properties, bookmarks,
+named destinations, threads, thumbnails, attached files, comments, fields, signature fields,
+multimedia), "found" or "none found" for the rest. Some kinds are always removed (they are ticked
+and fixed); the person chooses the rest. The document data and the structure are ticked to begin
+with; the form, the signatures and what comments say are not. **Remove** takes the ticked kinds out
+of the document in the engine. Some of it shows on the pages: attachment icons and multimedia go,
+and so do pop-ups, free text comments, form fields and the looks of signatures when their kinds are
+ticked. The document then counts as changed, and Undo cannot bring what was removed back (the steps
+before the removal are gone). Saving writes the file; every save of the document from then on is
+checked first (below), and a file that does not pass is not written.
+
+**It stays active until the document is closed.** Every later save removes the chosen kinds again,
+also from what was added or filled in after the removal: a field filled after "What was typed or
+chosen in form fields" is saved empty, a comment added after "Text of comments" is saved without its
+text. The box says so, and so does a line under the toolbar while the document is open. A document
+with signature fields is written again, which breaks its signatures; the box says that too. A saved
+file gets a new file identifier, made at random, so that it is not tied to the file it came from.
 
 ## What is removed
 
@@ -32,18 +43,18 @@ document from then on is checked first (below), and a file that does not pass is
 | Page labels | `/PageLabels`. |
 | Article threads | `/Threads`, the beads (`/B`) of the pages, thread actions. |
 | Page thumbnails (always) | `/Thumb`. |
-| Private data of other programs (always) | `/PieceInfo` (which can hold the whole Illustrator file), `/SpiderInfo`, `/SeparationInfo`, `/OPI`, `/Alternates`, the web capture trees of `/Names`. |
+| Private data of other programs (always) | `/PieceInfo` (which can hold the whole Illustrator file), `/SpiderInfo`, `/SeparationInfo`, `/OPI`, `/Alternates`, the web capture trees of `/Names`; in optional content the `/User` (names of people) and `/CreatorInfo` of a group's usage, the `/Creator` of a configuration and any key the specification does not give; any key of `/ViewerPreferences` the specification does not give. |
 | Attached files (always) | `/EmbeddedFiles`, `/EF`, `/AF`, `/RF`, `/Collection`, file attachment annotations, embedded go-to actions. |
 | Scripts and actions that run by themselves (always) | JavaScript (`/JavaScript` of `/Names`, `/JS`, JavaScript actions), `/OpenAction`, every `/AA`, launch and import actions, actions of kinds the check does not read, `/XFA`, named appearances and templates. |
 | Multimedia (always) | 3D, rich media, sound, movie and screen annotations, their actions, and the keys of their data. |
 | Earlier versions (always) | Every revision but the last, objects nothing uses, a cross-reference stream left from the input, trailer keys other than `/Size`, `/Root`, `/Info` and `/ID` (LibreOffice's `/DocChecksum`), and what any rewrite makes void: `/Perms`, `/DSS`, `/Legal`. |
 | Authors and dates of comments | `/T`, `/CreationDate` and `/M` of annotations (not the name `/T` of a form field). |
-| Text of comments | `/Contents` and `/Subj` of annotations. |
+| Text of comments | `/Contents`, `/Subj` and the rich text `/RC` of annotations (the same text), and free text annotations as a whole (their appearance draws the text). |
 | Pop-up notes | Pop-up annotations and the `/Popup` that names them. |
-| Formatted text | `/RC` of annotations and `/RV` of fields. |
-| Values of form fields | `/V`, `/DV`, `/RV` and `/I` of fields, the export values (`/Opt`) of check boxes and radio buttons, the appearance of text and choice fields (it shows the value), and the on state of check boxes and radio buttons (set to off). |
-| Signature fields | Signature fields, their widgets and their signatures, and `/SigFlags`. |
-| The whole form | `/AcroForm`, every field and every widget, and so what the fields show. |
+| Formatted text of fields (and of comments) | `/RV` of fields and `/RC` wherever it is. |
+| What was typed or chosen in form fields | `/V`, `/DV`, `/RV` and `/I` of fields; the appearance of every widget of a text, choice or signature field, and of one whose type cannot be told (it shows the value; the field tree is read from `/AcroForm /Fields` down through `/Kids` as readers read it, and up through `/Parent`); `/Opt` of check boxes and radio buttons (the export values some of them keep there); and the state of check boxes and radio buttons, set to off. The fields, their names, the names of their states, the options of choice fields and the tooltips stay: they are the form, not what was put in it. "The whole form" removes them. |
+| Signature fields | Signature fields, every widget under them (also one that names no `/Parent`) with the look of the signature, their signatures, and `/SigFlags`. |
+| The whole form | `/AcroForm`, every field and every widget, and so what the fields show; and every action that names fields (reset, submit, hide), so that no field stays reachable. |
 
 The kinds marked *always* are removed whatever is ticked: a file that keeps one of them is outside
 the shape the check reads (below), so it could not be saved.
@@ -67,7 +78,7 @@ dictionary is (a page, an annotation, a form field, an action, the catalog: `/T`
 comment and the name of a field, `/Contents` the text of a comment and the content of a page), and
 writes the result anew: one revision, one classic cross-reference table, objects numbered from 1,
 nothing that nothing uses, every stream with its filters undone and Flate alone put on (the data of
-an image codec stays as it is, and a JPEG loses its application segments and comments), the content
+an image codec stays as it is; a JPEG loses its thumbnails, application segments and comments and keeps only the bare JFIF header, Adobe's header and an ICC profile), the content
 streams without comments, the content of a page in one stream. The result is loaded as the
 document, and every later save of it goes through the same rewrite with the same kinds taken out,
 whatever changed in between (PDFium adds its own mark to annotations it draws, and that goes too).

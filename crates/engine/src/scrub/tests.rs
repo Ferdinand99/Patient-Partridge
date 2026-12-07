@@ -3,562 +3,11 @@
 //! the self-check, and the same when scrubbed again. Each case is built so that the place is the
 //! only one that removes its secret: a scrub that forgets the place turns its test red.
 
-use std::io::Write as _;
-
 use super::*;
 use crate::selfcheck;
 use partridge_pdftext::canon;
 use partridge_protocol::{CheckSpec, Needle, NeedleKind, Verdict};
-
-/// One object of a test file: a dictionary or other value, or a stream (its dictionary and data).
-#[derive(Clone)]
-enum O {
-    V(String),
-    S(String, Vec<u8>),
-}
-
-fn v(s: &str) -> O {
-    O::V(s.to_owned())
-}
-
-fn s(dict: &str, data: &[u8]) -> O {
-    O::S(dict.to_owned(), data.to_vec())
-}
-
-fn zlib(data: &[u8]) -> Vec<u8> {
-    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    e.write_all(data).unwrap();
-    e.finish().unwrap()
-}
-
-/// The bytes of objects `(number, object)`, from offset `at`; returns them and their offsets.
-fn body(objs: &[(u32, O)], at: usize, compress: bool) -> (Vec<u8>, Vec<(u32, usize)>) {
-    let mut out = Vec::new();
-    let mut offsets = Vec::new();
-    for (n, o) in objs {
-        offsets.push((*n, at + out.len()));
-        out.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
-        match o {
-            O::V(text) => out.extend_from_slice(text.as_bytes()),
-            O::S(dict, data) => {
-                let (data, filter) = if compress && !dict.contains("/Filter") {
-                    (zlib(data), " /Filter /FlateDecode")
-                } else {
-                    (data.clone(), "")
-                };
-                out.extend_from_slice(
-                    format!("<< {dict}{filter} /Length {} >>\nstream\n", data.len()).as_bytes(),
-                );
-                out.extend_from_slice(&data);
-                out.extend_from_slice(b"\nendstream");
-            }
-        }
-        out.extend_from_slice(b"\nendobj\n");
-    }
-    (out, offsets)
-}
-
-fn xref(offsets: &[(u32, usize)], with_zero: bool) -> String {
-    let mut sorted = offsets.to_vec();
-    sorted.sort();
-    let mut t = String::from("xref\n");
-    if with_zero {
-        t.push_str("0 1\n0000000000 65535 f \n");
-    }
-    for (n, o) in sorted {
-        t.push_str(&format!("{n} 1\n{o:010} 00000 n \n"));
-    }
-    t
-}
-
-/// A file of these objects; `update` objects are appended in a second revision.
-fn file(objs: &[(u32, O)], trailer: &str, compress: bool, update: &[(u32, O)]) -> Vec<u8> {
-    let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
-    let (b, offsets) = body(objs, out.len(), compress);
-    out.extend_from_slice(&b);
-    let size = objs
-        .iter()
-        .chain(update)
-        .map(|(n, _)| *n)
-        .max()
-        .unwrap_or(0)
-        + 1;
-    let first = out.len();
-    out.extend_from_slice(xref(&offsets, true).as_bytes());
-    out.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {size} /Root 1 0 R /ID [<0102> <0102>]{trailer} >>\nstartxref\n{first}\n%%EOF\n"
-        )
-        .as_bytes(),
-    );
-    if !update.is_empty() {
-        let (b, offsets) = body(update, out.len(), compress);
-        out.extend_from_slice(&b);
-        let second = out.len();
-        out.extend_from_slice(xref(&offsets, false).as_bytes());
-        out.extend_from_slice(
-            format!(
-                "trailer\n<< /Size {size} /Root 1 0 R /ID [<0102> <0102>] /Prev {first}{trailer} >>\nstartxref\n{second}\n%%EOF\n"
-            )
-            .as_bytes(),
-        );
-    }
-    out
-}
-
-const FONT: &str = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
-
-/// A document of one page with `catalog` and `page` added to the catalog and the page, and
-/// `extra` objects from number 10 on.
-fn doc(catalog: &str, page: &str, content: &[u8], extra: &[(u32, O)]) -> Vec<(u32, O)> {
-    let mut objs = vec![
-        (1, v(&format!("<< /Type /Catalog /Pages 2 0 R{catalog} >>"))),
-        (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
-        (
-            3,
-            v(&format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R{page} >>"
-            )),
-        ),
-        (4, s("", content)),
-        (5, v(FONT)),
-    ];
-    objs.extend(extra.iter().cloned());
-    objs
-}
-
-const TEXT: &[u8] = b"BT /F1 12 Tf 72 200 Td (Hello) Tj ET";
-
-/// One place: a document that holds `needle` there and nowhere else, and the trailer it needs.
-struct Case {
-    name: &'static str,
-    place: ScrubSet,
-    objs: Vec<(u32, O)>,
-    trailer: &'static str,
-    needle: &'static str,
-}
-
-fn cases() -> Vec<Case> {
-    let appearance = |text: &str| {
-        s(
-            "/Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << /Font << /F1 5 0 R >> >>",
-            format!("BT /F1 10 Tf 2 5 Td ({text}) Tj ET").as_bytes(),
-        )
-    };
-    vec![
-        Case {
-            name: "info",
-            place: ScrubSet::INFO,
-            objs: doc("", "", TEXT, &[(10, v("<< /Title (SecretTitle) /Author (Kari) >>"))]),
-            trailer: " /Info 10 0 R",
-            needle: "SecretTitle",
-        },
-        Case {
-            name: "xmp of the catalog",
-            place: ScrubSet::METADATA,
-            objs: doc(
-                " /Metadata 10 0 R",
-                "",
-                TEXT,
-                &[(
-                    10,
-                    s(
-                        "/Type /Metadata /Subtype /XML",
-                        b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><dc:title>SecretXmp</dc:title></x:xmpmeta>",
-                    ),
-                )],
-            ),
-            trailer: "",
-            needle: "SecretXmp",
-        },
-        Case {
-            name: "xmp of a page",
-            place: ScrubSet::METADATA,
-            objs: doc(
-                "",
-                " /Metadata 10 0 R",
-                TEXT,
-                &[(
-                    10,
-                    s(
-                        "/Type /Metadata /Subtype /XML",
-                        b"<x:xmpmeta xmlns:x='adobe:ns:meta/'>SecretPageXmp</x:xmpmeta>",
-                    ),
-                )],
-            ),
-            trailer: "",
-            needle: "SecretPageXmp",
-        },
-        Case {
-            name: "bookmarks",
-            place: ScrubSet::OUTLINES,
-            objs: doc(
-                " /Outlines 10 0 R",
-                "",
-                TEXT,
-                &[
-                    (10, v("<< /Type /Outlines /First 11 0 R /Last 11 0 R /Count 1 >>")),
-                    (11, v("<< /Title (SecretBookmark) /Parent 10 0 R /Dest [3 0 R /Fit] >>")),
-                ],
-            ),
-            trailer: "",
-            needle: "SecretBookmark",
-        },
-        Case {
-            name: "structure tree",
-            place: ScrubSet::STRUCTURE,
-            objs: doc(
-                " /StructTreeRoot 10 0 R /MarkInfo << /Marked true >>",
-                " /StructParents 0",
-                TEXT,
-                &[
-                    (10, v("<< /Type /StructTreeRoot /K 11 0 R >>")),
-                    (11, v("<< /Type /StructElem /S /Figure /P 10 0 R /Alt (SecretAlt) >>")),
-                ],
-            ),
-            trailer: "",
-            needle: "SecretAlt",
-        },
-        Case {
-            name: "tags in content",
-            place: ScrubSet::STRUCTURE,
-            objs: doc(
-                "",
-                "",
-                b"/Span << /ActualText (SecretActual) >> BDC BT /F1 12 Tf 72 200 Td (Hello) Tj ET EMC",
-                &[],
-            ),
-            trailer: "",
-            needle: "SecretActual",
-        },
-        Case {
-            name: "thumbnail",
-            place: ScrubSet::THUMBNAILS,
-            objs: doc(
-                "",
-                " /Thumb 10 0 R",
-                TEXT,
-                &[(
-                    10,
-                    s(
-                        "/Type /XObject /Subtype /Image /Width 12 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
-                        b"SecretThumbn",
-                    ),
-                )],
-            ),
-            trailer: "",
-            needle: "SecretThumbn",
-        },
-        Case {
-            name: "private data of an application",
-            place: ScrubSet::PIECE_INFO,
-            objs: doc(
-                "",
-                " /PieceInfo << /Illustrator << /Private (SecretPiece) >> >>",
-                TEXT,
-                &[],
-            ),
-            trailer: "",
-            needle: "SecretPiece",
-        },
-        Case {
-            name: "attachment",
-            place: ScrubSet::ATTACHMENTS,
-            objs: doc(
-                " /Names << /EmbeddedFiles << /Names [(a.txt) 10 0 R] >> >>",
-                "",
-                TEXT,
-                &[
-                    (10, v("<< /Type /Filespec /F (a.txt) /Desc (SecretDesc) /EF << /F 11 0 R >> >>")),
-                    (11, s("/Type /EmbeddedFile", b"SecretFileData")),
-                ],
-            ),
-            trailer: "",
-            needle: "SecretDesc",
-        },
-        Case {
-            name: "associated file",
-            place: ScrubSet::ATTACHMENTS,
-            objs: doc(
-                "",
-                " /AF [10 0 R]",
-                TEXT,
-                &[
-                    (10, v("<< /Type /Filespec /F (a.txt) /AFRelationship /Source /EF << /F 11 0 R >> >>")),
-                    (11, s("/Type /EmbeddedFile", b"SecretAssociated")),
-                ],
-            ),
-            trailer: "",
-            needle: "SecretAssociated",
-        },
-        Case {
-            name: "file attachment annotation",
-            place: ScrubSet::ATTACHMENTS,
-            objs: doc(
-                "",
-                " /Annots [10 0 R]",
-                TEXT,
-                &[
-                    (
-                        10,
-                        v("<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 20 20] /FS 11 0 R >>"),
-                    ),
-                    (11, v("<< /Type /Filespec /F (SecretAttached.txt) >>")),
-                ],
-            ),
-            trailer: "",
-            needle: "SecretAttached",
-        },
-        Case {
-            name: "javascript",
-            place: ScrubSet::SCRIPTS,
-            objs: doc(
-                " /OpenAction 10 0 R /Names << /JavaScript << /Names [(x) 11 0 R] >> >>",
-                " /AA << /O 11 0 R /C << /S /JavaScript /JS (SecretScript3) >> >>",
-                TEXT,
-                &[
-                    (10, v("<< /S /JavaScript /JS (app.alert\\('SecretScript'\\)) >>")),
-                    (11, v("<< /S /JavaScript /JS (SecretScript2) >>")),
-                ],
-            ),
-            trailer: "",
-            needle: "SecretScript",
-        },
-        Case {
-            name: "launch on a link",
-            place: ScrubSet::SCRIPTS,
-            objs: doc(
-                "",
-                " /Annots [10 0 R]",
-                TEXT,
-                &[(
-                    10,
-                    v("<< /Type /Annot /Subtype /Link /Rect [10 10 20 20] /A << /S /Launch /F (SecretProgram.exe) >> >>"),
-                )],
-            ),
-            trailer: "",
-            needle: "SecretProgram",
-        },
-        Case {
-            name: "rich text",
-            place: ScrubSet::RICH_TEXT,
-            objs: doc(
-                "",
-                " /Annots [10 0 R]",
-                TEXT,
-                &[(
-                    10,
-                    v("<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /RC (<p>SecretRich</p>) >>"),
-                )],
-            ),
-            trailer: "",
-            needle: "SecretRich",
-        },
-        Case {
-            name: "field value",
-            place: ScrubSet::FIELD_VALUES,
-            objs: doc(
-                " /AcroForm << /Fields [10 0 R] /DA (/Helv 10 Tf 0 g) >>",
-                " /Annots [10 0 R]",
-                TEXT,
-                &[
-                    (
-                        10,
-                        v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (SecretValue) /DV (SecretValue) /Rect [100 100 200 120] /P 3 0 R /AP << /N 11 0 R >> >>"),
-                    ),
-                    (11, appearance("SecretValue")),
-                ],
-            ),
-            trailer: "",
-            needle: "SecretValue",
-        },
-        Case {
-            name: "older revision",
-            place: ScrubSet::ONE_REVISION,
-            objs: doc("", "", TEXT, &[(10, v("<< /Title (SecretOldTitle) >>"))]),
-            trailer: " /Info 10 0 R",
-            needle: "SecretOldTitle",
-        },
-        Case {
-            name: "named destination",
-            place: ScrubSet::DESTINATIONS,
-            objs: doc(
-                " /Names << /Dests << /Names [(SecretDest) [3 0 R /Fit]] >> >> /Dests << /SecretDestOld [3 0 R /Fit] >>",
-                " /Annots [10 0 R]",
-                TEXT,
-                &[(
-                    10,
-                    v("<< /Type /Annot /Subtype /Link /Rect [10 10 20 20] /Dest (SecretDest) >>"),
-                )],
-            ),
-            trailer: "",
-            needle: "SecretDest",
-        },
-        Case {
-            name: "page labels",
-            place: ScrubSet::PAGE_LABELS,
-            objs: doc(" /PageLabels << /Nums [0 << /P (SecretLabel) >>] >>", "", TEXT, &[]),
-            trailer: "",
-            needle: "SecretLabel",
-        },
-        Case {
-            name: "threads",
-            place: ScrubSet::THREADS,
-            objs: doc(
-                " /Threads [10 0 R]",
-                " /B [11 0 R]",
-                TEXT,
-                &[
-                    (10, v("<< /Type /Thread /I << /Title (SecretThread) >> /F 11 0 R >>")),
-                    (
-                        11,
-                        v("<< /Type /Bead /T 10 0 R /N 11 0 R /V 11 0 R /P 3 0 R /R [0 0 10 10] >>"),
-                    ),
-                ],
-            ),
-            trailer: "",
-            needle: "SecretThread",
-        },
-        Case {
-            name: "author of a comment",
-            place: ScrubSet::ANNOT_AUTHORS,
-            objs: doc(
-                "",
-                " /Annots [10 0 R]",
-                TEXT,
-                &[(
-                    10,
-                    v("<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /T (SecretAuthor) /M (D:20200101) >>"),
-                )],
-            ),
-            trailer: "",
-            needle: "SecretAuthor",
-        },
-        Case {
-            name: "text of a comment",
-            place: ScrubSet::ANNOT_CONTENTS,
-            objs: doc(
-                "",
-                " /Annots [10 0 R]",
-                TEXT,
-                &[(
-                    10,
-                    v("<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /Contents (SecretComment) >>"),
-                )],
-            ),
-            trailer: "",
-            needle: "SecretComment",
-        },
-        Case {
-            name: "pop-up",
-            place: ScrubSet::POPUPS,
-            objs: doc(
-                "",
-                " /Annots [10 0 R 11 0 R]",
-                TEXT,
-                &[
-                    (
-                        10,
-                        v("<< /Type /Annot /Subtype /Square /Rect [10 10 20 20] /Popup 11 0 R >>"),
-                    ),
-                    (
-                        11,
-                        v("<< /Type /Annot /Subtype /Popup /Rect [30 30 90 90] /Parent 10 0 R /NM (SecretPopupName) >>"),
-                    ),
-                ],
-            ),
-            trailer: "",
-            needle: "SecretPopupName",
-        },
-        Case {
-            name: "the whole form",
-            place: ScrubSet::FORM,
-            objs: doc(
-                " /AcroForm << /Fields [10 0 R] >>",
-                " /Annots [10 0 R]",
-                TEXT,
-                &[
-                    (
-                        10,
-                        v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (SecretFieldName) /Rect [100 100 200 120] /P 3 0 R >>"),
-                    ),
-                ],
-            ),
-            trailer: "",
-            needle: "SecretFieldName",
-        },
-        Case {
-            name: "signature field",
-            place: ScrubSet::SIGNATURES,
-            objs: doc(
-                " /AcroForm << /Fields [10 0 R] /SigFlags 3 >>",
-                " /Annots [10 0 R]",
-                TEXT,
-                &[
-                    (
-                        10,
-                        v("<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /V 11 0 R /Rect [100 100 200 120] /P 3 0 R >>"),
-                    ),
-                    (
-                        11,
-                        v("<< /Type /Sig /Filter /Adobe.PPKLite /Name (SecretSigner) /Contents <00> >>"),
-                    ),
-                ],
-            ),
-            trailer: "",
-            needle: "SecretSigner",
-        },
-        Case {
-            name: "multimedia",
-            place: ScrubSet::MEDIA,
-            objs: doc(
-                "",
-                " /Annots [10 0 R]",
-                TEXT,
-                &[(
-                    10,
-                    v("<< /Type /Annot /Subtype /Screen /Rect [10 10 20 20] /T (SecretMovie) /A << /S /Rendition /OP 0 >> >>"),
-                )],
-            ),
-            trailer: "",
-            needle: "SecretMovie",
-        },
-    ]
-}
-
-/// The file of a case: in the clear, compressed, or (for the older revision) with the secret in
-/// a revision that an update replaced.
-fn variants(c: &Case) -> Vec<(&'static str, Vec<u8>)> {
-    if c.place == ScrubSet::ONE_REVISION {
-        let update = [(10, v("<< /Title (Plain) >>"))];
-        return vec![
-            ("updated", file(&c.objs, c.trailer, false, &update)),
-            (
-                "updated, compressed",
-                file(&c.objs, c.trailer, true, &update),
-            ),
-        ];
-    }
-    let mut out = vec![
-        ("plain", file(&c.objs, c.trailer, false, &[])),
-        ("compressed", file(&c.objs, c.trailer, true, &[])),
-    ];
-    // The place in an update of the document (the first revision without it).
-    let base = file(
-        &doc("", "", TEXT, &[]),
-        "",
-        false,
-        &c.objs
-            .iter()
-            .filter(|(n, _)| [1, 3, 4].contains(n) || *n >= 10)
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
-    if c.trailer.is_empty() {
-        out.push(("in an update", base));
-    }
-    out
-}
+use partridge_testkit::scrub::{cases, doc, file, s, v, variants, zlib, FONT, TEXT};
 
 fn needle_spec(needle: &str) -> CheckSpec {
     CheckSpec {
@@ -619,7 +68,7 @@ fn each_place_is_taken_out_when_asked_and_stays_when_not() {
             // A second scrub changes nothing.
             assert_eq!(apply(&out, &c.place).unwrap(), out, "{at}: not idempotent");
             // Not asked (and not a place every scrub takes): it stays.
-            if !ScrubSet::REQUIRED.contains(c.place) {
+            if !ScrubSet::REQUIRED.contains(c.place) && variant != "in a replaced revision" {
                 let kept = rewrite(&bytes, ScrubSet::REQUIRED);
                 assert!(
                     matches!(
@@ -901,4 +350,175 @@ fn a_check_box_loses_its_value_and_shows_off() {
     let kept = apply(&bytes, &ScrubSet::NONE).unwrap();
     let text = String::from_utf8_lossy(&kept);
     assert!(text.contains("/AS /Yes") && text.contains("SecretExport"));
+}
+
+/// The pages named for a document of one page whose catalog has `ocg` hidden (object 10) and
+/// whose page (`page`) and further objects draw with it in one way.
+fn hidden_pages(page_extra: &str, extra: &[(u32, partridge_testkit::scrub::O)]) -> Vec<u32> {
+    let mut objs = doc(
+        " /OCProperties << /OCGs [10 0 R] /D << /OFF [10 0 R] >> >>",
+        "",
+        TEXT,
+        &[(10, v("<< /Type /OCG /Name (Layer) >>"))],
+    );
+    objs.extend(extra.iter().cloned());
+    objs[2] = (
+        3,
+        v(&format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R{page_extra} >>"
+        )),
+    );
+    let r = survey(&file(&objs, "", false, &[])).unwrap();
+    assert_eq!(r.hidden_layers, 1);
+    r.hidden_pages
+}
+
+#[test]
+fn hidden_layers_are_found_wherever_a_page_draws_with_them() {
+    let form = |res: &str| {
+        s(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << {res} >>"),
+            b"/OC /oc BDC 0 0 1 1 re f EMC",
+        )
+    };
+    // Nothing draws with it.
+    assert_eq!(
+        hidden_pages(" /Resources << /Font << /F1 5 0 R >> >>", &[]),
+        Vec::<u32>::new()
+    );
+    // The page's own properties.
+    assert_eq!(
+        hidden_pages(
+            " /Resources << /Font << /F1 5 0 R >> /Properties << /oc 10 0 R >> >>",
+            &[]
+        ),
+        vec![0]
+    );
+    // A form two levels down.
+    assert_eq!(
+        hidden_pages(
+            " /Resources << /Font << /F1 5 0 R >> /XObject << /A 11 0 R >> >>",
+            &[
+                (11, form("/XObject << /B 12 0 R >>")),
+                (12, form("/Properties << /oc 10 0 R >>")),
+            ]
+        ),
+        vec![0]
+    );
+    // An XObject that is itself in the layer.
+    assert_eq!(
+        hidden_pages(
+            " /Resources << /Font << /F1 5 0 R >> /XObject << /A 11 0 R >> >>",
+            &[(
+                11,
+                s(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /OC 10 0 R",
+                    b"0 0 1 1 re f"
+                )
+            )]
+        ),
+        vec![0]
+    );
+    // A tiling pattern and a Type 3 font.
+    assert_eq!(
+        hidden_pages(
+            " /Resources << /Font << /F1 5 0 R >> /Pattern << /P 11 0 R >> >>",
+            &[(
+                11,
+                s(
+                    "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << /Properties << /oc 10 0 R >> >>",
+                    b"0 0 1 1 re f"
+                )
+            )]
+        ),
+        vec![0]
+    );
+    assert_eq!(
+        hidden_pages(
+            " /Resources << /Font << /F1 5 0 R /F3 11 0 R >> >>",
+            &[(
+                11,
+                v("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] /CharProcs << >> /Encoding << /Differences [] >> /FirstChar 0 /LastChar 0 /Widths [0] /Resources << /Properties << /oc 10 0 R >> >> >>")
+            )]
+        ),
+        vec![0]
+    );
+    // Resources inherited from the page tree.
+    let mut objs = doc(
+        " /OCProperties << /OCGs [10 0 R] /D << /OFF [10 0 R] >> >>",
+        "",
+        TEXT,
+        &[(10, v("<< /Type /OCG /Name (Layer) >>"))],
+    );
+    objs[1] = (
+        2,
+        v("<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources << /Font << /F1 5 0 R >> /Properties << /oc 10 0 R >> >> >>"),
+    );
+    objs[2] = (
+        3,
+        v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>"),
+    );
+    let r = survey(&file(&objs, "", false, &[])).unwrap();
+    assert_eq!(r.hidden_pages, vec![0]);
+    // An annotation in the layer, and one whose appearance draws in it.
+    assert_eq!(
+        hidden_pages(
+            " /Resources << /Font << /F1 5 0 R >> >> /Annots [11 0 R]",
+            &[(
+                11,
+                v("<< /Type /Annot /Subtype /Square /Rect [0 0 1 1] /OC 10 0 R >>")
+            )]
+        ),
+        vec![0]
+    );
+    assert_eq!(
+        hidden_pages(
+            " /Resources << /Font << /F1 5 0 R >> >> /Annots [11 0 R]",
+            &[
+                (
+                    11,
+                    v("<< /Type /Annot /Subtype /Square /Rect [0 0 1 1] /AP << /N << /On 12 0 R >> >> >>")
+                ),
+                (12, form("/Properties << /oc 10 0 R >>")),
+            ]
+        ),
+        vec![0]
+    );
+    // A membership dictionary that names the hidden group only in its visibility expression.
+    assert_eq!(
+        hidden_pages(
+            " /Resources << /Font << /F1 5 0 R >> /Properties << /m 11 0 R >> >>",
+            &[(11, v("<< /Type /OCMD /VE [/Not 10 0 R] >>"))]
+        ),
+        vec![0]
+    );
+}
+
+#[test]
+fn private_data_of_layers_and_viewer_settings_goes() {
+    let objs = doc(
+        " /OCProperties << /OCGs [10 0 R] /D << /ON [10 0 R] /Creator (SecretConfigMaker) >> >> /ViewerPreferences << /HideToolbar false /PrivateNote (SecretPrivate) >>",
+        "",
+        TEXT,
+        &[(
+            10,
+            v("<< /Type /OCG /Name (Layer) /Usage << /User << /Type /Ind /Name (SecretUser) >> /CreatorInfo << /Creator (Tool) /Subtype /Artwork >> /Print << /PrintState /ON >> >> /Private (SecretKey) >>"),
+        )],
+    );
+    let bytes = file(&objs, "", false, &[]);
+    let out = apply(&bytes, &ScrubSet::NONE).unwrap();
+    let text = String::from_utf8_lossy(&out);
+    for gone in [
+        "SecretConfigMaker",
+        "SecretPrivate",
+        "SecretUser",
+        "CreatorInfo",
+        "SecretKey",
+    ] {
+        assert!(!text.contains(gone), "{gone}");
+    }
+    // The keys of the specification stay.
+    for kept in ["/HideToolbar", "/PrintState", "(Layer)", "/ON"] {
+        assert!(text.contains(kept), "{kept}");
+    }
 }

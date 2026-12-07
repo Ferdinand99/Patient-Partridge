@@ -308,7 +308,7 @@ fn a_spec_of_nothing_and_unknown_scrub_bits_are_refused() {
     forged[9..13].copy_from_slice(&(ScrubSet::ALL.bits() + 1).to_le_bytes());
     assert!(matches!(
         Request::decode(&forged),
-        Err(ProtocolError::InvalidLength)
+        Err(ProtocolError::UnknownValue(20))
     ));
     // Each place of the scrub is a bit of its own, and the set of all is their union.
     let places = [
@@ -460,7 +460,7 @@ fn a_scrub_of_unknown_places_and_a_report_out_of_shape_are_refused() {
     forged[at..].copy_from_slice(&(ScrubSet::ALL.bits() + 1).to_le_bytes());
     assert!(matches!(
         Request::decode(&forged),
-        Err(ProtocolError::InvalidLength)
+        Err(ProtocolError::UnknownValue(20))
     ));
     let good = Response {
         id: 9,

@@ -77,6 +77,39 @@ impl ScrubError {
     }
 }
 
+impl ScrubError {
+    /// The error of a save of a scrubbed document whose new scrub was refused (a change since the
+    /// scrub added something the scrub cannot write in the shape the check reads).
+    pub fn into_save_failure(self) -> crate::Failure {
+        match self {
+            ScrubError::TooLarge => self.into_failure(),
+            _ => (
+                ErrorCode::SaveFailed,
+                "the document could not be written without the hidden data that was removed from it (a change since then added something of a kind the check before saving does not read), so nothing was written"
+                    .to_string(),
+            ),
+        }
+    }
+}
+
+/// The bytes of a scrubbed file with both parts of its file identifier made anew at random, so that
+/// the identifier ties the file to no other (the one the scrub writes comes from the bytes).
+pub fn with_fresh_id(bytes: Vec<u8>) -> Result<Vec<u8>, crate::Failure> {
+    use ring::rand::SecureRandom;
+    let mut random = [0u8; 32];
+    let failed = || {
+        (
+            ErrorCode::SaveFailed,
+            "the document could not be given a new file identifier, so nothing was written"
+                .to_string(),
+        )
+    };
+    ring::rand::SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| failed())?;
+    write::fresh_id(bytes, &random).ok_or_else(failed)
+}
+
 /// The document written again without the places of `set` (and of [`ScrubSet::REQUIRED`]).
 pub fn apply(bytes: &[u8], set: &ScrubSet) -> Result<Vec<u8>, ScrubError> {
     apply_report(bytes, *set).map(|(out, _)| out)
@@ -138,10 +171,20 @@ fn leftovers(src: &read::Source<'_>, g: &keys::Graph) -> u32 {
         .saturating_add(keys)
 }
 
-/// 1 when the trailer names a document information dictionary that holds something.
+/// How many entries the document information dictionary has that hold something.
 fn info(g: &keys::Graph) -> u32 {
-    let holds = matches!(g.trailer.get("Info").map(|i| g.resolve(i)), Some(partridge_pdftext::pdfobj::Obj::Dict(d)) if !d.is_empty());
-    u32::from(holds)
+    use partridge_pdftext::pdfobj::Obj;
+    match g.trailer.get("Info").map(|i| g.resolve(i)) {
+        Some(Obj::Dict(d)) => d
+            .iter()
+            .filter(|(_, v)| match g.resolve(v) {
+                Obj::Null => false,
+                Obj::Str(s) => !s.is_empty(),
+                _ => true,
+            })
+            .count() as u32,
+        _ => 0,
+    }
 }
 
 fn hidden(g: &keys::Graph, report: &mut ScrubReport) {

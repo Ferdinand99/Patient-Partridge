@@ -146,7 +146,9 @@ pub fn run(ctx: &Ctx, rep: &mut Report) -> Result<()> {
         .iter()
         .any(|n| n.kind == NeedleKind::ImageSha256)
         || !ctx.spec.regions.is_empty();
-    let has_rules = !ctx.spec.forbidden_keys.is_empty() || ctx.spec.single_revision;
+    let has_rules = !ctx.spec.forbidden_keys.is_empty()
+        || ctx.spec.single_revision
+        || !ctx.spec.scrubbed_places.is_empty();
     // A layer that has nothing to look for did not run, and is not named as run.
     let applies = |l: Layer| match l {
         Layer::Raw | Layer::Qdf | Layer::Carve | Layer::Decode | Layer::Text | Layer::Fonts => {

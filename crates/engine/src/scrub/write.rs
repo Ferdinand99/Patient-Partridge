@@ -8,10 +8,10 @@
 //!
 //! Every stream is written with its filters undone and Flate alone put on (no ASCII85 or other
 //! chains), but for the data of an image codec (JPEG, JPEG 2000, JBIG2, CCITT), which is written
-//! as it is with that one filter. A JPEG loses its application segments (EXIF, XMP, ICC, a
-//! thumbnail) and its comments, but for JFIF and Adobe's, which say how its colours are coded. A
-//! content stream loses its comments, and its tags when the structure is scrubbed (see
-//! `content`).
+//! as it is with that one filter. A JPEG loses its thumbnails, application segments (EXIF, XMP,
+//! private ones) and comments; it keeps the bare JFIF header, Adobe's header and an ICC profile,
+//! which say how its colours are coded (see [`clean_jpeg`]). A content stream loses its comments,
+//! and its tags when the structure is scrubbed (see `content`).
 //!
 //! A reference to an object that is not written is null, and an entry of a dictionary whose value
 //! is null is left out (the specification makes the two the same).
@@ -162,18 +162,17 @@ pub fn write(
     for o in &offsets {
         out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
     }
-    let id = match g.trailer.get("ID") {
-        Some(Obj::Array(a)) if a.len() == 2 && a.iter().all(|x| matches!(x, Obj::Str(_))) => {
-            a.clone()
-        }
-        // A file identifier made of the bytes written, so that the same input always gives the
-        // same file.
-        _ => {
-            let d = ring::digest::digest(&ring::digest::SHA256, &out);
-            let id = d.as_ref()[..16].to_vec();
-            vec![Obj::Str(id.clone()), Obj::Str(id)]
-        }
-    };
+    // A file identifier of its own, not the one of the input (whose first part ties a file to the
+    // one it was made from): both parts from the digest of the bytes written, so that the same
+    // input always gives the same file. A save puts fresh random parts in their place (see
+    // [`fresh_id`]).
+    let digest = ring::digest::digest(&ring::digest::SHA256, &out);
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02X}")).collect::<String>();
+    let id = format!(
+        "[<{}> <{}>]",
+        hex(&digest.as_ref()[..16]),
+        hex(&digest.as_ref()[16..32])
+    );
     out.extend_from_slice(
         format!("trailer\n<< /Size {} /Root 1 0 R", offsets.len() + 1).as_bytes(),
     );
@@ -181,7 +180,7 @@ pub fn write(
         out.extend_from_slice(format!(" /Info {i} 0 R").as_bytes());
     }
     out.extend_from_slice(b" /ID ");
-    w.put(&mut out, &Obj::Array(id));
+    out.extend_from_slice(id.as_bytes());
     out.extend_from_slice(format!(" >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
     if out.len() > MAX_SAVE_BYTES {
         return Err(ScrubError::TooLarge);
@@ -190,6 +189,23 @@ pub fn write(
         bytes: out,
         marks: w.marks,
     })
+}
+
+/// The bytes of a file this writer wrote with both parts of its `/ID` replaced by `random` (32 bytes),
+/// in place (the length stays, so no offset moves). `None` when the trailer is not the writer's.
+pub fn fresh_id(mut file: Vec<u8>, random: &[u8; 32]) -> Option<Vec<u8>> {
+    let tail = file.len().saturating_sub(512);
+    let at = file[tail..]
+        .windows(6)
+        .rposition(|w| w == b"/ID [<")
+        .map(|p| p + tail + 6)?;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02X}")).collect::<String>();
+    let new = format!("{}> <{}", hex(&random[..16]), hex(&random[16..]));
+    if file.len() < at + new.len() || file[at + 32..at + 35] != *b"> <" {
+        return None;
+    }
+    file[at..at + new.len()].copy_from_slice(new.as_bytes());
+    Some(file)
 }
 
 /// Whether a byte may stand in a name as it is.
@@ -257,9 +273,11 @@ fn put_real(out: &mut Vec<u8>, r: f64) {
 /// are, for the profile to judge).
 const MAX_JPEG: usize = 256 * 1024 * 1024;
 
-/// A JPEG without its application segments and comments (but for JFIF and Adobe) and without what
-/// follows its end. Data that does not read as a JPEG is given back as it is: the profile then
-/// says what is wrong with it.
+/// A JPEG without its thumbnails, application segments and comments, and without what follows its
+/// end. What stays: the JFIF header cut to its 14 bytes with a thumbnail of 0 by 0 (a JFXX extension,
+/// which holds a thumbnail, goes), Adobe's header cut to its 12 bytes (it says how the colours are
+/// coded), and an ICC profile. Data that does not read as a JPEG is given back as it is: the profile
+/// then says what is wrong with it.
 pub fn clean_jpeg(d: &[u8]) -> Vec<u8> {
     if d.len() > MAX_JPEG || !d.starts_with(&[0xFF, 0xD8]) {
         return d.to_vec();
@@ -294,15 +312,24 @@ pub fn clean_jpeg(d: &[u8]) -> Vec<u8> {
                     return d.to_vec();
                 }
                 let body = &d[i + 2..i + len];
-                let keep = match m {
-                    0xE0 => body.starts_with(b"JFIF\0"),
-                    0xEE => body.starts_with(b"Adobe"),
-                    0xE1..=0xEF | 0xFE => false,
-                    _ => true,
+                let kept: Option<Vec<u8>> = match m {
+                    // Version, units and density; the thumbnail goes.
+                    0xE0 if body.starts_with(b"JFIF\0") && body.len() >= 12 => {
+                        let mut b = body[..12].to_vec();
+                        b.extend_from_slice(&[0, 0]);
+                        Some(b)
+                    }
+                    0xEE if body.starts_with(b"Adobe") && body.len() >= 12 => {
+                        Some(body[..12].to_vec())
+                    }
+                    0xE2 if body.starts_with(b"ICC_PROFILE\0") => Some(body.to_vec()),
+                    0xE0..=0xEF | 0xFE => None,
+                    _ => Some(body.to_vec()),
                 };
-                if keep {
+                if let Some(b) = kept {
                     out.extend_from_slice(&[0xFF, m]);
-                    out.extend_from_slice(&d[i..i + len]);
+                    out.extend_from_slice(&((b.len() + 2) as u16).to_be_bytes());
+                    out.extend_from_slice(&b);
                 }
                 i += len;
                 if m == 0xDA {
@@ -597,7 +624,11 @@ mod tests {
             v
         };
         let mut jpeg = vec![0xFF, 0xD8];
-        jpeg.extend(seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0"));
+        // A JFIF header with a 1 x 1 thumbnail ("TMB").
+        jpeg.extend(seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\x01\x01TMB"));
+        jpeg.extend(seg(0xE0, b"JFXX\0\x13thumbnail"));
+        jpeg.extend(seg(0xE2, b"ICC_PROFILE\0\x01\x01profile"));
+        jpeg.extend(seg(0xEE, b"Adobe\0\x64\0\0\0\0\x01extra"));
         jpeg.extend(seg(0xE1, b"Exif\0\0thumbnail"));
         jpeg.extend(seg(0xFE, b"a comment"));
         jpeg.extend(seg(0xDB, &[0; 65]));
@@ -610,6 +641,14 @@ mod tests {
         assert!(!clean.windows(7).any(|w| w == b"comment"));
         assert!(!clean.ends_with(b"trailing"));
         assert!(clean.windows(4).any(|w| w == b"JFIF"));
+        assert!(!clean.windows(3).any(|w| w == b"TMB"));
+        assert!(!clean.windows(4).any(|w| w == b"JFXX"));
+        assert!(!clean.windows(5).any(|w| w == b"extra"));
+        assert!(clean.windows(7).any(|w| w == b"profile"));
+        // The JFIF header is 16 bytes with a thumbnail of 0 by 0.
+        let at = clean.windows(4).position(|w| w == b"JFIF").unwrap();
+        assert_eq!(&clean[at - 2..at], &[0, 16]);
+        assert_eq!(&clean[at + 12..at + 14], &[0, 0]);
         assert!(clean.windows(4).any(|w| w == [0x12, 0xFF, 0x00, 0x34]));
         assert!(clean.ends_with(&[0xFF, 0xD9]));
         // Not a JPEG: as it is.

@@ -764,8 +764,11 @@ impl Engine {
                 self.check_source(progress)?;
                 // A scrubbed document is written by the scrub's writer, with what it took out taken
                 // out again: one full rewrite in the shape the self-check reads.
+                // Its file identifier is made anew, at random, so that it ties the file to no other.
                 if let Some(set) = self.scrubs.get(&doc) {
-                    bytes = scrub::apply(&bytes, set).map_err(scrub::ScrubError::into_failure)?;
+                    bytes = scrub::apply(&bytes, set)
+                        .map_err(scrub::ScrubError::into_save_failure)
+                        .and_then(scrub::with_fresh_id)?;
                 }
                 let size = bytes.len() as u32;
                 self.saves.insert(doc, bytes);

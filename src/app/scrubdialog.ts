@@ -39,22 +39,30 @@ export const SCRUB_PLACES: ReadonlyArray<readonly [string, string]> = [
   ["page_labels", "Page labels"],
   ["threads", "Article threads"],
   ["thumbnails", "Page thumbnails"],
-  ["piece_info", "Private data of other programs"],
-  ["attachments", "Attached files"],
+  ["piece_info", "Private data of other programs (also in layers and viewer settings)"],
+  ["attachments", "Attached files (their icons on the pages go too)"],
   ["scripts", "Scripts and actions that run by themselves"],
-  ["media", "Multimedia (video, sound, 3D)"],
+  ["media", "Multimedia (video, sound, 3D), also on the pages"],
   ["one_revision", "Earlier versions of the file and objects nothing uses"],
   ["annot_authors", "Authors and dates of comments"],
-  ["annot_contents", "Text of comments"],
+  ["annot_contents", "Text of comments (free text comments, which show it, go too)"],
   ["popups", "Pop-up notes of comments"],
-  ["rich_text", "Formatted text of comments and fields"],
-  ["field_values", "Values of form fields"],
-  ["signatures", "Signature fields and signatures"],
+  ["rich_text", "Formatted text of fields (and of comments)"],
+  [
+    "field_values",
+    "What was typed or chosen in form fields (the fields, their names, options and tooltips stay; tick “The whole form” to remove those)",
+  ],
+  ["signatures", "Signature fields and the signatures they show"],
   ["form", "The whole form: its fields and what they show"],
 ];
 
-function countText(n: number): string {
+/** The kinds whose number is not a count of things a person would count: only whether they are there. */
+const PRESENCE_ONLY = new Set(["metadata", "structure", "page_labels", "piece_info", "scripts"]);
+
+function countText(place: string, n: number): string {
+  if (place === "one_revision") return "";
   if (n === 0) return "none found";
+  if (PRESENCE_ONLY.has(place)) return "found";
   return n === 1 ? "1 found" : `${n} found`;
 }
 
@@ -63,6 +71,10 @@ function pagesText(pages: number[], total: number): string {
   const more = total > Math.min(pages.length, 12) ? ` and ${total - Math.min(pages.length, 12)} more` : "";
   return `${total === 1 ? "page" : "pages"} ${listed}${more}`;
 }
+
+/** What the removal means for the work that follows, in words for the box, the notice and the banner. */
+export const STAYS_ACTIVE =
+  "Until the document is closed, every save removes the chosen kinds again, also from comments and fields you add or fill later.";
 
 /** Shows the box. Resolves with the kinds to remove (the fixed ones included), or null when cancelled. */
 export function askScrub(request: ScrubRequest): Promise<string[] | null> {
@@ -89,9 +101,10 @@ export function askScrub(request: ScrubRequest): Promise<string[] | null> {
     note.className = "sheet-text scrub-note";
     note.id = "scrub-note";
     note.textContent =
-      `Removes from ${request.name} what a PDF keeps beside its pages. The pages look the same. ` +
+      `Removes from ${request.name} what a PDF keeps beside its pages. Some of it shows on the pages: ` +
+      "attachment icons and multimedia go, and so do the comments, fields and signatures of the kinds you tick. " +
       "The file is written again in one piece when you save it, and every save is checked first. " +
-      "What is removed cannot be brought back with Undo.";
+      `${STAYS_ACTIVE} What is removed cannot be brought back with Undo.`;
 
     const list = document.createElement("fieldset");
     list.className = "scrub-places";
@@ -107,20 +120,34 @@ export function askScrub(request: ScrubRequest): Promise<string[] | null> {
       box.value = place;
       const fixed = required.has(place);
       box.checked = fixed || defaults.has(place);
-      box.disabled = fixed;
+      if (fixed) {
+        // Fixed, but still reached with Tab so that its words and count are read out.
+        box.setAttribute("aria-disabled", "true");
+        box.dataset.fixed = "true";
+        box.addEventListener("click", (e) => e.preventDefault());
+      }
       const text = document.createElement("span");
       text.className = "scrub-words";
       text.textContent = words;
       const count = document.createElement("span");
       count.className = "scrub-count";
       const n = counts.get(place) ?? 0;
-      count.textContent = fixed ? `${countText(n)}, always removed` : countText(n);
-      if (n === 0) label.classList.add("scrub-none");
+      const found = countText(place, n);
+      count.textContent = fixed ? [found, "always removed"].filter(Boolean).join(", ") : found;
+      if (n === 0 && place !== "one_revision") label.classList.add("scrub-none");
       label.append(box, text, count);
       list.append(label);
     }
 
     const parts: HTMLElement[] = [title, note, list];
+    if ((counts.get("signatures") ?? 0) > 0) {
+      const signed = document.createElement("p");
+      signed.className = "sheet-text scrub-signed";
+      signed.setAttribute("role", "note");
+      signed.textContent =
+        "This document has signature fields. Saving it after removing hidden data writes it again, which breaks its digital signatures.";
+      parts.push(signed);
+    }
     if (survey.hiddenLayers > 0) {
       const layers = document.createElement("p");
       layers.className = "sheet-text scrub-layers";
@@ -148,6 +175,8 @@ export function askScrub(request: ScrubRequest): Promise<string[] | null> {
     parts.push(foot);
     form.append(...parts);
 
+    const focusable = () =>
+      [...form.querySelectorAll<HTMLElement>("input, button")].filter((el) => !(el as HTMLButtonElement).disabled);
     const finish = (answer: string[] | null) => {
       form.remove();
       request.layer.hidden = request.layer.childElementCount === 0;
@@ -156,10 +185,23 @@ export function askScrub(request: ScrubRequest): Promise<string[] | null> {
       resolve(answer);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && request.layer.lastElementChild === form) {
+      if (request.layer.lastElementChild !== form) return;
+      if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         finish(null);
+      } else if (e.key === "Tab") {
+        // The focus stays in the box.
+        const all = focusable();
+        const first = all[0];
+        const last = all[all.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last?.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first?.focus();
+        }
       }
     };
     request.layer.addEventListener("keydown", onKey);
@@ -174,7 +216,8 @@ export function askScrub(request: ScrubRequest): Promise<string[] | null> {
 
     request.layer.append(form);
     request.layer.hidden = false;
-    go.focus();
+    // The first choice the person can make, not the button that removes.
+    form.querySelector<HTMLInputElement>('input[name="scrub-place"]:not([data-fixed])')?.focus();
   });
 }
 
@@ -182,12 +225,15 @@ export function askScrub(request: ScrubRequest): Promise<string[] | null> {
 export function scrubSummary(report: ScrubSurvey): string {
   const words = new Map(SCRUB_PLACES);
   const taken = report.counts
-    .filter((c) => c.count > 0 && words.has(c.place))
-    .map((c) => `${(words.get(c.place) ?? c.place).split(/[,(:]/)[0].trim().toLowerCase()} (${c.count})`);
+    .filter((c) => c.count > 0 && words.has(c.place) && c.place !== "one_revision")
+    .map((c) => {
+      const name = (words.get(c.place) ?? c.place).split(/[,(:]/)[0].trim().toLowerCase();
+      return PRESENCE_ONLY.has(c.place) ? name : `${name} (${c.count})`;
+    });
   const what = taken.length > 0 ? `Removed: ${taken.join(", ")}.` : "Nothing of the chosen kinds was found.";
   const layers =
     report.hiddenLayers > 0
       ? ` Hidden layers stay on ${pagesText(report.hiddenPages, report.hiddenPagesTotal)}; make them flat to remove them.`
       : "";
-  return `${what}${layers} Save to write the file without it.`;
+  return `${what}${layers} Save to write the file without it. ${STAYS_ACTIVE}`;
 }

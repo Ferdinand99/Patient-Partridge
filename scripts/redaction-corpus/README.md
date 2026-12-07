@@ -79,8 +79,10 @@ The chain runs in a mode (`redact_batch --mode`), which `run.txt` names:
 - **scrub**: the chain removes the hidden data of each file before the save (`Redact(Scrub)` with the
   places of the verifier's `scrubbed` and the defaults of the dialog, see
   [docs/redaction.md](../../docs/redaction.md)) and saves it the way the app saves it then, through
-  the self-check of the save (`save_as_checked`). The spec is the scrub and the needles of the
-  document data (metadata, bookmarks, attachments: `Marks::scrub_marks`); text, field values,
+  the self-check of the save (`save_as_checked`). The spec is the scrub (`scrubbed`, which also
+  forbids `/Dests`, `/PageLabels` and `/Threads`, and `scrubbed_places` with multimedia, checked by
+  what each dictionary is) and the needles of the document data (metadata, bookmarks, attachments:
+  `Marks::scrub_marks`); text, field values,
   images and regions are left to the redaction of pages. So every file the engine scrubs must be
   clean (exit 0, inside the canonical profile, nothing of the scrub left, and no other reader finds
   a text of the spec), and a file it refuses (encrypted, or holding what the check cannot read) is

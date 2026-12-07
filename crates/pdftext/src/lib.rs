@@ -11,6 +11,7 @@
 
 pub mod canon;
 pub mod carve;
+pub mod classify;
 pub mod content;
 pub mod find;
 pub mod fold;

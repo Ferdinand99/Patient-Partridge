@@ -138,7 +138,7 @@ pub fn refuse_while_redacting(redactions: &Redactions, doc: u64) -> Result<(), C
     if redactions.holds(doc) {
         return Err(CommandError {
             code: "redaction_pending".into(),
-            message: "the document has content marked to be removed; save it first, then sign or copy pages from the saved file".into(),
+            message: "content of this document was removed or is marked to be removed, and every write of it is checked until it is closed; save it, close it and open the saved file to sign it or copy pages from it".into(),
         });
     }
     Ok(())

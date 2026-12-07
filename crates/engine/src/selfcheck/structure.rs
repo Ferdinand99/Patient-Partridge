@@ -16,7 +16,7 @@ use partridge_pdftext::carve as pcarve;
 use partridge_pdftext::fold as pfold;
 use partridge_pdftext::fold::{could_match, strip_markup, Segment};
 use partridge_pdftext::strings as pstrings;
-use partridge_pdftext::{content, fonts, pdfobj, roles, textdec};
+use partridge_pdftext::{classify, content, fonts, pdfobj, roles, textdec};
 use partridge_protocol::{CheckSpec, Place, ScrubSet, Unchecked};
 
 use super::bytes::{
@@ -170,6 +170,7 @@ pub(crate) fn read(
     for object in &carving.objects {
         reader.object(file, object, 0);
     }
+    form_rules(&mut reader, &all_trailers);
     for t in &all_trailers {
         if spec.scrub.contains(ScrubSet::INFO)
             && t.get(b"Info").is_some_and(|v| !reader.is_empty(v))
@@ -695,54 +696,27 @@ const SCRUB_KEYS: [(&[u8], ScrubSet); 15] = [
 /// references undone too.
 const MARKUP_KEYS: [&[u8]; 3] = [b"RC", b"RV", b"DS"];
 
-/// A dictionary of a form field or of a widget: a field type, a parent, the subtype of a widget, or
-/// a name with kids or a value (a field and its widget merged at the top of the form).
-fn is_field(dict: &Dict) -> bool {
-    dict.get(b"FT").is_some()
-        || dict.get(b"Parent").is_some()
-        || dict.is_name(b"Subtype", b"Widget")
-        || (dict.get(b"T").is_some()
-            && (dict.get(b"Kids").is_some()
-                || dict.get(b"V").is_some()
-                || dict.get(b"DV").is_some()))
+impl classify::DictView for Dict {
+    fn name_of(&self, key: &str) -> Option<&[u8]> {
+        match self.get(key.as_bytes()) {
+            Some(Obj::Name(n)) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.get(key.as_bytes()).is_some_and(|v| *v != Obj::Null)
+    }
 }
 
-/// The subtypes of annotations.
-const ANNOT_SUBTYPES: [&[u8]; 28] = [
-    b"Text",
-    b"Link",
-    b"FreeText",
-    b"Line",
-    b"Square",
-    b"Circle",
-    b"Polygon",
-    b"PolyLine",
-    b"Highlight",
-    b"Underline",
-    b"Squiggly",
-    b"StrikeOut",
-    b"Stamp",
-    b"Caret",
-    b"Ink",
-    b"Popup",
-    b"FileAttachment",
-    b"Sound",
-    b"Movie",
-    b"Widget",
-    b"Screen",
-    b"PrinterMark",
-    b"TrapNet",
-    b"Watermark",
-    b"3D",
-    b"Redact",
-    b"RichMedia",
-    b"Projection",
-];
+/// A dictionary of a form field or of a widget, as the scrub reads it (shared code).
+fn is_field(dict: &Dict) -> bool {
+    classify::is_field(dict)
+}
 
-/// A dictionary of an annotation: a subtype of one, and a rectangle or the type of one.
+/// A dictionary of an annotation, as the scrub reads it (shared code).
 fn is_annotation(dict: &Dict) -> bool {
-    matches!(dict.get(b"Subtype"), Some(Obj::Name(n)) if ANNOT_SUBTYPES.contains(&n.as_slice()))
-        && (dict.get(b"Rect").is_some() || dict.is_name(b"Type", b"Annot"))
+    classify::is_annotation(dict)
 }
 
 /// The scrubs that a dictionary itself is a place of: an action that launches a program, runs a
@@ -750,15 +724,19 @@ fn is_annotation(dict: &Dict) -> bool {
 /// embedded file); a pop-up, a widget of the form, a multimedia annotation.
 fn scrubbed_kinds(dict: &Dict) -> Vec<ScrubSet> {
     let mut out = Vec::new();
-    let s = |v: &[u8]| dict.is_name(b"S", v);
-    if s(b"Launch") || s(b"JavaScript") {
+    let s = |v: &str| classify::action_type(dict) == Some(v) || dict.is_name(b"S", v.as_bytes());
+    if s("Launch") || s("JavaScript") {
         out.push(ScrubSet::SCRIPTS);
     }
-    if s(b"Rendition") || s(b"Movie") || s(b"Sound") || s(b"GoTo3DView") || s(b"RichMediaExecute") {
+    if s("Rendition") || s("Movie") || s("Sound") || s("GoTo3DView") || s("RichMediaExecute") {
         out.push(ScrubSet::MEDIA);
     }
-    if s(b"Thread") {
+    if s("Thread") {
         out.push(ScrubSet::THREADS);
+    }
+    // An action that names form fields goes with the whole form.
+    if classify::action_type(dict).is_some_and(|a| classify::FIELD_ACTIONS.contains(&a)) {
+        out.push(ScrubSet::FORM);
     }
     if dict.is_name(b"Subtype", b"FileAttachment") || dict.is_name(b"Type", b"EmbeddedFile") {
         out.push(ScrubSet::ATTACHMENTS);
@@ -773,6 +751,10 @@ fn scrubbed_kinds(dict: &Dict) -> Vec<ScrubSet> {
         }
         if sub(b"Screen") || sub(b"Movie") || sub(b"Sound") || sub(b"RichMedia") || sub(b"3D") {
             out.push(ScrubSet::MEDIA);
+        }
+        // A free text comment draws the text of the comment.
+        if sub(b"FreeText") {
+            out.push(ScrubSet::ANNOT_CONTENTS);
         }
     }
     if dict.is_name(b"FT", b"Sig") {
@@ -795,6 +777,10 @@ fn scrubbed_entry(dict: &Dict, key: &[u8]) -> Option<ScrubSet> {
         b"T" | b"CreationDate" if annot && !widget => ScrubSet::ANNOT_AUTHORS,
         b"M" if annot => ScrubSet::ANNOT_AUTHORS,
         b"Contents" if annot => ScrubSet::ANNOT_CONTENTS,
+        // The rich text of a comment is its text.
+        b"RC" if annot && !widget => ScrubSet::ANNOT_CONTENTS,
+        // Who made a layer, and the names of the people it is for.
+        b"User" | b"CreatorInfo" => ScrubSet::PIECE_INFO,
         b"Subj" if annot && !widget => ScrubSet::ANNOT_CONTENTS,
         b"Popup" if annot => ScrubSet::POPUPS,
         b"AcroForm" => ScrubSet::FORM,
@@ -802,6 +788,141 @@ fn scrubbed_entry(dict: &Dict, key: &[u8]) -> Option<ScrubSet> {
         b"3DD" | b"3DA" | b"RichMediaContent" | b"RichMediaSettings" => ScrubSet::MEDIA,
         _ => return None,
     })
+}
+
+/// The rules of the form that need the tree of the form (read from `/AcroForm /Fields` down through
+/// `/Kids`, as readers build it, and up through `/Parent`): with the values of fields scrubbed, no
+/// widget or field of a type other than a button (or of a type that cannot be told) may keep an
+/// appearance (it shows the value); with the signatures, no widget or field of a signature may stay;
+/// with the whole form, no field may stay.
+fn form_rules(reader: &mut Reader<'_>, trailers: &[&Dict]) {
+    let set = reader.spec.scrub;
+    if !(set.contains(ScrubSet::FIELD_VALUES)
+        || set.contains(ScrubSet::SIGNATURES)
+        || set.contains(ScrubSet::FORM))
+    {
+        return;
+    }
+    let index = &reader.index;
+    let dicts = |n: u32| -> Vec<&Dict> {
+        index
+            .get(&n)
+            .map(|copies| {
+                copies
+                    .iter()
+                    .filter_map(|o| match o {
+                        Obj::Dict(d) => Some(d),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let resolve = |v: &Obj| -> Vec<Dict> {
+        match v {
+            Obj::Dict(d) => vec![d.clone()],
+            Obj::Ref(n, _) => dicts(*n).into_iter().cloned().collect(),
+            _ => Vec::new(),
+        }
+    };
+    // The tree from the top: object number to the field type it has or inherits.
+    let mut tree: HashMap<u32, Option<Vec<u8>>> = HashMap::new();
+    let mut todo: Vec<(u32, Option<Vec<u8>>, usize)> = Vec::new();
+    for t in trailers {
+        for cat in t.get(b"Root").map(resolve).unwrap_or_default() {
+            for form in cat.get(b"AcroForm").map(resolve).unwrap_or_default() {
+                let fields = match form.get(b"Fields") {
+                    Some(Obj::Array(a)) => a.clone(),
+                    Some(Obj::Ref(n, _)) => index
+                        .get(n)
+                        .and_then(|c| {
+                            c.iter().find_map(|o| match o {
+                                Obj::Array(a) => Some(a.clone()),
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                for f in fields {
+                    if let Obj::Ref(n, _) = f {
+                        todo.push((n, None, 0));
+                    }
+                }
+            }
+        }
+    }
+    while let Some((n, inherited, depth)) = todo.pop() {
+        if depth > 64 || tree.contains_key(&n) || tree.len() > 1_000_000 {
+            continue;
+        }
+        let copies = dicts(n);
+        let ft = copies
+            .iter()
+            .find_map(|d| match d.get(b"FT") {
+                Some(Obj::Name(f)) => Some(f.clone()),
+                _ => None,
+            })
+            .or(inherited);
+        tree.insert(n, ft.clone());
+        for d in copies {
+            if let Some(Obj::Array(kids)) = d.get(b"Kids") {
+                for k in kids {
+                    if let Obj::Ref(k, _) = k {
+                        todo.push((*k, ft.clone(), depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    // The type of a field: its own, from the top, or from its parents.
+    let field_type = |n: u32, d: &Dict| -> Option<Vec<u8>> {
+        if let Some(Obj::Name(f)) = d.get(b"FT") {
+            return Some(f.clone());
+        }
+        if let Some(Some(f)) = tree.get(&n) {
+            return Some(f.clone());
+        }
+        let mut cur: Dict = d.clone();
+        for _ in 0..64 {
+            let parent = cur.get(b"Parent").map(resolve)?.into_iter().next()?;
+            if let Some(Obj::Name(f)) = parent.get(b"FT") {
+                return Some(f.clone());
+            }
+            cur = parent;
+        }
+        None
+    };
+    let mut found = 0u32;
+    for (&n, copies) in index {
+        for o in copies {
+            let Obj::Dict(d) = o else { continue };
+            let in_tree = tree.contains_key(&n);
+            let widget = classify::is_widget(d);
+            let field = classify::is_field(d) || in_tree;
+            if !field && !widget {
+                continue;
+            }
+            let ft = field_type(n, d);
+            let shows = d.get(b"AP").is_some_and(|ap| match ap {
+                Obj::Null => false,
+                Obj::Dict(x) => !x.0.is_empty(),
+                _ => true,
+            });
+            if set.contains(ScrubSet::FIELD_VALUES) && shows && ft.as_deref() != Some(b"Btn") {
+                found += 1;
+            }
+            if set.contains(ScrubSet::SIGNATURES) && ft.as_deref() == Some(b"Sig") {
+                found += 1;
+            }
+            if set.contains(ScrubSet::FORM) {
+                found += 1;
+            }
+        }
+    }
+    for _ in 0..found.min(1_000) {
+        reader.report.found(Place::Scrub, None);
+    }
 }
 
 fn is_empty_direct(value: &Obj) -> bool {

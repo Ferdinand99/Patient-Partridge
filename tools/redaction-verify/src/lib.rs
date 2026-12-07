@@ -271,6 +271,8 @@ pub struct Spec {
     pub forbidden_keys: Vec<String>,
     /// The file must have one revision: one `%%EOF` and one `startxref`.
     pub single_revision: bool,
+    /// Places of a scrub that depend on what a dictionary is (names of [`SCRUB_PLACES`]).
+    pub scrubbed_places: Vec<String>,
     /// Rectangles that were redacted: the images under them must be blank.
     pub regions: Vec<Region>,
 }
@@ -308,9 +310,21 @@ pub struct Region {
     pub fill: Option<[u8; 3]>,
 }
 
+/// The places of a scrub that depend on what a dictionary is (an annotation, a field, an action),
+/// by the names of the engine's places (protocol 15): checked with `scrubbed_places` in the spec or
+/// `--scrubbed-place NAME`. See `structure` for the rule of each.
+pub const SCRUB_PLACES: [&str; 6] = [
+    "annot_authors",
+    "annot_contents",
+    "popups",
+    "form",
+    "signatures",
+    "media",
+];
+
 /// The document-level places that a redaction scrub empties (`/Info` counts as empty when it has
 /// no value left). `/V` and `/DV` are looked at in form fields only.
-pub const SCRUBBED_KEYS: [&str; 14] = [
+pub const SCRUBBED_KEYS: [&str; 17] = [
     "/Metadata",
     "/Outlines",
     "/StructTreeRoot",
@@ -325,6 +339,9 @@ pub const SCRUBBED_KEYS: [&str; 14] = [
     "/V",
     "/DV",
     "/Info",
+    "/Dests",
+    "/PageLabels",
+    "/Threads",
 ];
 
 impl Spec {
@@ -418,6 +435,13 @@ impl Spec {
                 }
             } else if key == "single_revision" {
                 spec.single_revision = val.as_bool() == Some(true);
+            } else if key == "scrubbed_places" {
+                for place in strings(val)? {
+                    if !SCRUB_PLACES.contains(&place.as_str()) {
+                        return Err(Error(format!("unknown place \"{place}\" in the spec")));
+                    }
+                    spec.scrubbed_places.push(place);
+                }
             } else if key == "regions" {
                 spec.regions.extend(regions_from_json(val)?);
             } else {
@@ -675,6 +699,7 @@ pub fn verify(pdf: &Path, spec: &Spec, opts: &Options) -> Result<Report> {
     if spec.needles.is_empty()
         && spec.forbidden_keys.is_empty()
         && !spec.single_revision
+        && spec.scrubbed_places.is_empty()
         && spec.regions.is_empty()
     {
         return Err(Error(

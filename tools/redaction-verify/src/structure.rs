@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 
+use partridge_pdftext::classify::{self, DictView};
 use serde_json::{Map, Value};
 
 use crate::layers::{push, Ctx};
@@ -99,6 +100,69 @@ struct Walk<'a> {
     hits: Vec<Hit>,
 }
 
+/// A dictionary of qpdf's JSON as the shared classifier reads it: keys `/Name`, name values
+/// `/Name`.
+struct Json<'a>(&'a Map<String, Value>);
+
+impl DictView for Json<'_> {
+    fn name_of(&self, key: &str) -> Option<&[u8]> {
+        self.0
+            .get(&format!("/{key}"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.strip_prefix('/'))
+            .map(str::as_bytes)
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.0.get(&format!("/{key}")).is_some_and(|v| !v.is_null())
+    }
+}
+
+/// The places of the scrub (see [`crate::SCRUB_PLACES`]) that a dictionary is, or that its key
+/// `key` belongs to.
+fn scrub_places(m: &Map<String, Value>, key: Option<&str>) -> Vec<&'static str> {
+    let d = Json(m);
+    let sub = classify::annotation_subtype(&d);
+    let annot = sub.is_some();
+    let widget = sub == Some("Widget");
+    let mut out = Vec::new();
+    match key {
+        None => {
+            match sub {
+                Some("Popup") => out.push("popups"),
+                Some("FreeText") => out.push("annot_contents"),
+                Some("Sound" | "Movie" | "Screen" | "RichMedia" | "3D") => out.push("media"),
+                _ => {}
+            }
+            if classify::is_field(&d) {
+                out.push("form");
+            }
+            if d.name_of("FT") == Some(b"Sig") {
+                out.push("signatures");
+            }
+            match classify::action_type(&d) {
+                Some("Sound" | "Movie" | "Rendition" | "GoTo3DView" | "RichMediaExecute") => {
+                    out.push("media")
+                }
+                Some(a) if classify::FIELD_ACTIONS.contains(&a) => out.push("form"),
+                _ => {}
+            }
+        }
+        Some(k) => out.extend(match k {
+            "/T" | "/CreationDate" if annot && !widget => Some("annot_authors"),
+            "/M" if annot => Some("annot_authors"),
+            "/Contents" if annot => Some("annot_contents"),
+            "/Subj" | "/RC" if annot && !widget => Some("annot_contents"),
+            "/Popup" if annot => Some("popups"),
+            "/AcroForm" => Some("form"),
+            "/SigFlags" => Some("signatures"),
+            "/3DD" | "/3DA" | "/RichMediaContent" | "/RichMediaSettings" => Some("media"),
+            _ => None,
+        }),
+    }
+    out
+}
+
 /// `5 0 R` as a string value of the JSON.
 fn reference(s: &str) -> Option<&str> {
     let t = s.strip_suffix(" R")?;
@@ -114,12 +178,41 @@ impl Walk<'_> {
     fn walk(&mut self, v: &Value, path: &str) {
         match v {
             Value::Object(m) => {
-                let is_field = m.contains_key("/FT")
+                let is_field = classify::is_field(&Json(m))
+                    || m.contains_key("/FT")
                     || m.get("/Subtype").and_then(Value::as_str) == Some("u:/Widget")
                     || m.get("/Subtype").and_then(Value::as_str) == Some("/Widget")
                     || (m.contains_key("/T") && m.contains_key("/Parent"));
+                for place in scrub_places(m, None) {
+                    if self.ctx.spec.scrubbed_places.iter().any(|p| p == place) {
+                        self.hits.push(Hit {
+                            layer: Layer::Structure,
+                            subject: Subject::Rule(format!(
+                                "the scrubbed place {place} holds this dictionary"
+                            )),
+                            offset: None,
+                            location: path.to_owned(),
+                            form: None,
+                        });
+                    }
+                }
                 for (k, val) in m {
                     let here = format!("{path} {k}");
+                    for place in scrub_places(m, Some(k.as_str())) {
+                        if self.ctx.spec.scrubbed_places.iter().any(|p| p == place)
+                            && !self.is_empty(val, 0)
+                        {
+                            self.hits.push(Hit {
+                                layer: Layer::Structure,
+                                subject: Subject::Rule(format!(
+                                    "{k} of the scrubbed place {place} is present and not empty"
+                                )),
+                                offset: None,
+                                location: here.clone(),
+                                form: None,
+                            });
+                        }
+                    }
                     if let Some(n) = k.strip_prefix("n:/") {
                         self.name_bytes(n, &format!("{here} (key)"));
                     } else {

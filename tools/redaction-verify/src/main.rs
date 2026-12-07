@@ -103,6 +103,7 @@ fn run() -> Result<ExitCode, String> {
                 spec.needles.extend(from_file.needles);
                 spec.forbidden_keys.extend(from_file.forbidden_keys);
                 single |= from_file.single_revision;
+                spec.scrubbed_places.extend(from_file.scrubbed_places);
                 spec.regions.extend(from_file.regions);
             }
             "--text" => spec = spec.text(&value("--text")?),
@@ -113,6 +114,13 @@ fn run() -> Result<ExitCode, String> {
             "--image-sha256" => spec = spec.image_sha256(&value("--image-sha256")?),
             "--forbid-key" => spec.forbidden_keys.push(value("--forbid-key")?),
             "--scrubbed" => scrubbed = true,
+            "--scrubbed-place" => {
+                let place = value("--scrubbed-place")?;
+                if !redaction_verify::SCRUB_PLACES.contains(&place.as_str()) {
+                    return Err(format!("unknown place {place}"));
+                }
+                spec.scrubbed_places.push(place);
+            }
             "--single-revision" => single = true,
             "--only" => only = Some(layers(&value("--only")?)?),
             "--skip" => skip.extend(layers(&value("--skip")?)?),
