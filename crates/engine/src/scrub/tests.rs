@@ -6,6 +6,7 @@
 use super::*;
 use crate::selfcheck;
 use partridge_pdftext::canon;
+use partridge_pdftext::pdfobj::Obj;
 use partridge_protocol::{CheckSpec, Needle, NeedleKind, Verdict};
 use partridge_testkit::scrub::{cases, doc, file, s, v, variants, zlib, FONT, TEXT};
 
@@ -22,7 +23,9 @@ fn rewrite(bytes: &[u8], set: ScrubSet) -> Vec<u8> {
     let g = keys::Graph::load(&src).unwrap();
     let mut s = keys::Scrubber::new(&g, set);
     s.run().unwrap();
-    write::write(&src, &g, &s, set).unwrap().bytes
+    write::write(&src, &g, &s, set, &mut |_| {}, None)
+        .unwrap()
+        .bytes
 }
 
 #[test]
@@ -1084,4 +1087,382 @@ fn the_self_check_reads_thread_information_by_its_place() {
         );
         assert_eq!(selfcheck::scan(&out, &info), Verdict::Clean, "{threads}");
     }
+}
+
+// ---- Pages made flat: who owns resources, and the last check before writing.
+
+/// What only page 0 draws, through the form `/FmS` (31) of the resources 30.
+const ONLY_FLAT: &str = "Quokka Tangerine";
+
+/// Two pages; page 0 (made flat) draws the form `/FmS` of resources 30, page 1 (stays) shows "Kept
+/// page" in `/F1`. `catalog` and `page1` are added to those dictionaries, `node` to the root of the
+/// page tree, `parent` is each page's `/Parent` entry, `page1_res` page 1's resources.
+fn two_pages(
+    catalog: &str,
+    node: &str,
+    parent: &str,
+    page1: &str,
+    page1_res: &str,
+    page1_content: &[u8],
+    extra: &[(u32, partridge_testkit::scrub::O)],
+) -> Vec<u8> {
+    let mut objs = vec![
+        (1, v(&format!("<< /Type /Catalog /Pages 2 0 R{catalog} >>"))),
+        (
+            2,
+            v(&format!("<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2{node} >>")),
+        ),
+        (3, v(FONT)),
+        (
+            4,
+            v(&format!("<< /Type /Page {parent} /MediaBox [0 0 400 400] /Resources 30 0 R /Contents 5 0 R >>")),
+        ),
+        (5, s("", b"q 1 0 0 1 50 200 cm /FmS Do Q")),
+        (
+            6,
+            v(&format!("<< /Type /Page {parent} /MediaBox [0 0 400 400] /Resources {page1_res} /Contents 7 0 R{page1} >>")),
+        ),
+        (7, s("", page1_content)),
+        (
+            30,
+            v("<< /Font << /F1 3 0 R >> /XObject << /FmS 31 0 R >> >>"),
+        ),
+        (
+            31,
+            s(
+                "/Type /XObject /Subtype /Form /BBox [0 0 300 50] /Resources << /Font << /F1 3 0 R >> >>",
+                format!("BT /F1 14 Tf 5 20 Td ({ONLY_FLAT}) Tj ET").as_bytes(),
+            ),
+        ),
+    ];
+    objs.extend(extra.iter().cloned());
+    file(&objs, "", false, &[])
+}
+
+const KEPT_PAGE: &[u8] = b"BT /F1 12 Tf 72 300 Td (Kept page) Tj ET";
+
+fn flat0() -> FlatPage {
+    FlatPage::new(
+        0,
+        2,
+        1,
+        false,
+        &[255, 0, 0, 0, 0, 255],
+        [400.0, 0.0, 0.0, 400.0, 0.0, 0.0],
+    )
+}
+
+/// The flatten of page 0 is written, holds nothing only page 0 drew, keeps page 1's text, and the
+/// last check found nothing to refuse.
+fn flat_and_clean(name: &str, raw: &[u8]) -> Vec<u8> {
+    assert!(partridge_testkit::text_in_file(raw, ONLY_FLAT), "{name}");
+    let (out, _, _) = apply_flat(raw, ScrubSet::REQUIRED, &[flat0()], None, &mut |_| {})
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    assert!(
+        !partridge_testkit::text_in_file(&out, ONLY_FLAT),
+        "{name}: what only the flat page drew is still there"
+    );
+    assert!(partridge_testkit::text_in_file(&out, "Kept page"), "{name}");
+    assert_eq!(
+        flat_leftovers(raw, ScrubSet::REQUIRED, &[flat0()], None),
+        Ok(Vec::new()),
+        "{name}"
+    );
+    out
+}
+
+/// The last check does not lean on the rules that cut resources: when the page that stays is
+/// written with the shared resources whole (as a rule that missed an owner would write it), the
+/// form only the flat page drew would be written, and the write is refused.
+#[test]
+fn the_last_check_of_a_flatten_refuses_what_only_a_flat_page_used() {
+    let raw = two_pages("", "", "/Parent 2 0 R", "", "30 0 R", KEPT_PAGE, &[]);
+    let flats = [flat0()];
+    let src = read::read(&raw).unwrap();
+    let g = keys::Graph::load(&src).unwrap();
+    let mut s = keys::Scrubber::with_flats(&g, ScrubSet::REQUIRED, &flats);
+    s.read_usage(&src);
+    s.run().unwrap();
+    // As the rules write it: sound.
+    let mut found = vec![0];
+    write::write(
+        &src,
+        &g,
+        &s,
+        ScrubSet::REQUIRED,
+        &mut |_| {},
+        Some(&mut found),
+    )
+    .unwrap();
+    assert_eq!(found, Vec::<u32>::new());
+    assert!(write::write(&src, &g, &s, ScrubSet::REQUIRED, &mut |_| {}, None).is_ok());
+    // The page that stays with the shared resources whole.
+    let Some(Obj::Dict(page)) = s.out.get_mut(&6) else {
+        panic!("page 1 is not written")
+    };
+    for (k, x) in page.iter_mut() {
+        if k == "Resources" {
+            *x = Obj::Ref(30);
+        }
+    }
+    let mut found = Vec::new();
+    write::write(
+        &src,
+        &g,
+        &s,
+        ScrubSet::REQUIRED,
+        &mut |_| {},
+        Some(&mut found),
+    )
+    .unwrap();
+    // The form (and nothing page 1 uses: the font, the resources themselves).
+    assert_eq!(found, vec![31]);
+    assert_eq!(
+        write::write(&src, &g, &s, ScrubSet::REQUIRED, &mut |_| {}, None).err(),
+        Some(ScrubError::Unreadable(
+            "something only a flat page used would be written"
+        ))
+    );
+    // The resources reached by a key that is no owner's: none of them is used.
+    let Some(Obj::Dict(page)) = s.out.get_mut(&6) else {
+        panic!("page 1 is not written")
+    };
+    page.retain(|(k, _)| k != "Resources");
+    let Some(Obj::Dict(catalog)) = s.out.get_mut(&1) else {
+        panic!("no catalog")
+    };
+    catalog.push(("Other".to_owned(), Obj::Ref(30)));
+    let mut found = Vec::new();
+    write::write(
+        &src,
+        &g,
+        &s,
+        ScrubSet::REQUIRED,
+        &mut |_| {},
+        Some(&mut found),
+    )
+    .unwrap();
+    // The font too: page 1 names no resources now.
+    assert_eq!(found, vec![3, 31]);
+}
+
+/// The default resources of the form, when they are (or share) the pages' resources: only the
+/// fonts its default appearances name stay, nothing else of them.
+#[test]
+fn the_default_resources_of_the_form_keep_only_the_fonts_it_names() {
+    let field = |dr: &str| {
+        vec![
+            (
+                24,
+                v(&format!("<< /Type /Annot /Subtype /Widget /FT /Tx /T (other) /V (Stays) /DA (/F1 10 Tf 0 g) /Rect [40 200 240 220] /P 6 0 R /AP << /N 25 0 R >>{dr} >>")),
+            ),
+            (
+                25,
+                s(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 3 0 R >> >>",
+                    b"/Tx BMC BT /F1 10 Tf 2 5 Td (Stays) Tj ET EMC",
+                ),
+            ),
+        ]
+    };
+    let form = two_pages(
+        " /AcroForm << /Fields [24 0 R] /DR 30 0 R >>",
+        "",
+        "/Parent 2 0 R",
+        " /Annots [24 0 R]",
+        "<< /Font << /F1 3 0 R >> >>",
+        KEPT_PAGE,
+        &field(""),
+    );
+    let out = flat_and_clean("form /DR", &form);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("/DR <</Font <</F1 "), "{text}");
+    assert!(!text.contains("/FmS"), "{text}");
+    let own = two_pages(
+        " /AcroForm << /Fields [24 0 R] >>",
+        "",
+        "/Parent 2 0 R",
+        " /Annots [24 0 R]",
+        "<< /Font << /F1 3 0 R >> >>",
+        KEPT_PAGE,
+        &field(" /DR 30 0 R"),
+    );
+    flat_and_clean("field /DR", &own);
+    // A form whose appearances name no font keeps no default resources at all.
+    let none = two_pages(
+        " /AcroForm << /Fields [24 0 R] /DR 30 0 R >>",
+        "",
+        "/Parent 2 0 R",
+        " /Annots [24 0 R]",
+        "<< /Font << /F1 3 0 R >> >>",
+        KEPT_PAGE,
+        &[
+            (
+                24,
+                v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (other) /Rect [40 200 240 220] /P 6 0 R /AP << /N 25 0 R >> >>"),
+            ),
+            field("")[1].clone(),
+        ],
+    );
+    let out = flat_and_clean("no /DA", &none);
+    assert!(!String::from_utf8_lossy(&out).contains("/DR"));
+}
+
+/// A Type 3 font written in place in the resources of a page that stays owns its resources: they
+/// are cut to what its glyphs use; a glyph that cannot be read refuses the flatten.
+#[test]
+fn a_type3_font_written_in_place_owns_its_resources() {
+    let font = |glyph: &[u8]| {
+        two_pages(
+            "",
+            "",
+            "/Parent 2 0 R",
+            "",
+            "<< /Font << /F1 3 0 R /T3 << /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.01 0 0 0.01 0 0] /CharProcs << /a 40 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [100] /Resources 30 0 R >> >> >>",
+            b"BT /F1 12 Tf 72 300 Td (Kept page) Tj ET BT /T3 12 Tf 72 200 Td (a) Tj ET",
+            &[(40, s("", glyph))],
+        )
+    };
+    flat_and_clean(
+        "type 3 in place",
+        &font(b"100 0 0 0 100 100 d1 0 0 100 100 re f"),
+    );
+    assert_eq!(
+        apply_flat(
+            &font(b"100 0 0 0 100 100 d1 1+2 0 100 100 re f"),
+            ScrubSet::REQUIRED,
+            &[flat0()],
+            None,
+            &mut |_| {}
+        )
+        .err(),
+        Some(ScrubError::Unreadable(
+            "the glyphs of a Type 3 font written in place cannot be read"
+        ))
+    );
+}
+
+/// Every node of the page tree loses its resources, also one the pages do not name as their parent
+/// (found through the lists of kids).
+#[test]
+fn every_node_of_the_page_tree_loses_its_resources() {
+    let root = two_pages(
+        "",
+        " /Resources 30 0 R",
+        "",
+        "",
+        "<< /Font << /F1 3 0 R >> >>",
+        KEPT_PAGE,
+        &[],
+    );
+    flat_and_clean("root without parents", &root);
+    let inner = file(
+        &[
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (
+                2,
+                v("<< /Type /Pages /Kids [8 0 R] /Count 2 /Resources 30 0 R >>"),
+            ),
+            (8, v("<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>")),
+            (3, v(FONT)),
+            (
+                4,
+                v("<< /Type /Page /Parent 8 0 R /MediaBox [0 0 400 400] /Resources 30 0 R /Contents 5 0 R >>"),
+            ),
+            (5, s("", b"q 1 0 0 1 50 200 cm /FmS Do Q")),
+            (
+                6,
+                v("<< /Type /Page /Parent 8 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>"),
+            ),
+            (7, s("", KEPT_PAGE)),
+            (
+                30,
+                v("<< /Font << /F1 3 0 R >> /XObject << /FmS 31 0 R >> >>"),
+            ),
+            (
+                31,
+                s(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 300 50] /Resources << /Font << /F1 3 0 R >> >>",
+                    format!("BT /F1 14 Tf 5 20 Td ({ONLY_FLAT}) Tj ET").as_bytes(),
+                ),
+            ),
+        ],
+        "",
+        false,
+        &[],
+    );
+    flat_and_clean("root above a node without parent", &inner);
+}
+
+/// Resources of a dictionary that no content is read with keep none of their resources.
+#[test]
+fn resources_that_nothing_draws_with_keep_nothing_when_pages_are_made_flat() {
+    let raw = two_pages(
+        " /Junk << /Resources 30 0 R >>",
+        "",
+        "/Parent 2 0 R",
+        "",
+        "<< /Font << /F1 3 0 R >> >>",
+        KEPT_PAGE,
+        &[],
+    );
+    // Written without the last check against the profile (which refuses the unknown key).
+    let flats = [flat0()];
+    let src = read::read(&raw).unwrap();
+    let g = keys::Graph::load(&src).unwrap();
+    let mut s = keys::Scrubber::with_flats(&g, ScrubSet::REQUIRED, &flats);
+    s.read_usage(&src);
+    s.run().unwrap();
+    let mut found = vec![0];
+    let out = write::write(
+        &src,
+        &g,
+        &s,
+        ScrubSet::REQUIRED,
+        &mut |_| {},
+        Some(&mut found),
+    )
+    .unwrap()
+    .bytes;
+    assert_eq!(found, Vec::<u32>::new());
+    assert!(!partridge_testkit::text_in_file(&out, ONLY_FLAT));
+    assert!(String::from_utf8_lossy(&out).contains("/Junk"));
+}
+
+/// The image of a flat page is one whole zlib stream of exactly its samples, and the flatten says
+/// how far it is.
+#[test]
+fn the_image_of_a_flat_page_must_be_whole() {
+    let raw = two_pages("", "", "/Parent 2 0 R", "", "30 0 R", KEPT_PAGE, &[]);
+    let refused = |f: FlatPage| {
+        apply_flat(&raw, ScrubSet::REQUIRED, &[f], None, &mut |_| {}).err()
+            == Some(ScrubError::Unreadable(
+                "an image of a flat page is not whole",
+            ))
+    };
+    // A sample short, a sample more, a stream cut short, bytes after the stream, not a stream.
+    let mut short = flat0();
+    short.width = 3;
+    assert!(refused(short));
+    let mut long = flat0();
+    long.width = 1;
+    assert!(refused(long));
+    let mut cut = flat0();
+    cut.data.truncate(cut.data.len() - 3);
+    assert!(refused(cut));
+    let mut after = flat0();
+    after.data.extend_from_slice(b"more");
+    assert!(refused(after));
+    let mut plain = flat0();
+    plain.data = vec![255, 0, 0, 0, 0, 255];
+    assert!(refused(plain));
+    let mut steps = 0;
+    assert!(
+        apply_flat(&raw, ScrubSet::REQUIRED, &[flat0()], None, &mut |_| {
+            steps += 1
+        })
+        .is_ok()
+    );
+    // The image checked, and the image written.
+    assert!(steps >= 2, "{steps}");
 }

@@ -13,10 +13,15 @@
 //! - with a page made flat (the page named by bits 24 and 25 of the first four bytes, drawn as an
 //!   image of two by one pixels; `apply_flat`): the same answer for the same bytes, and a result
 //!   inside the canonical profile in which the self-check finds none of the emptied places, and that
-//!   a scrub without flat pages gives back as it is.
+//!   a scrub without flat pages gives back as it is; and that nothing only the flat page used is
+//!   written: the last check of a flatten (`flat_leftovers`, which reads the input and what is to be
+//!   written on its own) finds nothing whenever the rest of the flatten would write the file, so
+//!   the rules of the scrub never leave that check anything to catch.
 
 use libfuzzer_sys::fuzz_target;
-use partridge_engine::scrub::{apply, apply_flat, profile_problems, FlatPage, ScrubSet};
+use partridge_engine::scrub::{
+    apply, apply_flat, flat_leftovers, profile_problems, FlatPage, ScrubSet,
+};
 use partridge_engine::selfcheck::{scan, Verdict};
 use partridge_protocol::CheckSpec;
 
@@ -60,21 +65,31 @@ fuzz_target!(|data: &[u8]| {
 
 /// The scrub with page `index` made flat.
 fn flat(file: &[u8], set: ScrubSet, index: usize) {
-    let page = || FlatPage {
-        index,
-        width: 2,
-        height: 1,
-        gray: false,
-        samples: vec![255, 0, 0, 0, 0, 255],
-        matrix: [612.0, 0.0, 0.0, 792.0, 0.0, 0.0],
+    let page = || {
+        FlatPage::new(
+            index,
+            2,
+            1,
+            false,
+            &[255, 0, 0, 0, 0, 255],
+            [612.0, 0.0, 0.0, 792.0, 0.0, 0.0],
+        )
     };
-    let first = apply_flat(file, set, &[page()], None);
-    let again = apply_flat(file, set, &[page()], None);
+    let first = apply_flat(file, set, &[page()], None, &mut |_| {});
+    let again = apply_flat(file, set, &[page()], None, &mut |_| {});
     assert_eq!(
         first.as_ref().map(|r| &r.0),
         again.as_ref().map(|r| &r.0),
         "the answer of a flatten is not the same for the same bytes"
     );
+    // The rules of the scrub leave the last check nothing to find: what only the flat page used is
+    // never about to be written.
+    if let Ok(left) = flat_leftovers(file, set, &[page()], None) {
+        assert!(
+            left.is_empty(),
+            "objects only the flat page used would be written: {left:?}"
+        );
+    }
     let Ok((out, _, _)) = first else {
         return;
     };

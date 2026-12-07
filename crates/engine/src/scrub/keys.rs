@@ -123,15 +123,56 @@ impl Graph {
         out
     }
 
+    /// The nodes of the page tree that the catalog's `/Pages` reaches through `/Kids` (the pages
+    /// not counted), and for each page the nodes above it on that way, the nearest last. A node
+    /// that names no `/Parent` is found this way too.
+    pub fn page_nodes(&self) -> (HashSet<u32>, HashMap<u32, Vec<u32>>) {
+        let mut nodes = HashSet::new();
+        let mut above = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut path = Vec::new();
+        if let Some(Obj::Ref(p)) = self.objs[&self.root].value.get("Pages") {
+            self.walk_nodes(*p, &mut seen, &mut path, &mut nodes, &mut above);
+        }
+        (nodes, above)
+    }
+
+    fn walk_nodes(
+        &self,
+        n: u32,
+        seen: &mut HashSet<u32>,
+        path: &mut Vec<u32>,
+        nodes: &mut HashSet<u32>,
+        above: &mut HashMap<u32, Vec<u32>>,
+    ) {
+        if path.len() > MAX_DEPTH || !seen.insert(n) {
+            return;
+        }
+        let Some(l) = self.objs.get(&n) else { return };
+        let d = &l.value;
+        if is_page_node(d) {
+            nodes.insert(n);
+            path.push(n);
+            if let Obj::Array(kids) = self.get(d, "Kids") {
+                for k in kids {
+                    if let Obj::Ref(k) = k {
+                        self.walk_nodes(*k, seen, path, nodes, above);
+                    }
+                }
+            }
+            path.pop();
+        } else if d.is_dict() {
+            above.insert(n, path.clone());
+        }
+    }
+
     fn walk_pages(&self, n: u32, depth: usize, seen: &mut HashSet<u32>, out: &mut Vec<u32>) {
         if depth > MAX_DEPTH || !seen.insert(n) {
             return;
         }
         let Some(l) = self.objs.get(&n) else { return };
         let d = &l.value;
-        let is_node = d.get("Type").and_then(Obj::name) == Some("Pages")
-            || (d.get("Type").is_none() && d.get("Kids").is_some());
-        if is_node {
+        if is_page_node(d) {
             if let Obj::Array(kids) = self.get(d, "Kids") {
                 for k in kids {
                     if let Obj::Ref(k) = k {
@@ -147,6 +188,12 @@ impl Graph {
 
 fn name_is(d: &Obj, key: &str, value: &str) -> bool {
     d.get(key).and_then(Obj::name) == Some(value)
+}
+
+/// Whether a dictionary is a node of the page tree (not a page), as the walk of the pages reads it.
+pub fn is_page_node(d: &Obj) -> bool {
+    d.get("Type").and_then(Obj::name) == Some("Pages")
+        || (d.get("Type").is_none() && d.get("Kids").is_some())
 }
 
 /// The place of the scrub that an action of type `s` belongs to, for the kinds that are always
@@ -443,6 +490,13 @@ pub struct Scrubber<'g> {
     resource_use: HashMap<u32, super::usage::Use>,
     /// The owners whose content could not be read for sure: a file that keeps one is refused.
     pub unknown_use: HashSet<u32>,
+    /// With pages made flat: what each glyph of a Type 3 font uses of the font's resources (by
+    /// the stream of the glyph), `None` when it cannot be read; for the fonts written in place.
+    glyph_use: HashMap<u32, Option<super::usage::Use>>,
+    /// With pages made flat: the fonts the default appearances (`/DA`) of the form, of its fields
+    /// and of the annotations that stay name; the default resources of the form (`/DR`) keep only
+    /// those.
+    form_use: super::usage::Use,
     /// What went with the flat pages: links, other annotations, and widgets.
     pub flat_links: u32,
     pub flat_annots: u32,
@@ -482,6 +536,8 @@ impl<'g> Scrubber<'g> {
             inherited_resources: HashMap::new(),
             resource_use: HashMap::new(),
             unknown_use: HashSet::new(),
+            glyph_use: HashMap::new(),
+            form_use: super::usage::Use::default(),
             flat_links: 0,
             flat_annots: 0,
             flat_widgets: 0,
@@ -611,6 +667,9 @@ impl<'g> Scrubber<'g> {
                     .extend(appearance_streams(g, g.get(d, "AP")));
             }
         }
+        if !self.flats.is_empty() {
+            self.form_use = self.form_fonts();
+        }
         for (&n, l) in &g.objs {
             // What goes was counted as a whole above: its own keys do not count again for the
             // place it went with (they still count for the others, such as the value of a field
@@ -674,6 +733,10 @@ impl<'g> Scrubber<'g> {
                 at = up;
             }
         }
+        // And every node the catalog reaches through the lists of kids: a node whose pages do not
+        // name it as their parent loses its resources too (pages inherit only through `/Parent`,
+        // so what such a node holds is drawn by none of them).
+        self.tree_nodes.extend(g.page_nodes().0);
         let listed = |p: u32| -> Vec<u32> {
             match g.get(&g.objs[&p].value, "Annots") {
                 Obj::Array(a) => a
@@ -1208,10 +1271,18 @@ impl<'g> Scrubber<'g> {
                     Obj::Name("Off".to_owned())
                 }
                 "Contents" if page => self.page_contents(v)?,
-                "Resources" if self.pruned_resources(owner, v).is_some() => {
-                    let cut = self.pruned_resources(owner, v).unwrap();
+                // With pages made flat, every owner of resources keeps only what its own content
+                // uses of them (see `cut_resources`).
+                "Resources" if !self.flats.is_empty() => {
+                    let cut = self.cut_resources(owner, whole, v)?;
                     self.tx(&cut, None, depth + 1)?
                 }
+                // The default resources of the form (of the form, or of a field that has its own):
+                // the fonts its default appearances name, nothing else.
+                "DR" if !self.flats.is_empty() => match self.form_resources(v) {
+                    Some(x) => self.tx(&x, None, depth + 1)?,
+                    None => continue,
+                },
                 "AP" if annot || field => {
                     self.mark_forms(v, 0);
                     self.tx(v, None, depth + 1)?
@@ -1431,6 +1502,109 @@ impl Scrubber<'_> {
                 self.resource_use.insert(n, used);
             }
         }
+        // The glyphs of every Type 3 font, also of those written in place in another dictionary
+        // (a font dictionary of resources), which are owners of their own resources too.
+        let mut glyphs: Vec<u32> = Vec::new();
+        for l in g.objs.values() {
+            type3_glyphs(g, &l.value, 0, &mut glyphs);
+        }
+        for c in glyphs {
+            if self.glyph_use.contains_key(&c) {
+                continue;
+            }
+            let mut used = super::usage::Use::default();
+            let read = g.is_stream(c) && decode(c).and_then(|data| used.read(&data)).is_some();
+            self.glyph_use.insert(c, read.then_some(used));
+        }
+    }
+
+    /// What the glyphs of the Type 3 font `font` use of its resources: `None` when a glyph is not a
+    /// stream of its own or cannot be read for sure.
+    fn type3_use(&self, font: &Obj) -> Option<super::usage::Use> {
+        let mut used = super::usage::Use::default();
+        if let Obj::Dict(procs) = self.g.get(font, "CharProcs") {
+            for (_, p) in procs {
+                let Obj::Ref(c) = p else { return None };
+                used.add_all(self.glyph_use.get(c)?.as_ref()?);
+            }
+        }
+        Some(used)
+    }
+
+    /// With pages made flat: the resources `v` of the dictionary `whole` (object `owner`, or `None`
+    /// for one written in place) cut to what its content uses. An owner whose content could not be
+    /// read keeps them (a file that keeps it is not written, see `write`); a Type 3 font written in
+    /// place is an owner by its glyphs (refused when they cannot be read); resources that no content
+    /// is read with (a dictionary that is no page, form, pattern or Type 3 font) keep none of their
+    /// kinds: nothing draws with them.
+    fn cut_resources(&self, owner: Option<u32>, whole: &Obj, v: &Obj) -> Result<Obj, ScrubError> {
+        let g = self.g;
+        let resolve = |x: &Obj| g.resolve(x).clone();
+        if let Some(n) = owner {
+            if let Some(used) = self.resource_use.get(&n) {
+                return Ok(super::usage::prune(v, used, &resolve));
+            }
+            if self.unknown_use.contains(&n) {
+                return Ok(v.clone());
+            }
+        }
+        if name_is(whole, "Subtype", "Type3") {
+            let used = self.type3_use(whole).ok_or(ScrubError::Unreadable(
+                "the glyphs of a Type 3 font written in place cannot be read",
+            ))?;
+            return Ok(super::usage::prune(v, &used, &resolve));
+        }
+        Ok(super::usage::prune(
+            v,
+            &super::usage::Use::default(),
+            &resolve,
+        ))
+    }
+
+    /// What the default appearances (`/DA`) of the form, of the fields and of the annotations that
+    /// stay name of fonts (a field or an annotation that goes names nothing).
+    fn form_fonts(&self) -> super::usage::Use {
+        let g = self.g;
+        let mut used = super::usage::Use::default();
+        let mut read = |v: &Obj| {
+            if let Obj::Str(s) = g.resolve(v) {
+                // A string that cannot be read whole names what was read of it.
+                let _ = used.read(s);
+            }
+        };
+        if let Some(form) = g.objs[&g.root].value.get("AcroForm") {
+            if let Some(da) = g.resolve(form).get("DA") {
+                read(da);
+            }
+        }
+        for (&n, l) in &g.objs {
+            let d = &l.value;
+            if self.dropped.contains(&n)
+                || self.flat.contains_key(&n)
+                || !(classify::is_annotation(d) || self.is_field(Some(n), d))
+            {
+                continue;
+            }
+            if let Some(da) = d.get("DA") {
+                read(da);
+            }
+        }
+        used
+    }
+
+    /// The default resources of the form cut to the fonts its default appearances name (see
+    /// [`Self::form_fonts`]); every other kind goes. `None` when none is left.
+    fn form_resources(&self, v: &Obj) -> Option<Obj> {
+        let g = self.g;
+        let fonts: Vec<(String, Obj)> = match g.get(g.resolve(v), "Font") {
+            Obj::Dict(f) => f
+                .iter()
+                .filter(|(n, _)| self.form_use.uses("Font", &super::usage::name_bytes(n)))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        (!fonts.is_empty()).then(|| Obj::Dict(vec![("Font".to_owned(), Obj::Dict(fonts))]))
     }
 
     /// The resources of `owner` cut to what its content uses (see [`Self::read_usage`]), or `None`
@@ -1490,6 +1664,30 @@ impl Scrubber<'_> {
         ));
         out.push(("Contents".to_owned(), Obj::Ref(FLAT + 2 * i)));
         Ok(out)
+    }
+}
+
+/// The glyph streams (`/CharProcs`) of every Type 3 font in `v`, at any depth.
+fn type3_glyphs(g: &Graph, v: &Obj, depth: usize, out: &mut Vec<u32>) {
+    if depth > MAX_DEPTH * 4 {
+        return;
+    }
+    match v {
+        Obj::Dict(d) => {
+            if name_is(v, "Subtype", "Type3") {
+                if let Obj::Dict(procs) = g.get(v, "CharProcs") {
+                    out.extend(procs.iter().filter_map(|(_, p)| match p {
+                        Obj::Ref(c) => Some(*c),
+                        _ => None,
+                    }));
+                }
+            }
+            for (_, x) in d {
+                type3_glyphs(g, x, depth + 1, out);
+            }
+        }
+        Obj::Array(a) => a.iter().for_each(|x| type3_glyphs(g, x, depth + 1, out)),
+        _ => {}
     }
 }
 

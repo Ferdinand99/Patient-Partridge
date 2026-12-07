@@ -9,7 +9,9 @@
 //!    refused). The bitmap is asked for in BGRA, with PDFium's reversal of the byte order turned
 //!    off, and read as such: the order is set here, never taken from a default. The boxes to burn
 //!    are filled into the pixels then, over every pixel whose square meets the box grown by 1 pt
-//!    (and one pixel more, for the smoothing of a reader that draws the image).
+//!    (and one pixel more, for the smoothing of a reader that draws the image). Each page is
+//!    compressed as it is drawn, a row at a time, and the memory the work takes is counted before
+//!    anything is drawn (see [`memory`]): over [`FLATTEN_MEMORY`], the flatten is refused.
 //! 2. The document is written out as a save writes it, and the scrub writes it again (see
 //!    [`crate::scrub::apply_flat`]): the places the document is held to and those every scrub
 //!    takes, and each flat page with one image as its content and its resources, its boxes and its
@@ -117,34 +119,120 @@ pub fn burned_pixels(b: [f32; 4], turns: u8, w: u32, h: u32, r: [f32; 4]) -> Opt
     (out[0] < out[2] && out[1] < out[3]).then_some(out)
 }
 
-/// The samples of a page drawn in BGRA (`bgra`, four bytes a pixel, rows from the top), with the
-/// boxes of `burns` filled, as eight-bit RGB or grey.
+/// Calls `row` with each row (from the top) of the samples of a page drawn in BGRA (`bgra`, four
+/// bytes a pixel, rows from the top), with the boxes of `burns` filled, as eight-bit RGB or grey.
+fn rows(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    gray: bool,
+    burns: &[([u32; 4], [u8; 3])],
+    row: &mut dyn FnMut(&[u8]),
+) {
+    let per = if gray { 1 } else { 3 };
+    if w == 0 {
+        return;
+    }
+    let fills: Vec<([u32; 4], Vec<u8>)> = burns
+        .iter()
+        .map(|(rect, fill)| {
+            let value = if gray {
+                vec![luma(fill[0], fill[1], fill[2])]
+            } else {
+                fill.to_vec()
+            };
+            (*rect, value)
+        })
+        .collect();
+    let mut line = vec![0u8; w as usize * per];
+    for (y, pixels) in bgra
+        .chunks_exact(w as usize * 4)
+        .take(h as usize)
+        .enumerate()
+    {
+        for (x, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            // BGRA: blue first, red third (PDFium's own order, which it was told not to reverse).
+            let (b, g, r) = (px[0], px[1], px[2]);
+            if gray {
+                line[x] = luma(r, g, b);
+            } else {
+                line[x * 3..x * 3 + 3].copy_from_slice(&[r, g, b]);
+            }
+        }
+        let y = y as u32;
+        for (rect, value) in &fills {
+            if rect[1] <= y && y < rect[3].min(h) {
+                for x in rect[0]..rect[2].min(w) {
+                    let at = x as usize * per;
+                    line[at..at + per].copy_from_slice(value);
+                }
+            }
+        }
+        row(&line);
+    }
+}
+
+/// The samples of a page drawn in BGRA (see [`rows`]), all of them.
 pub fn samples(bgra: &[u8], w: u32, h: u32, gray: bool, burns: &[([u32; 4], [u8; 3])]) -> Vec<u8> {
     let per = if gray { 1 } else { 3 };
     let mut out = Vec::with_capacity(w as usize * h as usize * per);
-    for px in bgra.as_chunks::<4>().0 {
-        // BGRA: blue first, red third (PDFium's own order, which it was told not to reverse).
-        let (b, g, r) = (px[0], px[1], px[2]);
-        if gray {
-            out.push(luma(r, g, b));
-        } else {
-            out.extend_from_slice(&[r, g, b]);
-        }
-    }
-    for (rect, fill) in burns {
-        let value: Vec<u8> = if gray {
-            vec![luma(fill[0], fill[1], fill[2])]
-        } else {
-            fill.to_vec()
-        };
-        for y in rect[1]..rect[3].min(h) {
-            for x in rect[0]..rect[2].min(w) {
-                let at = (y as usize * w as usize + x as usize) * per;
-                out[at..at + per].copy_from_slice(&value);
-            }
-        }
-    }
+    rows(bgra, w, h, gray, burns, &mut |r| out.extend_from_slice(r));
     out
+}
+
+/// The samples of a page drawn in BGRA (see [`rows`]) compressed with Flate, a row at a time: the
+/// samples of the page are never held whole.
+pub fn compressed(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    gray: bool,
+    burns: &[([u32; 4], [u8; 3])],
+) -> Vec<u8> {
+    let mut e = scrub::deflater();
+    rows(bgra, w, h, gray, burns, &mut |r| {
+        // Writing to a vector does not fail.
+        let _ = std::io::Write::write_all(&mut e, r);
+    });
+    e.finish().unwrap_or_default()
+}
+
+/// The most memory a flatten plans to take for the images of its pages and the copies of the
+/// document it works with (the engine itself may take 3 GiB): a flatten that would need more is
+/// refused before anything changes.
+pub const FLATTEN_MEMORY: u64 = 2 << 30;
+
+/// What a flatten of pages drawn at these sizes (`(width, height)` in pixels) takes at most of
+/// memory, for a document whose serialised bytes are `document` long: the samples of every page
+/// (as many bytes compressed, at worst), the drawing of the biggest page (PDFium's bitmap and its
+/// copy), and four times the document (its bytes, the objects read from them, the result and
+/// PDFium's reading of it).
+pub fn memory(sizes: &[(u32, u32)], gray: bool, document: u64) -> u64 {
+    let per: u64 = if gray { 1 } else { 3 };
+    let samples: u64 = sizes
+        .iter()
+        .map(|&(w, h)| u64::from(w) * u64::from(h) * per)
+        .sum();
+    samples
+        .saturating_add(drawing(sizes))
+        .saturating_add(document.saturating_mul(4))
+}
+
+/// What the drawing of the biggest of these pages takes: PDFium's bitmap and the copy of its bytes.
+fn drawing(sizes: &[(u32, u32)]) -> u64 {
+    sizes
+        .iter()
+        .map(|&(w, h)| u64::from(w) * u64::from(h) * 8)
+        .max()
+        .unwrap_or(0)
+}
+
+fn too_large() -> Failure {
+    (
+        ErrorCode::FlattenTooLarge,
+        "the pages do not fit in the memory a flatten may take at this resolution; make fewer pages flat at once, or choose a lower resolution"
+            .to_string(),
+    )
 }
 
 fn luma(r: u8, g: u8, b: u8) -> u8 {
@@ -159,18 +247,21 @@ struct Drawn {
     links: u32,
     annotations: u32,
     fields: u32,
-    /// The visible box and the turns, for a new document.
+}
+
+/// How a page is drawn: its place, the resolution and the size of its image, its visible box and
+/// its turns.
+struct Plan {
+    index: u32,
+    dpi: u16,
+    w: u32,
+    h: u32,
     visible: [f32; 4],
     turns: u8,
 }
 
-/// Draws page `index` of `document` for a flatten.
-fn draw(
-    document: &PdfDocument<'_>,
-    index: u32,
-    spec: &FlattenSpec,
-    burn: &[CheckRegion],
-) -> Result<Drawn, Failure> {
+/// How page `index` of `document` is drawn for a flatten.
+fn plan(document: &PdfDocument<'_>, index: u32, spec: &FlattenSpec) -> Result<Plan, Failure> {
     let page = document
         .pages()
         .get(index as PdfPageIndex)
@@ -186,6 +277,35 @@ fn draw(
         ErrorCode::FlattenTooLarge,
         "a page is too big to be made flat, even at 72 dpi".to_string(),
     ))?;
+    Ok(Plan {
+        index,
+        dpi,
+        w,
+        h,
+        visible,
+        turns,
+    })
+}
+
+/// Draws a page of `document` for a flatten, as `plan` says.
+fn draw(
+    document: &PdfDocument<'_>,
+    plan: &Plan,
+    spec: &FlattenSpec,
+    burn: &[CheckRegion],
+) -> Result<Drawn, Failure> {
+    let Plan {
+        index,
+        dpi,
+        w,
+        h,
+        visible,
+        turns,
+    } = *plan;
+    let page = document
+        .pages()
+        .get(index as PdfPageIndex)
+        .map_err(|_| failed("a page could not be read"))?;
     let config = PdfRenderConfig::new()
         .set_target_size(w as Pixels, h as Pixels)
         .set_format(PdfBitmapFormat::BGRA)
@@ -214,7 +334,7 @@ fn draw(
         .filter(|r| r.page == index)
         .filter_map(|r| burned_pixels(visible, turns, w, h, r.rect).map(|p| (p, r.fill)))
         .collect();
-    let samples = samples(&bgra, w, h, spec.gray, &burns);
+    let data = compressed(&bgra, w, h, spec.gray, &burns);
     drop(bgra);
     let text = crate::text::page_chars(&page, false)
         .map_err(|_| failed("the text of a page could not be read"))?
@@ -234,7 +354,7 @@ fn draw(
             width: w,
             height: h,
             gray: spec.gray,
-            samples,
+            data,
             matrix: matrix(visible, turns),
         },
         dpi,
@@ -242,14 +362,37 @@ fn draw(
         links,
         annotations,
         fields,
-        visible,
-        turns,
     })
 }
 
-/// A document of blank pages with these visible boxes and turns (for a new document of images):
-/// built here, from nothing of the old file.
-fn blank_document(pages: &[([f32; 4], u8)]) -> Vec<u8> {
+/// The size of a user space unit (`/UserUnit`) of each page of `document`, read out of the bytes
+/// PDFium writes for it (PDFium itself does not read the key): numbers are never encrypted, so
+/// this reads an encrypted document too. 1 for a page without the key, or with a value that is no
+/// positive number; every page 1 when the document cannot be written or its tree cannot be read
+/// (then the copy is drawn in default units, as PDFium draws it). The bytes never leave the engine.
+/// Also gives the size of the written document (0 when it could not be written).
+fn user_units(
+    pdfium: &Pdfium,
+    document: &PdfDocument<'_>,
+    password: Option<&str>,
+    count: usize,
+    progress: &mut dyn FnMut(u32),
+) -> (Vec<f32>, u64) {
+    let Ok(bytes) = save::serialise_clean_in_engine(pdfium, document, password, progress) else {
+        return (vec![1.0; count], 0);
+    };
+    let size = bytes.len() as u64;
+    let units = crate::pagetree::read(&bytes, count, false)
+        .and_then(|tree| crate::pagetree::user_units(&bytes, &tree))
+        .ok()
+        .filter(|u| u.len() == count)
+        .unwrap_or_else(|| vec![1.0; count]);
+    (units, size)
+}
+
+/// A document of blank pages with these visible boxes, turns and user space units (for a new
+/// document of images): built here, from nothing of the old file.
+fn blank_document(pages: &[([f32; 4], u8, f32)]) -> Vec<u8> {
     let mut objs: Vec<String> = Vec::new();
     let kids: Vec<String> = (0..pages.len())
         .map(|i| format!("{} 0 R", 3 + 2 * i))
@@ -260,9 +403,14 @@ fn blank_document(pages: &[([f32; 4], u8)]) -> Vec<u8> {
         kids.join(" "),
         pages.len()
     ));
-    for (i, (b, turns)) in pages.iter().enumerate() {
+    for (i, (b, turns, unit)) in pages.iter().enumerate() {
+        let unit = if *unit != 1.0 {
+            format!(" /UserUnit {unit}")
+        } else {
+            String::new()
+        };
         objs.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [{} {} {} {}] /Rotate {} /Resources << >> /Contents {} 0 R >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [{} {} {} {}] /Rotate {}{unit} /Resources << >> /Contents {} 0 R >>",
             b[0],
             b[1],
             b[2],
@@ -371,9 +519,48 @@ pub(crate) fn run(
     let burn: &[CheckRegion] = if skip_burn { &[] } else { &spec.burn };
     engine.check_source(progress)?;
     let document = engine.document(doc)?;
-    let mut drawn = Vec::with_capacity(indices.len());
-    for (done, &i) in indices.iter().enumerate() {
-        drawn.push(draw(document, i, &spec, burn)?);
+    let plans = indices
+        .iter()
+        .map(|&i| plan(document, i, &spec))
+        .collect::<Result<Vec<Plan>, Failure>>()?;
+    // The document the pages are written into: the document itself as a save writes it, or (for
+    // a new document of images) blank pages of the same boxes, turns and units.
+    let password = engine.passwords.get(&doc).map(|s| s.0.as_str());
+    let (bytes, size) = if spec.into_new {
+        let (units, size) = user_units(pdfium, document, password, count as usize, progress);
+        let boxes: Vec<([f32; 4], u8, f32)> = plans
+            .iter()
+            .map(|p| (p.visible, p.turns, units[p.index as usize]))
+            .collect();
+        (blank_document(&boxes), size)
+    } else {
+        let bytes = save::serialise_clean(pdfium, document, password, progress)?;
+        engine.check_source(progress)?;
+        let size = bytes.len() as u64;
+        (bytes, size)
+    };
+    // The memory the work takes, before anything is drawn: the samples of every page at worst,
+    // the biggest drawing, and the copies of the document.
+    let sizes: Vec<(u32, u32)> = plans.iter().map(|p| (p.w, p.h)).collect();
+    if memory(&sizes, spec.gray, size) > FLATTEN_MEMORY {
+        return Err(too_large());
+    }
+    let document = engine.document(doc)?;
+    let mut drawn: Vec<Drawn> = Vec::with_capacity(plans.len());
+    let mut held: u64 = 0;
+    for (done, p) in plans.iter().enumerate() {
+        let d = draw(document, p, &spec, burn)?;
+        // The images are held until they are written, and written once more into the result.
+        held += d.flat.data.len() as u64;
+        if held
+            .saturating_mul(2)
+            .saturating_add(drawing(&sizes))
+            .saturating_add(size.saturating_mul(4))
+            > FLATTEN_MEMORY
+        {
+            return Err(too_large());
+        }
+        drawn.push(d);
         progress(done as u32 + 1);
     }
     let mut report = FlattenReport {
@@ -389,24 +576,15 @@ pub(crate) fn run(
         report.annotations += d.annotations;
         report.fields += d.fields;
     }
-    let bytes = if spec.into_new {
-        let boxes: Vec<([f32; 4], u8)> = drawn.iter().map(|d| (d.visible, d.turns)).collect();
-        blank_document(&boxes)
-    } else {
-        let password = engine.passwords.get(&doc).map(|s| s.0.as_str());
-        let bytes = save::serialise_clean(pdfium, document, password, progress)?;
-        engine.check_source(progress)?;
-        bytes
-    };
-    let flats: Vec<FlatPage> = drawn.into_iter().map(|d| d.flat).collect();
+    let mut flats: Vec<FlatPage> = drawn.into_iter().map(|d| d.flat).collect();
     let set = engine
         .scrubs
         .get(&doc)
         .copied()
         .unwrap_or_default()
         .union(ScrubSet::REQUIRED);
-    let (out, scrubbed, drops) = scrub::apply_flat(&bytes, set, &flats, Some(count as usize))
-        .map_err(|e| match e {
+    let (out, scrubbed, drops) =
+        scrub::apply_flat(&bytes, set, &flats, Some(count as usize), progress).map_err(|e| match e {
             // What the scrub that comes with a flatten cannot make checkable is outside the pages
             // (they are images now): removing hidden data first takes it out.
             scrub::ScrubError::Unchecked(_) => (
@@ -423,6 +601,10 @@ pub(crate) fn run(
     };
     report.structure = drops.structure;
     drop(bytes);
+    // The images are in the result now; the check needs only their sizes.
+    for f in &mut flats {
+        f.data = Vec::new();
+    }
     check_flat(pdfium, &out, &flats)?;
     let check = CheckSpec {
         scrub: set,
@@ -509,6 +691,42 @@ mod tests {
         assert_eq!(
             burned_pixels([0.0, 0.0, 100.0, 50.0], 1, 50, 100, [0.0, 0.0, 10.0, 10.0]),
             Some([0, 0, 12, 12])
+        );
+    }
+
+    #[test]
+    fn the_memory_of_a_flatten_counts_every_page_the_biggest_drawing_and_the_document() {
+        // One A4 page at 300 dpi in colour: its samples, PDFium's bitmap and its copy.
+        let a4 = (2481, 3508);
+        assert_eq!(memory(&[a4], false, 0), 2481 * 3508 * (3 + 8));
+        assert_eq!(memory(&[a4], true, 0), 2481 * 3508 * (1 + 8));
+        assert_eq!(
+            memory(&[a4, (10, 10)], true, 1000),
+            2481 * 3508 * 9 + 100 + 4000
+        );
+        // About 80 such pages fit; a hundred do not.
+        assert!(memory(&vec![a4; 75], false, 1 << 20) <= FLATTEN_MEMORY);
+        assert!(memory(&vec![a4; 100], false, 0) > FLATTEN_MEMORY);
+        assert!(memory(&[], false, u64::MAX) > FLATTEN_MEMORY);
+    }
+
+    #[test]
+    fn a_page_is_compressed_row_by_row_into_its_samples() {
+        use std::io::Read;
+        // Two rows of two pixels, a burned box over the second row.
+        let bgra = [0, 0, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255, 9, 9, 9, 255];
+        for gray in [false, true] {
+            let burns = [([0, 1, 2, 2], [7, 7, 7])];
+            let expected = samples(&bgra, 2, 2, gray, &burns);
+            let mut inflated = Vec::new();
+            flate2::read::ZlibDecoder::new(compressed(&bgra, 2, 2, gray, &burns).as_slice())
+                .read_to_end(&mut inflated)
+                .unwrap();
+            assert_eq!(inflated, expected);
+        }
+        assert_eq!(
+            samples(&bgra, 2, 2, false, &[([0, 1, 2, 2], [7, 7, 7])]),
+            vec![255, 0, 0, 0, 0, 255, 7, 7, 7, 7, 7, 7]
         );
     }
 

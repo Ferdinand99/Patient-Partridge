@@ -28,6 +28,7 @@
 //! `BDC` (but those of optional content), `EMC`, `MP` or `DP` with their properties.
 
 mod content;
+mod gate;
 mod keys;
 mod read;
 mod usage;
@@ -124,8 +125,67 @@ pub struct FlatPage {
     pub height: u32,
     /// One byte a pixel (grey) or three (red, green, blue), rows from the top.
     pub gray: bool,
-    pub samples: Vec<u8>,
+    /// The samples, compressed with Flate (a zlib stream) as the image is written: a page is
+    /// compressed as soon as it is drawn, so that the samples of many pages are never held at once.
+    pub data: Vec<u8>,
     pub matrix: [f64; 6],
+}
+
+impl FlatPage {
+    /// A flat page of the samples `samples` (compressed here).
+    pub fn new(
+        index: usize,
+        width: u32,
+        height: u32,
+        gray: bool,
+        samples: &[u8],
+        matrix: [f64; 6],
+    ) -> FlatPage {
+        let mut e = deflater();
+        // Writing to a vector does not fail.
+        let _ = std::io::Write::write_all(&mut e, samples);
+        FlatPage {
+            index,
+            width,
+            height,
+            gray,
+            data: e.finish().unwrap_or_default(),
+            matrix,
+        }
+    }
+
+    /// The number of bytes the samples take once inflated.
+    pub fn size(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * if self.gray { 1 } else { 3 }
+    }
+
+    /// Whether `data` is one whole zlib stream of exactly the samples of the image, and nothing
+    /// after it (read in steps: the samples are never held at once).
+    fn whole(&self) -> bool {
+        use std::io::Read;
+        let expected = self.size();
+        let mut d = flate2::read::ZlibDecoder::new(self.data.as_slice());
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut total: u64 = 0;
+        loop {
+            match d.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n as u64;
+                    if total > expected {
+                        return false;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
+        total == expected && d.total_in() == self.data.len() as u64
+    }
+}
+
+/// The compressor of the samples of a flat page (Flate, as every stream the scrub writes).
+pub fn deflater() -> flate2::write::ZlibEncoder<Vec<u8>> {
+    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6))
 }
 
 /// What went with the pages made flat.
@@ -134,8 +194,8 @@ pub struct FlatDrops {
     pub links: u32,
     pub annotations: u32,
     pub widgets: u32,
-    /// The structure tree described content of a flat page (its alternative and actual texts are
-    /// that content), so the whole structure was taken out with it (`ScrubSet::STRUCTURE`).
+    /// The document had a structure tree, which goes whole when pages are made flat (its
+    /// alternative and actual texts may describe them), with `/MarkInfo` (`ScrubSet::STRUCTURE`).
     pub structure: bool,
 }
 
@@ -146,22 +206,54 @@ pub fn apply(bytes: &[u8], set: &ScrubSet) -> Result<Vec<u8>, ScrubError> {
 
 /// [`apply`], and what was taken out.
 pub fn apply_report(bytes: &[u8], set: ScrubSet) -> Result<(Vec<u8>, ScrubReport), ScrubError> {
-    apply_flat(bytes, set, &[], None).map(|(out, report, _)| (out, report))
+    apply_flat(bytes, set, &[], None, &mut |_| {}).map(|(out, report, _)| (out, report))
 }
 
 /// [`apply_report`], with the pages of `flats` written as images (see [`FlatPage`]). The page tree
 /// must hold `pages` pages (as PDFium counts them) when it is given: a flat page is named by its
-/// place, so the two must agree on the places.
+/// place, so the two must agree on the places. `progress` is told now and then (the app ends an
+/// engine that says nothing for long).
+///
+/// Before anything is written, the objects that the flat pages reached in the input (their
+/// content, their resources, the annotations that went with them, everything they named) are
+/// looked for in what is to be written: one that is written although nothing that stays uses it
+/// refuses the whole write (see `gate`), whatever rule of the scrub let it through.
 pub fn apply_flat(
     bytes: &[u8],
     set: ScrubSet,
     flats: &[FlatPage],
     pages: Option<usize>,
+    progress: &mut dyn FnMut(u32),
+) -> Result<(Vec<u8>, ScrubReport, FlatDrops), ScrubError> {
+    flat_inner(bytes, set, flats, pages, progress, None)
+}
+
+/// What the last check of [`apply_flat`] finds, without refusing: the objects of the input that
+/// only the flat pages used and that would be written (empty when the write is sound). For the fuzz
+/// target and the tests, which hold the rules of the scrub to that check.
+pub fn flat_leftovers(
+    bytes: &[u8],
+    set: ScrubSet,
+    flats: &[FlatPage],
+    pages: Option<usize>,
+) -> Result<Vec<u32>, ScrubError> {
+    let mut found = Vec::new();
+    flat_inner(bytes, set, flats, pages, &mut |_| {}, Some(&mut found))?;
+    Ok(found)
+}
+
+fn flat_inner(
+    bytes: &[u8],
+    set: ScrubSet,
+    flats: &[FlatPage],
+    pages: Option<usize>,
+    progress: &mut dyn FnMut(u32),
+    leftovers_found: Option<&mut Vec<u32>>,
 ) -> Result<(Vec<u8>, ScrubReport, FlatDrops), ScrubError> {
     let set = set.union(ScrubSet::REQUIRED);
     let src = read::read(bytes)?;
     let g = keys::Graph::load(&src)?;
-    let structure = !set.contains(ScrubSet::STRUCTURE) && structure_of_flat_pages(&g, flats);
+    let structure = !set.contains(ScrubSet::STRUCTURE) && structure_with_flat_pages(&g, flats);
     let set = if structure {
         set.union(ScrubSet::STRUCTURE)
     } else {
@@ -172,17 +264,13 @@ pub fn apply_flat(
             "the page tree does not hold the pages PDFium counts",
         ));
     }
-    for f in flats {
-        let per = if f.gray { 1 } else { 3 };
-        if f.width == 0
-            || f.height == 0
-            || f.samples.len() as u64 != u64::from(f.width) * u64::from(f.height) * per
-            || f.matrix.iter().any(|v| !v.is_finite())
-        {
+    for (i, f) in flats.iter().enumerate() {
+        if f.width == 0 || f.height == 0 || f.matrix.iter().any(|v| !v.is_finite()) || !f.whole() {
             return Err(ScrubError::Unreadable(
                 "an image of a flat page is not whole",
             ));
         }
+        progress(i as u32 + 1);
     }
     let mut s = keys::Scrubber::with_flats(&g, set, flats);
     if !flats.is_empty() {
@@ -200,7 +288,7 @@ pub fn apply_flat(
     if set.contains(ScrubSet::INFO) {
         report.add(ScrubSet::INFO, info(&g));
     }
-    let written = write::write(&src, &g, &s, set)?;
+    let written = write::write(&src, &g, &s, set, progress, leftovers_found)?;
     report.add(ScrubSet::STRUCTURE, written.marks);
     report.add(ScrubSet::PIECE_INFO, written.private);
     hidden(&g, &mut report);
@@ -223,48 +311,12 @@ pub fn apply_flat(
     Ok((written.bytes, report, drops))
 }
 
-/// Whether the structure tree describes content of a page of `flats`: an element, a marked-content
-/// or an object reference names the page (`/Pg`), the page has `/StructParents`, or an annotation
-/// it lists has `/StructParent`. Such a tree is not cut element by element: its alternative and
-/// actual texts may describe the page together with others, so it goes whole.
-fn structure_of_flat_pages(g: &keys::Graph, flats: &[FlatPage]) -> bool {
-    use partridge_pdftext::pdfobj::Obj;
-    if flats.is_empty() || g.objs[&g.root].value.get("StructTreeRoot").is_none() {
-        return false;
-    }
-    let pages = g.pages();
-    let flat: std::collections::HashSet<u32> = flats
-        .iter()
-        .filter_map(|f| pages.get(f.index).copied())
-        .collect();
-    for &p in &flat {
-        let d = &g.objs[&p].value;
-        if d.get("StructParents").is_some() {
-            return true;
-        }
-        if let Obj::Array(annots) = g.get(d, "Annots") {
-            if annots
-                .iter()
-                .any(|a| g.resolve(a).get("StructParent").is_some())
-            {
-                return true;
-            }
-        }
-    }
-    fn names_page(v: &Obj, flat: &std::collections::HashSet<u32>, depth: usize) -> bool {
-        if depth > 32 {
-            return false;
-        }
-        match v {
-            Obj::Dict(d) => d.iter().any(|(k, x)| {
-                (k == "Pg" && matches!(x, Obj::Ref(n) if flat.contains(n)))
-                    || names_page(x, flat, depth + 1)
-            }),
-            Obj::Array(a) => a.iter().any(|x| names_page(x, flat, depth + 1)),
-            _ => false,
-        }
-    }
-    g.objs.values().any(|l| names_page(&l.value, &flat, 0))
+/// Whether pages are made flat in a document that has a structure tree. The tree then goes whole,
+/// with `/MarkInfo`: whether an element describes a flat page cannot be told for sure (an element
+/// may name no page at all, and its alternative and actual texts may describe several pages), and
+/// the marked content of a flat page that its elements pointed at is gone.
+fn structure_with_flat_pages(g: &keys::Graph, flats: &[FlatPage]) -> bool {
+    !flats.is_empty() && g.objs[&g.root].value.get("StructTreeRoot").is_some()
 }
 
 /// The ways in which `bytes` is outside the canonical profile that the result of a scrub is held to

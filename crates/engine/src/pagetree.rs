@@ -899,6 +899,39 @@ pub fn read_followed(bytes: &[u8], pages: usize, parents: bool) -> Found<Tree> {
     read_tree(bytes, pages, parents, limit, &mut || {}, true)
 }
 
+/// The size of a user space unit (`/UserUnit`, not inherited) of each page of `tree`, in its order,
+/// out of the same bytes: 1 for a page without the key, or whose value is no positive number.
+/// Numbers are never encrypted, so an encrypted document is read too.
+pub fn user_units(bytes: &[u8], tree: &Tree) -> Found<Vec<f32>> {
+    let limit = bytes
+        .len()
+        .saturating_mul(WORK_TIMES)
+        .saturating_add(WORK_EXTRA);
+    let table = Table::read(bytes, limit)?;
+    tree.pages
+        .iter()
+        .map(|&p| {
+            let Some(page) = table.object(p)? else {
+                return Ok(1.0);
+            };
+            let Some(entries) = dictionary(bytes, &page.value) else {
+                return Ok(1.0);
+            };
+            let Some(value) = entry(&entries, b"UserUnit") else {
+                return Ok(1.0);
+            };
+            let Some(value) = table.resolve(value)? else {
+                return Ok(1.0);
+            };
+            let unit = std::str::from_utf8(&bytes[value])
+                .ok()
+                .and_then(|t| t.trim().parse::<f64>().ok())
+                .filter(|u| u.is_finite() && *u > 0.0 && *u < 1e6);
+            Ok(unit.map_or(1.0, |u| u as f32))
+        })
+        .collect()
+}
+
 /// As [`read_with`], with the most bytes that the walk may read given.
 pub fn read_within(
     bytes: &[u8],

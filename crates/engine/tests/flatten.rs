@@ -483,7 +483,7 @@ fn the_check_of_a_flat_page_refuses_anything_but_one_image() {
         width: w,
         height: h,
         gray: false,
-        samples: Vec::new(),
+        data: Vec::new(),
         matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
     };
     // A page of text.
@@ -1144,4 +1144,91 @@ fn content_that_cannot_be_read_refuses_the_flatten() {
     );
     assert!(page_text(e, doc, 0).0.contains("Zebracorn"));
     let _ = ask(e, RequestBody::Close { doc });
+}
+
+/// The pages are compressed as they are drawn and the memory the work takes is counted before:
+/// thirty A4 pages at 300 dpi are made flat, a hundred in colour at 300 dpi would take more than a
+/// flatten may (their samples alone, at worst) and are refused before anything is drawn, with
+/// nothing changed.
+#[test]
+fn many_pages_at_300_dpi_fit_and_too_many_are_refused_before_they_are_drawn() {
+    let text = format!("BT /F1 24 Tf 30 200 Td ({SECRET_TEXT}) Tj ET");
+    let many = |n: usize| pdf(&vec![(text.as_str(), ""); n], [595, 842], "", &[]);
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &many(30), None).unwrap();
+    let report = flatten(
+        e,
+        doc,
+        FlattenSpec {
+            dpi: 300,
+            gray: true,
+            ..spec((0..30).collect())
+        },
+    )
+    .unwrap();
+    assert_eq!((report.pages, report.lowest_dpi), (30, 300));
+    assert_eq!(page_text(e, doc, 29).0.trim(), "");
+    let _ = ask(e, RequestBody::Close { doc });
+    let doc = open(e, &many(100), None).unwrap();
+    assert_eq!(
+        flatten(
+            e,
+            doc,
+            FlattenSpec {
+                dpi: 300,
+                ..spec((0..100).collect())
+            },
+        ),
+        Err(ErrorCode::FlattenTooLarge)
+    );
+    assert!(page_text(e, doc, 0).0.contains(SECRET_TEXT));
+    assert!(page_text(e, doc, 99).0.contains(SECRET_TEXT));
+    // The same pages at 100 dpi fit.
+    let report = flatten(
+        e,
+        doc,
+        FlattenSpec {
+            dpi: 100,
+            ..spec((0..100).collect())
+        },
+    )
+    .unwrap();
+    assert_eq!(report.pages, 100);
+    let _ = ask(e, RequestBody::Close { doc });
+}
+
+/// A flat copy keeps the size of a user space unit of each page (PDFium itself ignores the key, so
+/// it is read out of the document in the engine).
+#[test]
+fn a_flat_copy_keeps_the_user_unit_of_each_page() {
+    let raw = pdf(
+        &[
+            ("0 0 1 rg 10 10 50 50 re f", " /UserUnit 10"),
+            ("0 0 1 rg 10 10 50 50 re f", " /UserUnit 2.5"),
+            ("0 0 1 rg 10 10 50 50 re f", ""),
+        ],
+        [100, 100],
+        "",
+        &[],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let report = flatten(
+        e,
+        doc,
+        FlattenSpec {
+            into_new: true,
+            ..spec(Vec::new())
+        },
+    )
+    .unwrap();
+    assert_eq!(report.pages, 3);
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(text.matches("/UserUnit").count(), 2, "{text}");
+    assert!(text.contains("/UserUnit 10"), "{text}");
+    assert!(text.contains("/UserUnit 2.5"), "{text}");
 }

@@ -71,7 +71,7 @@ struct Writer<'a> {
 }
 
 /// Whether a reference is to an object that is written.
-fn kept(s: &Scrubber<'_>, n: u32) -> bool {
+pub(super) fn kept(s: &Scrubber<'_>, n: u32) -> bool {
     if n >= FLAT {
         return (((n - FLAT) / 2) as usize) < s.flats.len();
     }
@@ -90,12 +90,16 @@ fn collect_refs(v: &Obj, out: &mut Vec<u32>) {
     }
 }
 
-/// Writes the scrubbed document.
+/// Writes the scrubbed document. With pages made flat, what is to be written is held to the last
+/// check of a flatten first (see `gate`): when `leftovers` is given, what that check finds is put
+/// there instead of refusing the write.
 pub fn write(
     src: &Source<'_>,
     g: &Graph,
     s: &Scrubber<'_>,
     set: ScrubSet,
+    progress: &mut dyn FnMut(u32),
+    leftovers: Option<&mut Vec<u32>>,
 ) -> Result<Written, ScrubError> {
     let info = match g.trailer.get("Info") {
         Some(Obj::Ref(n)) if !set.contains(ScrubSet::INFO) && kept(s, *n) => {
@@ -137,6 +141,19 @@ pub fn write(
             "content whose use of its resources cannot be read",
         ));
     }
+    // Nothing that only a flat page used may be written, by whatever way it is still reached.
+    if !s.flats.is_empty() {
+        let found = super::gate::leftovers(src, g, s, &w.map, info);
+        match leftovers {
+            Some(out) => *out = found,
+            None if !found.is_empty() => {
+                return Err(ScrubError::Unreadable(
+                    "something only a flat page used would be written",
+                ))
+            }
+            None => {}
+        }
+    }
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(format!("%PDF-{}\n", src.version).as_bytes());
     // A line of high bytes, as PDFium writes it: the file is binary.
@@ -170,6 +187,9 @@ pub fn write(
         out.extend_from_slice(b"endobj\n");
         if out.len() > MAX_SAVE_BYTES {
             return Err(ScrubError::TooLarge);
+        }
+        if n >= FLAT || i % 1024 == 1023 {
+            progress(i as u32 + 1);
         }
     }
     let xref = out.len();
@@ -473,7 +493,8 @@ pub(super) fn flat_content(matrix: &[f64; 6]) -> Vec<u8> {
 
 impl Writer<'_> {
     /// One object of a page made flat (`k` from [`FLAT`]): its content, or its image (eight bits a
-    /// sample, in RGB or in grey, Flate).
+    /// sample, in RGB or in grey, Flate: the data was compressed when the page was drawn, and was
+    /// checked to inflate to exactly the samples of the image).
     fn flat(&self, out: &mut Vec<u8>, k: u32) {
         let f = &self.s.flats[(k / 2) as usize];
         if k.is_multiple_of(2) {
@@ -491,7 +512,12 @@ impl Writer<'_> {
                 ),
                 ("BitsPerComponent".to_owned(), Obj::Int(8)),
             ];
-            self.put_flate(out, &entries, &f.samples);
+            self.put_raw_stream(
+                out,
+                &entries,
+                &f.data,
+                vec![("Filter".to_owned(), Obj::Name("FlateDecode".to_owned()))],
+            );
         }
     }
 

@@ -28,6 +28,16 @@ impl Use {
         self.0.entry(kind).or_default().insert(name.to_vec());
     }
 
+    /// Adds every name `other` uses.
+    pub fn add_all(&mut self, other: &Use) {
+        for (kind, names) in &other.0 {
+            self.0
+                .entry(kind)
+                .or_default()
+                .extend(names.iter().cloned());
+        }
+    }
+
     /// Whether content uses the resource `name` of `kind`.
     pub fn uses(&self, kind: &str, name: &[u8]) -> bool {
         self.0.get(kind).is_some_and(|s| s.contains(name))
