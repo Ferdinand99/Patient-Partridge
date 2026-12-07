@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, describe, expect, it } from "vitest";
-import { askFlatten, flattenLine, flattenSummary, FLATTEN_NOTE } from "./flattendialog";
+import { askFlatten, flatCopyName, flattenLine, flattenSummary, FLATTEN_NOTE } from "./flattendialog";
 
 function layer(): HTMLElement {
   const el = document.createElement("div");
@@ -55,7 +55,7 @@ describe("what turning pages into images did", () => {
     expect(text).toMatch(/^1 page turned into images\./);
     expect(text).toContain("Gone with them: 2 links, 1 comment, 1 form field.");
     expect(text).toContain("The text of 1 page can no longer be selected");
-    expect(text).toContain("structure tree) described these pages");
+    expect(text).toContain("structure tree) were removed as well");
     expect(text).toContain("1 page was too big for the resolution asked and was drawn at 117 dpi");
     expect(flattenSummary({ pages: 3, lowered: 0, lowestDpi: 150, textPages: 0, links: 0, annotations: 0, fields: 0, structure: false })).toBe(
       "3 pages turned into images.",
@@ -72,5 +72,13 @@ describe("the line under the toolbar after pages were turned into images", () =>
     expect(flattenLine({ ...r, structure: true }, null)).toBe(
       "Every page was turned into an image: their text, drawings, images, comments, links and form fields were removed, with the tags of the document (the structure tree).",
     );
+  });
+});
+
+describe("the tab of a flat copy", () => {
+  it("is named after the document, as a copy with no file of its own", () => {
+    expect(flatCopyName("book.pdf")).toBe("book (flat copy)");
+    expect(flatCopyName("Notes.PDF")).toBe("Notes (flat copy)");
+    expect(flatCopyName("scan")).toBe("scan (flat copy)");
   });
 });

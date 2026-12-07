@@ -19,8 +19,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use partridge_engine_client::{
-    check_spec_ok, describe_unchecked, CheckSpec, ClientError, EnginePool, FlattenReport,
-    FlattenSpec, SaveOptions, SaveOutcome, ScrubReport, ScrubSet, Verdict, FLATTEN_DPIS,
+    check_spec_ok, describe_unchecked, CheckRegion, CheckSpec, ClientError, EnginePool,
+    FlattenReport, FlattenSpec, SaveOptions, SaveOutcome, ScrubReport, ScrubSet, Verdict,
+    FLATTEN_DPIS,
 };
 use serde::Serialize;
 use tauri::State;
@@ -377,20 +378,42 @@ pub async fn flatten_pages(
     };
     let spec = flatten_spec(pages, dpi, gray, into_new, || protected, allow_unprotected)?;
     let held = redactions.get(doc);
-    redactions.put(
-        doc,
-        CheckSpec {
-            scrub: ScrubSet::REQUIRED,
-            regions: spec.burn.clone(),
-            ..CheckSpec::default()
-        },
-    )?;
+    let burn = spec.burn.clone();
+    redactions.put(doc, flatten_check(&burn, false))?;
+    let copy = pool.clone();
     match blocking(move || pool.flatten(doc, spec)).await {
-        Ok(report) => Ok(flatten_view(&report)),
+        Ok(report) => {
+            if report.structure {
+                // The flatten took the structure tree too: every later save is checked for it. The
+                // spec held already carries the rest, so adding this one cannot be refused for its
+                // size; were it refused, the engine still scrubs the tree out of every save.
+                let _ = redactions.put(doc, flatten_check(&burn, true));
+            }
+            if into_new {
+                // A new document, with no file of its own: a save asks for a name, and never
+                // replaces the protected file the copy was made from unasked.
+                copy.make_untitled(doc);
+            }
+            Ok(flatten_view(&report))
+        }
         Err(e) => {
             redactions.restore(doc, held);
             Err(e)
         }
+    }
+}
+
+/// What every save of a document is checked against after pages of it were made flat: the places
+/// every flatten scrubs (and the structure tree, when the flatten took it), and the boxes burned.
+pub fn flatten_check(burn: &[CheckRegion], structure: bool) -> CheckSpec {
+    CheckSpec {
+        scrub: if structure {
+            ScrubSet::REQUIRED.union(ScrubSet::STRUCTURE)
+        } else {
+            ScrubSet::REQUIRED
+        },
+        regions: burn.to_vec(),
+        ..CheckSpec::default()
     }
 }
 
@@ -547,6 +570,25 @@ mod tests {
         assert!(spec.into_new && spec.pages.is_empty());
         let spec = flatten_spec(vec![], 100, false, true, || false, false).unwrap();
         assert!(spec.into_new);
+    }
+
+    /// After a flatten that took the structure tree, every later save is checked for the tree as
+    /// well; the regions burned stay held with it.
+    #[test]
+    fn a_flatten_that_took_the_tags_holds_every_save_to_them() {
+        let burn = vec![CheckRegion {
+            page: 0,
+            rect: [10.0, 10.0, 50.0, 50.0],
+            fill: [0, 0, 0],
+        }];
+        let r = Redactions::default();
+        r.put(1, flatten_check(&burn, false)).unwrap();
+        assert_eq!(r.get(1).unwrap().scrub, ScrubSet::REQUIRED);
+        r.put(1, flatten_check(&burn, true)).unwrap();
+        let held = r.get(1).unwrap();
+        assert!(held.scrub.contains(ScrubSet::STRUCTURE));
+        assert!(held.scrub.contains(ScrubSet::REQUIRED));
+        assert_eq!(held.regions.len(), 1);
     }
 
     #[test]

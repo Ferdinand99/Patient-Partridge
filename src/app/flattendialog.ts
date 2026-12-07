@@ -21,7 +21,7 @@ export interface FlattenChoice {
 
 /** What turning pages into images means, in words for the box. */
 export const FLATTEN_NOTE =
-  "Each page becomes an image of itself as it is shown, and nothing else stays on it: its text can no longer be selected, copied or searched, and its links, comments and form fields go, and so does what only these pages used (fonts, images). When the tags of the document (the structure tree) describe these pages, the tags go too. Document properties, XMP metadata and bookmark titles stay: they belong to the whole document; remove them with Remove hidden data. This cannot be taken back with Undo.";
+  "Each page becomes an image of itself as it is shown, and nothing else stays on it: its text can no longer be selected, copied or searched, and its links, comments and form fields go, and so does what only these pages used (fonts, images). When the document has tags (a structure tree), the tags go too: they may describe these pages. Document properties, XMP metadata and bookmark titles stay: they belong to the whole document; remove them with Remove hidden data. This cannot be taken back with Undo.";
 
 /** What every save does from then on, in words for the line under the toolbar. */
 export const FLATTEN_STAYS_ACTIVE =
@@ -171,7 +171,7 @@ export function flattenSummary(r: FlattenResult): string {
     );
   }
   if (r.structure) {
-    parts.push("The tags of the document (the structure tree) described these pages, so they were removed as well.");
+    parts.push("The tags of the document (the structure tree) were removed as well: they may have described these pages.");
   }
   if (r.lowered > 0) {
     parts.push(
@@ -179,4 +179,12 @@ export function flattenSummary(r: FlattenResult): string {
     );
   }
   return parts.join(" ");
+}
+
+/**
+ * The name of the tab of a flat copy of the document `name` (a file name): a new document with no
+ * file of its own until it is saved under a name.
+ */
+export function flatCopyName(name: string): string {
+  return `${name.replace(/\.pdf$/i, "")} (flat copy)`;
 }

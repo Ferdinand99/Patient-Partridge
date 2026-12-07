@@ -33,6 +33,10 @@ struct Source {
     /// document was opened from, so what it can say about the signatures is about that file, not
     /// about the one that was written.
     saved: bool,
+    /// The document is a new one (a flat copy of a protected document) that has no file of its
+    /// own yet: `path` is only where a save starts to ask, and a save to it without a name chosen
+    /// is refused, so that the copy never replaces the file it was made from unasked.
+    untitled: bool,
 }
 
 struct Entry {
@@ -125,6 +129,14 @@ fn state(m: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A save of a document without a file of its own, to its own file.
+fn untitled_error() -> ClientError {
+    ClientError::Engine {
+        code: ErrorCode::InvalidRequest,
+        message: "the document has no file of its own yet; save it under a name".into(),
+    }
+}
+
 fn unknown() -> ClientError {
     ClientError::Engine {
         code: ErrorCode::UnknownDocument,
@@ -195,6 +207,7 @@ impl EnginePool {
             original: PathBuf::from(path),
             stamp,
             saved: false,
+            untitled: false,
         };
         let handle = self.register(
             client,
@@ -322,14 +335,18 @@ impl EnginePool {
         let _saving = saving
             .try_lock()
             .map_err(|_| ClientError::Save(SaveError::Busy))?;
-        let (current_path, current_stamp, original) = {
+        let (current_path, current_stamp, original, untitled) = {
             let source = source.lock().unwrap_or_else(|e| e.into_inner());
             (
                 source.path.clone(),
                 source.stamp.clone(),
                 source.original.clone(),
+                source.untitled,
             )
         };
+        if untitled && target.is_none() {
+            return Err(untitled_error());
+        }
         let (path, expected) = match target {
             None => (current_path, current_stamp),
             Some(t) if same_file(t, &current_path) => (current_path, current_stamp),
@@ -370,9 +387,35 @@ impl EnginePool {
         source.stamp =
             Some(FileStamp::read(&outcome.path).unwrap_or_else(|_| FileStamp::unknown()));
         source.saved = true;
+        source.untitled = false;
         drop(source);
         outcome.replaced = self.mark_replaced(handle, &outcome.path);
         Ok(outcome)
+    }
+
+    /// Makes the document a new one with no file of its own (a flat copy of a protected document
+    /// took its place in the engine): a save asks for a name (see [`Source::untitled`]), the copy
+    /// has no password, and the signatures of the file it was made from are not its own.
+    pub fn make_untitled(&self, handle: u64) {
+        let mut st = state(&self.state);
+        if let Some(entry) = st.docs.get_mut(&handle) {
+            entry.password = None;
+            let mut source = entry.source.lock().unwrap_or_else(|e| e.into_inner());
+            source.untitled = true;
+            source.saved = true;
+        }
+    }
+
+    /// Whether the document has no file of its own yet (see [`EnginePool::make_untitled`]).
+    pub fn is_untitled(&self, handle: u64) -> bool {
+        let st = state(&self.state);
+        st.docs.get(&handle).is_some_and(|entry| {
+            entry
+                .source
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .untitled
+        })
     }
 
     /// The signature fields the pages of the document have.
@@ -898,6 +941,7 @@ mod tests {
             original: PathBuf::from("a.pdf"),
             stamp: None,
             saved: false,
+            untitled: false,
         }
     }
 
@@ -926,6 +970,34 @@ mod tests {
             "{err:?}"
         );
         assert!(pool.is_empty());
+    }
+
+    /// A flat copy has no file of its own: a save to "its" file (the protected one it was made
+    /// from) is refused before anything is written, and the copy has no password.
+    #[test]
+    fn a_document_without_a_file_of_its_own_is_not_saved_over_the_one_it_came_from() {
+        let pool = pool();
+        let secret = Some(Arc::new(Secret("pw".to_string())));
+        let handle = pool
+            .register(client(&pool), 1, epoch(&pool), no_source(), secret)
+            .unwrap();
+        assert!(!pool.is_untitled(handle));
+        pool.make_untitled(handle);
+        assert!(pool.is_untitled(handle));
+        assert!(state(&pool.state).docs[&handle].password.is_none());
+        let err = pool.save(handle, SaveOptions::default()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ClientError::Engine {
+                    code: ErrorCode::InvalidRequest,
+                    message,
+                } if message.contains("save it under a name")
+            ),
+            "{err:?}"
+        );
+        // The file it came from is still where a save as starts.
+        assert_eq!(pool.source_path(handle), Some(PathBuf::from("a.pdf")));
     }
 
     #[test]

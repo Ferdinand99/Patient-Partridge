@@ -569,7 +569,15 @@ async fn save_pdf_as(
         let pool = pool.clone();
         blocking(move || Ok(pool.is_signed(doc))).await?
     };
-    let start = if signed { copy_name(&current) } else { current };
+    // A flat copy of a protected document has no file of its own: its name says what it is, next
+    // to the file it was made from.
+    let start = if pool.is_untitled(doc) {
+        flat_copy_name(&current)
+    } else if signed {
+        copy_name(&current)
+    } else {
+        current
+    };
     // The dialog is the user's to answer for as long as they like; the gate (which an update
     // install closes) is entered only afterwards, so the dialog never holds an update back.
     let Some(target) = choose_save_target(&app, start).await? else {
@@ -605,6 +613,15 @@ fn copy_name(current: &std::path::Path) -> PathBuf {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "document".to_string());
     current.with_file_name(format!("{stem} (copy).pdf"))
+}
+
+/// The name a flat copy of the file `current` starts from: next to it, "(flat copy)" added.
+fn flat_copy_name(current: &std::path::Path) -> PathBuf {
+    let stem = current
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document".to_string());
+    current.with_file_name(format!("{stem} (flat copy).pdf"))
 }
 
 /// Asks the user where to write a file, with the dialog of the system, which the app opens itself:
@@ -1217,6 +1234,14 @@ mod tests {
         ));
         assert_eq!(signed.code, "save_signed");
         assert!(signed.message.contains("2 digital signatures"));
+    }
+
+    #[test]
+    fn a_flat_copy_starts_from_a_name_of_its_own() {
+        assert_eq!(
+            flat_copy_name(Path::new("/docs/report.pdf")),
+            PathBuf::from("/docs/report (flat copy).pdf")
+        );
     }
 
     #[test]

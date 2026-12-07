@@ -80,7 +80,7 @@ export interface FlattenResult {
   links: number;
   annotations: number;
   fields: number;
-  /** The tags of the document (the structure tree) described these pages, and were removed. */
+  /** The document had tags (a structure tree), which were removed: they may have described these pages. */
   structure: boolean;
 }
 

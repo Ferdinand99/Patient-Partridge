@@ -4,7 +4,7 @@
 
 import type { CertSignApi, OpenedDocument, OutlineEntry, SavedFile, SavedPosition, ScrubApi } from "../lib/api";
 import { askScrub, scrubSummary, STAYS_ACTIVE } from "./scrubdialog";
-import { FLATTEN_STAYS_ACTIVE } from "./flattendialog";
+import { FLATTEN_STAYS_ACTIVE, flatCopyName } from "./flattendialog";
 import { CERT_WORDS, type SignedFile } from "../lib/certsign";
 import type { SignaturesInfo, StaleReason } from "../lib/signatures";
 import { PALETTE, PEN_WIDTHS, type Annotation, type Tool } from "../lib/annotations";
@@ -207,6 +207,11 @@ interface Tab {
    * says it): the engine scrubs and checks every save from then on too.
    */
   flattenNotes: string[];
+  /**
+   * A new document with no file of its own yet (a flat copy of a document protected by a
+   * password): Save asks for a name, and the tab is not reopened at the next start.
+   */
+  untitled: boolean;
 }
 
 /**
@@ -521,6 +526,7 @@ export class App {
           tab.flattenNotes.push(note);
           this.syncScrubLine();
         },
+        flatCopied: (doc) => this.flatCopied(doc),
         layer: this.noticeLayer,
         busyLayer: byId(root, "busy-strip"),
         currentPage: () => this.active?.view.currentPageIndex ?? 0,
@@ -760,8 +766,28 @@ export class App {
   openDocumentPaths(): string[] {
     this.saveAll();
     const active = this.active;
-    const others = this.tabs.filter((t) => t !== active).map((t) => t.path);
-    return active ? [active.path, ...others] : others;
+    // A document with no file of its own cannot be opened again.
+    const others = this.tabs.filter((t) => t !== active && !t.untitled).map((t) => t.path);
+    return active && !active.untitled ? [active.path, ...others] : others;
+  }
+
+  /**
+   * The document of a tab became a flat copy of itself (it was protected by a password; the copy
+   * has none): it is a new document now, in a new tab of its own with no file, and the protected
+   * file is left as it is. Save asks for a name.
+   */
+  private flatCopied(doc: number): void {
+    const tab = this.tabs.find((t) => t.doc === doc);
+    if (!tab) return;
+    clearTimeout(tab.saveTimer);
+    tab.saveTimer = undefined;
+    const old = tab.id;
+    tab.id = this.nextTabId++;
+    if (this.activeId === old) this.activeId = tab.id;
+    tab.untitled = true;
+    tab.path = "";
+    tab.name = flatCopyName(tab.name);
+    this.syncChrome();
   }
 
   /**
@@ -1111,6 +1137,7 @@ export class App {
       signedHere: false,
       scrubbed: false,
       flattenNotes: [],
+      untitled: false,
     };
     tab.view = new DocumentView(
       { doc: opened.doc, pages: opened.pages },
@@ -1924,7 +1951,8 @@ export class App {
     const releaseDesign = this.designer?.hold(tab.doc);
     let saved: SavedFile | null;
     try {
-      saved = asCopy ? await this.runSaveAs(tab, false) : await this.runSave(tab);
+      // A document with no file of its own is saved under a name chosen for it.
+      saved = asCopy || tab.untitled ? await this.runSaveAs(tab, false) : await this.runSave(tab);
     } finally {
       release?.();
       releaseDesign?.();
@@ -1948,6 +1976,7 @@ export class App {
       }
       tab.path = saved.path;
       tab.name = saved.name;
+      tab.untitled = false;
       this.syncChrome();
     }
     return !this.isDirty(tab);
@@ -2231,7 +2260,7 @@ export class App {
   private saveNow(tab: Tab): void {
     clearTimeout(tab.saveTimer);
     tab.saveTimer = undefined;
-    if (tab.view.pageCount === 0) return;
+    if (tab.view.pageCount === 0 || tab.untitled) return;
     const place = tab.view.getPosition();
     if (tab.forgottenAt) {
       // The reader asked to forget positions: a file that was open at that moment is written down
@@ -2275,8 +2304,10 @@ export class App {
   /** Remembers which tabs are open, in order, and which one is in view. Paths only. */
   private saveSession(): void {
     if (this.sessionHeld || !this.reopenTabs) return;
-    const open = this.tabs.map((t) => t.path);
-    const active = this.tabs.findIndex((t) => t.id === this.activeId);
+    // A document with no file of its own cannot be opened again.
+    const files = this.tabs.filter((t) => !t.untitled);
+    const open = files.map((t) => t.path);
+    const active = files.findIndex((t) => t.id === this.activeId);
     // The files that could not be reached stay at the end of the list for one more start.
     const failed = this.kept.filter((p) => !open.includes(p));
     const paths = [...open, ...failed];

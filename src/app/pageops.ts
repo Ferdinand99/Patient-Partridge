@@ -69,6 +69,11 @@ export interface PageHost {
    * what went with them (the app shows that the document is in that state).
    */
   flattened?(doc: number, note: string): void;
+  /**
+   * The document became a flat copy of itself, without the password it had: a new document with no
+   * file of its own, in a new tab (Save asks for a name, and never replaces the protected file).
+   */
+  flatCopied?(doc: number): void;
 }
 
 export interface PageOpsHooks {
@@ -264,6 +269,7 @@ export class PageOps {
       // The engine loaded the document anew: a step back would bring the pages back.
       t.history.reset();
       t.history.markUnsaved();
+      if (all) this.host.flatCopied?.(t.doc);
       this.host.flattened?.(t.doc, flattenLine(r, all ? null : sorted));
       const show = all ? 0 : sorted[0];
       this.host.applyPages(t.doc, t.pages, show);

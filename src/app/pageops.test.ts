@@ -371,11 +371,13 @@ describe("turning pages into images", () => {
     (t.api as unknown as { pagesFlatten: typeof pagesFlatten }).pagesFlatten = pagesFlatten;
     const flattened: number[] = [];
     const lines: string[] = [];
+    const copied: number[] = [];
+    t.host.flatCopied = (doc) => copied.push(doc);
     t.host.flattened = (doc, line) => {
       flattened.push(doc);
       lines.push(line);
     };
-    return { ...t, pagesFlatten, flattened, lines };
+    return { ...t, pagesFlatten, flattened, lines, copied };
   }
 
   it("is offered only when the app can do it", () => {
@@ -393,6 +395,7 @@ describe("turning pages into images", () => {
     expect(t.history.canUndo).toBe(false);
     expect(t.history.dirty).toBe(true);
     expect(t.flattened).toEqual([5]);
+    expect(t.copied).toEqual([]);
     // The line under the toolbar says what went from which pages.
     expect(t.lines).toEqual([
       "Pages 2, 4 were turned into images: their text, drawings, images, comments, links and form fields were removed.",
@@ -417,6 +420,8 @@ describe("turning pages into images", () => {
     expect(calls[1]).toEqual({ dpi: 150, gray: false, intoNew: true, allowUnprotected: true });
     expect(t.pagesFlatten.mock.calls[1][1]).toEqual([]);
     expect(done).toEqual({ select: [], show: 0 });
+    // The copy is a new document of its own, never the protected one.
+    expect(t.copied).toEqual([5]);
     // Said no: nothing more is asked of the engine.
     const n = withFlatten(() => Promise.reject({ code: "scrub_encrypted", message: "encrypted" }));
     n.answers.push({ button: "cancel" });
