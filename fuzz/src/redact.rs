@@ -209,6 +209,7 @@ pub fn arb_redact_response(u: &mut Unstructured) -> Result<RedactResponse> {
                 links: u.arbitrary()?,
                 annotations: u.arbitrary()?,
                 fields: u.arbitrary()?,
+                structure: u.arbitrary()?,
                 scrub: arb_scrub_report(u)?,
             })
         }

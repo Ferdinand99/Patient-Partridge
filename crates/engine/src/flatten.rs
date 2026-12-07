@@ -405,8 +405,23 @@ pub(crate) fn run(
         .copied()
         .unwrap_or_default()
         .union(ScrubSet::REQUIRED);
-    let (out, scrubbed, _) = scrub::apply_flat(&bytes, set, &flats, Some(count as usize))
-        .map_err(scrub::ScrubError::into_failure)?;
+    let (out, scrubbed, drops) = scrub::apply_flat(&bytes, set, &flats, Some(count as usize))
+        .map_err(|e| match e {
+            // What the scrub that comes with a flatten cannot make checkable is outside the pages
+            // (they are images now): removing hidden data first takes it out.
+            scrub::ScrubError::Unchecked(_) => (
+                ErrorCode::FlattenNeedsScrub,
+                "the document holds something outside its pages that the check does not read; remove hidden data first, then make the pages flat"
+                    .to_string(),
+            ),
+            e => e.into_failure(),
+        })?;
+    let set = if drops.structure {
+        set.union(ScrubSet::STRUCTURE)
+    } else {
+        set
+    };
+    report.structure = drops.structure;
     drop(bytes);
     check_flat(pdfium, &out, &flats)?;
     let check = CheckSpec {

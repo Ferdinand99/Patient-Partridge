@@ -298,6 +298,7 @@ pub struct FlattenView {
     links: u32,
     annotations: u32,
     fields: u32,
+    structure: bool,
     scrub: ScrubView,
 }
 
@@ -310,6 +311,7 @@ pub fn flatten_view(report: &FlattenReport) -> FlattenView {
         links: report.links,
         annotations: report.annotations,
         fields: report.fields,
+        structure: report.structure,
         scrub: scrub_view(&report.scrub),
     }
 }
@@ -557,11 +559,12 @@ mod tests {
             links: 3,
             annotations: 1,
             fields: 4,
+            structure: true,
             scrub: ScrubReport::default(),
         };
         let json = serde_json::to_string(&flatten_view(&report)).unwrap();
         assert!(
-            json.starts_with(r#"{"pages":2,"lowered":1,"lowestDpi":117,"textPages":2,"links":3,"annotations":1,"fields":4,"scrub":{"#),
+            json.starts_with(r#"{"pages":2,"lowered":1,"lowestDpi":117,"textPages":2,"links":3,"annotations":1,"fields":4,"structure":true,"scrub":{"#),
             "{json}"
         );
     }

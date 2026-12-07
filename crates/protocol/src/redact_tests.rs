@@ -585,6 +585,7 @@ fn the_flatten_messages_round_trip_and_have_one_encoding() {
         links: 4,
         annotations: 1,
         fields: 2,
+        structure: true,
         scrub: report(),
     };
     for body in [report, FlattenReport::default()] {

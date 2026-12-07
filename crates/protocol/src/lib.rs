@@ -318,6 +318,10 @@ pub enum ErrorCode {
     /// did not pass its check (one image and nothing else on the page, and the self-check clean).
     /// The document is as it was.
     FlattenFailed = 104,
+    /// The scrub that comes with a flatten cannot make something outside the pages checkable (the
+    /// document data of an older kind, say): removing hidden data first takes it out. Nothing was
+    /// changed.
+    FlattenNeedsScrub = 105,
 }
 
 impl ErrorCode {
@@ -367,6 +371,7 @@ impl ErrorCode {
             102 => ErrorCode::ScrubUnchecked,
             103 => ErrorCode::FlattenTooLarge,
             104 => ErrorCode::FlattenFailed,
+            105 => ErrorCode::FlattenNeedsScrub,
             _ => return None,
         })
     }
@@ -418,6 +423,7 @@ impl ErrorCode {
             ErrorCode::ScrubUnchecked => "scrub_unchecked",
             ErrorCode::FlattenTooLarge => "flatten_too_large",
             ErrorCode::FlattenFailed => "flatten_failed",
+            ErrorCode::FlattenNeedsScrub => "flatten_needs_scrub",
         }
     }
 }
@@ -3542,7 +3548,7 @@ mod tags {
         // The codes of the annotations and forms, and those of the page tools, are all there.
         for raw in [
             18u8, 19, 20, 21, 24, 25, 26, 27, 50, 51, 52, 53, 54, 55, 56, 70, 71, 90, 91, 92, 93,
-            94, 100, 101, 102, 103, 104,
+            94, 100, 101, 102, 103, 104, 105,
         ] {
             assert!(
                 ErrorCode::from_u8(raw).is_some(),

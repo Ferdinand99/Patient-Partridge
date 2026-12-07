@@ -438,6 +438,11 @@ pub struct Scrubber<'g> {
     /// page inherits from them, written onto that page instead.
     tree_nodes: HashSet<u32>,
     inherited_resources: HashMap<u32, Obj>,
+    /// With pages made flat: what the content of each other owner of resources (a page, a form, a
+    /// tiling pattern, an appearance, a Type 3 font) uses of them; its resources are cut to that.
+    resource_use: HashMap<u32, super::usage::Use>,
+    /// The owners whose content could not be read for sure: a file that keeps one is refused.
+    pub unknown_use: HashSet<u32>,
     /// What went with the flat pages: links, other annotations, and widgets.
     pub flat_links: u32,
     pub flat_annots: u32,
@@ -475,6 +480,8 @@ impl<'g> Scrubber<'g> {
             flat: HashMap::new(),
             tree_nodes: HashSet::new(),
             inherited_resources: HashMap::new(),
+            resource_use: HashMap::new(),
+            unknown_use: HashSet::new(),
             flat_links: 0,
             flat_annots: 0,
             flat_widgets: 0,
@@ -1201,6 +1208,10 @@ impl<'g> Scrubber<'g> {
                     Obj::Name("Off".to_owned())
                 }
                 "Contents" if page => self.page_contents(v)?,
+                "Resources" if self.pruned_resources(owner, v).is_some() => {
+                    let cut = self.pruned_resources(owner, v).unwrap();
+                    self.tx(&cut, None, depth + 1)?
+                }
                 "AP" if annot || field => {
                     self.mark_forms(v, 0);
                     self.tx(v, None, depth + 1)?
@@ -1342,6 +1353,7 @@ impl<'g> Scrubber<'g> {
             .cloned()
         {
             if !entries.iter().any(|(k, _)| k == "Resources") {
+                let r = self.pruned_resources(owner, &r).unwrap_or(r);
                 out.push(("Resources".to_owned(), self.tx(&r, None, depth + 1)?));
             }
         }
@@ -1350,6 +1362,85 @@ impl<'g> Scrubber<'g> {
 }
 
 impl Scrubber<'_> {
+    /// With pages made flat: reads what the content of every other owner of resources uses of
+    /// them (see [`super::usage`]): the pages that stay, and every stream with resources (forms,
+    /// tiling patterns, appearances) and Type 3 font. An owner whose content cannot be read for sure
+    /// is noted: a file that keeps it is refused.
+    pub fn read_usage(&mut self, src: &super::read::Source<'_>) {
+        let g = self.g;
+        let flat_pages: HashSet<u32> = {
+            let pages = g.pages();
+            self.flats
+                .iter()
+                .filter_map(|f| pages.get(f.index).copied())
+                .collect()
+        };
+        let decode = |n: u32| -> Option<Vec<u8>> {
+            let (data, rest) = super::write::decoded(src, g, n).ok()?;
+            rest.is_empty().then_some(data)
+        };
+        let pages: HashSet<u32> = g.pages().into_iter().collect();
+        for (&n, l) in &g.objs {
+            let d = &l.value;
+            let mut parts: Vec<u32> = Vec::new();
+            if pages.contains(&n) {
+                if flat_pages.contains(&n) {
+                    continue;
+                }
+                match d.get("Contents") {
+                    Some(Obj::Ref(c)) if g.is_stream(*c) => parts.push(*c),
+                    Some(c) => {
+                        if let Obj::Array(items) = g.resolve(c) {
+                            for x in items {
+                                match x {
+                                    Obj::Ref(c) if g.is_stream(*c) => parts.push(*c),
+                                    _ => {
+                                        self.unknown_use.insert(n);
+                                    }
+                                }
+                            }
+                        } else if !matches!(g.resolve(c), Obj::Null) {
+                            self.unknown_use.insert(n);
+                        }
+                    }
+                    None => {}
+                }
+            } else if l.data.is_some() && d.get("Resources").is_some() {
+                parts.push(n);
+            } else if name_is(d, "Subtype", "Type3") {
+                if let Obj::Dict(procs) = g.get(d, "CharProcs") {
+                    for (_, p) in procs {
+                        match p {
+                            Obj::Ref(c) if g.is_stream(*c) => parts.push(*c),
+                            _ => {
+                                self.unknown_use.insert(n);
+                            }
+                        }
+                    }
+                }
+            } else {
+                continue;
+            }
+            let mut used = super::usage::Use::default();
+            for p in parts {
+                if decode(p).and_then(|data| used.read(&data)).is_none() {
+                    self.unknown_use.insert(n);
+                }
+            }
+            if !self.unknown_use.contains(&n) {
+                self.resource_use.insert(n, used);
+            }
+        }
+    }
+
+    /// The resources of `owner` cut to what its content uses (see [`Self::read_usage`]), or `None`
+    /// when they are not cut.
+    fn pruned_resources(&self, owner: Option<u32>, v: &Obj) -> Option<Obj> {
+        let used = self.resource_use.get(&owner?)?;
+        let g = self.g;
+        Some(super::usage::prune(v, used, &|x| g.resolve(x).clone()))
+    }
+
     /// With pages made flat: whether the form has no field left (its fields were all shown on flat
     /// pages, or it never had any: PDFium adds a form of fonts alone when it draws a comment
     /// without an appearance). Such a form goes: a reader complains of a form without fields.

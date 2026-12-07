@@ -934,3 +934,214 @@ fn a_form_left_without_fields_goes() {
     assert!(!kit::text_in_file(&out, "Comment Secret"));
     assert!(!String::from_utf8_lossy(&out).contains("/AcroForm"));
 }
+
+/// Two pages that share one dictionary of resources: a font and an image that only the page made
+/// flat used go from the file (each page that stays gets its own copy of what its content names),
+/// and the page that stays draws as before.
+#[test]
+fn what_only_a_flat_page_used_goes_also_from_shared_resources() {
+    let samples = [12u8, 34, 56, 78, 90, 12];
+    let objs = vec![
+        (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+        (2, v("<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>")),
+        (
+            3,
+            v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        ),
+        (
+            4,
+            v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources 30 0 R /Contents 5 0 R >>"),
+        ),
+        (
+            5,
+            s(
+                "",
+                b"BT /F2 12 Tf 72 300 Td (ABCDEFGHIJ) Tj ET q 50 0 0 50 100 100 cm /Im1 Do Q",
+            ),
+        ),
+        (
+            6,
+            v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources 30 0 R /Contents 7 0 R >>"),
+        ),
+        (7, s("", b"BT /F1 12 Tf 72 300 Td (Kept page) Tj ET")),
+        (
+            30,
+            v("<< /Font << /F1 3 0 R /F2 31 0 R >> /XObject << /Im1 32 0 R >> >>"),
+        ),
+        (
+            31,
+            v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Type /Encoding /Differences [65 /S /e /c /r /e /t /W /o /r /d] >> >>"),
+        ),
+        (
+            32,
+            s(
+                "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                &samples,
+            ),
+        ),
+    ];
+    let raw = file(&objs, "", false, &[]);
+    let hash = ring::digest::digest(&ring::digest::SHA256, &samples);
+    let secrets = CheckSpec {
+        needles: vec![
+            Needle::text(NeedleKind::Text, "SecretWord"),
+            Needle {
+                kind: NeedleKind::ImageSha256,
+                bytes: hash.as_ref().to_vec(),
+            },
+        ],
+        ..CheckSpec::default()
+    };
+    let mut guard = engine();
+    let e = &mut guard.0;
+    // As it is, the file holds both.
+    let doc = open(e, &raw, None).unwrap();
+    let before = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    assert!(String::from_utf8_lossy(&before).contains("/Differences"));
+    assert!(
+        String::from_utf8_lossy(&before).contains("/Subtype /Image")
+            || String::from_utf8_lossy(&before).contains("/Subtype/Image")
+    );
+    let doc = open(e, &raw, None).unwrap();
+    flatten(e, doc, spec(vec![0])).unwrap();
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    assert_eq!(scan(&out, &secrets), Verdict::Clean);
+    // The font of the flat page (the only one with `/Differences`) is gone; the image of the flat
+    // page is gone (its image is the only one).
+    assert!(!String::from_utf8_lossy(&out).contains("/Differences"));
+    let doc = open(e, &out, None).unwrap();
+    assert!(page_text(e, doc, 1).0.contains("Kept page"));
+    let _ = ask(e, RequestBody::Close { doc });
+}
+
+/// A tagged document whose page made flat has an actual text in the structure tree: the tree
+/// describes that page, so it goes whole (with `/MarkInfo`), and the result says so.
+#[test]
+fn the_tags_of_a_flat_page_go_with_it() {
+    let objs = vec![
+        (
+            1,
+            v("<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 40 0 R /MarkInfo << /Marked true >> >>"),
+        ),
+        (2, v("<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>")),
+        (
+            3,
+            v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        ),
+        (
+            4,
+            v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R /StructParents 0 >>"),
+        ),
+        (
+            5,
+            s("", b"/P <</MCID 0>> BDC BT /F1 12 Tf 72 300 Td (Shown) Tj ET EMC"),
+        ),
+        (
+            6,
+            v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R /StructParents 1 >>"),
+        ),
+        (
+            7,
+            s("", b"/P <</MCID 0>> BDC BT /F1 12 Tf 72 300 Td (Second) Tj ET EMC"),
+        ),
+        (
+            40,
+            v("<< /Type /StructTreeRoot /K [41 0 R 42 0 R] /ParentTree 43 0 R >>"),
+        ),
+        (
+            41,
+            v("<< /Type /StructElem /S /P /P 40 0 R /Pg 4 0 R /K 0 /ActualText (SecretActualText) /Alt (SecretAltText) >>"),
+        ),
+        (
+            42,
+            v("<< /Type /StructElem /S /P /P 40 0 R /Pg 6 0 R /K 0 >>"),
+        ),
+        (43, v("<< /Nums [0 [41 0 R] 1 [42 0 R]] >>")),
+    ];
+    let raw = file(&objs, "", false, &[]);
+    assert!(kit::text_in_file(&raw, "SecretActualText"));
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let report = flatten(e, doc, spec(vec![0])).unwrap();
+    assert!(report.structure);
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    for s in [
+        "SecretActualText",
+        "SecretAltText",
+        "/StructTreeRoot",
+        "/MarkInfo",
+    ] {
+        assert!(!kit::text_in_file(&out, s), "{s} is still in the file");
+    }
+    assert_eq!(
+        scan(&out, &needles(&["SecretActualText", "SecretAltText"])),
+        Verdict::Clean
+    );
+}
+
+/// A document that the scrub of a flatten refuses for something outside its pages: the error says
+/// to remove hidden data first, and after that the flatten is made.
+#[test]
+fn a_flatten_the_scrub_refuses_says_to_remove_hidden_data_first() {
+    let case = partridge_testkit::redact::redaction_cases()
+        .into_iter()
+        .find(|c| c.name == "filter-parms-by-reference.plain")
+        .expect("the corpus case");
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &case.pdf, None).unwrap();
+    match ask(
+        e,
+        RequestBody::Redact(RedactRequest::Flatten {
+            doc,
+            spec: spec(vec![0]),
+        }),
+    ) {
+        ResponseBody::Error { code, message } => {
+            assert_eq!(code, ErrorCode::FlattenNeedsScrub);
+            assert!(message.contains("remove hidden data first"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let scrubbed = ask(
+        e,
+        RequestBody::Redact(RedactRequest::Scrub {
+            doc,
+            set: ScrubSet::DEFAULT,
+        }),
+    );
+    assert!(matches!(
+        scrubbed,
+        ResponseBody::Redact(RedactResponse::Scrubbed(_))
+    ));
+    flatten(e, doc, spec(vec![0])).unwrap();
+    let _ = ask(e, RequestBody::Close { doc });
+}
+
+/// A page that stays whose content cannot be read for sure (a number a strict reader refuses):
+/// what it uses of its resources is not known, so the flatten is refused and nothing changes.
+#[test]
+fn content_that_cannot_be_read_refuses_the_flatten() {
+    let raw = pdf(
+        &[
+            (&format!("BT /F1 18 Tf 40 300 Td ({SECRET_TEXT}) Tj ET"), ""),
+            ("BT /F1 12 Tf 72 300 Td (Odd) Tj ET 1+2 0 m", ""),
+        ],
+        [400, 400],
+        "",
+        &[],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    assert_eq!(
+        flatten(e, doc, spec(vec![0])),
+        Err(ErrorCode::ScrubUnreadable)
+    );
+    assert!(page_text(e, doc, 0).0.contains("Zebracorn"));
+    let _ = ask(e, RequestBody::Close { doc });
+}

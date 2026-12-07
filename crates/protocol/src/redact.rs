@@ -732,6 +732,9 @@ pub struct FlattenReport {
     pub links: u32,
     pub annotations: u32,
     pub fields: u32,
+    /// The structure tree described the content of a page made flat (its alternative and actual
+    /// texts are that content), so the whole tree and `/MarkInfo` went with it.
+    pub structure: bool,
     /// What the scrub after it took out.
     pub scrub: ScrubReport,
 }
@@ -1002,6 +1005,7 @@ fn put_flattened(out: &mut Vec<u8>, f: &FlattenReport) {
         put_u32(out, n);
     }
     out.extend_from_slice(&f.lowest_dpi.to_le_bytes());
+    out.push(u8::from(f.structure));
     put_report(out, &f.scrub);
 }
 
@@ -1014,6 +1018,11 @@ fn get_flattened(r: &mut Reader<'_>) -> Result<FlattenReport, ProtocolError> {
     let fields = r.u32()?;
     let d = r.take(2)?;
     let lowest_dpi = u16::from_le_bytes([d[0], d[1]]);
+    let structure = match r.u8()? {
+        0 => false,
+        1 => true,
+        v => return Err(ProtocolError::UnknownValue(v)),
+    };
     if lowered > pages || text_pages > pages {
         return Err(ProtocolError::InvalidLength);
     }
@@ -1025,6 +1034,7 @@ fn get_flattened(r: &mut Reader<'_>) -> Result<FlattenReport, ProtocolError> {
         links,
         annotations,
         fields,
+        structure,
         scrub: get_report(r)?,
     })
 }

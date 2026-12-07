@@ -30,6 +30,7 @@
 mod content;
 mod keys;
 mod read;
+mod usage;
 mod write;
 
 #[cfg(test)]
@@ -133,6 +134,9 @@ pub struct FlatDrops {
     pub links: u32,
     pub annotations: u32,
     pub widgets: u32,
+    /// The structure tree described content of a flat page (its alternative and actual texts are
+    /// that content), so the whole structure was taken out with it (`ScrubSet::STRUCTURE`).
+    pub structure: bool,
 }
 
 /// The document written again without the places of `set` (and of [`ScrubSet::REQUIRED`]).
@@ -157,6 +161,12 @@ pub fn apply_flat(
     let set = set.union(ScrubSet::REQUIRED);
     let src = read::read(bytes)?;
     let g = keys::Graph::load(&src)?;
+    let structure = !set.contains(ScrubSet::STRUCTURE) && structure_of_flat_pages(&g, flats);
+    let set = if structure {
+        set.union(ScrubSet::STRUCTURE)
+    } else {
+        set
+    };
     if pages.is_some_and(|n| n != g.pages().len()) {
         return Err(ScrubError::Unreadable(
             "the page tree does not hold the pages PDFium counts",
@@ -175,11 +185,15 @@ pub fn apply_flat(
         }
     }
     let mut s = keys::Scrubber::with_flats(&g, set, flats);
+    if !flats.is_empty() {
+        s.read_usage(&src);
+    }
     s.run()?;
     let drops = FlatDrops {
         links: s.flat_links,
         annotations: s.flat_annots,
         widgets: s.flat_widgets,
+        structure,
     };
     let mut report = std::mem::take(&mut s.report);
     report.add(ScrubSet::ONE_REVISION, leftovers(&src, &g));
@@ -207,6 +221,50 @@ pub fn apply_flat(
         return Err(ScrubError::Unchecked(problems));
     }
     Ok((written.bytes, report, drops))
+}
+
+/// Whether the structure tree describes content of a page of `flats`: an element, a marked-content
+/// or an object reference names the page (`/Pg`), the page has `/StructParents`, or an annotation
+/// it lists has `/StructParent`. Such a tree is not cut element by element: its alternative and
+/// actual texts may describe the page together with others, so it goes whole.
+fn structure_of_flat_pages(g: &keys::Graph, flats: &[FlatPage]) -> bool {
+    use partridge_pdftext::pdfobj::Obj;
+    if flats.is_empty() || g.objs[&g.root].value.get("StructTreeRoot").is_none() {
+        return false;
+    }
+    let pages = g.pages();
+    let flat: std::collections::HashSet<u32> = flats
+        .iter()
+        .filter_map(|f| pages.get(f.index).copied())
+        .collect();
+    for &p in &flat {
+        let d = &g.objs[&p].value;
+        if d.get("StructParents").is_some() {
+            return true;
+        }
+        if let Obj::Array(annots) = g.get(d, "Annots") {
+            if annots
+                .iter()
+                .any(|a| g.resolve(a).get("StructParent").is_some())
+            {
+                return true;
+            }
+        }
+    }
+    fn names_page(v: &Obj, flat: &std::collections::HashSet<u32>, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        match v {
+            Obj::Dict(d) => d.iter().any(|(k, x)| {
+                (k == "Pg" && matches!(x, Obj::Ref(n) if flat.contains(n)))
+                    || names_page(x, flat, depth + 1)
+            }),
+            Obj::Array(a) => a.iter().any(|x| names_page(x, flat, depth + 1)),
+            _ => false,
+        }
+    }
+    g.objs.values().any(|l| names_page(&l.value, &flat, 0))
 }
 
 /// The ways in which `bytes` is outside the canonical profile that the result of a scrub is held to
