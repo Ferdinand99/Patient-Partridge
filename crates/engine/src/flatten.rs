@@ -245,6 +245,15 @@ fn drawing(sizes: &[(u32, u32)]) -> u64 {
         .unwrap_or(0)
 }
 
+/// Whether a flatten that holds `held` bytes of compressed images (for pages drawn at `sizes`, of a
+/// document of `document` bytes) is within [`FLATTEN_MEMORY`]: the images are held until they are
+/// written, and written once more into the result, beside what [`fixed`] counts.
+pub fn holds(held: u64, sizes: &[(u32, u32)], gray: bool, document: u64) -> bool {
+    held.saturating_mul(2)
+        .saturating_add(fixed(sizes, gray, document))
+        <= FLATTEN_MEMORY
+}
+
 fn too_large() -> Failure {
     (
         ErrorCode::FlattenTooLarge,
@@ -584,11 +593,7 @@ pub(crate) fn run(
         let d = draw(document, p, &spec, burn)?;
         // The images are held until they are written, and written once more into the result.
         held += d.flat.data.len() as u64;
-        if held
-            .saturating_mul(2)
-            .saturating_add(fixed(&sizes, spec.gray, size))
-            > FLATTEN_MEMORY
-        {
+        if !holds(held, &sizes, spec.gray, size) {
             return Err(too_large());
         }
         drawn.push(d);
@@ -775,6 +780,18 @@ mod tests {
             fixed(&[huge], false, 0),
             100_000 * 100_000 * 8 + 2 * crate::selfcheck::MAX_DECODED as u64 + render
         );
+    }
+
+    #[test]
+    fn the_images_held_count_twice_beside_the_rest() {
+        let a4 = [(2481, 3508)];
+        let rest = fixed(&a4, false, 1 << 20);
+        let room = (FLATTEN_MEMORY - rest) / 2;
+        assert!(holds(room, &a4, false, 1 << 20));
+        assert!(!holds(room + 1, &a4, false, 1 << 20));
+        // A big document leaves less room.
+        assert!(!holds(room, &a4, false, 2 << 20));
+        assert!(!holds(u64::MAX, &[], false, 0));
     }
 
     #[test]
