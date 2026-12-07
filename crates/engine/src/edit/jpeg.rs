@@ -919,7 +919,9 @@ mod tests {
         m.extra_after_sof = extras;
         let file = m.bytes();
         assert!(file.windows(8).any(|w| w == b"thumbnai"));
-        assert!(!extras_of(&file).is_empty());
+        // Each of the four segments is one the cleaner takes out (the header and the profile of the test file
+        // are not).
+        assert_eq!(extras_of(&file), vec![0xE0, 0xE0, 0xEE, 0xE2]);
         let (info, clean) = check_and_clean(&file).unwrap();
         assert_eq!(check(&clean), Ok(info));
         assert_eq!(extras_of(&clean), Vec::<u8>::new());
@@ -940,6 +942,30 @@ mod tests {
         // Adobe stays, cut to 12 bytes.
         let adobe = clean.windows(5).position(|w| w == b"Adobe").unwrap();
         assert_eq!(&clean[adobe + 12..adobe + 14], &[0xFF, 0xC4]);
+    }
+
+    #[test]
+    fn a_jfif_header_is_an_extra_when_it_names_or_holds_a_thumbnail() {
+        let mut thumb = b"JFIF\0\x01\x02\0\0\x48\0\x48\x01\x01".to_vec();
+        thumb.extend([9u8; 3]);
+        // No thumbnail is named, but bytes follow the header.
+        let mut tail = b"JFIF\0\x01\x02\0\0\x48\0\x48\0\0".to_vec();
+        tail.extend([7u8; 5]);
+        for jfif in [
+            // 14 bytes, but a thumbnail of 2 by 2 is named.
+            b"JFIF\0\x01\x02\0\0\x48\0\x48\x02\x02".to_vec(),
+            // A thumbnail of 1 by 1 pixel, with its three bytes.
+            thumb,
+            tail,
+        ] {
+            let mut m = Make::colour(8, 8);
+            m.extra_after_sof = app(0xE0, &jfif);
+            let file = m.bytes();
+            assert_eq!(extras_of(&file), vec![0xE0]);
+            let (info, clean) = check_and_clean(&file).unwrap();
+            assert_eq!(check(&clean), Ok(info));
+            assert_eq!(extras_of(&clean), Vec::<u8>::new());
+        }
     }
 
     /// The markers of the extras of a file (for the tests).

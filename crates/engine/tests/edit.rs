@@ -543,23 +543,17 @@ fn a_delete_of_a_document_too_big_to_keep_a_copy_of_is_refused_and_changes_nothi
     let doc = open_pictures(e);
     e.set_page_tools_for_tests(doc, PageTools::with_limits(10, 5));
     let items = pictures(e, doc, 0);
-    assert_eq!(
-        code_of(delete(e, doc, 0, &items[0])),
-        ErrorCode::EditRefused
-    );
-    assert_eq!(
-        code_of(replace(e, doc, 0, &items[0], RGB_48X32)),
-        ErrorCode::EditRefused
-    );
-    // A move and a resize are taken back from a copy too.
-    assert_eq!(
-        code_of(mv(e, doc, 0, &items[0], 1.0, 1.0)),
-        ErrorCode::EditRefused
-    );
-    assert_eq!(
-        code_of(resize(e, doc, 0, &items[0], [80.0, 90.0, 200.0, 190.0])),
-        ErrorCode::EditRefused
-    );
+    // Each of the four says that the document is too big (and not, say, that the copy is gone).
+    for answer in [
+        delete(e, doc, 0, &items[0]),
+        replace(e, doc, 0, &items[0], RGB_48X32),
+        // A move and a resize are taken back from a copy too.
+        mv(e, doc, 0, &items[0], 1.0, 1.0),
+        resize(e, doc, 0, &items[0], [80.0, 90.0, 200.0, 190.0]),
+    ] {
+        let words = message_of(answer);
+        assert!(words.contains("too big for this change"), "{words}");
+    }
     assert_eq!(pictures(e, doc, 0), items);
 }
 
@@ -735,6 +729,19 @@ fn a_picture_in_a_layer_can_be_moved_but_not_replaced() {
         code_of(replace(e, doc, 0, &items[0], RGB_48X32)),
         ErrorCode::EditRefused
     );
+    // The refusal comes with the first request, before a file of 64 MiB is sent and before a copy of the
+    // document is made.
+    let begin = edit(
+        e,
+        EditRequest::ReplaceImageBegin {
+            doc,
+            page: 0,
+            index: items[0].index,
+            token: items[0].token,
+            size: 100,
+        },
+    );
+    assert_eq!(code_of(begin), ErrorCode::EditRefused);
     // The other picture (not in the layer) can be replaced.
     replaced(replace(e, doc, 0, &items[1], RGB_48X32));
     changed(mv(e, doc, 0, &items[0], 5.0, 5.0));
