@@ -139,7 +139,12 @@ How it is done (`crates/engine/src/flatten.rs`):
    highest lower resolution that fits, never below 72 dpi; a page too big even then is refused,
    and no page is changed. The redaction of pages (next) gives boxes to burn: each is filled into
    the pixels, over every pixel whose square meets the box grown by 1 pt, and one pixel more (for
-   the smoothing of a reader that draws the image).
+   the smoothing of a reader that draws the image). Each page is compressed (Flate) as soon as it
+   is drawn, a row at a time, so the samples of many pages are never held at once. Before anything
+   is drawn, the memory the work takes is counted (the samples of every page at worst, the biggest
+   drawing, and four copies of the document) against a budget of 2 GiB, below the engine's limit;
+   while the pages are drawn, the images held so far are counted again. Over the budget, the
+   flatten is refused (fewer pages at once, or a lower resolution) and nothing changes.
 2. The document is written out and written again by the scrub's writer (one full rewrite, see
    above), with the places of every scrub and those the document is held to. Each flat page gets
    one image (eight bits a sample, RGB or grey, Flate) as its content and its resources, drawn on
@@ -147,18 +152,34 @@ How it is done (`crates/engine/src/flatten.rs`):
    its boxes, its rotation and its `/UserUnit`, and nothing else of its own (no annotation, no
    bead, no tag, no group, no action). The annotations that only flat pages list go, and so does
    every field whose widgets were all on them, with its value; a field that a page which stays
-   also shows keeps its value there. Every page that stays, and every form, tiling pattern,
-   appearance and Type 3 font, keeps only the resources its own content names (each its own
-   copy, so a dictionary the pages shared no longer carries what only a flat page used), and the
-   nodes of the page tree lose theirs; content whose use of its resources cannot be read for sure
-   refuses the flatten. When the structure tree describes a flat page, the whole tree and
-   `/MarkInfo` go (its alternative and actual texts are the page's content), and the result says
-   so. A form left without fields goes. What belongs to the whole document (document properties,
-   XMP metadata, bookmark titles, named destinations) stays: Remove hidden data takes it out, and
-   the box of the flatten says so. When the scrub that comes with the flatten cannot make
-   something outside the pages checkable, nothing changes and the message says to remove hidden
-   data first, then make the pages flat.
-3. Before the result takes the place of the document, each flat page must hold exactly one object,
+   also shows keeps its value there. Every owner of resources keeps only what its own content
+   names (each its own copy, so a dictionary the pages shared no longer carries what only a flat
+   page used): every page that stays, every form, tiling pattern and appearance, and every Type 3
+   font (by its glyphs, also one written in place in another dictionary; a glyph that cannot be
+   read refuses the flatten). The default resources of the form (`/DR`, of the form and of any
+   field that has its own) keep only the fonts that the default appearances (`/DA`) of the form,
+   of the fields that stay and of the annotations that stay name, and nothing else. Every node of
+   the page tree loses its resources, found through `/Parent` and through the lists of kids from
+   the catalog (pages that stay get what they inherited written onto them), and the resources of
+   any other dictionary keep none of their resources (no content is read with them). Content
+   whose use of its resources cannot be read for sure refuses the flatten. When the document has a
+   structure tree, the whole tree and `/MarkInfo` go (its alternative and actual texts may describe
+   a flat page, also when no element names a page), and the result says so. A form left without
+   fields goes. What belongs to the whole document (document properties, XMP metadata, bookmark
+   titles, named destinations) stays: Remove hidden data takes it out, and the box of the flatten
+   says so. When the scrub that comes with the flatten cannot make something outside the pages
+   checkable, nothing changes and the message says to remove hidden data first, then make the
+   pages flat.
+3. Before anything is written, a last check that does not lean on those rules (`scrub/gate.rs`):
+   every object the flat pages reached in the file (their content, their own and inherited
+   resources, the annotations that went with them, everything else they named, never going on
+   through a page, a node of the page tree or the catalog) is looked for in what is about to be
+   written. One that is written although nothing that stays uses it (reached from the catalog,
+   where a dictionary of resources leads on only through what its owner's content names, and the
+   default resources of the form only through the fonts a default appearance names) refuses the
+   whole write. The fuzz target of the scrub holds the rules to this check: on every input, the
+   check finds nothing to refuse.
+4. Before the result takes the place of the document, each flat page must hold exactly one object,
    an image of the size drawn, no text and no annotation (as PDFium reads it), and the self-check of
    the result (the scrub, and the burned boxes as regions) must be clean. Anything else, and
    nothing changes.
@@ -171,7 +192,12 @@ save also removes the kinds every scrub removes.
 A document protected by a password cannot be made flat in place (the scrub cannot write it). The
 page tool offers a flat copy instead: a new document made of the images of all its pages and
 nothing of the old file, which has no password. The person agrees to that first, as to a copy of
-pages without the password.
+pages without the password. The copy keeps each page's boxes, rotation and `/UserUnit` (read out
+of the document as PDFium writes it in the engine; numbers are never encrypted). It opens as a new
+tab with no file of its own, named "(flat copy)": Save asks for a name, and a save to the
+protected file without a name chosen is refused (`EnginePool::make_untitled`), so the copy never
+replaces the protected file unasked. The protected file is left as it is on the disk; the tab
+it was open in becomes the copy's.
 
 It is checked by the engine's tests (no secret of a flat page in any layer of the file, red and blue
 where they were in colour and in grey, the page drawn before and after the same within a tolerance
