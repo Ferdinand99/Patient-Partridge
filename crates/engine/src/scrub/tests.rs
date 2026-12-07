@@ -594,3 +594,36 @@ fn things_are_counted_once_and_the_form_counts_fields() {
         "{r:?}"
     );
 }
+
+#[test]
+fn a_look_shared_with_a_free_text_comment_goes_with_it() {
+    let objs = doc(
+        "",
+        " /Annots [10 0 R 11 0 R]",
+        TEXT,
+        &[
+            (
+                10,
+                v("<< /Type /Annot /Subtype /FreeText /Rect [100 100 200 120] /DA (/Helv 10 Tf 0 g) /AP << /N 12 0 R >> >>"),
+            ),
+            (
+                11,
+                v("<< /Type /Annot /Subtype /Square /Rect [100 100 200 120] /AP << /N 12 0 R >> >>"),
+            ),
+            (
+                12,
+                s(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << /Font << /F1 5 0 R >> >>",
+                    b"BT /F1 10 Tf 2 5 Td (SecretSharedLook) Tj ET",
+                ),
+            ),
+        ],
+    );
+    let out = apply(&file(&objs, "", false, &[]), &ScrubSet::ANNOT_CONTENTS).unwrap();
+    assert_eq!(
+        selfcheck::scan(&out, &needle_spec("SecretSharedLook")),
+        Verdict::Clean
+    );
+    // The square stays, without the look.
+    assert!(out.windows(7).any(|w| w == b"/Square"));
+}
