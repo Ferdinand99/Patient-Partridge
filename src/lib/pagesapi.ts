@@ -67,6 +67,8 @@ export interface FlattenOptions {
   intoNew?: boolean;
   /** The document is protected by a password, and its flat copy will not be. */
   allowUnprotected?: boolean;
+  /** Take out, with the pages, the annotations of other pages that show what the pages drew. */
+  dropShared?: boolean;
 }
 
 /** What turning pages into images did. */
@@ -82,6 +84,12 @@ export interface FlattenResult {
   fields: number;
   /** The document had tags (a structure tree), which were removed: they may have described these pages. */
   structure: boolean;
+  /**
+   * Set when nothing was changed: pages that stay (from 0), or annotations on pages that stay, draw
+   * what the pages drew (shown or out of sight). Making those pages flat too, or taking the
+   * annotations out (`dropShared`), lets the pages be turned into images.
+   */
+  shared?: { pages: number[]; annotationPages: number[] };
 }
 
 /** The resolutions the person can choose, and the one chosen unless they choose another. */
@@ -202,6 +210,7 @@ export const pagesApi: PageToolsApi = {
       gray: options.gray,
       intoNew: options.intoNew ?? false,
       allowUnprotected: options.allowUnprotected ?? false,
+      dropShared: options.dropShared ?? false,
     });
   },
   designCheck(doc) {

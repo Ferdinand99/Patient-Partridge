@@ -30,7 +30,7 @@ describe("describeError: removing hidden data", () => {
 
 describe("describeError: turning pages into images", () => {
   it("says for every refusal that no page was changed", () => {
-    for (const code of ["flatten_too_large", "flatten_failed", "flatten_invalid", "flatten_needs_scrub"]) {
+    for (const code of ["flatten_too_large", "flatten_failed", "flatten_invalid", "flatten_needs_scrub", "flatten_user_unit"]) {
       const d = describeError({ code, message: "x" }, "report.pdf");
       expect(d.title).not.toBe("Something went wrong");
       expect(d.detail).toMatch(/no page.*was changed/i);

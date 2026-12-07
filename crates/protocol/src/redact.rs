@@ -58,7 +58,7 @@ pub const FLATTEN_MIN_DPI: u16 = 72;
 pub(crate) const FIRST_REQUEST_TAG: u8 = 120;
 pub(crate) const LAST_REQUEST_TAG: u8 = 123;
 pub(crate) const FIRST_RESPONSE_TAG: u8 = 230;
-pub(crate) const LAST_RESPONSE_TAG: u8 = 233;
+pub(crate) const LAST_RESPONSE_TAG: u8 = 234;
 
 const TAG_CHECK: u8 = 120;
 const TAG_SURVEY: u8 = 121;
@@ -68,6 +68,7 @@ const TAG_CHECKED: u8 = 230;
 const TAG_SURVEYED: u8 = 231;
 const TAG_SCRUBBED: u8 = 232;
 const TAG_FLATTENED: u8 = 233;
+const TAG_FLATTEN_SHARED: u8 = 234;
 
 const VERDICT_CLEAN: u8 = 0;
 const VERDICT_FOUND: u8 = 1;
@@ -697,6 +698,21 @@ pub struct FlattenSpec {
     /// meets it grown by 1 pt. In grey, a box's colour must be a grey.
     pub burn: Vec<CheckRegion>,
     pub into_new: bool,
+    /// Take out, with the pages, the annotations of other pages whose appearance draws what the
+    /// pages drew (the answer [`RedactResponse::FlattenShared`] names their pages).
+    pub drop_shared: bool,
+}
+
+/// Why pages were not made flat: pages that stay, or annotations on them, draw what the pages to
+/// make flat drew (a content stream, a form, an image or a pattern), whether they show it or not.
+/// Making those pages flat too (`pages`), or taking those annotations out
+/// ([`FlattenSpec::drop_shared`], `annotation_pages`), lets the flatten go. Nothing was changed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FlattenShared {
+    /// The pages (from 0, in order) whose content draws it.
+    pub pages: Vec<u32>,
+    /// The pages (from 0, in order) with an annotation whose appearance draws it.
+    pub annotation_pages: Vec<u32>,
 }
 
 impl FlattenSpec {
@@ -768,6 +784,8 @@ pub enum RedactResponse {
     Scrubbed(ScrubReport),
     /// The answer to `Flatten`.
     Flattened(FlattenReport),
+    /// The answer to `Flatten` when pages that stay share what the pages drew: nothing changed.
+    FlattenShared(FlattenShared),
 }
 
 /// The fewest bytes one needle takes on the wire: its kind and its length.
@@ -949,7 +967,7 @@ fn put_flatten(out: &mut Vec<u8>, spec: &FlattenSpec) {
         put_u32(out, *p);
     }
     out.extend_from_slice(&spec.dpi.to_le_bytes());
-    out.push(u8::from(spec.gray) | u8::from(spec.into_new) << 1);
+    out.push(u8::from(spec.gray) | u8::from(spec.into_new) << 1 | u8::from(spec.drop_shared) << 2);
     let burn = &spec.burn[..spec.burn.len().min(MAX_BURN)];
     put_u32(out, burn.len() as u32);
     for b in burn {
@@ -969,7 +987,7 @@ fn get_flatten(r: &mut Reader<'_>) -> Result<FlattenSpec, ProtocolError> {
     let d = r.take(2)?;
     let dpi = u16::from_le_bytes([d[0], d[1]]);
     let flags = r.u8()?;
-    if flags > 3 {
+    if flags > 7 {
         return Err(ProtocolError::UnknownValue(flags));
     }
     let count = r.u32()? as usize;
@@ -986,11 +1004,30 @@ fn get_flatten(r: &mut Reader<'_>) -> Result<FlattenSpec, ProtocolError> {
         gray: flags & 1 != 0,
         burn,
         into_new: flags & 2 != 0,
+        drop_shared: flags & 4 != 0,
     };
     if !spec.is_valid() {
         return Err(ProtocolError::InvalidLength);
     }
     Ok(spec)
+}
+
+fn get_shared(r: &mut Reader<'_>) -> Result<FlattenShared, ProtocolError> {
+    let mut lists = [Vec::new(), Vec::new()];
+    for list in &mut lists {
+        let count = r.u32()? as usize;
+        if count > MAX_FLATTEN_PAGES || count > r.remaining() / 4 {
+            return Err(ProtocolError::InvalidLength);
+        }
+        for _ in 0..count {
+            list.push(r.u32()?);
+        }
+    }
+    let [pages, annotation_pages] = lists;
+    Ok(FlattenShared {
+        pages,
+        annotation_pages,
+    })
 }
 
 fn put_flattened(out: &mut Vec<u8>, f: &FlattenReport) {
@@ -1195,6 +1232,17 @@ impl RedactResponse {
                 put_u32(out, id);
                 put_report(out, report);
             }
+            RedactResponse::FlattenShared(shared) => {
+                out.push(TAG_FLATTEN_SHARED);
+                put_u32(out, id);
+                for list in [&shared.pages, &shared.annotation_pages] {
+                    let list = &list[..list.len().min(MAX_FLATTEN_PAGES)];
+                    put_u32(out, list.len() as u32);
+                    for p in list {
+                        put_u32(out, *p);
+                    }
+                }
+            }
             RedactResponse::Flattened(report) => {
                 out.push(TAG_FLATTENED);
                 put_u32(out, id);
@@ -1209,6 +1257,7 @@ impl RedactResponse {
             TAG_SURVEYED => RedactResponse::Surveyed(get_report(r)?),
             TAG_SCRUBBED => RedactResponse::Scrubbed(get_report(r)?),
             TAG_FLATTENED => RedactResponse::Flattened(get_flattened(r)?),
+            TAG_FLATTEN_SHARED => RedactResponse::FlattenShared(get_shared(r)?),
             other => return Err(ProtocolError::UnknownTag(other)),
         })
     }

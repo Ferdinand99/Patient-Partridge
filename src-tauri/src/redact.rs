@@ -20,8 +20,8 @@ use std::sync::Mutex;
 
 use partridge_engine_client::{
     check_spec_ok, describe_unchecked, CheckRegion, CheckSpec, ClientError, EnginePool,
-    FlattenReport, FlattenSpec, SaveOptions, SaveOutcome, ScrubReport, ScrubSet, Verdict,
-    FLATTEN_DPIS,
+    FlattenReport, FlattenShared, FlattenSpec, Flattened, SaveOptions, SaveOutcome, ScrubReport,
+    ScrubSet, Verdict, FLATTEN_DPIS,
 };
 use serde::Serialize;
 use tauri::State;
@@ -301,6 +301,19 @@ pub struct FlattenView {
     fields: u32,
     structure: bool,
     scrub: ScrubView,
+    /// Set when nothing was made flat: pages that stay (or annotations on them) draw what the
+    /// pages drew. The window offers to make them flat too, or to take the annotations out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared: Option<SharedView>,
+}
+
+/// Pages that stay (from 0), and pages with annotations, that draw what the pages to make flat
+/// drew.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedView {
+    pages: Vec<u32>,
+    annotation_pages: Vec<u32>,
 }
 
 pub fn flatten_view(report: &FlattenReport) -> FlattenView {
@@ -314,6 +327,18 @@ pub fn flatten_view(report: &FlattenReport) -> FlattenView {
         fields: report.fields,
         structure: report.structure,
         scrub: scrub_view(&report.scrub),
+        shared: None,
+    }
+}
+
+/// The answer of a flatten that changed nothing because pages that stay share what the pages drew.
+pub fn shared_view(shared: &FlattenShared) -> FlattenView {
+    FlattenView {
+        shared: Some(SharedView {
+            pages: shared.pages.clone(),
+            annotation_pages: shared.annotation_pages.clone(),
+        }),
+        ..flatten_view(&FlattenReport::default())
     }
 }
 
@@ -342,6 +367,7 @@ pub fn flatten_spec(
         gray,
         burn: Vec::new(),
         into_new,
+        drop_shared: false,
     };
     if !FLATTEN_DPIS.contains(&dpi) || !spec.is_valid() {
         return Err(CommandError {
@@ -368,6 +394,7 @@ pub async fn flatten_pages(
     gray: bool,
     into_new: bool,
     allow_unprotected: bool,
+    drop_shared: bool,
 ) -> Result<FlattenView, CommandError> {
     let pool = engine.0.clone();
     let protected = if into_new && !allow_unprotected {
@@ -376,13 +403,19 @@ pub async fn flatten_pages(
     } else {
         false
     };
-    let spec = flatten_spec(pages, dpi, gray, into_new, || protected, allow_unprotected)?;
+    let mut spec = flatten_spec(pages, dpi, gray, into_new, || protected, allow_unprotected)?;
+    spec.drop_shared = drop_shared;
     let held = redactions.get(doc);
     let burn = spec.burn.clone();
     redactions.put(doc, flatten_check(&burn, false))?;
     let copy = pool.clone();
     match blocking(move || pool.flatten(doc, spec)).await {
-        Ok(report) => {
+        Ok(Flattened::Shared(shared)) => {
+            // Nothing was changed: the document is held to what it was held to before.
+            redactions.restore(doc, held);
+            Ok(shared_view(&shared))
+        }
+        Ok(Flattened::Done(report)) => {
             if report.structure {
                 // The flatten took the structure tree too: every later save is checked for it. The
                 // spec held already carries the rest, so adding this one cannot be refused for its
@@ -589,6 +622,23 @@ mod tests {
         assert!(held.scrub.contains(ScrubSet::STRUCTURE));
         assert!(held.scrub.contains(ScrubSet::REQUIRED));
         assert_eq!(held.regions.len(), 1);
+    }
+
+    #[test]
+    fn the_window_hears_which_pages_share_what_a_flatten_would_take() {
+        let view = shared_view(&FlattenShared {
+            pages: vec![1, 3],
+            annotation_pages: vec![2],
+        });
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(
+            json.ends_with(r#""shared":{"pages":[1,3],"annotationPages":[2]}}"#),
+            "{json}"
+        );
+        assert!(json.starts_with(r#"{"pages":0,"#), "{json}");
+        // A flatten that was done says nothing of sharing.
+        let done = serde_json::to_string(&flatten_view(&FlattenReport::default())).unwrap();
+        assert!(!done.contains("shared"), "{done}");
     }
 
     #[test]

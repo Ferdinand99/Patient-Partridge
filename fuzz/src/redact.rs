@@ -124,6 +124,7 @@ pub fn arb_flatten_spec(u: &mut Unstructured) -> Result<FlattenSpec> {
         gray,
         burn,
         into_new,
+        drop_shared: u.arbitrary()?,
     })
 }
 
@@ -285,7 +286,11 @@ pub fn check_redact_request_caps(request: &RedactRequest) {
         ),
         RedactRequest::Flatten { spec, .. } => {
             assert!(spec.is_valid(), "a flatten that cannot be used: {spec:?}");
-            assert!(spec.pages.len() <= MAX_FLATTEN_PAGES, "{} pages", spec.pages.len());
+            assert!(
+                spec.pages.len() <= MAX_FLATTEN_PAGES,
+                "{} pages",
+                spec.pages.len()
+            );
             assert!(spec.burn.len() <= MAX_BURN, "{} boxes", spec.burn.len());
         }
     }

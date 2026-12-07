@@ -253,31 +253,79 @@ export class PageOps {
     return this.run(t, `Turning ${pagesWord(sorted.length)} into images`, async () => {
       let r: FlattenResult;
       let all = false;
-      try {
-        r = await flattenPages(t.doc, sorted, choice);
-      } catch (e) {
-        if (toAppError(e).code !== "scrub_encrypted") throw e;
-        const yes = await this.confirm(
-          `"${t.name}" ${TOOL_NOTES.flattenProtected}`,
-          "Make a flat copy",
-          "This document is protected by a password",
-        );
-        if (!yes) return null;
-        r = await flattenPages(t.doc, [], { ...choice, intoNew: true, allowUnprotected: true });
-        all = true;
+      let flat = sorted;
+      let dropShared = false;
+      // Pages that stay and draw what these pages drew (shown or out of sight), or annotations on
+      // them that do, would keep it in the file: the engine changes nothing and names them, and the
+      // person may make those pages flat too, or take the annotations out.
+      for (let round = 0; ; round++) {
+        try {
+          r = await flattenPages(t.doc, flat, dropShared ? { ...choice, dropShared } : choice);
+        } catch (e) {
+          if (toAppError(e).code !== "scrub_encrypted") throw e;
+          const yes = await this.confirm(
+            `"${t.name}" ${TOOL_NOTES.flattenProtected}`,
+            "Make a flat copy",
+            "This document is protected by a password",
+          );
+          if (!yes) return null;
+          r = await flattenPages(t.doc, [], { ...choice, intoNew: true, allowUnprotected: true });
+          all = true;
+        }
+        if (!r.shared) break;
+        const offer = round < 3 ? await this.offerShared(flat, r.shared) : null;
+        if (!offer) {
+          if (round >= 3) {
+            void this.host.notice({ title: "The pages were not turned into images", detail: TOOL_NOTES.flattenShared, buttons: OK });
+          }
+          return null;
+        }
+        ({ flat, dropShared } = offer);
       }
       // The engine loaded the document anew: a step back would bring the pages back.
       t.history.reset();
       t.history.markUnsaved();
       if (all) this.host.flatCopied?.(t.doc);
-      this.host.flattened?.(t.doc, flattenLine(r, all ? null : sorted));
-      const show = all ? 0 : sorted[0];
+      this.host.flattened?.(t.doc, flattenLine(r, all ? null : flat));
+      const show = all ? 0 : flat[0];
       this.host.applyPages(t.doc, t.pages, show);
       const summary = flattenSummary(r);
       this.host.announce(summary);
       void this.host.notice({ title: all ? "A flat copy was made" : "The pages are images now", detail: summary, buttons: OK });
-      return { select: all ? [] : sorted, show };
+      return { select: all ? [] : flat, show };
     });
+  }
+
+  /**
+   * Pages that stay (`shared.pages`), or annotations on pages that stay (`shared.annotationPages`),
+   * draw what the pages `flat` drew: offers to make those pages flat too, or to take those
+   * annotations out with the pages. The new request, or null when the person says no.
+   */
+  private async offerShared(
+    flat: number[],
+    shared: { pages: number[]; annotationPages: number[] },
+  ): Promise<{ flat: number[]; dropShared: boolean } | null> {
+    const these = flat.length === 1 ? `page ${flat[0] + 1}` : `pages ${describePages(flat)}`;
+    if (shared.pages.length > 0) {
+      const one = shared.pages.length === 1;
+      const them = one ? `page ${shared.pages[0] + 1}` : `pages ${describePages(shared.pages)}`;
+      const yes = await this.confirm(
+        `${one ? "Page" : "Pages"} ${them.replace(/^pages? /, "")} also ${one ? "draws" : "draw"} what ${these} drew (the same content, shown or out of sight), so it would stay in the file. ${TOOL_NOTES.flattenShared}`,
+        `Also make ${them} flat`,
+        "Other pages share what these pages show",
+      );
+      if (!yes) return null;
+      return { flat: [...new Set([...flat, ...shared.pages])].sort((a, b) => a - b), dropShared: false };
+    }
+    if (shared.annotationPages.length === 0) return null;
+    const where =
+      shared.annotationPages.length === 1 ? `page ${shared.annotationPages[0] + 1}` : `pages ${describePages(shared.annotationPages)}`;
+    const yes = await this.confirm(
+      `An annotation on ${where} (hidden or not) shows what ${these} drew, so it would stay in the file. ${TOOL_NOTES.flattenShared}`,
+      "Remove the annotations",
+      "Annotations on other pages share what these pages show",
+    );
+    return yes ? { flat, dropShared: true } : null;
   }
 
   /** Puts the pages in a new order (for every place, the page that goes there). */

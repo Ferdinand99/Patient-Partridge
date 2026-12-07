@@ -497,6 +497,8 @@ pub struct Scrubber<'g> {
     /// and of the annotations that stay name; the default resources of the form (`/DR`) keep only
     /// those.
     form_use: super::usage::Use,
+    /// Annotations of pages that stay that go with the flat pages (they draw what those drew).
+    also: Vec<u32>,
     /// What went with the flat pages: links, other annotations, and widgets.
     pub flat_links: u32,
     pub flat_annots: u32,
@@ -538,10 +540,25 @@ impl<'g> Scrubber<'g> {
             unknown_use: HashSet::new(),
             glyph_use: HashMap::new(),
             form_use: super::usage::Use::default(),
+            also: Vec::new(),
             flat_links: 0,
             flat_annots: 0,
             flat_widgets: 0,
         }
+    }
+
+    /// How many of the annotations of [`Scrubber::also_drop`] went.
+    pub fn also_dropped(&self) -> u32 {
+        self.also
+            .iter()
+            .filter(|n| self.dropped.contains(n))
+            .count() as u32
+    }
+
+    /// Annotations (objects) of pages that stay that go with the flat pages: they draw what the
+    /// flat pages drew. Set before [`Scrubber::run`].
+    pub fn also_drop(&mut self, annotations: &[u32]) {
+        self.also = annotations.to_vec();
     }
 
     /// Whether the scrub takes out `place`; the dictionary being written counts once for it.
@@ -758,10 +775,13 @@ impl<'g> Scrubber<'g> {
                 kept.extend(listed(p));
             }
         }
-        let gone: BTreeSet<u32> = on_flat
+        let mut gone: BTreeSet<u32> = on_flat
             .into_iter()
             .filter(|n| !kept.contains(n) && g.objs.contains_key(n))
             .collect();
+        // And the annotations of pages that stay that draw what the flat pages drew, when they
+        // are to go with them (see `super::apply_flat_with`).
+        gone.extend(self.also.iter().copied().filter(|n| g.objs.contains_key(n)));
         for &n in &gone {
             let d = &g.objs[&n].value;
             match classify::annotation_subtype(d) {

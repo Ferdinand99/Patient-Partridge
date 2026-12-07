@@ -38,6 +38,7 @@ fn spec0() -> FlattenSpec {
         gray: false,
         burn: Vec::new(),
         into_new: false,
+        drop_shared: false,
     }
 }
 
@@ -55,6 +56,12 @@ fn flatten_and_save(raw: &[u8]) -> Outcome {
         RequestBody::Redact(RedactRequest::Flatten { doc, spec: spec0() }),
     ) {
         ResponseBody::Redact(RedactResponse::Flattened(r)) => r,
+        // Refused, naming the pages that stay and draw what page 0 drew (nothing changed).
+        ResponseBody::Redact(RedactResponse::FlattenShared(shared)) => {
+            eprintln!("  shared with the pages that stay: {shared:?}");
+            let _ = ask(e, RequestBody::Close { doc });
+            return Outcome::Refused(ErrorCode::FlattenFailed);
+        }
         other => {
             let code = error_code(other);
             let _ = ask(e, RequestBody::Close { doc });

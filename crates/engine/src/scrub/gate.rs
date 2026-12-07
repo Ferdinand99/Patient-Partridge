@@ -114,7 +114,6 @@ fn reached_from_flat(g: &Graph, pages: &[u32], flat: &HashSet<u32>) -> HashSet<u
 
 /// Step 2: what the document uses of what is to be written.
 struct Used<'a> {
-    src: &'a Source<'a>,
     g: &'a Graph,
     s: &'a Scrubber<'a>,
     pages: HashSet<u32>,
@@ -126,7 +125,7 @@ struct Used<'a> {
     /// The fonts the default appearances name.
     form: Use,
     /// What the content of an owner (by its object) uses; `None` when it cannot be read for sure.
-    uses: HashMap<u32, Option<Use>>,
+    c: Contents<'a>,
     seen: HashSet<u32>,
     todo: Vec<u32>,
 }
@@ -140,7 +139,6 @@ impl<'a> Used<'a> {
         flat: &'a HashSet<u32>,
     ) -> Used<'a> {
         let mut u = Used {
-            src,
             g,
             s,
             pages: pages.iter().copied().collect(),
@@ -148,7 +146,7 @@ impl<'a> Used<'a> {
             res: HashSet::new(),
             kinds: HashSet::new(),
             form: Use::default(),
-            uses: HashMap::new(),
+            c: Contents::new(src, g),
             seen: HashSet::new(),
             todo: Vec::new(),
         };
@@ -349,29 +347,59 @@ impl<'a> Used<'a> {
         Use::default()
     }
 
+    fn page_use(&mut self, n: u32) -> Option<Use> {
+        self.c.page_use(n)
+    }
+
+    fn stream_use(&mut self, n: u32) -> Option<Use> {
+        self.c.stream_use(n)
+    }
+}
+
+/// The content streams of page `n` as it is in the input; `None` when they are not a stream or a
+/// list of streams.
+fn page_parts(g: &Graph, n: u32) -> Option<Vec<u32>> {
+    match g.objs.get(&n)?.value.get("Contents") {
+        None => Some(Vec::new()),
+        Some(Obj::Ref(c)) if g.is_stream(*c) => Some(vec![*c]),
+        Some(c) => match g.resolve(c) {
+            Obj::Null => Some(Vec::new()),
+            Obj::Array(items) => items
+                .iter()
+                .map(|x| match x {
+                    Obj::Ref(c) if g.is_stream(*c) => Some(*c),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        },
+    }
+}
+
+/// What content in the input uses of its resources, read once per page or stream.
+struct Contents<'a> {
+    src: &'a Source<'a>,
+    g: &'a Graph,
+    /// `None` when the content cannot be read for sure.
+    uses: HashMap<u32, Option<Use>>,
+}
+
+impl<'a> Contents<'a> {
+    fn new(src: &'a Source<'a>, g: &'a Graph) -> Contents<'a> {
+        Contents {
+            src,
+            g,
+            uses: HashMap::new(),
+        }
+    }
+
     /// What the content of page `n` (as it is in the input) uses.
     fn page_use(&mut self, n: u32) -> Option<Use> {
         if let Some(u) = self.uses.get(&n) {
             return u.clone();
         }
-        let g = self.g;
-        let parts: Option<Vec<u32>> = match g.objs[&n].value.get("Contents") {
-            None => Some(Vec::new()),
-            Some(Obj::Ref(c)) if g.is_stream(*c) => Some(vec![*c]),
-            Some(c) => match g.resolve(c) {
-                Obj::Null => Some(Vec::new()),
-                Obj::Array(items) => items
-                    .iter()
-                    .map(|x| match x {
-                        Obj::Ref(c) if g.is_stream(*c) => Some(*c),
-                        _ => None,
-                    })
-                    .collect(),
-                _ => None,
-            },
-        };
         let mut used = Use::default();
-        let read = parts.is_some_and(|parts| {
+        let read = page_parts(self.g, n).is_some_and(|parts| {
             parts.into_iter().all(|p| {
                 self.content(p)
                     .is_some_and(|data| used.read(&data).is_some())
@@ -403,6 +431,192 @@ impl<'a> Used<'a> {
         let (data, rest) = decoded(self.src, self.g, n).ok()?;
         rest.is_empty().then_some(data)
     }
+}
+
+/// Pages that stay, and annotations that stay, which draw what the flat pages drew (see
+/// [`shared`]): their pages (from 0, in order), and the annotations by their objects.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Shared {
+    pub pages: Vec<u32>,
+    pub annotation_pages: Vec<u32>,
+    /// The annotations (objects of their own) whose appearance draws it.
+    pub annotations: Vec<u32>,
+}
+
+impl Shared {
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty() && self.annotation_pages.is_empty()
+    }
+}
+
+/// What pages that stay, and annotations that stay, draw of what the flat pages drew: their content
+/// streams, the forms, images and tiling patterns their content draws (by the names it uses, at
+/// any depth), and the appearances of their annotations that go with them. A page that stays and
+/// draws any of it (shown or not: out of its crop box, clipped away) would keep it in the file,
+/// and so would an annotation that stays (hidden or not) whose appearance draws it; such a flatten
+/// is refused, naming them, so that they can be made flat too or taken out. Fonts are not counted:
+/// a font is shared by every page that writes in it.
+pub fn shared(src: &Source<'_>, g: &Graph, s: &Scrubber<'_>) -> Shared {
+    let pages = g.pages();
+    let flat: HashSet<u32> = s
+        .flats
+        .iter()
+        .filter_map(|f| pages.get(f.index).copied())
+        .collect();
+    let mut d = Draws {
+        g,
+        c: Contents::new(src, g),
+    };
+    let listed = |p: u32| -> Vec<&Obj> {
+        match g.get(&g.objs[&p].value, "Annots") {
+            Obj::Array(a) => a.iter().collect(),
+            _ => Vec::new(),
+        }
+    };
+    // What the flat pages drew: their content and what it draws, and the appearances of their
+    // annotations that go.
+    let mut flat_drawn = HashSet::new();
+    for &p in &flat {
+        flat_drawn.extend(d.drawn(Some(p), &[]));
+        for a in listed(p) {
+            if matches!(a, Obj::Ref(n) if s.dropped.contains(n)) {
+                flat_drawn.extend(d.drawn(None, &appearances(g, g.resolve(a))));
+            }
+        }
+    }
+    let mut out = Shared::default();
+    if flat_drawn.is_empty() {
+        return out;
+    }
+    for (i, &p) in pages.iter().enumerate() {
+        if flat.contains(&p) {
+            continue;
+        }
+        if !d.drawn(Some(p), &[]).is_disjoint(&flat_drawn) {
+            out.pages.push(i as u32);
+        }
+        let mut on_page = false;
+        for a in listed(p) {
+            if matches!(a, Obj::Ref(n) if s.dropped.contains(n) || !g.objs.contains_key(n)) {
+                continue;
+            }
+            if !d
+                .drawn(None, &appearances(g, g.resolve(a)))
+                .is_disjoint(&flat_drawn)
+            {
+                on_page = true;
+                if let Obj::Ref(n) = a {
+                    out.annotations.push(*n);
+                }
+            }
+        }
+        if on_page {
+            out.annotation_pages.push(i as u32);
+        }
+    }
+    out.annotations.sort_unstable();
+    out.annotations.dedup();
+    out
+}
+
+/// The streams of an appearance dictionary (`/AP` of `annot`): each appearance, or each state of
+/// one.
+fn appearances(g: &Graph, annot: &Obj) -> Vec<u32> {
+    let mut out = Vec::new();
+    if let Obj::Dict(ap) = g.get(annot, "AP") {
+        for (_, x) in ap {
+            match x {
+                Obj::Ref(n) if g.is_stream(*n) => out.push(*n),
+                _ => {
+                    if let Obj::Dict(states) = g.resolve(x) {
+                        out.extend(states.iter().filter_map(|(_, st)| match st {
+                            Obj::Ref(n) if g.is_stream(*n) => Some(*n),
+                            _ => None,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What content draws, in the input.
+struct Draws<'a> {
+    g: &'a Graph,
+    c: Contents<'a>,
+}
+
+impl Draws<'_> {
+    /// The streams that page `page` (its content streams) and the streams `streams` (appearances)
+    /// draw: themselves, and every form, image and tiling pattern their content names, at any
+    /// depth. Content that cannot be read names nothing (its file is refused anyway).
+    fn drawn(&mut self, page: Option<u32>, streams: &[u32]) -> HashSet<u32> {
+        let g = self.g;
+        let mut out: HashSet<u32> = HashSet::new();
+        // (resources, what the content uses of them)
+        let mut todo: Vec<(Obj, Use)> = Vec::new();
+        if let Some(p) = page {
+            out.extend(page_parts(g, p).unwrap_or_default());
+            if let (Some(res), Some(used)) = (page_resources(g, p), self.c.page_use(p)) {
+                todo.push((res, used));
+            }
+        }
+        let mut holders: Vec<u32> = streams.to_vec();
+        let mut guard = 0usize;
+        loop {
+            for h in holders.drain(..) {
+                if !out.insert(h) {
+                    continue;
+                }
+                if let (Some(res), Some(used)) = (
+                    g.objs[&h]
+                        .value
+                        .get("Resources")
+                        .map(|r| g.resolve(r).clone()),
+                    self.c.stream_use(h),
+                ) {
+                    todo.push((res, used));
+                }
+            }
+            let Some((res, used)) = todo.pop() else { break };
+            guard += 1;
+            if guard > 1_000_000 {
+                break;
+            }
+            for kind in ["XObject", "Pattern"] {
+                if let Obj::Dict(entries) = g.get(&res, kind) {
+                    for (name, x) in entries {
+                        if !used.uses(kind, &name_bytes(name)) {
+                            continue;
+                        }
+                        if let Obj::Ref(n) = x {
+                            if g.is_stream(*n) && !out.contains(n) {
+                                holders.push(*n);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The resources of page `p` in the input: its own, or those it inherits through `/Parent`.
+fn page_resources(g: &Graph, p: u32) -> Option<Obj> {
+    let mut at = p;
+    for _ in 0..64 {
+        let d = &g.objs.get(&at)?.value;
+        if let Some(r) = d.get("Resources") {
+            return Some(g.resolve(r).clone());
+        }
+        match d.get("Parent") {
+            Some(Obj::Ref(up)) if *up != at => at = *up,
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Notes the objects that are named as dictionaries of resources in `v` (as the value of

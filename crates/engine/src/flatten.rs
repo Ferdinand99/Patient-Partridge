@@ -27,8 +27,8 @@
 //! is in it, and it has no password (the app asks the person before).
 
 use partridge_protocol::{
-    CheckRegion, CheckSpec, ErrorCode, FlattenReport, FlattenSpec, RedactResponse, ResponseBody,
-    ScrubSet, Verdict, FLATTEN_MIN_DPI, MAX_RENDER_PIXELS, MAX_RENDER_SIDE,
+    CheckRegion, CheckSpec, ErrorCode, FlattenReport, FlattenShared, FlattenSpec, RedactResponse,
+    ResponseBody, ScrubSet, Verdict, FLATTEN_MIN_DPI, MAX_RENDER_PIXELS, MAX_RENDER_SIDE,
 };
 use pdfium_render::prelude::*;
 
@@ -204,18 +204,36 @@ pub const FLATTEN_MEMORY: u64 = 2 << 30;
 
 /// What a flatten of pages drawn at these sizes (`(width, height)` in pixels) takes at most of
 /// memory, for a document whose serialised bytes are `document` long: the samples of every page
-/// (as many bytes compressed, at worst), the drawing of the biggest page (PDFium's bitmap and its
-/// copy), and four times the document (its bytes, the objects read from them, the result and
-/// PDFium's reading of it).
+/// (as many bytes compressed, at worst) and what does not grow with the number of pages (see
+/// [`fixed`]).
 pub fn memory(sizes: &[(u32, u32)], gray: bool, document: u64) -> u64 {
     let per: u64 = if gray { 1 } else { 3 };
     let samples: u64 = sizes
         .iter()
         .map(|&(w, h)| u64::from(w) * u64::from(h) * per)
         .sum();
-    samples
-        .saturating_add(drawing(sizes))
-        .saturating_add(document.saturating_mul(4))
+    samples.saturating_add(fixed(sizes, gray, document))
+}
+
+/// What a flatten takes besides the images it holds, counted high: the drawing of the biggest page
+/// (PDFium's bitmap and the copy of its bytes); six times the document (PDFium's open document and
+/// its caches, twice; its bytes, the objects read from them, the result, and PDFium's reading of
+/// the result); and the self-check of the result (the biggest image it inflates, with the data it
+/// inflates it from, and a page drawn for the boxes burned, with its copy).
+pub fn fixed(sizes: &[(u32, u32)], gray: bool, document: u64) -> u64 {
+    let per: u64 = if gray { 1 } else { 3 };
+    let biggest = sizes
+        .iter()
+        .map(|&(w, h)| u64::from(w) * u64::from(h) * per)
+        .max()
+        .unwrap_or(0)
+        .min(crate::selfcheck::MAX_DECODED as u64);
+    let check = biggest
+        .saturating_mul(2)
+        .saturating_add(crate::selfcheck::RENDER_PIXELS as u64 * 8);
+    drawing(sizes)
+        .saturating_add(document.saturating_mul(6))
+        .saturating_add(check)
 }
 
 /// What the drawing of the biggest of these pages takes: PDFium's bitmap and the copy of its bytes.
@@ -367,27 +385,41 @@ fn draw(
 
 /// The size of a user space unit (`/UserUnit`) of each page of `document`, read out of the bytes
 /// PDFium writes for it (PDFium itself does not read the key): numbers are never encrypted, so
-/// this reads an encrypted document too. 1 for a page without the key, or with a value that is no
-/// positive number; every page 1 when the document cannot be written or its tree cannot be read
-/// (then the copy is drawn in default units, as PDFium draws it). The bytes never leave the engine.
-/// Also gives the size of the written document (0 when it could not be written).
+/// this reads an encrypted document too. 1 for a page without the key; every page 1 when the
+/// document cannot be written or its tree cannot be read (then the copy is drawn in default units,
+/// as PDFium draws it). A page whose value is not a number from 0.01 to 75 000 refuses the copy
+/// ([`ErrorCode::FlattenUserUnit`]): readers take such a page in sizes of their own. The bytes never
+/// leave the engine. Also gives the size of the written document (0 when it could not be written).
 fn user_units(
     pdfium: &Pdfium,
     document: &PdfDocument<'_>,
     password: Option<&str>,
     count: usize,
     progress: &mut dyn FnMut(u32),
-) -> (Vec<f32>, u64) {
+) -> Result<(Vec<f32>, u64), Failure> {
     let Ok(bytes) = save::serialise_clean_in_engine(pdfium, document, password, progress) else {
-        return (vec![1.0; count], 0);
+        return Ok((vec![1.0; count], 0));
     };
     let size = bytes.len() as u64;
     let units = crate::pagetree::read(&bytes, count, false)
         .and_then(|tree| crate::pagetree::user_units(&bytes, &tree))
         .ok()
         .filter(|u| u.len() == count)
-        .unwrap_or_else(|| vec![1.0; count]);
-    (units, size)
+        .unwrap_or_else(|| vec![Some(1.0); count]);
+    let units = units
+        .into_iter()
+        .enumerate()
+        .map(|(i, u)| {
+            u.ok_or((
+                ErrorCode::FlattenUserUnit,
+                format!(
+                    "page {} has a size of its user space unit (/UserUnit) that is not a number from 0.01 to 75000, so no flat copy was made",
+                    i + 1
+                ),
+            ))
+        })
+        .collect::<Result<Vec<f32>, Failure>>()?;
+    Ok((units, size))
 }
 
 /// A document of blank pages with these visible boxes, turns and user space units (for a new
@@ -527,7 +559,7 @@ pub(crate) fn run(
     // a new document of images) blank pages of the same boxes, turns and units.
     let password = engine.passwords.get(&doc).map(|s| s.0.as_str());
     let (bytes, size) = if spec.into_new {
-        let (units, size) = user_units(pdfium, document, password, count as usize, progress);
+        let (units, size) = user_units(pdfium, document, password, count as usize, progress)?;
         let boxes: Vec<([f32; 4], u8, f32)> = plans
             .iter()
             .map(|p| (p.visible, p.turns, units[p.index as usize]))
@@ -554,8 +586,7 @@ pub(crate) fn run(
         held += d.flat.data.len() as u64;
         if held
             .saturating_mul(2)
-            .saturating_add(drawing(&sizes))
-            .saturating_add(size.saturating_mul(4))
+            .saturating_add(fixed(&sizes, spec.gray, size))
             > FLATTEN_MEMORY
         {
             return Err(too_large());
@@ -583,23 +614,47 @@ pub(crate) fn run(
         .copied()
         .unwrap_or_default()
         .union(ScrubSet::REQUIRED);
-    let (out, scrubbed, drops) =
-        scrub::apply_flat(&bytes, set, &flats, Some(count as usize), progress).map_err(|e| match e {
-            // What the scrub that comes with a flatten cannot make checkable is outside the pages
-            // (they are images now): removing hidden data first takes it out.
-            scrub::ScrubError::Unchecked(_) => (
+    let flat = scrub::apply_flat_with(
+        &bytes,
+        set,
+        &flats,
+        Some(count as usize),
+        spec.drop_shared,
+        progress,
+    );
+    let (out, scrubbed, drops) = match flat {
+        Ok(done) => done,
+        // Pages that stay (or annotations on them) draw what the pages drew: nothing changes, and
+        // the answer names them, so that they can be made flat too (or the annotations go).
+        Err(scrub::ScrubError::Shared {
+            pages,
+            annotation_pages,
+        }) => {
+            return Ok(ResponseBody::Redact(RedactResponse::FlattenShared(
+                FlattenShared {
+                    pages,
+                    annotation_pages,
+                },
+            )))
+        }
+        // What the scrub that comes with a flatten cannot make checkable is outside the pages
+        // (they are images now): removing hidden data first takes it out.
+        Err(scrub::ScrubError::Unchecked(_)) => {
+            return Err((
                 ErrorCode::FlattenNeedsScrub,
                 "the document holds something outside its pages that the check does not read; remove hidden data first, then make the pages flat"
                     .to_string(),
-            ),
-            e => e.into_failure(),
-        })?;
+            ))
+        }
+        Err(e) => return Err(e.into_failure()),
+    };
     let set = if drops.structure {
         set.union(ScrubSet::STRUCTURE)
     } else {
         set
     };
     report.structure = drops.structure;
+    report.annotations += drops.shared;
     drop(bytes);
     // The images are in the result now; the check needs only their sizes.
     for f in &mut flats {
@@ -696,18 +751,30 @@ mod tests {
 
     #[test]
     fn the_memory_of_a_flatten_counts_every_page_the_biggest_drawing_and_the_document() {
-        // One A4 page at 300 dpi in colour: its samples, PDFium's bitmap and its copy.
+        // The self-check draws a page of up to 16 million pixels for the burned boxes, with its copy.
+        let render = 16_000_000 * 8;
+        // One A4 page at 300 dpi in colour: its samples, PDFium's bitmap and its copy, and its
+        // samples twice more for the self-check that inflates its image.
         let a4 = (2481, 3508);
-        assert_eq!(memory(&[a4], false, 0), 2481 * 3508 * (3 + 8));
-        assert_eq!(memory(&[a4], true, 0), 2481 * 3508 * (1 + 8));
+        let px = 2481 * 3508;
+        assert_eq!(memory(&[a4], false, 0), px * (3 + 8 + 6) + render);
+        assert_eq!(memory(&[a4], true, 0), px * (1 + 8 + 2) + render);
+        // Six copies of the document: PDFium's open document (twice), its bytes, what is read
+        // of them, the result and PDFium's reading of it.
         assert_eq!(
             memory(&[a4, (10, 10)], true, 1000),
-            2481 * 3508 * 9 + 100 + 4000
+            px * 11 + 100 + 6000 + render
         );
-        // About 80 such pages fit; a hundred do not.
-        assert!(memory(&vec![a4; 75], false, 1 << 20) <= FLATTEN_MEMORY);
-        assert!(memory(&vec![a4; 100], false, 0) > FLATTEN_MEMORY);
+        // About 70 such pages fit; a hundred do not.
+        assert!(memory(&vec![a4; 70], false, 1 << 20) <= FLATTEN_MEMORY);
+        assert!(memory(&vec![a4; 73], false, 0) > FLATTEN_MEMORY);
         assert!(memory(&[], false, u64::MAX) > FLATTEN_MEMORY);
+        // The image the self-check inflates is counted up to the most it inflates.
+        let huge = (100_000, 100_000);
+        assert_eq!(
+            fixed(&[huge], false, 0),
+            100_000 * 100_000 * 8 + 2 * crate::selfcheck::MAX_DECODED as u64 + render
+        );
     }
 
     #[test]

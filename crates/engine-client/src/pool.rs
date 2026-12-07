@@ -683,7 +683,7 @@ impl EnginePool {
         &self,
         handle: u64,
         spec: partridge_protocol::FlattenSpec,
-    ) -> Result<partridge_protocol::FlattenReport, ClientError> {
+    ) -> Result<crate::Flattened, ClientError> {
         let (client, doc) = self.entry(handle)?;
         client.flatten(doc, spec)
     }

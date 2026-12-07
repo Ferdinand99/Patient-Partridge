@@ -322,6 +322,9 @@ pub enum ErrorCode {
     /// document data of an older kind, say): removing hidden data first takes it out. Nothing was
     /// changed.
     FlattenNeedsScrub = 105,
+    /// A page of a flat copy has a size of its user space unit (`/UserUnit`) that is not a number
+    /// from 0.01 to 75 000 (readers take such a page in sizes of their own), so no copy was made.
+    FlattenUserUnit = 106,
 }
 
 impl ErrorCode {
@@ -372,6 +375,7 @@ impl ErrorCode {
             103 => ErrorCode::FlattenTooLarge,
             104 => ErrorCode::FlattenFailed,
             105 => ErrorCode::FlattenNeedsScrub,
+            106 => ErrorCode::FlattenUserUnit,
             _ => return None,
         })
     }
@@ -424,6 +428,7 @@ impl ErrorCode {
             ErrorCode::FlattenTooLarge => "flatten_too_large",
             ErrorCode::FlattenFailed => "flatten_failed",
             ErrorCode::FlattenNeedsScrub => "flatten_needs_scrub",
+            ErrorCode::FlattenUserUnit => "flatten_user_unit",
         }
     }
 }
@@ -3531,7 +3536,7 @@ mod tags {
         );
         assert_eq!(
             (redact::FIRST_RESPONSE_TAG, redact::LAST_RESPONSE_TAG),
-            (230, 233)
+            (230, 234)
         );
         // Every error code reads back as itself and has a name of its own.
         let mut names = std::collections::HashSet::new();

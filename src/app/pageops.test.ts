@@ -365,7 +365,8 @@ describe("pages from other files", () => {
 describe("turning pages into images", () => {
   const result = { pages: 2, lowered: 0, lowestDpi: 150, textPages: 2, links: 1, annotations: 0, fields: 3, structure: false };
 
-  function withFlatten(flatten: (doc: number, pages: number[], options: object) => Promise<typeof result>) {
+  type Result = typeof result & { shared?: { pages: number[]; annotationPages: number[] } };
+  function withFlatten(flatten: (doc: number, pages: number[], options: object) => Promise<Result>) {
     const t = setup();
     const pagesFlatten = vi.fn(flatten);
     (t.api as unknown as { pagesFlatten: typeof pagesFlatten }).pagesFlatten = pagesFlatten;
@@ -424,6 +425,32 @@ describe("turning pages into images", () => {
     expect(t.copied).toEqual([5]);
     // Said no: nothing more is asked of the engine.
     const n = withFlatten(() => Promise.reject({ code: "scrub_encrypted", message: "encrypted" }));
+    n.answers.push({ button: "cancel" });
+    expect(await n.ops.flatten([2], { dpi: 150, gray: false })).toBeNull();
+    expect(n.pagesFlatten).toHaveBeenCalledOnce();
+    expect(n.flattened).toEqual([]);
+  });
+
+  it("offers to make pages that share what the pages drew flat too, and to remove shared annotations", async () => {
+    const calls: { pages: number[]; options: object }[] = [];
+    const t = withFlatten((_d, pages, options) => {
+      calls.push({ pages, options });
+      if (calls.length === 1) return Promise.resolve({ ...result, shared: { pages: [4, 5], annotationPages: [6] } });
+      if (calls.length === 2) return Promise.resolve({ ...result, shared: { pages: [], annotationPages: [6] } });
+      return Promise.resolve(result);
+    });
+    const done = await t.ops.flatten([1], { dpi: 150, gray: false });
+    expect(calls.map((c) => c.pages)).toEqual([[1], [1, 4, 5], [1, 4, 5]]);
+    expect(calls[1].options).toEqual({ dpi: 150, gray: false });
+    expect(calls[2].options).toEqual({ dpi: 150, gray: false, dropShared: true });
+    expect(t.notices[0].title).toBe("Other pages share what these pages show");
+    expect(t.notices[0].detail).toMatch(/^Pages 5, 6 also draw what page 2 drew/);
+    expect(t.notices[0].buttons.map((b) => b.label)).toContain("Also make pages 5, 6 flat");
+    expect(t.notices[1].detail).toMatch(/^An annotation on page 7 \(hidden or not\) shows what pages 2, 5, 6 drew/);
+    expect(done).toEqual({ select: [1, 4, 5], show: 1 });
+    expect(t.flattened).toEqual([5]);
+    // Said no: nothing changed, nothing more is asked of the engine.
+    const n = withFlatten(() => Promise.resolve({ ...result, shared: { pages: [0], annotationPages: [] } }));
     n.answers.push({ button: "cancel" });
     expect(await n.ops.flatten([2], { dpi: 150, gray: false })).toBeNull();
     expect(n.pagesFlatten).toHaveBeenCalledOnce();

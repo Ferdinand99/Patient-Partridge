@@ -97,6 +97,12 @@ export function describeError(error: AppErrorLike, fileName?: string): Described
         detail: `A page of ${file} could not be drawn, or the result did not pass the check that only an image is left on it, so no page was changed.`,
         action: "none",
       };
+    case "flatten_user_unit":
+      return {
+        title: "No flat copy was made",
+        detail: `A page of ${file} says it is drawn in units of a size readers do not keep to (its /UserUnit is not a number from 0.01 to 75000), so its flat copy would come out at another size. No page was changed.`,
+        action: "none",
+      };
     case "flatten_needs_scrub":
       return {
         title: "Remove hidden data first",

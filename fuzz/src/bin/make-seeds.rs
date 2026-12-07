@@ -150,6 +150,7 @@ fn requests() -> Vec<(&'static str, Request)> {
                             fill: [0, 0, 0],
                         }],
                         into_new: false,
+                        drop_shared: false,
                     },
                 }),
             ),

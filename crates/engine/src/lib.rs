@@ -1784,6 +1784,7 @@ mod tests {
                     gray: false,
                     burn: Vec::new(),
                     into_new: false,
+                    drop_shared: false,
                 },
             }),
         ];

@@ -52,6 +52,13 @@ pub enum ScrubError {
     Unchecked(Vec<String>),
     /// The result would be bigger than a save may be.
     TooLarge,
+    /// Pages are made flat, and pages that stay (from 0), or annotations on pages that stay, draw
+    /// what they drew (see `gate::shared`): the flatten is refused, so that they are made flat too
+    /// or taken out, never kept with it.
+    Shared {
+        pages: Vec<u32>,
+        annotation_pages: Vec<u32>,
+    },
 }
 
 impl ScrubError {
@@ -74,6 +81,11 @@ impl ScrubError {
             ScrubError::TooLarge => (
                 ErrorCode::SaveTooLarge,
                 "the document is too big to be written again".to_string(),
+            ),
+            ScrubError::Shared { .. } => (
+                ErrorCode::FlattenFailed,
+                "pages that stay draw what the pages to make flat drew, so nothing was changed"
+                    .to_string(),
             ),
         }
     }
@@ -197,6 +209,8 @@ pub struct FlatDrops {
     /// The document had a structure tree, which goes whole when pages are made flat (its
     /// alternative and actual texts may describe them), with `/MarkInfo` (`ScrubSet::STRUCTURE`).
     pub structure: bool,
+    /// The annotations of pages that stay that went with the flat pages (they drew what those drew).
+    pub shared: u32,
 }
 
 /// The document written again without the places of `set` (and of [`ScrubSet::REQUIRED`]).
@@ -225,7 +239,22 @@ pub fn apply_flat(
     pages: Option<usize>,
     progress: &mut dyn FnMut(u32),
 ) -> Result<(Vec<u8>, ScrubReport, FlatDrops), ScrubError> {
-    flat_inner(bytes, set, flats, pages, progress, None)
+    flat_inner(bytes, set, flats, pages, false, progress, None)
+}
+
+/// [`apply_flat`]. Pages that stay and draw what the flat pages drew (their content streams, or a
+/// form, an image or a pattern their content draws; shown or not) refuse it
+/// ([`ScrubError::Shared`], naming them), and so do annotations on such pages whose appearance
+/// draws it, unless `drop_shared` takes those annotations out with the flat pages.
+pub fn apply_flat_with(
+    bytes: &[u8],
+    set: ScrubSet,
+    flats: &[FlatPage],
+    pages: Option<usize>,
+    drop_shared: bool,
+    progress: &mut dyn FnMut(u32),
+) -> Result<(Vec<u8>, ScrubReport, FlatDrops), ScrubError> {
+    flat_inner(bytes, set, flats, pages, drop_shared, progress, None)
 }
 
 /// What the last check of [`apply_flat`] finds, without refusing: the objects of the input that
@@ -238,7 +267,15 @@ pub fn flat_leftovers(
     pages: Option<usize>,
 ) -> Result<Vec<u32>, ScrubError> {
     let mut found = Vec::new();
-    flat_inner(bytes, set, flats, pages, &mut |_| {}, Some(&mut found))?;
+    flat_inner(
+        bytes,
+        set,
+        flats,
+        pages,
+        false,
+        &mut |_| {},
+        Some(&mut found),
+    )?;
     Ok(found)
 }
 
@@ -247,6 +284,7 @@ fn flat_inner(
     set: ScrubSet,
     flats: &[FlatPage],
     pages: Option<usize>,
+    drop_shared: bool,
     progress: &mut dyn FnMut(u32),
     leftovers_found: Option<&mut Vec<u32>>,
 ) -> Result<(Vec<u8>, ScrubReport, FlatDrops), ScrubError> {
@@ -277,10 +315,29 @@ fn flat_inner(
         s.read_usage(&src);
     }
     s.run()?;
+    if !flats.is_empty() {
+        // What pages that stay draw of what the flat pages drew: refused, never kept with them.
+        let mut shared = gate::shared(&src, &g, &s);
+        if drop_shared && !shared.annotations.is_empty() {
+            // The annotations that draw it go with the flat pages: the scrub again, without them.
+            s = keys::Scrubber::with_flats(&g, set, flats);
+            s.also_drop(&shared.annotations);
+            s.read_usage(&src);
+            s.run()?;
+            shared = gate::shared(&src, &g, &s);
+        }
+        if !shared.is_empty() {
+            return Err(ScrubError::Shared {
+                pages: shared.pages,
+                annotation_pages: shared.annotation_pages,
+            });
+        }
+    }
     let drops = FlatDrops {
         links: s.flat_links,
         annotations: s.flat_annots,
         widgets: s.flat_widgets,
+        shared: s.also_dropped(),
         structure,
     };
     let mut report = std::mem::take(&mut s.report);

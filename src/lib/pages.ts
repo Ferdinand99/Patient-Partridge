@@ -289,6 +289,8 @@ export const TOOL_NOTES = {
     "is signed. Its pages come without the signature, and a signature cannot be kept when pages are copied.",
   unprotectedCopy:
     "is protected by a password. The new file will not be: anyone who gets it can read it.",
+  flattenShared:
+    "Nothing was changed: turning only these pages into images would leave that content in the file.",
   flattenProtected:
     "is protected by a password, so its pages cannot be turned into images inside it. Instead, the document can become a flat copy: an image of each of its pages and nothing else. The copy has no password: anyone who gets the saved file can read it. Save it under a new name to keep the original.",
   signedCopy:

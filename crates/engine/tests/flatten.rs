@@ -75,6 +75,7 @@ fn spec(pages: Vec<u32>) -> FlattenSpec {
         gray: false,
         burn: Vec::new(),
         into_new: false,
+        drop_shared: false,
     }
 }
 
@@ -238,28 +239,48 @@ fn a_field_shown_on_a_page_that_stays_keeps_its_value() {
         "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 3 0 R >> >>",
         b"/Tx BMC BT /F1 10 Tf 2 5 Td (Shared Value) Tj ET EMC",
     );
-    let raw = pdf(
-        &[("", " /Annots [21 0 R]"), ("", " /Annots [22 0 R]")],
-        [300, 300],
-        " /AcroForm << /Fields [20 0 R] >>",
-        &[
-            (20, v("<< /FT /Tx /T (both) /V (Shared Value) /Kids [21 0 R 22 0 R] >>")),
-            (
-                21,
-                v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [10 10 210 30] /P 4 0 R /AP << /N 23 0 R >> >>"),
-            ),
-            (
-                22,
-                v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [10 10 210 30] /P 6 0 R /AP << /N 23 0 R >> >>"),
-            ),
-            (23, look),
-        ],
-    );
+    // Each widget with an appearance of its own (`second` 24), or both with the same one (23).
+    let raw = |second: u32| {
+        pdf(
+            &[("", " /Annots [21 0 R]"), ("", " /Annots [22 0 R]")],
+            [300, 300],
+            " /AcroForm << /Fields [20 0 R] >>",
+            &[
+                (20, v("<< /FT /Tx /T (both) /V (Shared Value) /Kids [21 0 R 22 0 R] >>")),
+                (
+                    21,
+                    v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [10 10 210 30] /P 4 0 R /AP << /N 23 0 R >> >>"),
+                ),
+                (
+                    22,
+                    v(&format!("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [10 10 210 30] /P 6 0 R /AP << /N {second} 0 R >> >>")),
+                ),
+                (23, look.clone()),
+                (24, look.clone()),
+            ],
+        )
+    };
     let mut guard = engine();
     let e = &mut guard.0;
-    let doc = open(e, &raw, None).unwrap();
+    let doc = open(e, &raw(24), None).unwrap();
     flatten(e, doc, spec(vec![0])).unwrap();
     let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    // One appearance for both widgets: the widget that stays draws what the flat page drew, so the
+    // flatten is refused and names its page (nothing changed).
+    let doc = open(e, &raw(23), None).unwrap();
+    match ask(
+        e,
+        RequestBody::Redact(RedactRequest::Flatten {
+            doc,
+            spec: spec(vec![0]),
+        }),
+    ) {
+        ResponseBody::Redact(RedactResponse::FlattenShared(s)) => {
+            assert_eq!((s.pages, s.annotation_pages), (vec![], vec![1]));
+        }
+        other => panic!("{other:?}"),
+    }
     let _ = ask(e, RequestBody::Close { doc });
     drop(guard);
     assert!(kit::text_in_file(&out, "Shared Value"));
@@ -556,6 +577,7 @@ fn an_encrypted_document_becomes_a_flat_copy_without_its_password() {
         doc,
         FlattenSpec {
             into_new: true,
+            drop_shared: false,
             ..spec(Vec::new())
         },
     )
@@ -1220,6 +1242,7 @@ fn a_flat_copy_keeps_the_user_unit_of_each_page() {
         doc,
         FlattenSpec {
             into_new: true,
+            drop_shared: false,
             ..spec(Vec::new())
         },
     )
@@ -1231,4 +1254,215 @@ fn a_flat_copy_keeps_the_user_unit_of_each_page() {
     assert_eq!(text.matches("/UserUnit").count(), 2, "{text}");
     assert!(text.contains("/UserUnit 10"), "{text}");
     assert!(text.contains("/UserUnit 2.5"), "{text}");
+}
+
+/// A flat copy of a page whose `/UserUnit` is not a plain number from 0.01 to 75 000 is refused
+/// (readers take such a page in sizes of their own); the limits themselves are kept.
+#[test]
+fn a_flat_copy_refuses_a_user_unit_outside_its_range() {
+    let copy = |unit: &str| {
+        let raw = pdf(
+            &[("0 0 1 rg 10 10 50 50 re f", &format!(" /UserUnit {unit}"))],
+            [100, 100],
+            "",
+            &[],
+        );
+        let mut guard = engine();
+        let e = &mut guard.0;
+        let doc = open(e, &raw, None).unwrap();
+        let r = flatten(
+            e,
+            doc,
+            FlattenSpec {
+                into_new: true,
+                drop_shared: false,
+                ..spec(Vec::new())
+            },
+        )
+        .map(|_| String::from_utf8_lossy(&save_all(e, doc)).into_owned());
+        let _ = ask(e, RequestBody::Close { doc });
+        r
+    };
+    for (unit, written) in [
+        ("0.01", "0.01"),
+        ("75000", "75000"),
+        ("+4", "4"),
+        (".5", "0.5"),
+    ] {
+        let text = copy(unit).unwrap_or_else(|c| panic!("{unit}: {c:?}"));
+        assert!(
+            text.contains(&format!("/UserUnit {written}")),
+            "{unit}: {text}"
+        );
+    }
+    for unit in ["0.009", "75000.5", "-3", "0", "(5)", "/Big", "100000"] {
+        assert_eq!(copy(unit).err(), Some(ErrorCode::FlattenUserUnit), "{unit}");
+    }
+    // A number with an exponent, or `nan`, is no number of the format: PDFium reads it its own way,
+    // and what it writes for it is a plain number in range or a refusal, never the token.
+    for unit in ["1e5", "nan"] {
+        match copy(unit) {
+            Ok(text) => assert!(!text.contains(&format!("/UserUnit {unit}")), "{text}"),
+            Err(code) => assert_eq!(code, ErrorCode::FlattenUserUnit),
+        }
+    }
+}
+
+/// Pages that stay and draw what a flat page drew refuse the flatten, named: a split spread (one
+/// content stream, two crop boxes), a form a page that stays draws clipped away, and a hidden
+/// annotation whose appearance is the flat page's form. Nothing changes; making those pages flat
+/// too, or taking the annotation out, goes, and the file is clean.
+#[test]
+fn what_pages_that_stay_draw_of_a_flat_page_refuses_the_flatten_and_names_them() {
+    let secret = SECRET_TEXT;
+    let form = (
+        31,
+        s(
+            "/Type /XObject /Subtype /Form /BBox [0 0 300 50] /Resources << /Font << /F1 3 0 R >> >>",
+            format!("BT /F1 14 Tf 5 20 Td ({secret}) Tj ET").as_bytes(),
+        ),
+    );
+    let with_form = "/Font << /F1 3 0 R >> /XObject << /FmS 31 0 R >>";
+    let clipped = pdf_with(
+        &[
+            ("q 1 0 0 1 50 200 cm /FmS Do Q", ""),
+            (
+                "BT /F1 12 Tf 72 300 Td (Kept) Tj ET q 0 0 0 0 re W n /FmS Do Q",
+                "",
+            ),
+            ("BT /F1 12 Tf 72 300 Td (Third) Tj ET", ""),
+        ],
+        [400, 400],
+        "",
+        std::slice::from_ref(&form),
+        with_form,
+    );
+    let hidden = pdf_with(
+        &[
+            ("q 1 0 0 1 50 200 cm /FmS Do Q", ""),
+            ("BT /F1 12 Tf 72 300 Td (Kept) Tj ET", " /Annots [20 0 R]"),
+        ],
+        [400, 400],
+        "",
+        &[
+            form,
+            (
+                20,
+                v("<< /Type /Annot /Subtype /Square /F 2 /Rect [10 10 310 60] /AP << /N 31 0 R >> >>"),
+            ),
+        ],
+        with_form,
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let shared = |e: &mut partridge_engine::Engine, doc: u32, spec: FlattenSpec| match ask(
+        e,
+        RequestBody::Redact(RedactRequest::Flatten { doc, spec }),
+    ) {
+        ResponseBody::Redact(RedactResponse::FlattenShared(s)) => s,
+        other => panic!("{other:?}"),
+    };
+    // Clipped away on page 2: refused, page 2 named (not page 3), nothing changed.
+    let doc = open(e, &clipped, None).unwrap();
+    let s = shared(e, doc, spec(vec![0]));
+    assert_eq!((s.pages, s.annotation_pages), (vec![1], vec![]));
+    assert!(page_text(e, doc, 0).0.contains(secret));
+    let report = flatten(e, doc, spec(vec![0, 1])).unwrap();
+    assert_eq!(report.pages, 2);
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    assert!(!kit::text_in_file(&out, secret));
+    assert!(kit::text_in_file(&out, "Third"));
+    // The hidden annotation: refused, its page named; taken out with the flat page, clean.
+    let doc = open(e, &hidden, None).unwrap();
+    let s = shared(e, doc, spec(vec![0]));
+    assert_eq!((s.pages, s.annotation_pages), (vec![], vec![1]));
+    let report = flatten(
+        e,
+        doc,
+        FlattenSpec {
+            drop_shared: true,
+            ..spec(vec![0])
+        },
+    )
+    .unwrap();
+    assert_eq!(report.annotations, 1);
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    assert!(!kit::text_in_file(&out, secret));
+    assert!(kit::text_in_file(&out, "Kept"));
+}
+
+/// The most memory the process took (`VmHWM`, Linux), or 0 where it cannot be read.
+fn peak_memory() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        })
+        .map_or(0, |kb| kb * 1024)
+}
+
+/// Measured by hand (`--ignored --nocapture`): the peak memory of the process for a flatten of 60
+/// A4 pages in colour at 300 dpi, each drawing an image of noise over the whole page (which
+/// compresses badly), next to what the budget counts for it. The engine runs in the process of
+/// the test, as in every engine test.
+#[test]
+#[ignore = "about a minute and 2 GB of memory; run by hand to measure"]
+fn peak_memory_of_a_large_flatten() {
+    let (w, h) = (620usize, 877usize);
+    let mut noise = Vec::with_capacity(w * h * 3);
+    let mut x: u32 = 0x1234_5678;
+    for _ in 0..w * h * 3 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        noise.push(x as u8);
+    }
+    let raw = pdf_with(
+        &vec![("q 595 0 0 842 0 0 cm /Im0 Do Q", ""); 60],
+        [595, 842],
+        "",
+        &[(
+            900,
+            s(
+                &format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8"),
+                &noise,
+            ),
+        )],
+        "/XObject << /Im0 900 0 R >>",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let before = peak_memory();
+    let doc = open(e, &raw, None).unwrap();
+    let report = match ask(
+        e,
+        RequestBody::Redact(RedactRequest::Flatten {
+            doc,
+            spec: FlattenSpec {
+                dpi: 300,
+                ..spec((0..60).collect())
+            },
+        }),
+    ) {
+        ResponseBody::Redact(RedactResponse::Flattened(r)) => r,
+        other => panic!("{other:?}"),
+    };
+    let after = peak_memory();
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    let sizes = vec![(2481, 3508); 60];
+    eprintln!(
+        "MEASURE 60 A4 pages, colour, 300 dpi, noise: input {} MB, result {} MB, peak before {} MB, peak after the flatten {} MB, budget counted {} MB (limit {} MB)",
+        raw.len() >> 20,
+        out.len() >> 20,
+        before >> 20,
+        after >> 20,
+        partridge_engine::flatten::memory(&sizes, false, raw.len() as u64) >> 20,
+        partridge_engine::flatten::FLATTEN_MEMORY >> 20
+    );
+    assert_eq!(report.pages, 60);
 }

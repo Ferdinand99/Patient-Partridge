@@ -161,9 +161,17 @@ fn redact(
                 gray: false,
                 burn: marks.check_spec().regions,
                 into_new: false,
+                drop_shared: false,
             };
-            pool.flatten(handle, spec)
-                .map_err(|e| refused("flatten", e))?;
+            if let partridge_engine_client::Flattened::Shared(shared) =
+                pool.flatten(handle, spec)
+                    .map_err(|e| refused("flatten", e))?
+            {
+                return Err(Outcome::Refused(format!(
+                    "flatten_shared: pages {:?} and annotations on pages {:?} draw what the flat pages drew",
+                    shared.pages, shared.annotation_pages
+                )));
+            }
             pool.scrub(handle, scrub_set())
                 .map(|_| ())
                 .map_err(|e| refused("scrub", e))

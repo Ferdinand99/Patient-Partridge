@@ -549,6 +549,7 @@ fn flatten_spec() -> FlattenSpec {
             fill: [20, 20, 20],
         }],
         into_new: false,
+        drop_shared: false,
     }
 }
 
@@ -560,8 +561,13 @@ fn the_flatten_messages_round_trip_and_have_one_encoding() {
         gray: false,
         burn: Vec::new(),
         into_new: true,
+        drop_shared: false,
     };
-    for spec in [flatten_spec(), new_document] {
+    let drop_shared = FlattenSpec {
+        drop_shared: true,
+        ..flatten_spec()
+    };
+    for spec in [flatten_spec(), new_document, drop_shared] {
         assert!(spec.is_valid());
         let request = Request {
             id: 5,
@@ -588,16 +594,61 @@ fn the_flatten_messages_round_trip_and_have_one_encoding() {
         structure: true,
         scrub: report(),
     };
-    for body in [report, FlattenReport::default()] {
+    let shared = FlattenShared {
+        pages: vec![1, 4],
+        annotation_pages: vec![2],
+    };
+    for body in [
+        RedactResponse::Flattened(report),
+        RedactResponse::Flattened(FlattenReport::default()),
+        RedactResponse::FlattenShared(shared),
+        RedactResponse::FlattenShared(FlattenShared::default()),
+    ] {
         let response = Response {
             id: 9,
-            body: ResponseBody::Redact(RedactResponse::Flattened(body)),
+            body: ResponseBody::Redact(body),
         };
         let bytes = response.encode();
         let back = Response::decode(bytes.clone()).unwrap();
         assert_eq!(back, response);
         assert_eq!(back.encode(), bytes);
     }
+}
+
+/// The flags of a flatten have three bits; a fourth is refused, and a list of shared pages longer
+/// than the bytes that follow is refused before anything is kept.
+#[test]
+fn a_flatten_with_an_unknown_flag_or_a_list_too_long_is_refused() {
+    let request = Request {
+        id: 5,
+        body: RequestBody::Redact(RedactRequest::Flatten {
+            doc: 7,
+            spec: flatten_spec(),
+        }),
+    };
+    let bytes = request.encode();
+    // The flags follow the pages and the resolution (300 dpi, grey: flag 1).
+    let at = bytes.windows(3).position(|w| w == [44, 1, 1]).unwrap() + 2;
+    let mut bad = bytes.clone();
+    bad[at] = 8;
+    assert!(Request::decode(&bad).is_err());
+    bad[at] = 5;
+    assert!(Request::decode(&bad).is_ok());
+    let response = Response {
+        id: 9,
+        body: ResponseBody::Redact(RedactResponse::FlattenShared(FlattenShared {
+            pages: vec![1],
+            annotation_pages: Vec::new(),
+        })),
+    };
+    let mut bytes = response.encode();
+    let n = bytes.len();
+    // The count of the first list (before its one page and the count of the second list), made
+    // far larger than the rest of the message.
+    let first = n - 4 - 4 - 4;
+    assert_eq!(bytes[first..first + 4], 1u32.to_le_bytes());
+    bytes[first..first + 4].copy_from_slice(&5000u32.to_le_bytes());
+    assert!(Response::decode(bytes).is_err());
 }
 
 #[test]
@@ -626,6 +677,7 @@ fn a_flatten_that_cannot_be_used_is_not_valid() {
         // A new document names no pages.
         FlattenSpec {
             into_new: true,
+            drop_shared: false,
             ..ok.clone()
         },
         // A box on a page that is not made flat, a box that is no box, a colour in grey.
@@ -704,10 +756,10 @@ fn a_flatten_out_of_shape_is_refused_by_the_decoder() {
         Err(ProtocolError::InvalidLength)
     ));
     let mut forged = good.clone();
-    forged[at_dpi + 2] = 4;
+    forged[at_dpi + 2] = 8;
     assert!(matches!(
         Request::decode(&forged),
-        Err(ProtocolError::UnknownValue(4))
+        Err(ProtocolError::UnknownValue(8))
     ));
     // A page named twice.
     let mut forged = good.clone();

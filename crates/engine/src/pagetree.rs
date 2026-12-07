@@ -900,9 +900,11 @@ pub fn read_followed(bytes: &[u8], pages: usize, parents: bool) -> Found<Tree> {
 }
 
 /// The size of a user space unit (`/UserUnit`, not inherited) of each page of `tree`, in its order,
-/// out of the same bytes: 1 for a page without the key, or whose value is no positive number.
-/// Numbers are never encrypted, so an encrypted document is read too.
-pub fn user_units(bytes: &[u8], tree: &Tree) -> Found<Vec<f32>> {
+/// out of the same bytes: 1 for a page without the key (or with `null`, or a reference to nothing),
+/// `None` for one whose value is not a plain number from [`MIN_USER_UNIT`] to [`MAX_USER_UNIT`]
+/// (another kind of value, a number with an exponent, or one out of that range). Numbers are never
+/// encrypted, so an encrypted document is read too.
+pub fn user_units(bytes: &[u8], tree: &Tree) -> Found<Vec<Option<f32>>> {
     let limit = bytes
         .len()
         .saturating_mul(WORK_TIMES)
@@ -912,24 +914,45 @@ pub fn user_units(bytes: &[u8], tree: &Tree) -> Found<Vec<f32>> {
         .iter()
         .map(|&p| {
             let Some(page) = table.object(p)? else {
-                return Ok(1.0);
+                return Ok(Some(1.0));
             };
             let Some(entries) = dictionary(bytes, &page.value) else {
-                return Ok(1.0);
+                return Ok(Some(1.0));
             };
             let Some(value) = entry(&entries, b"UserUnit") else {
-                return Ok(1.0);
+                return Ok(Some(1.0));
             };
             let Some(value) = table.resolve(value)? else {
-                return Ok(1.0);
+                return Ok(Some(1.0));
             };
-            let unit = std::str::from_utf8(&bytes[value])
-                .ok()
-                .and_then(|t| t.trim().parse::<f64>().ok())
-                .filter(|u| u.is_finite() && *u > 0.0 && *u < 1e6);
-            Ok(unit.map_or(1.0, |u| u as f32))
+            let text = &bytes[value];
+            if is_null(text) {
+                return Ok(Some(1.0));
+            }
+            Ok(plain_number(text)
+                .filter(|u| (MIN_USER_UNIT..=MAX_USER_UNIT).contains(u))
+                .map(|u| u as f32))
         })
         .collect()
+}
+
+/// The smallest and the biggest size of a user space unit a flat copy keeps (Acrobat's limits).
+pub const MIN_USER_UNIT: f64 = 0.01;
+pub const MAX_USER_UNIT: f64 = 75_000.0;
+
+/// A number as the format writes one: a sign, digits and at most one point, nothing else (no
+/// exponent, no `nan` or `inf`).
+fn plain_number(text: &[u8]) -> Option<f64> {
+    let body = text
+        .strip_prefix(b"+")
+        .or_else(|| text.strip_prefix(b"-"))
+        .unwrap_or(text);
+    let digits = body.iter().filter(|b| b.is_ascii_digit()).count();
+    let points = body.iter().filter(|b| **b == b'.').count();
+    if digits == 0 || points > 1 || digits + points != body.len() {
+        return None;
+    }
+    std::str::from_utf8(text).ok()?.parse::<f64>().ok()
 }
 
 /// As [`read_with`], with the most bytes that the walk may read given.
@@ -1997,5 +2020,38 @@ mod tests {
         assert!(Table::read_parts_followed(&looping, 1 << 20).is_err());
         assert!(Table::read(&written_in_parts(2, false), 1 << 20).is_err());
         assert!(Table::read(&written_in_parts(1, false), 1 << 20).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod user_unit_tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_number_is_a_sign_digits_and_one_point() {
+        for (text, value) in [
+            (&b"4"[..], 4.0),
+            (b"+4", 4.0),
+            (b"-2.5", -2.5),
+            (b".5", 0.5),
+            (b"5.", 5.0),
+            (b"75000", 75000.0),
+        ] {
+            assert_eq!(plain_number(text), Some(value), "{text:?}");
+        }
+        for text in [
+            &b"1e5"[..],
+            b"nan",
+            b"inf",
+            b"1.2.3",
+            b"+",
+            b".",
+            b"(5)",
+            b"/Name",
+            b"4 0 R",
+            b"",
+        ] {
+            assert_eq!(plain_number(text), None, "{text:?}");
+        }
     }
 }
