@@ -316,7 +316,7 @@ fn positioned_objects(g: &Graph) -> HashMap<u32, &'static shapes::Shape> {
     let resolve = |x: &Obj| g.resolve(x).clone();
     let mut roots = Vec::new();
     shapes::trailer_roots(&g.trailer, &mut roots);
-    shapes::catalog_roots(&g.objs[&g.root].value, &resolve, &mut roots);
+    shapes::catalog_roots(&g.objs[&g.root].value, &|x| g.resolve(x), &mut roots);
     for p in g.pages() {
         shapes::page_roots(&g.objs[&p].value, &mut roots);
     }
@@ -1149,12 +1149,30 @@ impl<'g> Scrubber<'g> {
                         None => continue,
                     }
                 }
+                // Plain values of pages, annotations and fields: cut to their shapes (a string
+                // where a reader takes a name or numbers is no value of the key).
+                _ if plain_shape(k, page, annot, field).is_some() => {
+                    let shape = plain_shape(k, page, annot, field).unwrap();
+                    match self.shaped(v, shape, depth)? {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                }
                 _ => self.tx(v, None, depth + 1)?,
             };
             out.push((k.clone(), value));
         }
         Ok(out)
     }
+}
+
+/// The shape of the plain value of `key` in a dictionary that is a page, an annotation or a field
+/// (see [`shapes::PAGE_VALUES`]).
+fn plain_shape(key: &str, page: bool, annot: bool, field: bool) -> Option<&'static shapes::Shape> {
+    let of = |on: bool, schema: &'static shapes::Schema| on.then(|| schema.shape(key)).flatten();
+    of(page, &shapes::PAGE_VALUES)
+        .or_else(|| of(annot, &shapes::ANNOT_VALUES))
+        .or_else(|| of(field, &shapes::FIELD_VALUES))
 }
 
 /// Calls `f` with each key and value of a name tree (`/Names` pairs, down through `/Kids`).

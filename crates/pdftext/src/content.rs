@@ -40,6 +40,10 @@ pub enum Operand {
     Name(Vec<u8>),
     Str(Vec<u8>),
     Array(Vec<Operand>),
+    /// A dictionary written as an operand (the property list of `BDC` or `DP`): where its `<<` and
+    /// its `>>` are in the content, the `>>` included.
+    Dict(std::ops::Range<usize>),
+    /// `true`, `false`, `null`, and a dictionary inside an array.
     Other,
     /// A token that a strict reader refuses: a number with a stray sign or letter, a name with a
     /// bad escape, a string that does not end. Poppler reads some of these as something, and the
@@ -298,8 +302,9 @@ pub fn for_each_op_while<'a>(buf: &'a [u8], f: &mut dyn FnMut(&Op<'a>) -> bool) 
             },
             b'<' if buf.get(i + 1) == Some(&b'<') => {
                 first.get_or_insert(start);
-                args.push(Operand::Other);
-                i = skip_dict(buf, i);
+                let end = skip_dict(buf, i);
+                args.push(Operand::Dict(i..end));
+                i = end;
             }
             b'<' => match parse_hex(buf, i) {
                 Some((b, e)) => {

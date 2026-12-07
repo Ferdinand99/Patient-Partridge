@@ -12,14 +12,23 @@
 //! group. Taking that one out would show a hidden layer. An `EMC` that ends nothing in the stream
 //! is left as it was, so that nothing changes how a reader pairs the operators.
 //!
+//! A property list written in place (`/Span <</ActualText (..)>> BDC`, `/OC <</Type /OCG ..>> BDC`)
+//! is a dictionary of the file like any other: whatever stays of marked content, each one is cut
+//! to the keys of its kind ([`shape_properties`], the shapes of `partridge_pdftext::shapes`: a layer
+//! for `/OC`, the property list of an artifact for `/Artifact`, and otherwise a property list as
+//! resources hold them), and the canonical profile refuses one that holds anything else.
+//!
 //! The operators are found with the tokenizer that the profile and the self-check use
 //! (`partridge_pdftext::content`), so the three agree on where an inline image ends.
 
 use std::ops::Range;
 
 use partridge_pdftext::content::{for_each_op, Operand};
+use partridge_pdftext::pdfobj::{parse, Obj};
+use partridge_pdftext::shapes;
 use partridge_pdftext::strings::{parse_hex, parse_literal};
 
+use super::write::{put_name, put_real, put_string};
 use super::ScrubError;
 
 /// The places of the data of the inline images of `data`, in order.
@@ -141,9 +150,138 @@ pub fn strip_marks(data: &[u8]) -> (Vec<u8>, u32) {
     (out, removed)
 }
 
+/// A value of a property list written in place again; `None` for a reference (content has no
+/// objects to refer to: the profile refuses one, and the scrub does not guess what it meant).
+fn put_plain(out: &mut Vec<u8>, v: &Obj) -> Option<()> {
+    match v {
+        Obj::Null => out.extend_from_slice(b"null"),
+        Obj::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Obj::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
+        Obj::Real(r) => put_real(out, *r),
+        Obj::Name(n) => put_name(out, n),
+        Obj::Str(s) => put_string(out, s),
+        Obj::Array(a) => {
+            out.push(b'[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(b' ');
+                }
+                put_plain(out, x)?;
+            }
+            out.push(b']');
+        }
+        Obj::Dict(d) => {
+            out.extend_from_slice(b"<<");
+            for (k, x) in d {
+                put_name(out, k);
+                out.push(b' ');
+                put_plain(out, x)?;
+            }
+            out.extend_from_slice(b">>");
+        }
+        Obj::Ref(_) => return None,
+    }
+    Some(())
+}
+
+/// `data` with every property list written in place (the dictionary operand of `BDC` and `DP`)
+/// cut to the keys of its kind ([`shapes::marked_content`]). Returns the content and how many
+/// property lists lost a key. A property list that is cut to nothing stays as an empty
+/// dictionary, so the operator and the marked content it opens stay as they were; one that cannot
+/// be read, or that holds a reference, is left as it is for the profile to refuse.
+pub fn shape_properties(data: &[u8]) -> (Vec<u8>, u32) {
+    let mut edits: Vec<(Range<usize>, Vec<u8>)> = Vec::new();
+    for_each_op(data, &mut |op| {
+        if !matches!(op.name, b"BDC" | b"DP") {
+            return;
+        }
+        let (Some(Operand::Name(tag)), Some(Operand::Dict(r))) = (op.args.first(), op.args.get(1))
+        else {
+            return;
+        };
+        let Some((d, end)) = parse(data, r.start) else {
+            return;
+        };
+        if end != r.end || !d.is_dict() {
+            return;
+        }
+        let mut dropped = 0;
+        let fitted = shapes::fit(
+            &d,
+            shapes::marked_content(tag, &d),
+            &|_| Obj::Null,
+            &mut dropped,
+        );
+        if dropped == 0 {
+            return;
+        }
+        let mut text = Vec::new();
+        if put_plain(&mut text, &fitted.unwrap_or(Obj::Dict(Vec::new()))).is_some() {
+            edits.push((r.clone(), text));
+        }
+    });
+    if edits.is_empty() {
+        return (data.to_vec(), 0);
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut at = 0;
+    let mut n = 0u32;
+    for (r, text) in edits {
+        if r.start < at || r.end > data.len() {
+            continue;
+        }
+        out.extend_from_slice(&data[at..r.start]);
+        out.extend_from_slice(&text);
+        at = r.end;
+        n += 1;
+    }
+    out.extend_from_slice(&data[at..]);
+    (out, n)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn property_lists_in_place_keep_only_the_keys_of_their_kind() {
+        let data = b"/Span << /ActualText (Hello) /AcmeNote (SecretSpanKey) >> BDC (a) Tj EMC \
+/Acme << /AcmeNote (SecretDPKey) >> DP \
+/OC << /Type /OCG /Name (Layer) /AcmeNote (SecretInlineLayer) >> BDC (b) Tj EMC \
+/Artifact << /Type /Pagination /Subtype /Header /Acme 1 >> BDC EMC \
+/P << /MCID 0 >> BDC EMC";
+        let (out, n) = shape_properties(data);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(n, 4, "{text}");
+        assert!(
+            !text.contains("Secret") && !text.contains("/Acme 1"),
+            "{text}"
+        );
+        assert!(text.contains("/Span <</ActualText (Hello)>> BDC"), "{text}");
+        assert!(text.contains("/Acme <<>> DP"), "{text}");
+        assert!(
+            text.contains("/OC <</Type /OCG/Name (Layer)>> BDC (b) Tj EMC"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/Artifact <</Type /Pagination/Subtype /Header>> BDC"),
+            "{text}"
+        );
+        assert!(text.ends_with("/P << /MCID 0 >> BDC EMC"), "{text}");
+        assert!(!partridge_pdftext::content::has_bad_operand(
+            text.as_bytes()
+        ));
+        // What fits stays byte for byte, so a second pass changes nothing.
+        let (again, n) = shape_properties(text.as_bytes());
+        assert_eq!((again, n), (text.into_bytes(), 0));
+        // A reference under a key off the list goes with the key; one that stays is left for the
+        // profile to refuse (content has no objects to refer to).
+        let (out, n) = shape_properties(b"/P << /X 5 0 R /Acme 1 >> BDC EMC");
+        assert_eq!((out.as_slice(), n), (&b"/P <<>> BDC EMC"[..], 1));
+        let kept = b"/OC << /Type /OCMD /OCGs 5 0 R /Acme 1 >> BDC EMC";
+        let (out, n) = shape_properties(kept);
+        assert_eq!((out.as_slice(), n), (&kept[..], 0));
+    }
 
     #[test]
     fn comments_go_and_strings_and_inline_images_stay() {

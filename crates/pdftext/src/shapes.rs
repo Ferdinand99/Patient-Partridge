@@ -20,6 +20,9 @@ pub enum Shape {
     Name,
     /// A name of a list.
     NameIn(&'static [&'static str]),
+    /// A string that is one of the words of a list (where a writer puts a name of the list as a
+    /// string: LibreOffice writes the tab order of a page `/Tabs (S)`); it holds no other text.
+    StrIn(&'static [&'static str]),
     /// A reference to an object (checked where that object is checked).
     Ref,
     /// An optional content group or membership dictionary, in place or by a reference: held to
@@ -34,6 +37,9 @@ pub enum Shape {
     Dict(&'static Schema),
     /// Names, numbers, references, `null` and arrays of them (no strings, no dictionaries).
     Plain,
+    /// An array of numbers written in place, of one of the lengths of the list (of any length when
+    /// the list is empty): a colour, a rectangle.
+    Nums(&'static [usize]),
     /// A dictionary of keys of any name, each with a value of a shape (a map, such as the named
     /// destinations or the role map of the structure).
     Map(&'static Shape),
@@ -290,6 +296,114 @@ pub static TRANSITION: Schema = Schema {
 /// and of an annotation (its measure): no reader draws from them, and a scrubbed file has none.
 pub const PAGE_PRIVATE: [&str; 3] = ["VP", "BoxColorInfo", "Trans"];
 pub const ANNOT_PRIVATE: [&str; 1] = ["Measure"];
+
+const NUMS: Shape = Shape::Nums(&[]);
+/// The tab orders of a page: rows, columns, structure, annotations, widgets.
+const TABS: &[&str] = &["R", "C", "S", "A", "W"];
+const RECT: Shape = Shape::Nums(&[4]);
+const NAMES: Shape = Shape::OneOf(&[Shape::Name, Shape::ArrayOf(&Shape::Name)]);
+
+/// The keys of a page whose values are plain (no dictionary, nothing a role reads), with their
+/// shapes: what a writer could put text in that no reader takes for text. A value that does not
+/// fit is cut by the scrub and refused by the profile. (The keys of a page that hold dictionaries
+/// or streams are read in their roles.)
+pub static PAGE_VALUES: Schema = Schema {
+    name: "page",
+    keys: &[
+        ("LastModified", Shape::Str),
+        ("MediaBox", RECT),
+        ("CropBox", RECT),
+        ("BleedBox", RECT),
+        ("TrimBox", RECT),
+        ("ArtBox", RECT),
+        ("Rotate", Shape::Num),
+        ("Dur", Shape::Num),
+        ("StructParents", Shape::Num),
+        ("ID", Shape::Str),
+        ("PZ", Shape::Num),
+        (
+            "Tabs",
+            Shape::OneOf(&[Shape::NameIn(TABS), Shape::StrIn(TABS)]),
+        ),
+        ("TemplateInstantiated", Shape::Name),
+        ("UserUnit", Shape::Num),
+    ],
+};
+
+/// The keys of an annotation whose values are plain, with their shapes (see [`PAGE_VALUES`]). A
+/// colour (`/C`, `/IC`) is an array of 0, 1, 3 or 4 numbers.
+pub static ANNOT_VALUES: Schema = Schema {
+    name: "annotation",
+    keys: &[
+        ("Type", Shape::NameIn(&["Annot"])),
+        ("Rect", RECT),
+        ("Contents", Shape::Str),
+        ("NM", Shape::Str),
+        ("M", Shape::Str),
+        ("F", Shape::Num),
+        ("AS", Shape::Name),
+        ("Border", Shape::ArrayOf(&Shape::OneOf(&[Shape::Num, NUMS]))),
+        ("C", Shape::Nums(&[0, 1, 3, 4])),
+        ("IC", Shape::Nums(&[0, 1, 3, 4])),
+        ("StructParent", Shape::Num),
+        ("CA", Shape::Num),
+        ("ca", Shape::Num),
+        ("T", Shape::Str),
+        ("RC", Shape::OneOf(&[Shape::Str, Shape::Ref])),
+        ("CreationDate", Shape::Str),
+        ("Subj", Shape::Str),
+        ("RT", Shape::NameIn(&["R", "Group"])),
+        ("IT", Shape::Name),
+        ("QuadPoints", NUMS),
+        ("InkList", Shape::ArrayOf(&NUMS)),
+        ("Vertices", NUMS),
+        ("L", NUMS),
+        ("LE", NAMES),
+        ("DA", Shape::Str),
+        ("DS", Shape::Str),
+        ("Q", Shape::Num),
+        ("RD", NUMS),
+        ("H", Shape::NameIn(&["N", "I", "O", "P", "T"])),
+        ("Open", Shape::Bool),
+        ("Name", Shape::Name),
+        ("State", Shape::Str),
+        ("StateModel", Shape::Str),
+        ("CL", NUMS),
+        ("LL", Shape::Num),
+        ("LLE", Shape::Num),
+        ("LLO", Shape::Num),
+        ("Cap", Shape::Bool),
+        ("CP", Shape::Name),
+        ("CO", NUMS),
+        ("Path", Shape::ArrayOf(&NUMS)),
+        ("BM", NAMES),
+        ("Lang", Shape::Str),
+        ("Rotate", Shape::Num),
+    ],
+};
+
+/// The keys of a form field whose values are plain, with their shapes (see [`PAGE_VALUES`]); the
+/// values (`/V`, `/DV`, `/RV`) are read where their kind is known.
+pub static FIELD_VALUES: Schema = Schema {
+    name: "form field",
+    keys: &[
+        ("FT", Shape::NameIn(&["Btn", "Tx", "Ch", "Sig"])),
+        ("T", Shape::Str),
+        ("TU", Shape::Str),
+        ("TM", Shape::Str),
+        ("Ff", Shape::Num),
+        ("DA", Shape::Str),
+        ("Q", Shape::Num),
+        ("DS", Shape::Str),
+        ("TI", Shape::Num),
+        ("I", NUMS),
+        ("MaxLen", Shape::Num),
+        (
+            "Opt",
+            Shape::ArrayOf(&Shape::OneOf(&[Shape::Str, Shape::ArrayOf(&Shape::Str)])),
+        ),
+    ],
+};
 
 // --- The dictionaries that the closed world of the profile reaches by their place ----------------
 //
@@ -983,7 +1097,43 @@ pub static PROPERTY_LIST: Schema = Schema {
     ],
 };
 
+/// The types of an artifact (marked content that is no real content: a running header, a page
+/// number, a background).
+const ARTIFACT_TYPES: &[&str] = &["Pagination", "Layout", "Page", "Background", "Inline"];
+
+/// The property list of an artifact (`/Artifact <<..>> BDC`): its kind, where it sits and what it
+/// is attached to, with the keys of the structure's property lists.
+pub static ARTIFACT_PROPERTIES: Schema = Schema {
+    name: "property list of an artifact",
+    keys: &[
+        ("Type", Shape::NameIn(ARTIFACT_TYPES)),
+        ("BBox", Shape::ArrayOf(&Shape::Num)),
+        (
+            "Attached",
+            Shape::ArrayOf(&Shape::NameIn(&["Top", "Bottom", "Left", "Right"])),
+        ),
+        (
+            "Subtype",
+            Shape::NameIn(&[
+                "Header",
+                "Footer",
+                "Watermark",
+                "PageNum",
+                "Bates",
+                "LineNum",
+                "Redaction",
+            ]),
+        ),
+        ("MCID", Shape::Int),
+        ("ActualText", Shape::Str),
+        ("Alt", Shape::Str),
+        ("E", Shape::Str),
+        ("Lang", Shape::Str),
+    ],
+};
+
 static PROPERTY_LIST_SHAPE: Shape = Shape::Dict(&PROPERTY_LIST);
+static ARTIFACT_SHAPE: Shape = Shape::Dict(&ARTIFACT_PROPERTIES);
 static OCG_SHAPE: Shape = Shape::Dict(&OCG);
 static OCMD_SHAPE: Shape = Shape::Dict(&OCMD);
 
@@ -991,7 +1141,22 @@ fn property_list(d: &Obj) -> &'static Shape {
     match d.get("Type").and_then(Obj::name) {
         Some("OCG") => &OCG_SHAPE,
         Some("OCMD") => &OCMD_SHAPE,
+        Some(t) if ARTIFACT_TYPES.contains(&t) => &ARTIFACT_SHAPE,
         _ => &PROPERTY_LIST_SHAPE,
+    }
+}
+
+/// The shape of a property list written in place in content, after the tag of its `BDC` or `DP`:
+/// for `/OC`, a layer (a group or a membership dictionary, as [`Shape::Layer`] reads it); for
+/// `/Artifact`, the property list of an artifact; otherwise as an entry of `/Properties` of
+/// resources is read.
+pub fn marked_content(tag: &[u8], d: &Obj) -> &'static Shape {
+    match tag {
+        b"OC" => &Shape::Layer,
+        b"Artifact" if !matches!(d.get("Type").and_then(Obj::name), Some("OCG" | "OCMD")) => {
+            &ARTIFACT_SHAPE
+        }
+        _ => property_list(d),
     }
 }
 
@@ -1017,19 +1182,19 @@ pub static PAGE_PARTS: [(&str, &Shape); 2] = [
 /// The values of the catalog (`catalog`, read with `resolve`) that hold dictionaries of the lists
 /// here, with their shapes: those of [`CATALOG_PARTS`], and the tree of named destinations of the
 /// name dictionary.
-pub fn catalog_roots(
-    catalog: &Obj,
-    resolve: &dyn Fn(&Obj) -> Obj,
-    out: &mut Vec<(Obj, &'static Shape)>,
+pub fn catalog_roots<'r>(
+    catalog: &'r Obj,
+    resolve: &dyn Fn(&'r Obj) -> &'r Obj,
+    out: &mut Vec<(&'r Obj, &'static Shape)>,
 ) {
     for (k, shape) in CATALOG_PARTS.iter() {
         if let Some(x) = catalog.get(k) {
-            out.push((x.clone(), *shape));
+            out.push((x, *shape));
         }
     }
     if let Some(names) = catalog.get("Names") {
         if let Some(t) = resolve(names).get("Dests") {
-            out.push((t.clone(), &DEST_TREE_ROOT));
+            out.push((t, &DEST_TREE_ROOT));
         }
     }
 }
@@ -1037,18 +1202,18 @@ pub fn catalog_roots(
 static DEST_TREE_ROOT: Shape = Shape::Obj(dest_tree);
 
 /// The values of a page that hold dictionaries of the lists here (see [`PAGE_PARTS`]).
-pub fn page_roots(page: &Obj, out: &mut Vec<(Obj, &'static Shape)>) {
+pub fn page_roots<'r>(page: &'r Obj, out: &mut Vec<(&'r Obj, &'static Shape)>) {
     for (k, shape) in PAGE_PARTS.iter() {
         if let Some(x) = page.get(k) {
-            out.push((x.clone(), *shape));
+            out.push((x, *shape));
         }
     }
 }
 
 /// The document information that the trailer names.
-pub fn trailer_roots(trailer: &Obj, out: &mut Vec<(Obj, &'static Shape)>) {
+pub fn trailer_roots<'r>(trailer: &'r Obj, out: &mut Vec<(&'r Obj, &'static Shape)>) {
     if let Some(x) = trailer.get("Info") {
-        out.push((x.clone(), &INFO_ROOT));
+        out.push((x, &INFO_ROOT));
     }
 }
 
@@ -1057,11 +1222,11 @@ static INFO_ROOT: Shape = Shape::Obj(info);
 /// The values of any dictionary in `v` that hold dictionaries of the lists here by the key that
 /// names them: the lock and the seed value of a signature field, the file specification of a
 /// go-to-remote or submit-form action, and the marked-content properties of resources.
-pub fn keyed_roots(v: &Obj, out: &mut Vec<(Obj, &'static Shape)>) {
+pub fn keyed_roots<'r>(v: &'r Obj, out: &mut Vec<(&'r Obj, &'static Shape)>) {
     keyed_roots_at(v, out, 0);
 }
 
-fn keyed_roots_at(v: &Obj, out: &mut Vec<(Obj, &'static Shape)>, depth: usize) {
+fn keyed_roots_at<'r>(v: &'r Obj, out: &mut Vec<(&'r Obj, &'static Shape)>, depth: usize) {
     if depth > 64 {
         return;
     }
@@ -1069,7 +1234,7 @@ fn keyed_roots_at(v: &Obj, out: &mut Vec<(Obj, &'static Shape)>, depth: usize) {
         Obj::Dict(entries) => {
             for (k, x) in entries {
                 if let Some(shape) = keyed_shape(k, v) {
-                    out.push((x.clone(), shape));
+                    out.push((x, shape));
                 }
                 keyed_roots_at(x, out, depth + 1);
             }
@@ -1167,6 +1332,12 @@ pub fn schema_of_type(d: &Obj) -> Option<&'static Schema> {
     }
 }
 
+fn numbers(v: &Obj, lens: &[usize]) -> bool {
+    matches!(v, Obj::Array(a)
+        if (lens.is_empty() || lens.contains(&a.len()))
+            && a.iter().all(|x| matches!(x, Obj::Int(_) | Obj::Real(_))))
+}
+
 fn plain(v: &Obj, depth: usize) -> bool {
     match v {
         Obj::Null | Obj::Bool(_) | Obj::Int(_) | Obj::Real(_) | Obj::Name(_) | Obj::Ref(_) => true,
@@ -1224,6 +1395,9 @@ fn fit_at(
         (Shape::Str, Obj::Str(_)) => Some(v.clone()),
         (Shape::Name, Obj::Name(_)) => Some(v.clone()),
         (Shape::NameIn(list), Obj::Name(n)) if list.contains(&n.as_str()) => Some(v.clone()),
+        (Shape::StrIn(list), Obj::Str(s)) if list.iter().any(|w| w.as_bytes() == s.as_slice()) => {
+            Some(v.clone())
+        }
         (Shape::Ref | Shape::Layer | Shape::Obj(_), Obj::Ref(_)) | (Shape::Role, _) => {
             Some(v.clone())
         }
@@ -1264,6 +1438,7 @@ fn fit_at(
             Some(fit_dict(entries, schema, resolve, dropped, depth))
         }
         (Shape::Plain, _) if plain(v, 0) => Some(v.clone()),
+        (Shape::Nums(lens), _) if numbers(v, lens) => Some(v.clone()),
         _ => None,
     };
     if out.is_none() {
@@ -1313,8 +1488,51 @@ pub fn fit_dictionary(
 /// roles.
 #[derive(Debug, Default)]
 pub struct Checked {
-    pub dicts: Vec<Obj>,
-    pub roles: Vec<(String, Obj)>,
+    pub dicts: Vec<Place>,
+    pub roles: Vec<(String, Obj, Place)>,
+}
+
+/// One step down into a value: the entry of a key, or an item of an array.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Seg {
+    Key(String),
+    Index(usize),
+}
+
+/// What a place starts from: the value the caller handed to the check (by its address, which the
+/// caller maps to where that value is in the file), or the object that a reference names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Base {
+    At(usize),
+    Object(u32),
+}
+
+/// Where a value that a check went through is: its base and the steps down to it. The canonical
+/// profile ties what a role entered to this place, not to what the value holds, so that an equal
+/// dictionary elsewhere in the file is not taken for entered.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Place {
+    pub base: Base,
+    pub path: Vec<Seg>,
+}
+
+impl Place {
+    /// The place of the value `v` itself, which the caller can map back by its address.
+    pub fn of(v: &Obj) -> Place {
+        Place {
+            base: Base::At(v as *const Obj as usize),
+            path: Vec::new(),
+        }
+    }
+
+    fn down(&self, s: Seg) -> Place {
+        let mut path = self.path.clone();
+        path.push(s);
+        Place {
+            base: self.base,
+            path,
+        }
+    }
 }
 
 /// What of `v` does not have `shape`, in words, with `resolve` to follow references to
@@ -1332,15 +1550,17 @@ pub fn misfits_seen(
     seen: &mut Checked,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    misfits_at(v, shape, resolve, at, &mut out, seen, 0);
+    misfits_at(v, shape, resolve, at, &Place::of(v), &mut out, seen, 0);
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn misfits_at(
     v: &Obj,
     shape: &Shape,
     resolve: &dyn Fn(&Obj) -> Obj,
     at: &str,
+    place: &Place,
     out: &mut Vec<String>,
     seen: &mut Checked,
     depth: usize,
@@ -1354,13 +1574,19 @@ fn misfits_at(
         return;
     }
     let resolved;
-    let v = if let (Obj::Ref(_), false) = (v, matches!(shape, Shape::OneOf(_))) {
+    let named;
+    let (v, place) = match (v, matches!(shape, Shape::OneOf(_))) {
         // A layer by a reference is checked here, as the dictionary it names (a reference to
-        // anything else is not a layer).
-        resolved = resolve(v);
-        &resolved
-    } else {
-        v
+        // anything else is not a layer); what is in it is in that object.
+        (Obj::Ref(n), false) => {
+            resolved = resolve(v);
+            named = Place {
+                base: Base::Object(*n),
+                path: Vec::new(),
+            };
+            (&resolved, &named)
+        }
+        _ => (v, place),
     };
     let ok = match (shape, v) {
         (Shape::Bool, Obj::Bool(_))
@@ -1369,12 +1595,14 @@ fn misfits_at(
         | (Shape::Str, Obj::Str(_))
         | (Shape::Name, Obj::Name(_)) => true,
         (Shape::NameIn(list), Obj::Name(n)) => list.contains(&n.as_str()),
+        (Shape::StrIn(list), Obj::Str(s)) => list.iter().any(|w| w.as_bytes() == s.as_slice()),
         (Shape::Layer, Obj::Dict(_)) => {
             misfits_at(
                 v,
                 &Shape::Dict(layer_schema(v)),
                 resolve,
                 at,
+                place,
                 out,
                 seen,
                 depth + 1,
@@ -1382,19 +1610,20 @@ fn misfits_at(
             true
         }
         (Shape::Obj(pick), Obj::Dict(_)) => {
-            misfits_at(v, pick(v), resolve, at, out, seen, depth + 1);
+            misfits_at(v, pick(v), resolve, at, place, out, seen, depth + 1);
             true
         }
         (Shape::ArrayOf(inner), Obj::Array(a)) => {
-            for x in a {
-                misfits_at(x, inner, resolve, at, out, seen, depth + 1);
+            for (i, x) in a.iter().enumerate() {
+                let p = place.down(Seg::Index(i));
+                misfits_at(x, inner, resolve, at, &p, out, seen, depth + 1);
             }
             true
         }
         (Shape::OneOf(shapes), _) => shapes.iter().any(|s| {
             let mut o = Vec::new();
             let mut sn = Checked::default();
-            misfits_at(v, s, resolve, at, &mut o, &mut sn, depth + 1);
+            misfits_at(v, s, resolve, at, place, &mut o, &mut sn, depth + 1);
             if o.is_empty() {
                 seen.dicts.append(&mut sn.dicts);
                 seen.roles.append(&mut sn.roles);
@@ -1402,13 +1631,21 @@ fn misfits_at(
             o.is_empty()
         }),
         (Shape::Dict(schema), Obj::Dict(entries)) => {
-            seen.dicts.push(v.clone());
+            seen.dicts.push(place.clone());
             for (k, x) in entries {
+                let p = place.down(Seg::Key(k.clone()));
                 match schema.shape(k) {
-                    Some(Shape::Role) => seen.roles.push((k.clone(), x.clone())),
-                    Some(s) => {
-                        misfits_at(x, s, resolve, &format!("{at} /{k}"), out, seen, depth + 1)
-                    }
+                    Some(Shape::Role) => seen.roles.push((k.clone(), x.clone(), p)),
+                    Some(s) => misfits_at(
+                        x,
+                        s,
+                        resolve,
+                        &format!("{at} /{k}"),
+                        &p,
+                        out,
+                        seen,
+                        depth + 1,
+                    ),
                     None => out.push(format!(
                         "{at} has the key /{k}, which is not one the {} has",
                         schema.name
@@ -1418,13 +1655,14 @@ fn misfits_at(
             true
         }
         (Shape::Map(inner), Obj::Dict(entries)) => {
-            seen.dicts.push(v.clone());
+            seen.dicts.push(place.clone());
             for (k, x) in entries {
                 misfits_at(
                     x,
                     inner,
                     resolve,
                     &format!("{at} /{k}"),
+                    &place.down(Seg::Key(k.clone())),
                     out,
                     seen,
                     depth + 1,
@@ -1433,6 +1671,7 @@ fn misfits_at(
             true
         }
         (Shape::Plain, _) => plain(v, 0),
+        (Shape::Nums(lens), _) => numbers(v, lens),
         _ => false,
     };
     if !ok {
@@ -1448,12 +1687,13 @@ fn misfits_at(
 /// each to it; a chain or a tree of objects is read here one object at a time, however long or
 /// deep it is, and a cycle ends where it comes back.
 pub fn objects(
-    roots: &[(Obj, &'static Shape)],
+    roots: &[(&Obj, &'static Shape)],
     resolve: &dyn Fn(&Obj) -> Obj,
 ) -> Vec<(u32, &'static Shape)> {
     let mut out: Vec<(u32, &'static Shape)> = Vec::new();
     let mut seen: std::collections::HashSet<(u32, usize)> = std::collections::HashSet::new();
-    let mut todo: Vec<(Obj, &'static Shape)> = roots.to_vec();
+    let mut todo: Vec<(Obj, &'static Shape)> =
+        roots.iter().map(|(v, s)| ((*v).clone(), *s)).collect();
     while let Some((v, shape)) = todo.pop() {
         if out.len() > MAX_OBJECTS {
             break;

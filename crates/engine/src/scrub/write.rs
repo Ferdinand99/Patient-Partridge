@@ -54,6 +54,8 @@ pub struct Written {
     pub bytes: Vec<u8>,
     /// How many tags of the structure the content streams lost.
     pub marks: u32,
+    /// How many property lists written in place in content lost keys of other programs.
+    pub private: u32,
 }
 
 struct Writer<'a> {
@@ -64,6 +66,7 @@ struct Writer<'a> {
     map: HashMap<u32, u32>,
     order: Vec<u32>,
     marks: u32,
+    private: u32,
     strip_marks: bool,
 }
 
@@ -104,6 +107,7 @@ pub fn write(
         map: HashMap::new(),
         order: Vec::new(),
         marks: 0,
+        private: 0,
         strip_marks: set.contains(ScrubSet::STRUCTURE),
     };
     // Number what is reached, breadth first from the catalog (and the document information).
@@ -188,6 +192,7 @@ pub fn write(
     Ok(Written {
         bytes: out,
         marks: w.marks,
+        private: w.private,
     })
 }
 
@@ -217,7 +222,7 @@ fn regular(b: u8) -> bool {
         )
 }
 
-fn put_name(out: &mut Vec<u8>, name: &str) {
+pub(super) fn put_name(out: &mut Vec<u8>, name: &str) {
     out.push(b'/');
     for c in name.chars() {
         let b = c as u32 as u8;
@@ -229,7 +234,7 @@ fn put_name(out: &mut Vec<u8>, name: &str) {
     }
 }
 
-fn put_string(out: &mut Vec<u8>, s: &[u8]) {
+pub(super) fn put_string(out: &mut Vec<u8>, s: &[u8]) {
     let plain = s
         .iter()
         .filter(|b| (0x20..0x7f).contains(*b) || matches!(b, b'\n' | b'\t'))
@@ -260,7 +265,7 @@ fn put_string(out: &mut Vec<u8>, s: &[u8]) {
     }
 }
 
-fn put_real(out: &mut Vec<u8>, r: f64) {
+pub(super) fn put_real(out: &mut Vec<u8>, r: f64) {
     // The shortest form that reads back as the same number, never with an exponent.
     let mut text = format!("{r}");
     if text == "-0" {
@@ -489,16 +494,18 @@ impl Writer<'_> {
         Ok((d.data, rest))
     }
 
-    /// Content data cleaned: comments out, and tags out when the structure is scrubbed.
+    /// Content data cleaned: comments out, tags out when the structure is scrubbed, and the
+    /// property lists written in place that stay cut to the keys of their kind.
     fn content(&mut self, data: Vec<u8>) -> Result<Vec<u8>, ScrubError> {
-        let data = content::strip_comments(&data)?;
+        let mut data = content::strip_comments(&data)?;
         if self.strip_marks {
-            let (data, n) = content::strip_marks(&data);
+            let (stripped, n) = content::strip_marks(&data);
             self.marks += n;
-            Ok(data)
-        } else {
-            Ok(data)
+            data = stripped;
         }
+        let (data, n) = content::shape_properties(&data);
+        self.private += n;
+        Ok(data)
     }
 
     fn stream(&mut self, out: &mut Vec<u8>, n: u32) -> Result<(), ScrubError> {

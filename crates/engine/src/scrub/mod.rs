@@ -131,6 +131,7 @@ pub fn apply_report(bytes: &[u8], set: ScrubSet) -> Result<(Vec<u8>, ScrubReport
     }
     let written = write::write(&src, &g, &s, set)?;
     report.add(ScrubSet::STRUCTURE, written.marks);
+    report.add(ScrubSet::PIECE_INFO, written.private);
     hidden(&g, &mut report);
     let problems = partridge_pdftext::canon::problems(&written.bytes);
     if !problems.is_empty() {
