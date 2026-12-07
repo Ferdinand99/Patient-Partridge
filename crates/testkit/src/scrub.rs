@@ -355,6 +355,21 @@ pub fn cases() -> Vec<Case> {
             needle: "SecretRich",
         },
         Case {
+            name: "rich text of a widget",
+            place: ScrubSet::RICH_TEXT,
+            objs: doc(
+                "",
+                " /Annots [10 0 R]",
+                TEXT,
+                &[(
+                    10,
+                    v("<< /Type /Annot /Subtype /Widget /FT /Btn /T (push) /RC (<p>SecretWidgetRich</p>) /Rect [10 10 20 20] /P 3 0 R >>"),
+                )],
+            ),
+            trailer: "",
+            needle: "SecretWidgetRich",
+        },
+        Case {
             name: "field value",
             place: ScrubSet::FIELD_VALUES,
             objs: doc(
@@ -541,6 +556,43 @@ pub fn cases() -> Vec<Case> {
             ),
             trailer: "",
             needle: "SecretShown",
+        },
+        Case {
+            name: "signature shown by a widget that names no parent",
+            place: ScrubSet::SIGNATURES,
+            objs: doc(
+                " /AcroForm << /Fields [10 0 R] >>",
+                " /Annots [11 0 R]",
+                TEXT,
+                &[
+                    (10, v("<< /FT /Sig /T (sig) /Kids [11 0 R] >>")),
+                    (
+                        11,
+                        v("<< /Type /Annot /Subtype /Widget /Rect [100 100 200 120] /P 3 0 R /AP << /N 12 0 R >> >>"),
+                    ),
+                    (12, appearance("SecretSigner")),
+                ],
+            ),
+            trailer: "",
+            needle: "SecretSigner",
+        },
+        Case {
+            name: "value shown by a widget of no known type",
+            place: ScrubSet::FIELD_VALUES,
+            objs: doc(
+                "",
+                " /Annots [11 0 R]",
+                TEXT,
+                &[
+                    (
+                        11,
+                        v("<< /Type /Annot /Subtype /Widget /Rect [100 100 200 120] /P 3 0 R /AP << /N 12 0 R >> >>"),
+                    ),
+                    (12, appearance("SecretUntyped")),
+                ],
+            ),
+            trailer: "",
+            needle: "SecretUntyped",
         },
         Case {
             name: "field named by an action",

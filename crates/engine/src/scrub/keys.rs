@@ -805,8 +805,17 @@ impl<'g> Scrubber<'g> {
                 "Opt" if field && ft.as_deref() == Some("Btn") => {
                     self.takes(ScrubSet::FIELD_VALUES)
                 }
-                // Counted with the value it shows (on the field).
-                "AP" if shows_value => self.takes_silently(ScrubSet::FIELD_VALUES),
+                // Counted with the value it shows (on the field), or by itself when neither the
+                // widget nor its parent holds one (the appearance is then all there is of it).
+                "AP" if shows_value => {
+                    let parent = g.get(whole, "Parent");
+                    let valued = |d: &Obj| ["V", "DV"].iter().any(|k| *g.get(d, k) != Obj::Null);
+                    if valued(whole) || valued(parent) {
+                        self.takes_silently(ScrubSet::FIELD_VALUES)
+                    } else {
+                        self.takes(ScrubSet::FIELD_VALUES)
+                    }
+                }
                 "SigFlags" => self.takes_silently(ScrubSet::SIGNATURES),
                 "T" | "CreationDate" if annot && !widget => self.takes(ScrubSet::ANNOT_AUTHORS),
                 "M" if annot => self.takes(ScrubSet::ANNOT_AUTHORS),
