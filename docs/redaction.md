@@ -65,8 +65,7 @@ Optional content groups that are off when the document opens (hidden layers) can
 `/OCProperties` is never removed: without it every layer is shown, so the hidden content would
 appear. The box and the result name the pages that draw something in a hidden layer instead (a page
 is named when its resources, its forms or its annotations name such a layer). Making those pages
-flat (an image of the page as it is shown) is what takes the hidden content out; that is part of the
-redaction of pages, which comes next.
+flat (below) is what takes the hidden content out.
 
 ## How it is done
 
@@ -121,3 +120,52 @@ is refused with nothing removed.
   Ghostscript, Cairo, TeX and others are inside the profile once scrubbed; and the fuzz target
   `scrub` holds the rewrite to the profile, to the check and to giving the same bytes a second time
   (see [fuzzing.md](fuzzing.md)).
+
+## Making pages flat
+
+**Turn into images** in the page tools (the picked pages) makes each page an image of itself as it
+is shown, and nothing else. The box asks for the resolution (100, 150 or 300 dpi; 150 to begin
+with) and for colour or shades of grey, and says what goes: the text of the page (it can no longer
+be selected, copied or searched), its links, comments and form fields, and what a hidden layer drew
+on it. Undo cannot bring the pages back (the steps before are gone, as after removing hidden data),
+and the result says what went with them.
+
+How it is done (`crates/engine/src/flatten.rs`):
+
+1. PDFium draws each page as it is shown, with its annotations and form fields. The bitmap is asked
+   for in BGRA with PDFium's reversal of the byte order turned off, and read as BGRA: the order is
+   set, never taken from a default (the pre-study found red and blue swapped where it was not). A
+   page too big for the limit of a drawing (`MAX_RENDER_PIXELS`, `MAX_RENDER_SIDE`) is drawn at the
+   highest lower resolution that fits, never below 72 dpi; a page too big even then is refused,
+   and no page is changed. The redaction of pages (next) gives boxes to burn: each is filled into
+   the pixels, over every pixel whose square meets the box grown by 1 pt, and one pixel more (for
+   the smoothing of a reader that draws the image).
+2. The document is written out and written again by the scrub's writer (one full rewrite, see
+   above), with the places of every scrub and those the document is held to. Each flat page gets
+   one image (eight bits a sample, RGB or grey, Flate) as its content and its resources, drawn on
+   its visible box so that it shows upright once the page's rotation is applied; the page keeps
+   its boxes, its rotation and its `/UserUnit`, and nothing else of its own (no annotation, no
+   bead, no tag, no group, no action). The annotations that only flat pages list go, and so does
+   every field whose widgets were all on them, with its value; a field that a page which stays
+   also shows keeps its value there.
+3. Before the result takes the place of the document, each flat page must hold exactly one object,
+   an image of the size drawn, no text and no annotation (as PDFium reads it), and the self-check of
+   the result (the scrub, and the burned boxes as regions) must be clean. Anything else, and
+   nothing changes.
+
+Every later save of the document is scrubbed and checked, as after removing hidden data (the line
+under the toolbar says so).
+
+A document protected by a password cannot be made flat in place (the scrub cannot write it). The
+page tool offers a flat copy instead: a new document made of the images of all its pages and
+nothing of the old file, which has no password. The person agrees to that first, as to a copy of
+pages without the password.
+
+It is checked by the engine's tests (no secret of a flat page in any layer of the file, red and blue
+where they were in colour and in grey, the page drawn before and after the same within a tolerance
+when it is turned or cropped, a giant page drawn at a lower resolution and one too big refused, the
+burned boxes clean for the whole self-check with their regions, a result that does not pass its
+check refused with nothing changed, the flat copy of an encrypted document), and in CI by the run of
+the redaction corpus in the mode `flatten`: every page of every case is made flat with the regions
+of the case burned in, after the scrub, and the verifier must give exit 0 with every needle and
+region of the case.

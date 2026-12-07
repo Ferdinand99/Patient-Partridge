@@ -24,10 +24,14 @@ use partridge_pdftext::{canon, classify, form, shapes};
 use partridge_protocol::{ScrubReport, ScrubSet};
 
 use super::read::{Loaded, Source};
-use super::ScrubError;
+use super::{FlatPage, ScrubError};
 
 /// Object numbers from here on name the merged content of a page (see [`Scrubber::merged`]).
 pub const SYNTHETIC: u32 = 0x8000_0000;
+
+/// Object numbers from here on name what a flat page is written with (see [`super::FlatPage`]):
+/// `FLAT + 2 * i` the content of the `i`th flat page, `FLAT + 2 * i + 1` its image.
+pub const FLAT: u32 = 0xC000_0000;
 
 /// How deep the walks into the page tree, the field tree, name trees and nested values go.
 const MAX_DEPTH: usize = 64;
@@ -426,10 +430,27 @@ pub struct Scrubber<'g> {
     in_threads: bool,
     /// The list of article threads, when it is an object of its own.
     threads_list: Option<u32>,
+    /// The pages written as an image (see [`super::FlatPage`]), and each page object's place in it.
+    pub flats: &'g [FlatPage],
+    flat: HashMap<u32, usize>,
+    /// With pages made flat: the nodes of the page tree above the pages, whose resources go (a
+    /// form they name would otherwise stay in the file through them), and the resources each other
+    /// page inherits from them, written onto that page instead.
+    tree_nodes: HashSet<u32>,
+    inherited_resources: HashMap<u32, Obj>,
+    /// What went with the flat pages: links, other annotations, and widgets.
+    pub flat_links: u32,
+    pub flat_annots: u32,
+    pub flat_widgets: u32,
 }
 
 impl<'g> Scrubber<'g> {
     pub fn new(g: &'g Graph, set: ScrubSet) -> Scrubber<'g> {
+        Scrubber::with_flats(g, set, &[])
+    }
+
+    /// A scrub that also writes the pages of `flats` as an image and nothing else.
+    pub fn with_flats(g: &'g Graph, set: ScrubSet, flats: &'g [FlatPage]) -> Scrubber<'g> {
         Scrubber {
             g,
             set,
@@ -450,6 +471,13 @@ impl<'g> Scrubber<'g> {
                 Some(Obj::Ref(n)) => Some(*n),
                 _ => None,
             },
+            flats,
+            flat: HashMap::new(),
+            tree_nodes: HashSet::new(),
+            inherited_resources: HashMap::new(),
+            flat_links: 0,
+            flat_annots: 0,
+            flat_widgets: 0,
         }
     }
 
@@ -552,6 +580,9 @@ impl<'g> Scrubber<'g> {
         if pages.is_empty() {
             return Err(ScrubError::Unreadable("the document has no pages"));
         }
+        if !self.flats.is_empty() {
+            self.flat_drops(&pages)?;
+        }
         // What goes as a whole, first, so that the lists that name it can leave it out.
         let mut gone_as: HashMap<u32, ScrubSet> = HashMap::new();
         for (&n, l) in &g.objs {
@@ -589,6 +620,115 @@ impl<'g> Scrubber<'g> {
                 }
             }
             self.out.insert(n, value);
+        }
+        Ok(())
+    }
+
+    /// What goes with the pages made flat: every annotation they list that no other page lists
+    /// (a link, a comment, a widget), and every node of the form whose widgets all go that way (a
+    /// field shown only on those pages, with its value; a field with no widget at all is shown on
+    /// no page and stays). A field that a page which stays shows keeps its value there.
+    fn flat_drops(&mut self, pages: &[u32]) -> Result<(), ScrubError> {
+        let g = self.g;
+        for (i, f) in self.flats.iter().enumerate() {
+            let n = *pages.get(f.index).ok_or(ScrubError::Unreadable(
+                "a page to make flat is not in the page tree",
+            ))?;
+            if self.flat.insert(n, i).is_some() {
+                return Err(ScrubError::Unreadable(
+                    "a page is named twice to be made flat",
+                ));
+            }
+        }
+        // The nodes above every page, and what each page inherits of their resources.
+        for &p in pages {
+            let mut at = p;
+            let mut inherited = g.objs[&p].value.get("Resources").is_some();
+            for _ in 0..MAX_DEPTH {
+                let Some(Obj::Ref(up)) = g.objs.get(&at).and_then(|l| l.value.get("Parent")) else {
+                    break;
+                };
+                let up = *up;
+                if !g.objs.contains_key(&up) {
+                    break;
+                }
+                let new_node = self.tree_nodes.insert(up);
+                if !inherited {
+                    if let Some(r) = g.objs[&up].value.get("Resources") {
+                        if !self.flat.contains_key(&p) {
+                            self.inherited_resources.insert(p, r.clone());
+                        }
+                        inherited = true;
+                    }
+                }
+                if !new_node && inherited {
+                    break;
+                }
+                at = up;
+            }
+        }
+        let listed = |p: u32| -> Vec<u32> {
+            match g.get(&g.objs[&p].value, "Annots") {
+                Obj::Array(a) => a
+                    .iter()
+                    .filter_map(|x| match x {
+                        Obj::Ref(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let mut kept: HashSet<u32> = HashSet::new();
+        let mut on_flat: BTreeSet<u32> = BTreeSet::new();
+        for &p in pages {
+            if self.flat.contains_key(&p) {
+                on_flat.extend(listed(p));
+            } else {
+                kept.extend(listed(p));
+            }
+        }
+        let gone: BTreeSet<u32> = on_flat
+            .into_iter()
+            .filter(|n| !kept.contains(n) && g.objs.contains_key(n))
+            .collect();
+        for &n in &gone {
+            let d = &g.objs[&n].value;
+            match classify::annotation_subtype(d) {
+                Some("Link") => self.flat_links += 1,
+                Some("Widget") => self.flat_widgets += 1,
+                _ if self.form.is_node(n) => self.flat_widgets += 1,
+                _ => self.flat_annots += 1,
+            }
+            self.dropped.insert(n);
+        }
+        // The nodes above: one goes when it has widgets below it and every one of them went.
+        let nodes: Vec<u32> = self.form.numbers().collect();
+        for n in nodes {
+            if gone.contains(&n) {
+                continue;
+            }
+            let mut widgets = 0usize;
+            let mut all_gone = true;
+            let mut seen = HashSet::new();
+            let mut todo = vec![n];
+            while let Some(m) = todo.pop() {
+                if !seen.insert(m) || seen.len() > 100_000 {
+                    continue;
+                }
+                let is_widget = g
+                    .objs
+                    .get(&m)
+                    .is_some_and(|l| classify::is_widget(&l.value));
+                if is_widget || gone.contains(&m) {
+                    widgets += 1;
+                    all_gone &= gone.contains(&m);
+                }
+                todo.extend(self.form.kids(m));
+            }
+            if widgets > 0 && all_gone {
+                self.dropped.insert(n);
+            }
         }
         Ok(())
     }
@@ -887,6 +1027,9 @@ impl<'g> Scrubber<'g> {
         depth: usize,
     ) -> Result<Vec<(String, Obj)>, ScrubError> {
         let g = self.g;
+        if let Some(&i) = owner.and_then(|n| self.flat.get(&n)) {
+            return self.flat_page(entries, i, depth);
+        }
         let catalog = owner == Some(g.root);
         let page = owner.is_some_and(|n| self.pages.contains(&n));
         let stream = owner.is_some_and(|n| g.is_stream(n));
@@ -932,6 +1075,9 @@ impl<'g> Scrubber<'g> {
                     self.takes(ScrubSet::PIECE_INFO)
                 }
                 "Thumb" => self.takes(ScrubSet::THUMBNAILS),
+                // A node of the page tree loses its resources when pages are made flat: each page
+                // that inherited them has them written onto it (below).
+                "Resources" if owner.is_some_and(|n| self.tree_nodes.contains(&n)) => true,
                 "AF" | "EF" | "RF" | "EmbeddedFiles" | "Collection" => {
                     self.takes(ScrubSet::ATTACHMENTS)
                 }
@@ -1014,7 +1160,9 @@ impl<'g> Scrubber<'g> {
                     gone
                 }
                 "PageLabels" if catalog => self.takes(ScrubSet::PAGE_LABELS),
-                "AcroForm" if catalog => self.takes_silently(ScrubSet::FORM),
+                "AcroForm" if catalog => {
+                    self.takes_silently(ScrubSet::FORM) || self.form_left_empty(v)
+                }
                 // Void after any rewrite: the permissions and the validation data of signatures,
                 // and a legal attestation. Always taken out (outside the profile).
                 "Perms" | "Legal" | "DSS" if catalog => {
@@ -1187,9 +1335,77 @@ impl<'g> Scrubber<'g> {
             };
             out.push((k.clone(), value));
         }
+        // The resources a page inherited from a node of the page tree that loses them (pages were
+        // made flat), written onto the page.
+        if let Some(r) = owner
+            .and_then(|n| self.inherited_resources.get(&n))
+            .cloned()
+        {
+            if !entries.iter().any(|(k, _)| k == "Resources") {
+                out.push(("Resources".to_owned(), self.tx(&r, None, depth + 1)?));
+            }
+        }
         Ok(out)
     }
 }
+
+impl Scrubber<'_> {
+    /// With pages made flat: whether the form has no field left (its fields were all shown on flat
+    /// pages, or it never had any: PDFium adds a form of fonts alone when it draws a comment
+    /// without an appearance). Such a form goes: a reader complains of a form without fields.
+    fn form_left_empty(&self, form: &Obj) -> bool {
+        if self.flats.is_empty() {
+            return false;
+        }
+        match self.g.get(self.g.resolve(form), "Fields") {
+            Obj::Array(items) => !items.iter().any(|x| match x {
+                Obj::Ref(n) => self.g.objs.contains_key(n) && !self.dropped.contains(n),
+                Obj::Dict(_) => true,
+                _ => false,
+            }),
+            _ => true,
+        }
+    }
+
+    /// A page made flat: its boxes and its rotation as they were, and an image as all it draws (its
+    /// content and resources are written anew, see [`FLAT`]). Nothing else of the page stays: no
+    /// annotation, no bead, no tag, no group, no action.
+    fn flat_page(
+        &mut self,
+        entries: &[(String, Obj)],
+        i: usize,
+        depth: usize,
+    ) -> Result<Vec<(String, Obj)>, ScrubError> {
+        let mut out = Vec::new();
+        for (k, v) in entries {
+            if FLAT_PAGE_KEYS.contains(&k.as_str()) {
+                let value = match plain_shape(k, true, false, false) {
+                    Some(shape) => match self.shaped(v, shape, depth)? {
+                        Some(x) => x,
+                        None => continue,
+                    },
+                    None => self.tx(v, None, depth + 1)?,
+                };
+                out.push((k.clone(), value));
+            }
+        }
+        let i = i as u32;
+        out.push((
+            "Resources".to_owned(),
+            Obj::Dict(vec![(
+                "XObject".to_owned(),
+                Obj::Dict(vec![("Im0".to_owned(), Obj::Ref(FLAT + 2 * i + 1))]),
+            )]),
+        ));
+        out.push(("Contents".to_owned(), Obj::Ref(FLAT + 2 * i)));
+        Ok(out)
+    }
+}
+
+/// What a page made flat keeps of its own dictionary.
+const FLAT_PAGE_KEYS: [&str; 9] = [
+    "Type", "Parent", "MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox", "Rotate", "UserUnit",
+];
 
 /// The shape of the plain value of `key` in a dictionary that is a page, an annotation or a field
 /// (see [`shapes::PAGE_VALUES`]).

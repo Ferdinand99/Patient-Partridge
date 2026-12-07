@@ -508,6 +508,13 @@ export class App {
         keepsRefusedText: (doc) => this.keepRefusedText(doc),
         pickFiles: () => deps.pickFiles(),
         announce: (text) => this.announcePages(text),
+        // Every later save is scrubbed and checked, as after removing hidden data.
+        flattened: (doc) => {
+          const tab = this.tabs.find((t) => t.doc === doc);
+          if (!tab) return;
+          tab.scrubbed = true;
+          this.syncScrubLine();
+        },
         layer: this.noticeLayer,
         busyLayer: byId(root, "busy-strip"),
         currentPage: () => this.active?.view.currentPageIndex ?? 0,

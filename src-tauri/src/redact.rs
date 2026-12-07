@@ -1,6 +1,7 @@
 //! Redaction in the app process: what must be gone from a document's next save (the needles, the
-//! regions and the scrub), the self-check of a file against it, and the scrub of hidden data
-//! ("Fjern skjulte data": the survey of what a document holds, and its removal).
+//! regions and the scrub), the self-check of a file against it, the scrub of hidden data
+//! ("Fjern skjulte data": the survey of what a document holds, and its removal), and pages made
+//! flat (an image of each page and nothing else).
 //!
 //! The needles are secrets. They live in the memory of this process and of the engine, and nowhere
 //! else: never in the window (an answer to it names kinds and counts, never a value), never in a
@@ -18,8 +19,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use partridge_engine_client::{
-    check_spec_ok, describe_unchecked, CheckSpec, ClientError, EnginePool, SaveOptions,
-    SaveOutcome, ScrubReport, ScrubSet, Verdict,
+    check_spec_ok, describe_unchecked, CheckSpec, ClientError, EnginePool, FlattenReport,
+    FlattenSpec, SaveOptions, SaveOutcome, ScrubReport, ScrubSet, Verdict, FLATTEN_DPIS,
 };
 use serde::Serialize;
 use tauri::State;
@@ -286,6 +287,111 @@ pub async fn scrub_apply(
     }
 }
 
+/// What a flatten did, for the window.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FlattenView {
+    pages: u32,
+    lowered: u32,
+    lowest_dpi: u16,
+    text_pages: u32,
+    links: u32,
+    annotations: u32,
+    fields: u32,
+    scrub: ScrubView,
+}
+
+pub fn flatten_view(report: &FlattenReport) -> FlattenView {
+    FlattenView {
+        pages: report.pages,
+        lowered: report.lowered,
+        lowest_dpi: report.lowest_dpi,
+        text_pages: report.text_pages,
+        links: report.links,
+        annotations: report.annotations,
+        fields: report.fields,
+        scrub: scrub_view(&report.scrub),
+    }
+}
+
+/// The spec of a flatten the window asked for: pages counted from 0, a resolution of the list, and
+/// for a new document (`into_new`) every page. A protected document becomes a copy without its
+/// password only when the person said yes (`allow_unprotected`); otherwise the code
+/// `flatten_unprotected` asks for that.
+pub fn flatten_spec(
+    pages: Vec<u32>,
+    dpi: u16,
+    gray: bool,
+    into_new: bool,
+    protected: impl FnOnce() -> bool,
+    allow_unprotected: bool,
+) -> Result<FlattenSpec, CommandError> {
+    if into_new && !allow_unprotected && protected() {
+        return Err(CommandError {
+            code: "flatten_unprotected".into(),
+            message: "the document is protected by a password, and its flat copy would not be"
+                .into(),
+        });
+    }
+    let spec = FlattenSpec {
+        pages: if into_new { Vec::new() } else { pages },
+        dpi,
+        gray,
+        burn: Vec::new(),
+        into_new,
+    };
+    if !FLATTEN_DPIS.contains(&dpi) || !spec.is_valid() {
+        return Err(CommandError {
+            code: "flatten_invalid".into(),
+            message: "the pages or the resolution to make flat cannot be used".into(),
+        });
+    }
+    Ok(spec)
+}
+
+/// Makes pages of `doc` flat: each becomes an image of itself as it is shown, and nothing else
+/// (or, with `into_new`, the document becomes a new one of the images of all its pages). Every
+/// later save of the document is held to the self-check of what the flatten removed with it (the
+/// scrub every flatten runs): the spec is held before the engine changes the document, and given
+/// back as it was when the engine refuses (the document is then as it was).
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn flatten_pages(
+    engine: State<'_, Engine>,
+    redactions: State<'_, Redactions>,
+    doc: u64,
+    pages: Vec<u32>,
+    dpi: u16,
+    gray: bool,
+    into_new: bool,
+    allow_unprotected: bool,
+) -> Result<FlattenView, CommandError> {
+    let pool = engine.0.clone();
+    let protected = if into_new && !allow_unprotected {
+        let check = pool.clone();
+        blocking(move || Ok(check.is_protected(doc))).await?
+    } else {
+        false
+    };
+    let spec = flatten_spec(pages, dpi, gray, into_new, || protected, allow_unprotected)?;
+    let held = redactions.get(doc);
+    redactions.put(
+        doc,
+        CheckSpec {
+            scrub: ScrubSet::REQUIRED,
+            regions: spec.burn.clone(),
+            ..CheckSpec::default()
+        },
+    )?;
+    match blocking(move || pool.flatten(doc, spec)).await {
+        Ok(report) => Ok(flatten_view(&report)),
+        Err(e) => {
+            redactions.restore(doc, held);
+            Err(e)
+        }
+    }
+}
+
 /// Saves `doc` (to `target`, or to its own file), with the new file checked against `spec` before
 /// it is put in place when there is one (step 4b of the save). Every save of a document that has a
 /// spec goes this way, so that nothing that was to be removed is saved unchecked; the spec stays
@@ -420,6 +526,44 @@ mod tests {
             assert!(command.code.starts_with("save_redaction_"));
             assert!(!shown.contains(SECRET));
         }
+    }
+
+    #[test]
+    fn a_flatten_is_asked_for_as_the_engine_takes_it() {
+        let spec = flatten_spec(vec![0, 2], 150, true, false, || true, false).unwrap();
+        assert_eq!(spec.pages, vec![0, 2]);
+        assert!(spec.gray && !spec.into_new && spec.burn.is_empty());
+        // A resolution off the list, no pages, a page twice: refused.
+        for (pages, dpi) in [(vec![0], 120), (vec![], 150), (vec![1, 1], 150)] {
+            let e = flatten_spec(pages, dpi, false, false, || false, false).unwrap_err();
+            assert_eq!(e.code, "flatten_invalid");
+        }
+        // A new document takes every page, and from a protected one only with a yes.
+        let e = flatten_spec(vec![3], 150, false, true, || true, false).unwrap_err();
+        assert_eq!(e.code, "flatten_unprotected");
+        let spec = flatten_spec(vec![3], 150, false, true, || true, true).unwrap();
+        assert!(spec.into_new && spec.pages.is_empty());
+        let spec = flatten_spec(vec![], 100, false, true, || false, false).unwrap();
+        assert!(spec.into_new);
+    }
+
+    #[test]
+    fn the_window_gets_what_a_flatten_did() {
+        let report = FlattenReport {
+            pages: 2,
+            lowered: 1,
+            lowest_dpi: 117,
+            text_pages: 2,
+            links: 3,
+            annotations: 1,
+            fields: 4,
+            scrub: ScrubReport::default(),
+        };
+        let json = serde_json::to_string(&flatten_view(&report)).unwrap();
+        assert!(
+            json.starts_with(r#"{"pages":2,"lowered":1,"lowestDpi":117,"textPages":2,"links":3,"annotations":1,"fields":4,"scrub":{"#),
+            "{json}"
+        );
     }
 
     #[test]

@@ -529,6 +529,18 @@ impl EnginePool {
         }
     }
 
+    /// True when the document is protected by a password (or the engine cannot say): a flat copy of
+    /// it comes out without the password, which the person agrees to first.
+    pub fn is_protected(&self, handle: u64) -> bool {
+        match self
+            .entry(handle)
+            .and_then(|(client, doc)| client.doc_info(doc))
+        {
+            Ok(info) => info.security != 0,
+            Err(_) => true,
+        }
+    }
+
     /// Every other open document whose engine reads the file at `path` is told apart: what its
     /// engine holds is the file as it was, and the path now leads to something else. Like a document
     /// that was saved itself, it is not asked about its signatures any more. Their handles are
@@ -621,6 +633,16 @@ impl EnginePool {
     ) -> Result<partridge_protocol::ScrubReport, ClientError> {
         let (client, doc) = self.entry(handle)?;
         client.scrub(doc, set)
+    }
+
+    /// Makes pages of a document flat (see `EngineClient::flatten`).
+    pub fn flatten(
+        &self,
+        handle: u64,
+        spec: partridge_protocol::FlattenSpec,
+    ) -> Result<partridge_protocol::FlattenReport, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.flatten(doc, spec)
     }
 
     /// The scripts the engine of a document had no font for when PDFium asked.

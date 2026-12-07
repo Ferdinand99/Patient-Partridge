@@ -17,12 +17,13 @@ import {
 } from "../lib/pages";
 import { describePageError } from "../lib/pageerrors";
 import type { SavedFile } from "../lib/api";
-import type { InsertOptions, PageToolsApi } from "../lib/pagesapi";
+import type { FlattenResult, InsertOptions, PageToolsApi } from "../lib/pagesapi";
 import type { PageSizePt } from "../viewer/layout";
 import type { DesignOp } from "../lib/formdesign";
 import { showBusyBox, type BusyBox } from "./busybox";
 import type { Edit, EditHistory } from "./history";
 import type { NoticeOptions, NoticeResult } from "./notice";
+import { flattenSummary } from "./flattendialog";
 
 /** The document in front, as far as the page tools care. */
 export interface PageTarget {
@@ -63,6 +64,11 @@ export interface PageHost {
   announce(text: string): void;
   /** Where the box with the progress bar goes: a strip that covers nothing, apart from the message boxes. */
   busyLayer: HTMLElement;
+  /**
+   * Pages of a document were turned into images: every later save of it is held to the check of
+   * what went with them (the app shows that the document is in that state).
+   */
+  flattened?(doc: number): void;
 }
 
 export interface PageOpsHooks {
@@ -154,6 +160,11 @@ export class PageOps {
   }
 
   /** True while a tool is changing the document `doc`. A tool on another document is not in the way. */
+  /** Whether the app can turn pages into images. */
+  get canFlatten(): boolean {
+    return typeof this.api.pagesFlatten === "function";
+  }
+
   busyOn(doc: number): boolean {
     return this.working && this.workingDoc === doc;
   }
@@ -220,6 +231,47 @@ export class PageOps {
     if (this.noted.has(key)) return false;
     this.noted.add(key);
     return true;
+  }
+
+  /**
+   * Turns pages into images of themselves (see the flatten box). It cannot be taken back: the
+   * history of the document is let go of. A document protected by a password cannot be changed that
+   * way; after a yes, it becomes a flat copy of all its pages without the password instead.
+   */
+  async flatten(pages: number[], choice: { dpi: number; gray: boolean }): Promise<OpResult | null> {
+    const flattenPages = this.api.pagesFlatten?.bind(this.api);
+    if (!flattenPages) return null;
+    const t = await this.start(pages);
+    if (!t) return null;
+    const sorted = [...new Set(pages)].sort((a, b) => a - b);
+    if (sorted.length === 0) return null;
+    return this.run(t, `Turning ${pagesWord(sorted.length)} into images`, async () => {
+      let r: FlattenResult;
+      let all = false;
+      try {
+        r = await flattenPages(t.doc, sorted, choice);
+      } catch (e) {
+        if (toAppError(e).code !== "scrub_encrypted") throw e;
+        const yes = await this.confirm(
+          `"${t.name}" ${TOOL_NOTES.flattenProtected}`,
+          "Make a flat copy",
+          "This document is protected by a password",
+        );
+        if (!yes) return null;
+        r = await flattenPages(t.doc, [], { ...choice, intoNew: true, allowUnprotected: true });
+        all = true;
+      }
+      // The engine loaded the document anew: a step back would bring the pages back.
+      t.history.reset();
+      t.history.markUnsaved();
+      this.host.flattened?.(t.doc);
+      const show = all ? 0 : sorted[0];
+      this.host.applyPages(t.doc, t.pages, show);
+      const summary = flattenSummary(r);
+      this.host.announce(summary);
+      void this.host.notice({ title: all ? "A flat copy was made" : "The pages are images now", detail: summary, buttons: OK });
+      return { select: all ? [] : sorted, show };
+    });
   }
 
   /** Puts the pages in a new order (for every place, the page that goes there). */

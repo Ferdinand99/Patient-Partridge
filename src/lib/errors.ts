@@ -85,6 +85,24 @@ export function describeError(error: AppErrorLike, fileName?: string): Described
         detail: `${file} holds something of a kind that the check before saving does not read (an image, an annotation or a structure), so nothing was removed. Making the pages flat takes such parts out.`,
         action: "none",
       };
+    case "flatten_too_large":
+      return {
+        title: "A page is too big to turn into an image",
+        detail: `A page of ${file} is so big that even its image at 72 dpi would be over the limit, so no page was changed.`,
+        action: "none",
+      };
+    case "flatten_failed":
+      return {
+        title: "The pages could not be turned into images",
+        detail: `A page of ${file} could not be drawn, or the result did not pass the check that only an image is left on it, so no page was changed.`,
+        action: "none",
+      };
+    case "flatten_invalid":
+      return {
+        title: "The pages could not be turned into images",
+        detail: `The pages or the resolution asked for cannot be used, so no page of ${file} was changed.`,
+        action: "none",
+      };
     case "engine_stopped":
       return {
         title: "The PDF engine stopped",

@@ -362,6 +362,71 @@ describe("pages from other files", () => {
   });
 });
 
+describe("turning pages into images", () => {
+  const result = { pages: 2, lowered: 0, lowestDpi: 150, textPages: 2, links: 1, annotations: 0, fields: 3 };
+
+  function withFlatten(flatten: (doc: number, pages: number[], options: object) => Promise<typeof result>) {
+    const t = setup();
+    const pagesFlatten = vi.fn(flatten);
+    (t.api as unknown as { pagesFlatten: typeof pagesFlatten }).pagesFlatten = pagesFlatten;
+    const flattened: number[] = [];
+    t.host.flattened = (doc) => flattened.push(doc);
+    return { ...t, pagesFlatten, flattened };
+  }
+
+  it("is offered only when the app can do it", () => {
+    expect(setup().ops.canFlatten).toBe(false);
+    expect(withFlatten(() => Promise.resolve(result)).ops.canFlatten).toBe(true);
+  });
+
+  it("asks the engine once with the pages in order, cannot be taken back, and says what went", async () => {
+    const t = withFlatten(() => Promise.resolve(result));
+    await t.ops.rotate([0], 1);
+    expect(t.history.canUndo).toBe(true);
+    const done = await t.ops.flatten([3, 1, 3], { dpi: 300, gray: true });
+    expect(t.pagesFlatten).toHaveBeenCalledWith(5, [1, 3], { dpi: 300, gray: true });
+    expect(done).toEqual({ select: [1, 3], show: 1 });
+    expect(t.history.canUndo).toBe(false);
+    expect(t.history.dirty).toBe(true);
+    expect(t.flattened).toEqual([5]);
+    expect(t.applied.at(-1)).toEqual({ doc: 5, pages: 10, show: 1 });
+    const said = t.announced.join(" ");
+    expect(said).toMatch(/2 pages turned into images/);
+    expect(said).toMatch(/1 link, 3 form fields/);
+    expect(said).toMatch(/can no longer be selected, copied or searched/);
+  });
+
+  it("makes a flat copy of a protected document only after a yes", async () => {
+    const calls: object[] = [];
+    const t = withFlatten((_d, _p, options) => {
+      calls.push(options);
+      return calls.length === 1
+        ? Promise.reject({ code: "scrub_encrypted", message: "encrypted" })
+        : Promise.resolve({ ...result, pages: 10 });
+    });
+    const done = await t.ops.flatten([2], { dpi: 150, gray: false });
+    expect(t.notices[0].detail).toMatch(/no password/);
+    expect(calls[1]).toEqual({ dpi: 150, gray: false, intoNew: true, allowUnprotected: true });
+    expect(t.pagesFlatten.mock.calls[1][1]).toEqual([]);
+    expect(done).toEqual({ select: [], show: 0 });
+    // Said no: nothing more is asked of the engine.
+    const n = withFlatten(() => Promise.reject({ code: "scrub_encrypted", message: "encrypted" }));
+    n.answers.push({ button: "cancel" });
+    expect(await n.ops.flatten([2], { dpi: 150, gray: false })).toBeNull();
+    expect(n.pagesFlatten).toHaveBeenCalledOnce();
+    expect(n.flattened).toEqual([]);
+  });
+
+  it("leaves the document and its history as they were when the engine refuses", async () => {
+    const t = withFlatten(() => Promise.reject({ code: "flatten_too_large", message: "too big" }));
+    await t.ops.rotate([0], 1);
+    expect(await t.ops.flatten([0], { dpi: 150, gray: false })).toBeNull();
+    expect(t.history.canUndo).toBe(true);
+    expect(t.flattened).toEqual([]);
+    expect(t.notices.at(-1)?.title).toMatch(/too big to turn into an image/);
+  });
+});
+
 describe("copying pages out", () => {
   it("copies the pages in order and says what the new file is", async () => {
     const t = setup();

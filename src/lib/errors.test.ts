@@ -28,6 +28,17 @@ describe("describeError: removing hidden data", () => {
   });
 });
 
+describe("describeError: turning pages into images", () => {
+  it("says for every refusal that no page was changed", () => {
+    for (const code of ["flatten_too_large", "flatten_failed", "flatten_invalid"]) {
+      const d = describeError({ code, message: "x" }, "report.pdf");
+      expect(d.title).not.toBe("Something went wrong");
+      expect(d.detail).toMatch(/no page.*was changed/i);
+      expect(d.detail).toMatch(/report\.pdf/);
+    }
+  });
+});
+
 describe("describeError: saving", () => {
   it("has words for every way a save can fail, and says the file was not changed", () => {
     const codes = [

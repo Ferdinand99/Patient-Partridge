@@ -1,7 +1,8 @@
-//! The messages of redaction: `Check`, the self-check of a file before it is put in place, and the
+//! The messages of redaction: `Check`, the self-check of a file before it is put in place, the
 //! scrub of hidden data (`Survey` counts what a document holds of each kind, `Scrub` takes the kinds
-//! it is given out of the document). The plan and the apply of a redaction come with the redaction
-//! engine and take the next tags of the range.
+//! it is given out of the document), and `Flatten`, which makes pages flat (each an image of the
+//! page as it is shown, and nothing else). The plan and the apply of a redaction come with the
+//! redaction engine and take the next tags of the range.
 //!
 //! A check is told what must be gone from a file (the needles: the texts, field values, contents of
 //! annotations and hashes of images that were redacted), which regions of which pages were
@@ -39,17 +40,34 @@ pub const IMAGE_HASH_LEN: usize = 32;
 /// many there are in all.
 pub const MAX_REPORT_PAGES: usize = 1_000;
 
+/// Most pages one flatten names.
+pub const MAX_FLATTEN_PAGES: usize = 10_000;
+
+/// Most boxes one flatten burns into its pages.
+pub const MAX_BURN: usize = MAX_CHECK_REGIONS;
+
+/// The resolutions a flatten may ask for, in dots per inch, and the one it asks for unless the
+/// person chooses another.
+pub const FLATTEN_DPIS: [u16; 3] = [100, 150, 300];
+pub const FLATTEN_DEFAULT_DPI: u16 = 150;
+
+/// The lowest resolution a flatten goes down to for a page too big to draw at the one asked for;
+/// a page that is too big even at this one is not made flat.
+pub const FLATTEN_MIN_DPI: u16 = 72;
+
 pub(crate) const FIRST_REQUEST_TAG: u8 = 120;
-pub(crate) const LAST_REQUEST_TAG: u8 = 122;
+pub(crate) const LAST_REQUEST_TAG: u8 = 123;
 pub(crate) const FIRST_RESPONSE_TAG: u8 = 230;
-pub(crate) const LAST_RESPONSE_TAG: u8 = 232;
+pub(crate) const LAST_RESPONSE_TAG: u8 = 233;
 
 const TAG_CHECK: u8 = 120;
 const TAG_SURVEY: u8 = 121;
 const TAG_SCRUB: u8 = 122;
+const TAG_FLATTEN: u8 = 123;
 const TAG_CHECKED: u8 = 230;
 const TAG_SURVEYED: u8 = 231;
 const TAG_SCRUBBED: u8 = 232;
+const TAG_FLATTENED: u8 = 233;
 
 const VERDICT_CLEAN: u8 = 0;
 const VERDICT_FOUND: u8 = 1;
@@ -656,6 +674,68 @@ impl Verdict {
     }
 }
 
+/// Pages to make flat: each is drawn as it is shown (with its annotations and form fields) at
+/// `dpi`, in colour or in shades of grey, with the boxes of `burn` on it filled with their colour,
+/// and the page then holds that image and nothing else: its text, drawings, images, annotations,
+/// links and form fields (and the fields that only it showed) are gone. The scrub runs after it
+/// (the places of [`ScrubSet::REQUIRED`] and those the document is held to), and the result must
+/// pass the self-check before it takes the place of the document.
+///
+/// `into_new` makes a new document of the images of every page instead (`pages` is then empty):
+/// the one way to a flat copy of an encrypted document, which comes out without its password (the
+/// app asks the person first).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlattenSpec {
+    /// From 0, each once, at most [`MAX_FLATTEN_PAGES`].
+    pub pages: Vec<u32>,
+    /// One of [`FLATTEN_DPIS`]. A page too big for it is drawn at a lower one, never below
+    /// [`FLATTEN_MIN_DPI`].
+    pub dpi: u16,
+    pub gray: bool,
+    /// Boxes to fill on the pages that are made flat (in the page's default user space, as the
+    /// regions of a check), each on one of `pages`. Each is filled over every pixel whose square
+    /// meets it grown by 1 pt. In grey, a box's colour must be a grey.
+    pub burn: Vec<CheckRegion>,
+    pub into_new: bool,
+}
+
+impl FlattenSpec {
+    /// Whether the spec can be sent: a resolution of the list, pages each once (none for a new
+    /// document, some otherwise), boxes that are boxes on those pages, grey boxes for grey.
+    pub fn is_valid(&self) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        FLATTEN_DPIS.contains(&self.dpi)
+            && self.pages.len() <= MAX_FLATTEN_PAGES
+            && self.burn.len() <= MAX_BURN
+            && self.pages.iter().all(|p| seen.insert(*p))
+            && (self.into_new == self.pages.is_empty())
+            && self.burn.iter().all(|r| {
+                region_is_valid(r)
+                    && (self.into_new || self.pages.contains(&r.page))
+                    && (!self.gray || (r.fill[0] == r.fill[1] && r.fill[1] == r.fill[2]))
+            })
+    }
+}
+
+/// What a flatten did.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FlattenReport {
+    /// How many pages were made flat.
+    pub pages: u32,
+    /// How many of them were drawn at a lower resolution than was asked (they were too big), and
+    /// the lowest resolution used.
+    pub lowered: u32,
+    pub lowest_dpi: u16,
+    /// How many of them had text (it cannot be selected, copied or searched any more).
+    pub text_pages: u32,
+    /// The links, other annotations and form fields (widgets) that went with them.
+    pub links: u32,
+    pub annotations: u32,
+    pub fields: u32,
+    /// What the scrub after it took out.
+    pub scrub: ScrubReport,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RedactRequest {
     /// Check the file the document was opened from (the bytes the engine read, not the document
@@ -670,6 +750,9 @@ pub enum RedactRequest {
     /// the document cannot be read, when it is encrypted, or when the result would be outside the
     /// shape that the self-check reads.
     Scrub { doc: u32, set: ScrubSet },
+    /// Make pages flat (see [`FlattenSpec`]). Nothing changes when a page cannot be made flat or
+    /// the result does not pass its check.
+    Flatten { doc: u32, spec: FlattenSpec },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -680,6 +763,8 @@ pub enum RedactResponse {
     Surveyed(ScrubReport),
     /// The answer to `Scrub`: what was taken out.
     Scrubbed(ScrubReport),
+    /// The answer to `Flatten`.
+    Flattened(FlattenReport),
 }
 
 /// The fewest bytes one needle takes on the wire: its kind and its length.
@@ -711,11 +796,7 @@ fn put_spec(out: &mut Vec<u8>, spec: &CheckSpec) {
         .collect();
     put_u32(out, regions.len() as u32);
     for r in regions {
-        put_u32(out, r.page);
-        for v in r.rect {
-            put_f32(out, v);
-        }
-        out.extend_from_slice(&r.fill);
+        put_region(out, r);
     }
 }
 
@@ -755,19 +836,7 @@ fn get_spec(r: &mut Reader<'_>) -> Result<CheckSpec, ProtocolError> {
     }
     let mut regions = Vec::with_capacity(count);
     for _ in 0..count {
-        let page = r.u32()?;
-        let rect = [
-            r.coordinate()?,
-            r.coordinate()?,
-            r.coordinate()?,
-            r.coordinate()?,
-        ];
-        let fill = r.color3()?;
-        let region = CheckRegion { page, rect, fill };
-        if !region_is_valid(&region) {
-            return Err(ProtocolError::InvalidLength);
-        }
-        regions.push(region);
+        regions.push(get_region(r)?);
     }
     let spec = CheckSpec {
         scrub,
@@ -843,6 +912,120 @@ fn get_report(r: &mut Reader<'_>) -> Result<ScrubReport, ProtocolError> {
         hidden_layers,
         hidden_pages_total,
         hidden_pages,
+    })
+}
+
+fn put_region(out: &mut Vec<u8>, r: &CheckRegion) {
+    put_u32(out, r.page);
+    for v in r.rect {
+        put_f32(out, v);
+    }
+    out.extend_from_slice(&r.fill);
+}
+
+fn get_region(r: &mut Reader<'_>) -> Result<CheckRegion, ProtocolError> {
+    let page = r.u32()?;
+    let rect = [
+        r.coordinate()?,
+        r.coordinate()?,
+        r.coordinate()?,
+        r.coordinate()?,
+    ];
+    let fill = r.color3()?;
+    let region = CheckRegion { page, rect, fill };
+    if !region_is_valid(&region) {
+        return Err(ProtocolError::InvalidLength);
+    }
+    Ok(region)
+}
+
+fn put_flatten(out: &mut Vec<u8>, spec: &FlattenSpec) {
+    let pages = &spec.pages[..spec.pages.len().min(MAX_FLATTEN_PAGES)];
+    put_u32(out, pages.len() as u32);
+    for p in pages {
+        put_u32(out, *p);
+    }
+    out.extend_from_slice(&spec.dpi.to_le_bytes());
+    out.push(u8::from(spec.gray) | u8::from(spec.into_new) << 1);
+    let burn = &spec.burn[..spec.burn.len().min(MAX_BURN)];
+    put_u32(out, burn.len() as u32);
+    for b in burn {
+        put_region(out, b);
+    }
+}
+
+fn get_flatten(r: &mut Reader<'_>) -> Result<FlattenSpec, ProtocolError> {
+    let count = r.u32()? as usize;
+    if count > MAX_FLATTEN_PAGES || count > r.remaining() / 4 {
+        return Err(ProtocolError::InvalidLength);
+    }
+    let mut pages = Vec::with_capacity(count);
+    for _ in 0..count {
+        pages.push(r.u32()?);
+    }
+    let d = r.take(2)?;
+    let dpi = u16::from_le_bytes([d[0], d[1]]);
+    let flags = r.u8()?;
+    if flags > 3 {
+        return Err(ProtocolError::UnknownValue(flags));
+    }
+    let count = r.u32()? as usize;
+    if count > MAX_BURN || count > r.remaining() / REGION_LEN {
+        return Err(ProtocolError::InvalidLength);
+    }
+    let mut burn = Vec::with_capacity(count);
+    for _ in 0..count {
+        burn.push(get_region(r)?);
+    }
+    let spec = FlattenSpec {
+        pages,
+        dpi,
+        gray: flags & 1 != 0,
+        burn,
+        into_new: flags & 2 != 0,
+    };
+    if !spec.is_valid() {
+        return Err(ProtocolError::InvalidLength);
+    }
+    Ok(spec)
+}
+
+fn put_flattened(out: &mut Vec<u8>, f: &FlattenReport) {
+    for n in [
+        f.pages,
+        f.lowered,
+        f.text_pages,
+        f.links,
+        f.annotations,
+        f.fields,
+    ] {
+        put_u32(out, n);
+    }
+    out.extend_from_slice(&f.lowest_dpi.to_le_bytes());
+    put_report(out, &f.scrub);
+}
+
+fn get_flattened(r: &mut Reader<'_>) -> Result<FlattenReport, ProtocolError> {
+    let pages = r.u32()?;
+    let lowered = r.u32()?;
+    let text_pages = r.u32()?;
+    let links = r.u32()?;
+    let annotations = r.u32()?;
+    let fields = r.u32()?;
+    let d = r.take(2)?;
+    let lowest_dpi = u16::from_le_bytes([d[0], d[1]]);
+    if lowered > pages || text_pages > pages {
+        return Err(ProtocolError::InvalidLength);
+    }
+    Ok(FlattenReport {
+        pages,
+        lowered,
+        lowest_dpi,
+        text_pages,
+        links,
+        annotations,
+        fields,
+        scrub: get_report(r)?,
     })
 }
 
@@ -924,6 +1107,12 @@ impl RedactRequest {
                 put_u32(out, *doc);
                 put_u32(out, set.bits());
             }
+            RedactRequest::Flatten { doc, spec } => {
+                out.push(TAG_FLATTEN);
+                put_u32(out, id);
+                put_u32(out, *doc);
+                put_flatten(out, spec);
+            }
         }
     }
 
@@ -938,6 +1127,10 @@ impl RedactRequest {
             TAG_SCRUB => RedactRequest::Scrub {
                 doc: r.u32()?,
                 set: scrub_set(r.u32()?)?,
+            },
+            TAG_FLATTEN => RedactRequest::Flatten {
+                doc: r.u32()?,
+                spec: get_flatten(r)?,
             },
             other => return Err(ProtocolError::UnknownTag(other)),
         })
@@ -957,6 +1150,9 @@ impl RedactRequest {
             }
             RedactRequest::Survey { .. } => 1 + 4 + 4,
             RedactRequest::Scrub { .. } => 1 + 4 + 4 + 4,
+            RedactRequest::Flatten { spec, .. } => {
+                1 + 4 + 4 + 4 + spec.pages.len() * 4 + 2 + 1 + 4 + spec.burn.len() * REGION_LEN
+            }
         }
     }
 
@@ -964,7 +1160,9 @@ impl RedactRequest {
     pub fn carries_secrets(&self) -> bool {
         match self {
             RedactRequest::Check { spec, .. } => !spec.needles.is_empty(),
-            RedactRequest::Survey { .. } | RedactRequest::Scrub { .. } => false,
+            RedactRequest::Survey { .. }
+            | RedactRequest::Scrub { .. }
+            | RedactRequest::Flatten { .. } => false,
         }
     }
 }
@@ -987,6 +1185,11 @@ impl RedactResponse {
                 put_u32(out, id);
                 put_report(out, report);
             }
+            RedactResponse::Flattened(report) => {
+                out.push(TAG_FLATTENED);
+                put_u32(out, id);
+                put_flattened(out, report);
+            }
         }
     }
 
@@ -995,6 +1198,7 @@ impl RedactResponse {
             TAG_CHECKED => RedactResponse::Checked(get_verdict(r)?),
             TAG_SURVEYED => RedactResponse::Surveyed(get_report(r)?),
             TAG_SCRUBBED => RedactResponse::Scrubbed(get_report(r)?),
+            TAG_FLATTENED => RedactResponse::Flattened(get_flattened(r)?),
             other => return Err(ProtocolError::UnknownTag(other)),
         })
     }

@@ -58,6 +58,34 @@ export interface ExtractOptions {
   allowUnprotected?: boolean;
 }
 
+/** How pages are turned into images. */
+export interface FlattenOptions {
+  /** 100, 150 or 300. */
+  dpi: number;
+  gray: boolean;
+  /** A new document of the images of every page (the way to a flat copy of a protected document). */
+  intoNew?: boolean;
+  /** The document is protected by a password, and its flat copy will not be. */
+  allowUnprotected?: boolean;
+}
+
+/** What turning pages into images did. */
+export interface FlattenResult {
+  pages: number;
+  /** Pages drawn at a lower resolution than asked (they were too big), and the lowest used. */
+  lowered: number;
+  lowestDpi: number;
+  /** Pages that had text, which cannot be selected, copied or searched any more. */
+  textPages: number;
+  links: number;
+  annotations: number;
+  fields: number;
+}
+
+/** The resolutions the person can choose, and the one chosen unless they choose another. */
+export const FLATTEN_DPIS = [100, 150, 300] as const;
+export const FLATTEN_DEFAULT_DPI = 150;
+
 export interface PageToolsApi {
   pagesDelete(doc: number, pages: number[]): Promise<PagesChanged>;
   pagesReorder(doc: number, order: number[]): Promise<PagesChanged>;
@@ -88,6 +116,8 @@ export interface PageToolsApi {
   designList?(doc: number, page: number): Promise<DesignWidgetInfo[]>;
   /** Makes a batch of changes with one reload of the document. */
   designApply?(doc: number, ops: DesignOp[]): Promise<PagesChanged>;
+  /** Turns pages into images of themselves (nothing else stays on them). Cannot be taken back. */
+  pagesFlatten?(doc: number, pages: number[], options: FlattenOptions): Promise<FlattenResult>;
 }
 
 interface ChangedWire {
@@ -161,6 +191,16 @@ export const pagesApi: PageToolsApi = {
   },
   pagesCancel(doc) {
     return invoke<CancelResult>("pages_cancel", { doc });
+  },
+  pagesFlatten(doc, pages, options) {
+    return invoke<FlattenResult>("flatten_pages", {
+      doc,
+      pages,
+      dpi: options.dpi,
+      gray: options.gray,
+      intoNew: options.intoNew ?? false,
+      allowUnprotected: options.allowUnprotected ?? false,
+    });
   },
   designCheck(doc) {
     return invoke<string[]>("author_check", { doc });

@@ -112,6 +112,29 @@ pub fn with_fresh_id(bytes: Vec<u8>) -> Result<Vec<u8>, crate::Failure> {
     write::fresh_id(bytes, &random).ok_or_else(failed)
 }
 
+/// A page to write as an image and nothing else (see `crate::flatten`): its content becomes one
+/// image, drawn with `matrix` (from the unit square of the image to the page's default user space),
+/// and its annotations, and the form fields only it shows, go.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlatPage {
+    /// The page, from 0, in the order of the page tree.
+    pub index: usize,
+    pub width: u32,
+    pub height: u32,
+    /// One byte a pixel (grey) or three (red, green, blue), rows from the top.
+    pub gray: bool,
+    pub samples: Vec<u8>,
+    pub matrix: [f64; 6],
+}
+
+/// What went with the pages made flat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FlatDrops {
+    pub links: u32,
+    pub annotations: u32,
+    pub widgets: u32,
+}
+
 /// The document written again without the places of `set` (and of [`ScrubSet::REQUIRED`]).
 pub fn apply(bytes: &[u8], set: &ScrubSet) -> Result<Vec<u8>, ScrubError> {
     apply_report(bytes, *set).map(|(out, _)| out)
@@ -119,11 +142,45 @@ pub fn apply(bytes: &[u8], set: &ScrubSet) -> Result<Vec<u8>, ScrubError> {
 
 /// [`apply`], and what was taken out.
 pub fn apply_report(bytes: &[u8], set: ScrubSet) -> Result<(Vec<u8>, ScrubReport), ScrubError> {
+    apply_flat(bytes, set, &[], None).map(|(out, report, _)| (out, report))
+}
+
+/// [`apply_report`], with the pages of `flats` written as images (see [`FlatPage`]). The page tree
+/// must hold `pages` pages (as PDFium counts them) when it is given: a flat page is named by its
+/// place, so the two must agree on the places.
+pub fn apply_flat(
+    bytes: &[u8],
+    set: ScrubSet,
+    flats: &[FlatPage],
+    pages: Option<usize>,
+) -> Result<(Vec<u8>, ScrubReport, FlatDrops), ScrubError> {
     let set = set.union(ScrubSet::REQUIRED);
     let src = read::read(bytes)?;
     let g = keys::Graph::load(&src)?;
-    let mut s = keys::Scrubber::new(&g, set);
+    if pages.is_some_and(|n| n != g.pages().len()) {
+        return Err(ScrubError::Unreadable(
+            "the page tree does not hold the pages PDFium counts",
+        ));
+    }
+    for f in flats {
+        let per = if f.gray { 1 } else { 3 };
+        if f.width == 0
+            || f.height == 0
+            || f.samples.len() as u64 != u64::from(f.width) * u64::from(f.height) * per
+            || f.matrix.iter().any(|v| !v.is_finite())
+        {
+            return Err(ScrubError::Unreadable(
+                "an image of a flat page is not whole",
+            ));
+        }
+    }
+    let mut s = keys::Scrubber::with_flats(&g, set, flats);
     s.run()?;
+    let drops = FlatDrops {
+        links: s.flat_links,
+        annotations: s.flat_annots,
+        widgets: s.flat_widgets,
+    };
     let mut report = std::mem::take(&mut s.report);
     report.add(ScrubSet::ONE_REVISION, leftovers(&src, &g));
     if set.contains(ScrubSet::INFO) {
@@ -133,11 +190,23 @@ pub fn apply_report(bytes: &[u8], set: ScrubSet) -> Result<(Vec<u8>, ScrubReport
     report.add(ScrubSet::STRUCTURE, written.marks);
     report.add(ScrubSet::PIECE_INFO, written.private);
     hidden(&g, &mut report);
+    if !flats.is_empty() {
+        // A page made flat draws nothing in a hidden layer any more.
+        report
+            .hidden_pages
+            .retain(|p| !flats.iter().any(|f| f.index == *p as usize));
+        let hidden_pages = keys::hidden_layers(&g).1;
+        let gone = flats
+            .iter()
+            .filter(|f| hidden_pages.contains(&(f.index as u32)))
+            .count() as u32;
+        report.hidden_pages_total = report.hidden_pages_total.saturating_sub(gone);
+    }
     let problems = partridge_pdftext::canon::problems(&written.bytes);
     if !problems.is_empty() {
         return Err(ScrubError::Unchecked(problems));
     }
-    Ok((written.bytes, report))
+    Ok((written.bytes, report, drops))
 }
 
 /// The ways in which `bytes` is outside the canonical profile that the result of a scrub is held to

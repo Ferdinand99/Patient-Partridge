@@ -192,6 +192,20 @@ impl Marks {
         }
     }
 
+    /// What the flatten mode of the chain must take out: every needle and region of the case (its
+    /// regions are burned into the images) and the scrub of the scrub mode. Nothing must stay: a
+    /// page made flat keeps no text and no image of its own.
+    pub fn flatten_marks(&self) -> Marks {
+        let scrubbed = self.scrub_marks();
+        Marks {
+            scrub: true,
+            scrub_places: scrubbed.scrub_places,
+            keep: Vec::new(),
+            keep_images: Vec::new(),
+            ..self.clone()
+        }
+    }
+
     /// The marks as the spec of the engine's self-check: the same needles by kind, the regions
     /// (pages from 0) with their fill, and the whole scrub when the document data is scrubbed.
     pub fn check_spec(&self) -> partridge_protocol::CheckSpec {

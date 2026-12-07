@@ -1001,6 +1001,7 @@ pub fn run() {
             redact::redaction_check,
             redact::scrub_survey,
             redact::scrub_apply,
+            redact::flatten_pages,
             set_dirty,
             save_pdf,
             save_pdf_as,

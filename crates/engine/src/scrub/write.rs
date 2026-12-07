@@ -26,7 +26,7 @@ use partridge_pdftext::pdfobj::Obj;
 use partridge_protocol::{ScrubSet, MAX_SAVE_BYTES};
 
 use super::content;
-use super::keys::{Graph, Scrubber, SYNTHETIC};
+use super::keys::{Graph, Scrubber, FLAT, SYNTHETIC};
 use super::read::Source;
 use super::ScrubError;
 
@@ -72,6 +72,9 @@ struct Writer<'a> {
 
 /// Whether a reference is to an object that is written.
 fn kept(s: &Scrubber<'_>, n: u32) -> bool {
+    if n >= FLAT {
+        return (((n - FLAT) / 2) as usize) < s.flats.len();
+    }
     if n >= SYNTHETIC {
         return ((n - SYNTHETIC) as usize) < s.merged.len();
     }
@@ -135,7 +138,9 @@ pub fn write(
         let n = w.order[i];
         offsets.push(out.len());
         out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
-        if n >= SYNTHETIC {
+        if n >= FLAT {
+            w.flat(&mut out, n - FLAT);
+        } else if n >= SYNTHETIC {
             let parts = &s.merged[(n - SYNTHETIC) as usize];
             let mut data = Vec::new();
             for p in parts {
@@ -367,7 +372,45 @@ fn is_image_filter(name: &str) -> bool {
     carve::is_image_filter(name)
 }
 
+/// The content of a page made flat: its image, drawn with `matrix` (the unit square of the image
+/// to the page).
+pub(super) fn flat_content(matrix: &[f64; 6]) -> Vec<u8> {
+    let mut out = b"q ".to_vec();
+    for v in matrix {
+        put_real(&mut out, *v);
+        out.push(b' ');
+    }
+    out.extend_from_slice(
+        b"cm /Im0 Do Q
+",
+    );
+    out
+}
+
 impl Writer<'_> {
+    /// One object of a page made flat (`k` from [`FLAT`]): its content, or its image (eight bits a
+    /// sample, in RGB or in grey, Flate).
+    fn flat(&self, out: &mut Vec<u8>, k: u32) {
+        let f = &self.s.flats[(k / 2) as usize];
+        if k % 2 == 0 {
+            self.put_flate(out, &[], &flat_content(&f.matrix));
+        } else {
+            let name = |s: &str| Obj::Name(s.to_owned());
+            let entries = vec![
+                ("Type".to_owned(), name("XObject")),
+                ("Subtype".to_owned(), name("Image")),
+                ("Width".to_owned(), Obj::Int(i64::from(f.width))),
+                ("Height".to_owned(), Obj::Int(i64::from(f.height))),
+                (
+                    "ColorSpace".to_owned(),
+                    name(if f.gray { "DeviceGray" } else { "DeviceRGB" }),
+                ),
+                ("BitsPerComponent".to_owned(), Obj::Int(8)),
+            ];
+            self.put_flate(out, &entries, &f.samples);
+        }
+    }
+
     fn resolve<'s>(&'s self, v: &'s Obj) -> &'s Obj {
         self.g.resolve(v)
     }

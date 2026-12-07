@@ -42,7 +42,7 @@ pub use signatures::*;
 mod signatures_tests;
 
 /// Version of this protocol. Both sides check it in the `Hello` exchange.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// Largest frame (payload) either side accepts: 128 MiB, enough for the biggest allowed bitmap.
 pub const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
@@ -311,6 +311,13 @@ pub enum ErrorCode {
     /// kind, a structure outside the shape the engine writes), so nothing was removed: the file it
     /// would write could not be checked before it is saved.
     ScrubUnchecked = 102,
+    /// A page to make flat is so big that even its image at 72 dpi would be over the limit of a
+    /// drawing ([`MAX_RENDER_PIXELS`], [`MAX_RENDER_SIDE`]), so nothing was made flat.
+    FlattenTooLarge = 103,
+    /// A page could not be made flat: it could not be drawn, was drawn at a wrong size, or the result
+    /// did not pass its check (one image and nothing else on the page, and the self-check clean).
+    /// The document is as it was.
+    FlattenFailed = 104,
 }
 
 impl ErrorCode {
@@ -358,6 +365,8 @@ impl ErrorCode {
             100 => ErrorCode::ScrubEncrypted,
             101 => ErrorCode::ScrubUnreadable,
             102 => ErrorCode::ScrubUnchecked,
+            103 => ErrorCode::FlattenTooLarge,
+            104 => ErrorCode::FlattenFailed,
             _ => return None,
         })
     }
@@ -407,6 +416,8 @@ impl ErrorCode {
             ErrorCode::ScrubEncrypted => "scrub_encrypted",
             ErrorCode::ScrubUnreadable => "scrub_unreadable",
             ErrorCode::ScrubUnchecked => "scrub_unchecked",
+            ErrorCode::FlattenTooLarge => "flatten_too_large",
+            ErrorCode::FlattenFailed => "flatten_failed",
         }
     }
 }
@@ -3506,15 +3517,15 @@ mod tags {
             (sign::FIRST_RESPONSE_TAG, sign::LAST_RESPONSE_TAG),
             (220, 221)
         );
-        // The redaction ranges are new in protocol 14 and grew in 15 (the scrub): no tag of them
-        // was in use before.
+        // The redaction ranges are new in protocol 14 and grew in 15 (the scrub) and 16 (pages made
+        // flat): no tag of them was in use before.
         assert_eq!(
             (redact::FIRST_REQUEST_TAG, redact::LAST_REQUEST_TAG),
-            (120, 122)
+            (120, 123)
         );
         assert_eq!(
             (redact::FIRST_RESPONSE_TAG, redact::LAST_RESPONSE_TAG),
-            (230, 232)
+            (230, 233)
         );
         // Every error code reads back as itself and has a name of its own.
         let mut names = std::collections::HashSet::new();
@@ -3531,13 +3542,13 @@ mod tags {
         // The codes of the annotations and forms, and those of the page tools, are all there.
         for raw in [
             18u8, 19, 20, 21, 24, 25, 26, 27, 50, 51, 52, 53, 54, 55, 56, 70, 71, 90, 91, 92, 93,
-            94, 100, 101, 102,
+            94, 100, 101, 102, 103, 104,
         ] {
             assert!(
                 ErrorCode::from_u8(raw).is_some(),
                 "error code {raw} is missing"
             );
         }
-        assert_eq!(PROTOCOL_VERSION, 15);
+        assert_eq!(PROTOCOL_VERSION, 16);
     }
 }

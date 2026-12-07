@@ -211,6 +211,11 @@ impl Form {
         None
     }
 
+    /// The nodes right below node `n` (by `/Kids`, and those that name it as their `/Parent`).
+    pub fn kids(&self, n: u32) -> impl Iterator<Item = u32> + '_ {
+        self.below.get(&n).into_iter().flatten().copied()
+    }
+
     /// The nodes of the tree.
     pub fn numbers(&self) -> impl Iterator<Item = u32> + '_ {
         self.nodes.keys().copied()
