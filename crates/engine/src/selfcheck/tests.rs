@@ -530,11 +530,61 @@ fn every_place_of_the_scrub_is_checked() {
         ("<< /RC (<p>x</p>) >>", ScrubSet::RICH_TEXT),
         ("<< /FT /Tx /T (a) /V (x) >>", ScrubSet::FIELD_VALUES),
         ("<< /FT /Tx /T (a) /DV (x) >>", ScrubSet::FIELD_VALUES),
+        // Protocol 15.
+        (
+            "<< /Dests << /Names [(a) [3 0 R /Fit]] >> >>",
+            ScrubSet::DESTINATIONS,
+        ),
+        (
+            "<< /PageLabels << /Nums [0 << /P (x) >>] >> >>",
+            ScrubSet::PAGE_LABELS,
+        ),
+        ("<< /Threads [3 0 R] >>", ScrubSet::THREADS),
+        ("<< /Type /Page /B [3 0 R] >>", ScrubSet::THREADS),
+        ("<< /S /Thread /D 3 0 R >>", ScrubSet::THREADS),
+        (
+            "<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] /T (Kari) >>",
+            ScrubSet::ANNOT_AUTHORS,
+        ),
+        (
+            "<< /Type /Annot /Subtype /Square /Rect [0 0 1 1] /M (D:2026) >>",
+            ScrubSet::ANNOT_AUTHORS,
+        ),
+        (
+            "<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] /Contents (x) >>",
+            ScrubSet::ANNOT_CONTENTS,
+        ),
+        (
+            "<< /Type /Annot /Subtype /Text /Rect [0 0 1 1] /Subj (x) >>",
+            ScrubSet::ANNOT_CONTENTS,
+        ),
+        (
+            "<< /Type /Annot /Subtype /Square /Rect [0 0 1 1] /Popup 3 0 R >>",
+            ScrubSet::POPUPS,
+        ),
+        (
+            "<< /Type /Annot /Subtype /Popup /Rect [0 0 1 1] >>",
+            ScrubSet::POPUPS,
+        ),
+        ("<< /AcroForm << /Fields [3 0 R] >> >>", ScrubSet::FORM),
+        (
+            "<< /Type /Annot /Subtype /Widget /Rect [0 0 1 1] >>",
+            ScrubSet::FORM,
+        ),
+        ("<< /FT /Sig /T (s) >>", ScrubSet::SIGNATURES),
+        ("<< /SigFlags 3 >>", ScrubSet::SIGNATURES),
+        (
+            "<< /Type /Annot /Subtype /Screen /Rect [0 0 1 1] >>",
+            ScrubSet::MEDIA,
+        ),
+        ("<< /S /Rendition /OP 0 >>", ScrubSet::MEDIA),
+        ("<< /3DD 3 0 R >>", ScrubSet::MEDIA),
     ] {
         let file = page_with(plain_page(), &[dict.as_bytes().to_vec()], "");
         only(scan(&file, &scrub(set)), Place::Scrub);
         // Another part of the scrub does not look at it.
-        let other = ScrubSet::ALL;
+        // (The whole form finds every field, so it is left out for the fields.)
+        let other = ScrubSet::ALL.without(ScrubSet::FORM);
         let others =
             ScrubSet::from_bits(other.bits() & !set.bits() & !ScrubSet::ONE_REVISION.bits())
                 .unwrap();
@@ -830,6 +880,16 @@ fn xfa_and_utf_16_xml_are_read_with_their_markup_out() {
 
 #[test]
 fn the_scrub_also_covers_launch_actions_attachment_annotations_and_widgets() {
+    // The name of a field is not the author of a comment, and a widget's /T stays for the authors.
+    let field = page_with(
+        plain_page(),
+        &[b"<< /Type /Annot /Subtype /Widget /Rect [0 0 1 1] /FT /Tx /T (name) >>".to_vec()],
+        "",
+    );
+    assert_eq!(
+        scan(&field, &scrub(ScrubSet::ANNOT_AUTHORS)),
+        Verdict::Clean
+    );
     for (dict, set) in [
         ("<< /S /Launch /F (cmd.exe) >>", ScrubSet::SCRIPTS),
         (

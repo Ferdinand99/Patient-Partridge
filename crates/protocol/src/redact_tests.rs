@@ -308,7 +308,7 @@ fn a_spec_of_nothing_and_unknown_scrub_bits_are_refused() {
     forged[9..13].copy_from_slice(&(ScrubSet::ALL.bits() + 1).to_le_bytes());
     assert!(matches!(
         Request::decode(&forged),
-        Err(ProtocolError::InvalidLength)
+        Err(ProtocolError::UnknownValue(20))
     ));
     // Each place of the scrub is a bit of its own, and the set of all is their union.
     let places = [
@@ -330,7 +330,161 @@ fn a_spec_of_nothing_and_unknown_scrub_bits_are_refused() {
         assert!(!all.contains(p));
         all = all.union(p);
     }
-    assert_eq!(all, ScrubSet::ALL);
+    // The first eleven are what the verifier's `scrubbed` asks for (protocol 14).
+    assert_eq!(all, ScrubSet::SCRUBBED);
+    // Protocol 15: every place is a bit of its own, named, in the order of the bits, and the set of
+    // all is their union.
+    let mut every = ScrubSet::NONE;
+    for (i, p) in ScrubSet::PLACES.into_iter().enumerate() {
+        assert_eq!(p.bits(), 1 << i);
+        let name = p.name().expect("a place has a name");
+        assert_eq!(ScrubSet::from_name(name), Some(p));
+        every = every.union(p);
+    }
+    assert_eq!(every, ScrubSet::ALL);
+    assert_eq!(ScrubSet::ALL.places().count(), ScrubSet::PLACES.len());
+    assert!(ScrubSet::ALL.name().is_none() && ScrubSet::NONE.name().is_none());
+    assert!(ScrubSet::DEFAULT.contains(ScrubSet::REQUIRED));
+    // What the profile needs gone is always gone; the form and what the person wrote stay unless
+    // asked.
+    for p in [
+        ScrubSet::THUMBNAILS,
+        ScrubSet::PIECE_INFO,
+        ScrubSet::ATTACHMENTS,
+        ScrubSet::SCRIPTS,
+        ScrubSet::MEDIA,
+        ScrubSet::ONE_REVISION,
+    ] {
+        assert!(ScrubSet::REQUIRED.contains(p), "{:?}", p.name());
+    }
+    for p in [
+        ScrubSet::FORM,
+        ScrubSet::SIGNATURES,
+        ScrubSet::FIELD_VALUES,
+        ScrubSet::ANNOT_AUTHORS,
+        ScrubSet::ANNOT_CONTENTS,
+        ScrubSet::POPUPS,
+        ScrubSet::RICH_TEXT,
+    ] {
+        assert!(!ScrubSet::DEFAULT.contains(p), "{:?}", p.name());
+    }
+}
+
+fn report() -> ScrubReport {
+    let mut r = ScrubReport::default();
+    r.add(ScrubSet::METADATA, 3);
+    r.add(ScrubSet::INFO, 1);
+    r.add(ScrubSet::MEDIA, 2);
+    r.add(ScrubSet::METADATA, 1);
+    r.add(ScrubSet::OUTLINES, 0);
+    r.hidden_layers = 2;
+    r.hidden_pages_total = 3;
+    r.hidden_pages = vec![0, 4, 7];
+    r
+}
+
+#[test]
+fn a_report_counts_each_place_once_in_order() {
+    let r = report();
+    assert_eq!(
+        r.counts,
+        vec![
+            (ScrubSet::INFO, 1),
+            (ScrubSet::METADATA, 4),
+            (ScrubSet::MEDIA, 2)
+        ]
+    );
+    assert_eq!(r.count(ScrubSet::METADATA), 4);
+    assert_eq!(r.count(ScrubSet::OUTLINES), 0);
+    // A set of more than one place is not a place.
+    let mut odd = ScrubReport::default();
+    odd.add(ScrubSet::ALL, 5);
+    assert!(odd.counts.is_empty());
+}
+
+#[test]
+fn the_scrub_messages_round_trip_and_have_one_encoding() {
+    for body in [
+        RequestBody::Redact(RedactRequest::Survey { doc: 7 }),
+        RequestBody::Redact(RedactRequest::Scrub {
+            doc: 7,
+            set: ScrubSet::DEFAULT,
+        }),
+        RequestBody::Redact(RedactRequest::Scrub {
+            doc: 1,
+            set: ScrubSet::ALL,
+        }),
+    ] {
+        let request = Request { id: 5, body };
+        let bytes = request.encode();
+        let back = Request::decode(&bytes).unwrap();
+        assert_eq!(back, request);
+        assert_eq!(back.encode(), bytes);
+        let RequestBody::Redact(r) = &request.body else {
+            unreachable!()
+        };
+        assert!(bytes.len() <= r.encoded_len());
+        assert!(!r.carries_secrets());
+    }
+    let mut many = report();
+    many.hidden_pages_total = 5_000;
+    many.hidden_pages = (0..MAX_REPORT_PAGES as u32).collect();
+    for body in [
+        RedactResponse::Surveyed(report()),
+        RedactResponse::Scrubbed(report()),
+        RedactResponse::Scrubbed(ScrubReport::default()),
+        RedactResponse::Surveyed(many),
+    ] {
+        let response = Response {
+            id: 9,
+            body: ResponseBody::Redact(body),
+        };
+        let bytes = response.encode();
+        let back = Response::decode(bytes.clone()).unwrap();
+        assert_eq!(back, response);
+        assert_eq!(back.encode(), bytes);
+    }
+}
+
+#[test]
+fn a_scrub_of_unknown_places_and_a_report_out_of_shape_are_refused() {
+    let mut forged = Request {
+        id: 5,
+        body: RequestBody::Redact(RedactRequest::Scrub {
+            doc: 1,
+            set: ScrubSet::ALL,
+        }),
+    }
+    .encode();
+    let at = forged.len() - 4;
+    forged[at..].copy_from_slice(&(ScrubSet::ALL.bits() + 1).to_le_bytes());
+    assert!(matches!(
+        Request::decode(&forged),
+        Err(ProtocolError::UnknownValue(20))
+    ));
+    let good = Response {
+        id: 9,
+        body: ResponseBody::Redact(RedactResponse::Scrubbed(report())),
+    }
+    .encode();
+    // The report starts after the tag and the id (and the frame's length, see `encode`).
+    let start = good.len() - (1 + 3 * 5 + 4 + 4 + 4 + 3 * 4);
+    let edit = |f: &dyn Fn(&mut Vec<u8>)| {
+        let mut b = good.clone();
+        f(&mut b);
+        Response::decode(b)
+    };
+    // A place out of order (METADATA before INFO).
+    assert!(edit(&|b| b.swap(start + 1, start + 6)).is_err());
+    // The same place twice.
+    assert!(edit(&|b| b[start + 6] = b[start + 1]).is_err());
+    // A place that is no place.
+    assert!(edit(&|b| b[start + 1] = 40).is_err());
+    // A count of nothing.
+    assert!(edit(&|b| b[start + 2..start + 6].copy_from_slice(&0u32.to_le_bytes())).is_err());
+    // More pages listed than there are.
+    let total = start + 16 + 4;
+    assert!(edit(&|b| b[total..total + 4].copy_from_slice(&1u32.to_le_bytes())).is_err());
 }
 
 #[test]

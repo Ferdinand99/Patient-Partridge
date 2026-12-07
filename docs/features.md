@@ -21,6 +21,7 @@ This page describes what Patient Partridge does today, in the detail the [README
 - [Page tools](#page-tools)
 - [Making forms](#making-forms)
 - [A picture of a signature](#a-picture-of-a-signature)
+- [Removing hidden data](#removing-hidden-data)
 - [Digital signatures, read-only](#digital-signatures-read-only)
 - [Updates](#updates)
 
@@ -133,6 +134,10 @@ The Signature picture tool of the annotation bar (key G) puts a picture of your 
 ## Signing with a certificate
 
 The Sign with a certificate entry of the settings menu (the three dots) adds a digital signature made with the key in a certificate file (.p12 or .pfx) that you choose. You type the password of the file, which opens it and is not saved. The box shows who the certificate names, who issued it, the key and the period it is in use, and says in one line each when the certificate was made by its owner, has expired, is not in use yet or says it is not meant for signing; none of these stops you. You then choose where the signature shows (a box you drag on a preview of a page, a signature field the file already has, or no box at all), what it says (a reason, a place; the name is the one in the certificate) and, if you like, a picture of your signature made the way the Signature picture tool makes one. The signed file is a new file that you name. The document you had open is not changed by the signing. The signed file is opened in a tab of its own where annotations, form fields and page changes are off, and it is never saved over: any change would break the signature, so to change it you save a copy. A document with changes that are not saved is saved first, so that what is signed is a file you have. RSA keys of 2048 to 4096 bits and ECDSA keys on the curves P-256 and P-384 are signed (other kinds of key are refused with their name). The signing time is the clock of this computer, and nobody else has confirmed it. The signature is a CAdES detached signature with the certificate chain of the file and the signing-certificate attribute; no time stamp is added. What other programs make of the signature is up to them: Patient Partridge says what it did and nothing about whether anyone will accept it. See [docs/certificate-signing.md](docs/certificate-signing.md).
+
+## Removing hidden data
+
+The Remove hidden data entry of the settings menu takes out of the document what a PDF keeps beside its pages: document properties, XMP metadata, bookmarks, tags and structure, named destinations, page labels, article threads, thumbnails, private data of other programs, attached files, scripts and actions that run by themselves, multimedia, earlier versions of the file, and, if you tick them, the authors, dates, text, pop-ups and formatted text of comments, what was typed or chosen in form fields, signature fields or the whole form. The box shows how many of each the document holds; some kinds are always removed. Attachment icons and multimedia go from the pages, and so do the comments, fields and signatures of the kinds you tick. The document is written again in one piece when you save it, and every save is checked before it is written; until the document is closed, every save removes the chosen kinds again, also from what you add or fill in later. Hidden layers are not removed (that would show them); the box names the pages that draw in one. Undo cannot bring removed data back. See [docs/redaction.md](redaction.md).
 
 ## Digital signatures, read-only
 

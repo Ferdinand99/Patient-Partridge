@@ -9,6 +9,7 @@ import type { CertificateInfo, SignField, SignRequestArgs, SignedFile } from "./
 import type { Annotation, AnnotKind, Rgba, StampName } from "./annotations";
 import type { DrawnPicture, Rect, SavedBody, SavedPicture, TypedPicture } from "./signpicture";
 import { bodyOf } from "./signpicture";
+import type { ScrubSurvey } from "../app/scrubdialog";
 
 /** Where the reader was in a file, as remembered on this computer. */
 export interface SavedPosition {
@@ -320,6 +321,19 @@ export const api = {
     return invoke<SignaturesInfo>("get_signatures", { doc });
   },
 
+  /** What a document holds of each kind of hidden data, and its hidden layers. Changes nothing. */
+  scrubSurvey(doc: number): Promise<ScrubSurvey> {
+    return invoke<ScrubSurvey>("scrub_survey", { doc });
+  },
+
+  /**
+   * Removes the named kinds of hidden data (and those every removal takes) from a document. Every
+   * later save of it is checked against them. Resolves with what was removed.
+   */
+  scrubApply(doc: number, places: string[]): Promise<ScrubSurvey> {
+    return invoke<ScrubSurvey>("scrub_apply", { doc, places });
+  },
+
   /**
    * Asks which certificate file to use, in the dialog of the system (the app opens it: the window
    * names no file). Resolves with the name of the file, or null when the person cancels.
@@ -515,6 +529,12 @@ export const api = {
     await invoke<void>("open_releases_page");
   },
 };
+
+/** What removing hidden data needs from the app process. Without both the menu entry is off. */
+export interface ScrubApi {
+  scrubSurvey(doc: number): Promise<ScrubSurvey>;
+  scrubApply(doc: number, places: string[]): Promise<ScrubSurvey>;
+}
 
 /** What signing with a certificate needs from the app process. Without all of it the tool is off. */
 export interface CertSignApi {

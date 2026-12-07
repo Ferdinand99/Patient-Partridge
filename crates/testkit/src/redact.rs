@@ -110,6 +110,10 @@ pub struct Marks {
     pub regions: Vec<Region>,
     /// The document data is scrubbed too (Info, XMP, private data, thumbnails, attachments...).
     pub scrub: bool,
+    /// More places of the scrub than those of the verifier's `scrubbed` (names of the engine's
+    /// places, protocol 15): the self-check looks at all of them, the verifier at those it knows
+    /// by name (`scrubbed_places`).
+    pub scrub_places: Vec<&'static str>,
     /// Texts that must still be on a page after the redaction (page from 1, text): what was not
     /// marked and must not be taken away with what was. Not part of the verifier's spec; the
     /// corpus check reads them (`<name>.keep.tsv`, see [`Marks::keep_tsv`]).
@@ -171,6 +175,23 @@ impl Marks {
         texts.chain(images).collect()
     }
 
+    /// What a run of the scrub alone (no redaction of the pages) must have taken out: the needles of
+    /// the document data (metadata, bookmarks, attachments), every place of the scrub, and what
+    /// must stay. Text, field values, images and regions are left to the redaction.
+    pub fn scrub_marks(&self) -> Marks {
+        Marks {
+            metadata: self.metadata.clone(),
+            bookmarks: self.bookmarks.clone(),
+            attachments: self.attachments.clone(),
+            scrub: true,
+            // The defaults of the dialog beyond the verifier's set, and multimedia (always).
+            scrub_places: vec!["destinations", "page_labels", "threads", "media"],
+            keep: self.keep.clone(),
+            keep_images: self.keep_images.clone(),
+            ..Marks::default()
+        }
+    }
+
     /// The marks as the spec of the engine's self-check: the same needles by kind, the regions
     /// (pages from 0) with their fill, and the whole scrub when the document data is scrubbed.
     pub fn check_spec(&self) -> partridge_protocol::CheckSpec {
@@ -194,11 +215,16 @@ impl Marks {
                 bytes,
             });
         }
+        let places = self
+            .scrub_places
+            .iter()
+            .filter_map(|p| ScrubSet::from_name(p))
+            .fold(ScrubSet::NONE, ScrubSet::union);
         CheckSpec {
             scrub: if self.scrub {
-                ScrubSet::ALL
+                ScrubSet::SCRUBBED.union(places)
             } else {
-                ScrubSet::NONE
+                places
             },
             needles,
             regions: self
@@ -264,6 +290,24 @@ impl Marks {
         }
         if self.scrub {
             parts.push("\"scrubbed\": true".into());
+        }
+        // The places the verifier checks by what a dictionary is.
+        let known = [
+            "annot_authors",
+            "annot_contents",
+            "popups",
+            "form",
+            "signatures",
+            "media",
+        ];
+        let places: Vec<String> = self
+            .scrub_places
+            .iter()
+            .filter(|p| known.contains(p))
+            .map(|p| format!("\"{p}\""))
+            .collect();
+        if !places.is_empty() {
+            parts.push(format!("\"scrubbed_places\": [{}]", places.join(", ")));
         }
         for p in parts {
             if out.len() > 1 {

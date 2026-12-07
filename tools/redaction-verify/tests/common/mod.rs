@@ -405,6 +405,11 @@ impl Doc {
             }
             names.extend_from_slice(b" /JavaScript << /Names [(init) 19 0 R] >>");
             page.push_str(" /AA << /O 19 0 R >>");
+            // Named destinations, page labels and an article thread (with no beads).
+            names.extend_from_slice(b" /Dests << /Names [(start) [3 0 R /Fit]] >>");
+            catalog.extend_from_slice(
+                b" /PageLabels << /Nums [0 << /S /D >>] >> /Threads [<< /I << /Title (Story) >> >>]",
+            );
         }
         if !names.is_empty() {
             catalog.extend_from_slice(b" /Names <<");

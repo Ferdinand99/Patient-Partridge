@@ -59,12 +59,13 @@
 //! before. It only takes away the structures that those checks would have to understand in full
 //! to say "clean".
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use crate::carve;
 use crate::content::{for_each_op, Operand};
 use crate::pdfobj::{self, Doc, Obj};
+use crate::shapes;
 
 /// The most problems that are listed; the rest are counted.
 const MAX_LISTED: usize = 12;
@@ -141,11 +142,14 @@ fn problems_within(buf: &[u8], jpeg_budget: usize) -> Vec<String> {
         Err(why) => problems.push(why),
         Ok((objects, trailer, xref_at)) => {
             let doc = Doc::scan(buf);
+            let places = value_places(&objects, &doc);
             let mut c = Checker {
                 buf,
                 objects: &objects,
                 doc: &doc,
                 roles: BTreeMap::new(),
+                places,
+                entered: HashSet::new(),
                 seen: HashSet::new(),
                 problems: Vec::new(),
                 jpeg_left: jpeg_budget,
@@ -153,7 +157,10 @@ fn problems_within(buf: &[u8], jpeg_budget: usize) -> Vec<String> {
             c.scans_agree(xref_at);
             c.trailer(&trailer);
             c.banned();
+            c.shaped_objects();
+            c.positioned(&trailer);
             c.orphans(&trailer);
+            c.closed_world(&trailer);
             c.strings();
             problems.extend(c.problems);
         }
@@ -681,8 +688,31 @@ fn coding(doc: &Doc, dict: &Obj, allow_dct: bool) -> Result<Coding, String> {
     }
 }
 
-/// The JPEG segments of the image only: no application segment other than JFIF and Adobe, no
-/// comment, nothing after the end.
+/// Whether the body of an APP2 segment is a part of an ICC profile: `ICC_PROFILE`, its number
+/// and the count of parts, and (in the first part) the header of a profile: its size, and the
+/// signature `acsp` at byte 36. A profile is kept for the colours it gives; its text tags (a
+/// description, a copyright) name the profile, as an embedded profile of an image does.
+pub fn icc_chunk(body: &[u8]) -> bool {
+    let Some(rest) = body.strip_prefix(b"ICC_PROFILE\0") else {
+        return false;
+    };
+    let [seq, count, data @ ..] = rest else {
+        return false;
+    };
+    if *seq == 0 || seq > count {
+        return false;
+    }
+    if *seq > 1 {
+        return !data.is_empty();
+    }
+    data.len() >= 128
+        && &data[36..40] == b"acsp"
+        && u32::from_be_bytes([data[0], data[1], data[2], data[3]]) >= 128
+}
+
+/// The JPEG segments of the image only: no application segment other than the bare JFIF header
+/// (no thumbnail: its size is 0 by 0 and nothing follows it), Adobe's header of 12 bytes and an ICC
+/// profile (`ICC_PROFILE`), no comment, nothing after the end.
 fn jpeg_segments(d: &[u8]) -> Result<(), String> {
     if !d.starts_with(&[0xFF, 0xD8]) {
         return Err("its JPEG data does not start with a start-of-image marker".to_owned());
@@ -711,7 +741,7 @@ fn jpeg_segments(d: &[u8]) -> Result<(), String> {
                 };
             }
             0xD0..=0xD7 => continue,
-            0xC0 | 0xC1 | 0xC2 | 0xC4 | 0xDB | 0xDD | 0xE0 | 0xEE | 0xDA => {
+            0xC0 | 0xC1 | 0xC2 | 0xC4 | 0xDB | 0xDD | 0xE0 | 0xE2 | 0xEE | 0xDA => {
                 let len = usize::from(*d.get(i).ok_or("its JPEG data ends in a segment")?) << 8
                     | usize::from(*d.get(i + 1).ok_or("its JPEG data ends in a segment")?);
                 if len < 2 || i + len > d.len() {
@@ -720,8 +750,23 @@ fn jpeg_segments(d: &[u8]) -> Result<(), String> {
                 if m == 0xE0 && !d[i + 2..].starts_with(b"JFIF\0") {
                     return Err("its JPEG data has an APP0 segment that is not JFIF".to_owned());
                 }
-                if m == 0xEE && !d[i + 2..].starts_with(b"Adobe") {
-                    return Err("its JPEG data has an APP14 segment that is not Adobe's".to_owned());
+                // A JFIF header of 14 bytes whose thumbnail is 0 by 0: a thumbnail (or anything
+                // after the header) can show the picture as it was.
+                if m == 0xE0 && (len != 16 || d[i + 14] != 0 || d[i + 15] != 0) {
+                    return Err(
+                        "its JPEG data has a JFIF header with a thumbnail or more data".to_owned(),
+                    );
+                }
+                if m == 0xEE && (!d[i + 2..].starts_with(b"Adobe") || len != 14) {
+                    return Err(
+                        "its JPEG data has an APP14 segment that is not Adobe's header alone"
+                            .to_owned(),
+                    );
+                }
+                if m == 0xE2 && !icc_chunk(&d[i + 2..i + len]) {
+                    return Err(
+                        "its JPEG data has an APP2 segment that is not an ICC profile".to_owned(),
+                    );
                 }
                 i += len;
                 if m == 0xDA {
@@ -818,6 +863,11 @@ struct Checker<'a> {
     doc: &'a Doc<'a>,
     /// The roles that the walk from the trailer gave each object.
     roles: BTreeMap<u32, BTreeSet<&'static str>>,
+    /// Where each dictionary and array of the objects is (see [`value_places`]), by its address.
+    places: HashMap<usize, (u32, Vec<shapes::Seg>)>,
+    /// The dictionaries that a role held to a list of keys, by their place: the object and the
+    /// keys and indices down to it (see [`Checker::closed_world`]).
+    entered: HashSet<(u32, Vec<shapes::Seg>)>,
     /// Objects already checked in a role.
     seen: HashSet<(u32, &'static str)>,
     problems: Vec<String>,
@@ -825,10 +875,13 @@ struct Checker<'a> {
     jpeg_left: usize,
 }
 
+/// The keys that say what kind of dictionary a dictionary is.
+pub const KIND_KEYS: [&str; 4] = ["Type", "Subtype", "FT", "S"];
+
 /// Keys of every stream dictionary.
 const STREAM_KEYS: [&str; 3] = ["Length", "Filter", "DecodeParms"];
 
-const ANNOT_KEYS: [&str; 59] = [
+const ANNOT_KEYS: [&str; 58] = [
     "Type",
     "Subtype",
     "Rect",
@@ -882,7 +935,6 @@ const ANNOT_KEYS: [&str; 59] = [
     "Cap",
     "CP",
     "CO",
-    "Measure",
     "Path",
     "PA",
     "BM",
@@ -892,12 +944,12 @@ const ANNOT_KEYS: [&str; 59] = [
 
 /// The keys of a form field. `/DR` (default resources) belongs to the form by the specification,
 /// and writers put it on fields too; it is checked as resources wherever it is.
-const FIELD_KEYS: [&str; 20] = [
+const FIELD_KEYS: [&str; 21] = [
     "FT", "Parent", "Kids", "T", "TU", "TM", "Ff", "V", "DV", "AA", "DA", "Q", "DS", "RV", "Opt",
-    "TI", "I", "MaxLen", "Lock", "DR",
+    "TI", "I", "MaxLen", "Lock", "SV", "DR",
 ];
 
-impl Checker<'_> {
+impl<'a> Checker<'a> {
     fn problem(&mut self, p: String) {
         if !self.problems.contains(&p) {
             self.problems.push(p);
@@ -981,24 +1033,30 @@ impl Checker<'_> {
     /// the file is null, like `Obj::Null`: nothing to enter.
     fn enter(
         &mut self,
-        v: &Obj,
+        v: &'a Obj,
         role: &'static str,
         from: &str,
-    ) -> Option<(String, Obj, Option<u32>)> {
+    ) -> Option<(String, &'a Obj, Option<u32>)> {
         match v {
-            Obj::Ref(n) => {
-                let n = *n;
-                let _ = from;
-                let value = self.objects.get(&n)?.value.clone();
-                self.roles.entry(n).or_default().insert(role);
-                if !self.seen.insert((n, role)) {
-                    return None;
-                }
-                Some((format!("object {n} ({role})"), value, Some(n)))
-            }
+            Obj::Ref(n) => self.enter_object(*n, role),
             Obj::Null => None,
-            other => Some((format!("{role} in {from}"), other.clone(), None)),
+            other => Some((format!("{role} in {from}"), other, None)),
         }
+    }
+
+    /// Enters object `n` in a role (see [`Checker::enter`]).
+    fn enter_object(
+        &mut self,
+        n: u32,
+        role: &'static str,
+    ) -> Option<(String, &'a Obj, Option<u32>)> {
+        let objects = self.objects;
+        let value = &objects.get(&n)?.value;
+        self.roles.entry(n).or_default().insert(role);
+        if !self.seen.insert((n, role)) {
+            return None;
+        }
+        Some((format!("object {n} ({role})"), value, Some(n)))
     }
 
     fn is_stream(&self, n: Option<u32>) -> bool {
@@ -1007,10 +1065,17 @@ impl Checker<'_> {
     }
 
     /// Checks the keys of a dictionary against the list of its role.
-    fn keys(&mut self, at: &str, d: &Obj, allowed: &[&str]) {
-        for (k, _) in d.entries() {
+    fn keys(&mut self, at: &str, d: &'a Obj, allowed: &[&str]) {
+        self.enter_dict(d);
+        for (k, x) in d.entries() {
+            if allowed.contains(&k.as_str()) {
+                continue;
+            }
+            // What a key off the list holds is outside with it: one problem says so (the
+            // dictionaries in it are not named again by the closed world).
+            self.enter_refused(x);
             // A banned key is reported by the scan of every object (see `banned`).
-            if allowed.contains(&k.as_str()) || BANNED.iter().any(|(b, _)| b == k) {
+            if BANNED.iter().any(|(b, _)| b == k) {
                 continue;
             }
             self.problem(format!(
@@ -1019,15 +1084,99 @@ impl Checker<'_> {
         }
     }
 
+    /// Takes every dictionary in a value that a problem already refuses (and in the objects its
+    /// references name) for entered: the file is outside the profile for it, and the closed world
+    /// does not name each dictionary in it again.
+    fn enter_refused(&mut self, v: &'a Obj) {
+        let objects = self.objects;
+        let mut todo = vec![(v, 0usize)];
+        let mut named = HashSet::new();
+        while let Some((x, depth)) = todo.pop() {
+            if depth > 64 {
+                continue;
+            }
+            match x {
+                Obj::Ref(n) => {
+                    if named.insert(*n) {
+                        if let Some(o) = objects.get(n) {
+                            todo.push((&o.value, depth + 1));
+                        }
+                    }
+                }
+                Obj::Dict(d) => {
+                    self.enter_dict(x);
+                    todo.extend(d.iter().map(|(_, y)| (y, depth + 1)));
+                }
+                Obj::Array(a) => todo.extend(a.iter().map(|y| (y, depth + 1))),
+                _ => {}
+            }
+        }
+    }
+
+    /// Takes a dictionary for one that a role entered: its keys are held to a list (or, for a map
+    /// such as the fonts of resources, each of its values is read in a role). It is the
+    /// dictionary at its own place in the file that is entered (found by its address), not every
+    /// dictionary that holds the same.
+    fn enter_dict(&mut self, d: &'a Obj) {
+        if d.is_dict() {
+            self.enter_place(&shapes::Place::of(d));
+        }
+    }
+
+    /// Takes the dictionary at `p` for entered.
+    fn enter_place(&mut self, p: &shapes::Place) {
+        if let Some(at) = self.place_in_file(p) {
+            self.entered.insert(at);
+        }
+    }
+
+    /// The object and the steps down to the value at `p`; `None` for a value that is no part of
+    /// an object (which no closed world asks about).
+    fn place_in_file(&self, p: &shapes::Place) -> Option<(u32, Vec<shapes::Seg>)> {
+        let (n, mut path) = match p.base {
+            shapes::Base::At(addr) => self.places.get(&addr)?.clone(),
+            shapes::Base::Object(n) => (n, Vec::new()),
+        };
+        path.extend(p.path.iter().cloned());
+        Some((n, path))
+    }
+
+    /// The value at `p`, in the objects of the file.
+    fn at_place(&self, p: &shapes::Place) -> Option<&'a Obj> {
+        let objects = self.objects;
+        let (n, path) = self.place_in_file(p)?;
+        let mut v = &objects.get(&n)?.value;
+        for s in &path {
+            v = match (s, v) {
+                (shapes::Seg::Key(k), Obj::Dict(_)) => v.get(k)?,
+                (shapes::Seg::Index(i), Obj::Array(a)) => a.get(*i)?,
+                _ => return None,
+            };
+        }
+        Some(v)
+    }
+
     /// The decoded data of a stream object, or a problem.
     fn decoded(&mut self, n: u32, at: &str, allow_dct: bool) -> Option<(Vec<u8>, bool)> {
-        let o = self.objects.get(&n)?;
+        let objects = self.objects;
+        let o = objects.get(&n)?;
         let Some(body) = o.body.clone() else {
             self.problem(format!("{at} is not a stream"));
             return None;
         };
         let raw = &self.buf[body];
-        let coding = match coding(self.doc, &o.value, allow_dct) {
+        // The parameters of the filter, whose keys `coding` holds to its list (or refuses).
+        let doc = self.doc;
+        let parms: Vec<&'a Obj> = match o.value.get("DecodeParms").map(|p| doc.resolve(p)) {
+            Some(Obj::Array(a)) => a.iter().map(|p| doc.resolve(p)).collect(),
+            Some(p) => vec![p],
+            None => Vec::new(),
+        };
+        let coding = coding(self.doc, &o.value, allow_dct);
+        for p in parms {
+            self.enter_dict(p);
+        }
+        let coding = match coding {
             Ok(c) => c,
             Err(why) => {
                 self.problem(format!("{at}: {why}"));
@@ -1067,6 +1216,11 @@ impl Checker<'_> {
                         "{at} holds {what}, the syntax of a file, which the scans of the other layers could take for a part of this one"
                     ));
                 }
+                if obj_word(&d.0) {
+                    self.problem(format!(
+                        "{at} holds the word obj where no object header can be read, which the scans of the other layers cannot place (they read every such word in data as the start of an object)"
+                    ));
+                }
                 Some(d)
             }
             Err(why) => {
@@ -1078,11 +1232,11 @@ impl Checker<'_> {
 
     // --- the roles ----------------------------------------------------------------------------
 
-    fn trailer(&mut self, t: &Obj) {
+    fn trailer(&mut self, t: &'a Obj) {
         match t.get("Root") {
             Some(r @ Obj::Ref(_)) if self.dangling(r) => self
                 .problem("the trailer's /Root names an object that is not in the file".to_owned()),
-            Some(r @ Obj::Ref(_)) => self.catalog(&r.clone()),
+            Some(r @ Obj::Ref(_)) => self.catalog(r),
             _ => self.problem("the trailer has no /Root that names an object".to_owned()),
         }
         if let Some(info) = t.get("Info") {
@@ -1100,7 +1254,7 @@ impl Checker<'_> {
         }
     }
 
-    fn catalog(&mut self, v: &Obj) {
+    fn catalog(&mut self, v: &'a Obj) {
         let Some((at, d, _)) = self.enter(v, "the catalog", "the trailer") else {
             return;
         };
@@ -1109,7 +1263,7 @@ impl Checker<'_> {
         }
         self.keys(
             &at,
-            &d,
+            d,
             &[
                 "Type",
                 "Version",
@@ -1135,15 +1289,24 @@ impl Checker<'_> {
                 "OutputIntents",
             ],
         );
+        for (key, schema) in [
+            ("ViewerPreferences", &shapes::VIEWER_PREFERENCES),
+            ("MarkInfo", &shapes::MARK_INFO),
+            ("OCProperties", &shapes::OC_PROPERTIES),
+        ] {
+            if let Some(x) = d.get(key) {
+                self.shaped(x, schema, &format!("{at} /{key}"));
+            }
+        }
         // The output intents of PDF/A and PDF/X: dictionaries with an ICC profile.
         if let Some(oi) = d.get("OutputIntents") {
-            match self.doc.resolve(oi).clone() {
+            match self.doc.resolve(oi) {
                 Obj::Array(list) => {
                     for x in list {
-                        if let Some((oat, od, _)) = self.enter(&x, "an output intent", &at) {
+                        if let Some((oat, od, _)) = self.enter(x, "an output intent", &at) {
                             self.keys(
                                 &oat,
-                                &od,
+                                od,
                                 &[
                                     "Type",
                                     "S",
@@ -1155,7 +1318,7 @@ impl Checker<'_> {
                                 ],
                             );
                             if let Some(p) = od.get("DestOutputProfile") {
-                                self.icc(&p.clone(), &oat);
+                                self.icc(p, &oat);
                             }
                         }
                     }
@@ -1164,32 +1327,32 @@ impl Checker<'_> {
             }
         }
         match d.get("Pages") {
-            Some(p @ Obj::Ref(_)) => self.page_node(&p.clone(), &Obj::Null, 0),
+            Some(p @ Obj::Ref(_)) => self.page_node(p, &Obj::Null, 0),
             _ => self.problem(format!("{at} has no /Pages that names an object")),
         }
         if let Some(n) = d.get("Names") {
-            if let Some((nat, nd, _)) = self.enter(&n.clone(), "the name dictionary", &at) {
-                self.keys(&nat, &nd, &["Dests"]);
+            if let Some((nat, nd, _)) = self.enter(n, "the name dictionary", &at) {
+                self.keys(&nat, nd, &["Dests"]);
             }
         }
         if let Some(a) = d.get("OpenAction") {
             match self.doc.resolve(a) {
                 Obj::Array(_) => {}
-                _ => self.action(&a.clone(), &at, 0),
+                _ => self.action(a, &at, 0),
             }
         }
         if let Some(aa) = d.get("AA") {
-            self.actions(&aa.clone(), &at);
+            self.actions(aa, &at);
         }
         if let Some(f) = d.get("AcroForm") {
-            self.acroform(&f.clone(), &at);
+            self.acroform(f, &at);
         }
         if let Some(m) = d.get("Metadata") {
-            self.metadata(&m.clone(), &at);
+            self.metadata(m, &at);
         }
     }
 
-    fn page_node(&mut self, v: &Obj, inherited: &Obj, depth: usize) {
+    fn page_node(&mut self, v: &'a Obj, inherited: &'a Obj, depth: usize) {
         if depth > 64 {
             self.problem("the page tree is nested more than 64 deep".to_owned());
             return;
@@ -1217,17 +1380,17 @@ impl Checker<'_> {
             return;
         };
         let res = match d.get("Resources") {
-            Some(r) => self.doc.resolve(r).clone(),
-            None => inherited.clone(),
+            Some(r) => self.doc.resolve(r),
+            None => inherited,
         };
         if let Some(r) = d.get("Resources") {
-            self.resources(&r.clone(), &at);
+            self.resources(r, &at);
         }
         match kind.as_deref() {
             Some("Pages") => {
                 self.keys(
                     &at,
-                    &d,
+                    d,
                     &[
                         "Type",
                         "Kids",
@@ -1241,19 +1404,23 @@ impl Checker<'_> {
                 );
                 match self.doc.resolve(d.get("Kids").unwrap_or(&Obj::Null)) {
                     Obj::Array(kids) => {
-                        for k in kids.clone() {
-                            self.page_node(&k, &res, depth + 1);
+                        for k in kids {
+                            self.page_node(k, res, depth + 1);
                         }
                     }
                     _ => self.problem(format!("{at} has no /Kids array")),
                 }
             }
-            Some("Page") => self.page(&at, &d, &res),
+            Some("Page") => self.page(&at, d, res),
             _ => self.problem(format!("{at} is neither a /Page nor a /Pages node")),
         }
     }
 
-    fn page(&mut self, at: &str, d: &Obj, res: &Obj) {
+    fn page(&mut self, at: &str, d: &'a Obj, res: &'a Obj) {
+        self.plain_values(at, d, &shapes::PAGE_VALUES);
+        if let Some(t) = d.get("Trans") {
+            self.shaped(t, &shapes::TRANSITION, &format!("{at} /Trans"));
+        }
         self.keys(
             at,
             d,
@@ -1267,7 +1434,6 @@ impl Checker<'_> {
                 "BleedBox",
                 "TrimBox",
                 "ArtBox",
-                "BoxColorInfo",
                 "Contents",
                 "Rotate",
                 "Group",
@@ -1284,7 +1450,6 @@ impl Checker<'_> {
                 "TemplateInstantiated",
                 "PresSteps",
                 "UserUnit",
-                "VP",
             ],
         );
         // The regions and the content are in units of the default user space; `/UserUnit` only
@@ -1301,13 +1466,13 @@ impl Checker<'_> {
             ));
         }
         if let Some(g) = d.get("Group") {
-            self.group(&g.clone(), at);
+            self.group(g, at);
         }
         if let Some(m) = d.get("Metadata") {
-            self.metadata(&m.clone(), at);
+            self.metadata(m, at);
         }
         if let Some(aa) = d.get("AA") {
-            self.actions(&aa.clone(), at);
+            self.actions(aa, at);
         }
         // The content: one stream, or an array of streams read as one.
         let mut data: Vec<u8> = Vec::new();
@@ -1323,8 +1488,8 @@ impl Checker<'_> {
                 ));
                 Vec::new()
             }
-            Some(c) => match self.enter(&c.clone(), "a content array", at) {
-                Some((_, Obj::Array(a), _)) => a,
+            Some(c) => match self.enter(c, "a content array", at) {
+                Some((_, Obj::Array(a), _)) => a.clone(),
                 Some((cat, _, _)) => {
                     self.problem(format!(
                         "{cat}: /Contents is neither a stream nor an array of streams"
@@ -1353,8 +1518,8 @@ impl Checker<'_> {
                 self.problem(format!("{cat} is not a stream"));
                 continue;
             }
-            let dict = self.objects[&n].value.clone();
-            self.keys(&cat, &dict, &STREAM_KEYS);
+            let objects = self.objects;
+            self.keys(&cat, &objects[&n].value, &STREAM_KEYS);
             if let Some((bytes, _)) = self.decoded(n, &cat, false) {
                 data.extend_from_slice(&bytes);
                 data.push(b'\n');
@@ -1362,7 +1527,7 @@ impl Checker<'_> {
         }
         self.content(at, &data, Some(res));
         if let Some(a) = d.get("Annots") {
-            match self.doc.resolve(a).clone() {
+            match self.doc.resolve(a) {
                 Obj::Array(list) => {
                     if let Obj::Ref(n) = a {
                         self.roles
@@ -1371,7 +1536,7 @@ impl Checker<'_> {
                             .insert("an annotation array");
                     }
                     for x in list {
-                        self.annotation(&x, at);
+                        self.annotation(x, at);
                     }
                 }
                 _ => self.problem(format!("{at}: /Annots is not an array")),
@@ -1379,7 +1544,7 @@ impl Checker<'_> {
         }
     }
 
-    fn resources(&mut self, v: &Obj, from: &str) {
+    fn resources(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, _)) = self.enter(v, "resources", from) else {
             return;
         };
@@ -1389,7 +1554,7 @@ impl Checker<'_> {
         }
         self.keys(
             &at,
-            &d,
+            d,
             &[
                 "ExtGState",
                 "ColorSpace",
@@ -1413,12 +1578,16 @@ impl Checker<'_> {
             ("Properties", "properties"),
         ] {
             let Some(sub) = d.get(key) else { continue };
-            let Some((sat, sd, _)) = self.enter(&sub.clone(), role, &at) else {
+            let Some((sat, sd, _)) = self.enter(sub, role, &at) else {
                 continue;
             };
             if !sd.is_dict() {
                 self.problem(format!("{sat} is not a dictionary"));
                 continue;
+            }
+            if key != "Properties" {
+                // A map of names: each value is read in its role below.
+                self.enter_dict(sd);
             }
             for (_, x) in sd.entries() {
                 match key {
@@ -1428,15 +1597,15 @@ impl Checker<'_> {
                     "Shading" => self.shading(x, &sat),
                     "XObject" => self.xobject(x, &sat),
                     "Font" => self.font(x, &sat),
-                    // Optional content and marked-content properties: data, which the scans of
-                    // every object read.
+                    // Optional content and marked-content properties: held to their lists
+                    // where every dictionary named by its place is (see `positioned`).
                     _ => {}
                 }
             }
         }
     }
 
-    fn xobject(&mut self, v: &Obj, from: &str) {
+    fn xobject(&mut self, v: &'a Obj, from: &str) {
         // An entry that names no object is null: it draws nothing, and a `Do` of it is refused
         // where the content is read.
         if self.dangling(v) {
@@ -1462,7 +1631,7 @@ impl Checker<'_> {
         }
     }
 
-    fn form(&mut self, v: &Obj, from: &str) {
+    fn form(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, n)) = self.enter(v, "a form", from) else {
             return;
         };
@@ -1486,7 +1655,7 @@ impl Checker<'_> {
             "LastModified",
         ];
         allowed.extend(STREAM_KEYS);
-        self.keys(&at, &d, &allowed);
+        self.keys(&at, d, &allowed);
         if d.get("BBox")
             .and_then(|b| exact_numbers(b, self.doc, 4))
             .is_none()
@@ -1494,41 +1663,45 @@ impl Checker<'_> {
             self.problem(format!("{at} has no /BBox of four numbers"));
         }
         if let Some(r) = d.get("Resources") {
-            self.resources(&r.clone(), &at);
+            self.resources(r, &at);
         }
         if let Some(g) = d.get("Group") {
-            self.group(&g.clone(), &at);
+            self.group(g, &at);
         }
         if let Some(m) = d.get("Metadata") {
-            self.metadata(&m.clone(), &at);
+            self.metadata(m, &at);
         }
-        let res = d.get("Resources").map(|r| self.doc.resolve(r).clone());
+        let res = d.get("Resources").map(|r| self.doc.resolve(r));
         if let Some((data, _)) = self.decoded(n, &at, false) {
-            self.content(&at, &data, res.as_ref());
+            self.content(&at, &data, res);
         }
     }
 
-    fn group(&mut self, v: &Obj, from: &str) {
+    fn group(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, _)) = self.enter(v, "a transparency group", from) else {
             return;
         };
-        self.keys(&at, &d, &["Type", "S", "CS", "I", "K"]);
+        self.keys(&at, d, &["Type", "S", "CS", "I", "K"]);
         if let Some(cs) = d.get("CS") {
-            self.colour_space(&cs.clone(), &at, 0);
+            self.colour_space(cs, &at, 0);
         }
     }
 
-    fn metadata(&mut self, v: &Obj, from: &str) {
-        let Some((at, d, n)) = self.enter(v, "XMP metadata", from) else {
-            return;
-        };
+    fn metadata(&mut self, v: &'a Obj, from: &str) {
+        if let Some(e) = self.enter(v, "XMP metadata", from) {
+            self.metadata_in(e);
+        }
+    }
+
+    /// XMP metadata, entered.
+    fn metadata_in(&mut self, (at, d, n): (String, &'a Obj, Option<u32>)) {
         let Some(n) = n.filter(|_| self.is_stream(n)) else {
             self.problem(format!("{at} is not a stream"));
             return;
         };
         let mut allowed = vec!["Type", "Subtype"];
         allowed.extend(STREAM_KEYS);
-        self.keys(&at, &d, &allowed);
+        self.keys(&at, d, &allowed);
         if let Some((data, _)) = self.decoded(n, &at, false) {
             if std::str::from_utf8(&data).is_err() {
                 self.problem(format!("{at} is not text in UTF-8"));
@@ -1541,7 +1714,7 @@ impl Checker<'_> {
     }
 
     /// An image XObject in one of its uses.
-    fn image(&mut self, v: &Obj, from: &str, use_: ImageUse) {
+    fn image(&mut self, v: &'a Obj, from: &str, use_: ImageUse) {
         let role = match use_ {
             ImageUse::Image => "an image",
             ImageUse::SoftMask => "a soft mask image",
@@ -1573,9 +1746,9 @@ impl Checker<'_> {
             "OC",
         ];
         allowed.extend(STREAM_KEYS);
-        self.keys(&at, &d, &allowed);
+        self.keys(&at, d, &allowed);
         let doc = self.doc;
-        let int = |k: &str| doc.dget(&d, k).int();
+        let int = |k: &str| doc.dget(d, k).int();
         let (w, h) = (int("Width").unwrap_or(0), int("Height").unwrap_or(0));
         if w <= 0 || h <= 0 || w > 100_000 || h > 100_000 || w * h > 200_000_000 {
             self.problem(format!(
@@ -1583,7 +1756,7 @@ impl Checker<'_> {
             ));
             return;
         }
-        let stencil = matches!(self.doc.dget(&d, "ImageMask"), Obj::Bool(true));
+        let stencil = matches!(self.doc.dget(d, "ImageMask"), Obj::Bool(true));
         if use_ == ImageUse::Stencil && !stencil {
             self.problem(format!("{at} is a /Mask that is not a stencil mask"));
         }
@@ -1606,7 +1779,7 @@ impl Checker<'_> {
                     == Some(Some("DeviceGray"));
             if bilevel
                 && !matches!(
-                    coding(self.doc, &d, true),
+                    coding(self.doc, d, true),
                     Ok(Coding::Plain | Coding::Flate(_))
                 )
             {
@@ -1620,8 +1793,8 @@ impl Checker<'_> {
                     bits.map_or_else(|| "no".to_owned(), |b| b.to_string())
                 ));
             }
-            let cs = d.get("ColorSpace").cloned().unwrap_or(Obj::Null);
-            match self.image_colour_space(&cs, &at) {
+            let cs = d.get("ColorSpace").unwrap_or(&pdfobj::NULL);
+            match self.image_colour_space(cs, &at) {
                 Some(c) => ncomp = c,
                 None => return,
             }
@@ -1636,7 +1809,7 @@ impl Checker<'_> {
         }
         if let Some(m) = d.get("Mask") {
             match m {
-                Obj::Ref(_) => self.image(&m.clone(), &at, ImageUse::Stencil),
+                Obj::Ref(_) => self.image(m, &at, ImageUse::Stencil),
                 _ => self.problem(format!("{at} has a colour key mask (/Mask array)")),
             }
         }
@@ -1644,11 +1817,11 @@ impl Checker<'_> {
             if use_ != ImageUse::Image {
                 self.problem(format!("{at} is a mask with a soft mask of its own"));
             } else {
-                self.image(&s.clone(), &at, ImageUse::SoftMask);
+                self.image(s, &at, ImageUse::SoftMask);
             }
         }
         if let Some(m) = d.get("Metadata") {
-            self.metadata(&m.clone(), &at);
+            self.metadata(m, &at);
         }
         let Some((data, dct)) = self.decoded(n, &at, !stencil) else {
             return;
@@ -1709,8 +1882,8 @@ impl Checker<'_> {
     }
 
     /// The colour space of an image: its number of components, or `None` (with a problem).
-    fn image_colour_space(&mut self, cs: &Obj, at: &str) -> Option<usize> {
-        let r = self.doc.resolve(cs).clone();
+    fn image_colour_space(&mut self, cs: &'a Obj, at: &str) -> Option<usize> {
+        let r = self.doc.resolve(cs);
         match &r {
             Obj::Name(n) if n == "DeviceGray" => Some(1),
             Obj::Name(n) if n == "DeviceRGB" => Some(3),
@@ -1732,19 +1905,16 @@ impl Checker<'_> {
                     }
                 }
             }
-            Obj::Array(_) if is_gray_ramp(self.doc, &r) => {
+            Obj::Array(_) if is_gray_ramp(self.doc, r) => {
                 if let Obj::Ref(n) = cs {
                     self.roles.entry(*n).or_default().insert("a colour space");
                 }
                 if let Some(Obj::Ref(n)) = r.array().and_then(|a| a.get(3)) {
                     self.roles.entry(*n).or_default().insert("a colour table");
                     let at = format!("object {n} (a colour table)");
-                    let dict = self
-                        .objects
-                        .get(n)
-                        .map(|o| o.value.clone())
-                        .unwrap_or(Obj::Null);
-                    self.keys(&at, &dict, &STREAM_KEYS);
+                    let objects = self.objects;
+                    let dict = objects.get(n).map_or(&pdfobj::NULL, |o| &o.value);
+                    self.keys(&at, dict, &STREAM_KEYS);
                     self.decoded(*n, &at, false);
                 }
                 Some(1)
@@ -1767,12 +1937,12 @@ impl Checker<'_> {
         }
     }
 
-    fn colour_space(&mut self, v: &Obj, from: &str, depth: usize) {
+    fn colour_space(&mut self, v: &'a Obj, from: &str, depth: usize) {
         if depth > 4 {
             self.problem(format!("{from}: colour spaces are nested too deep"));
             return;
         }
-        let r = self.doc.resolve(v).clone();
+        let r = self.doc.resolve(v);
         if let Obj::Ref(n) = v {
             self.roles.entry(*n).or_default().insert("a colour space");
         }
@@ -1789,26 +1959,27 @@ impl Checker<'_> {
                     .unwrap_or("");
                 match (kind, a.len()) {
                     ("CalGray" | "CalRGB" | "Lab", 2) => {}
-                    ("ICCBased", 2) => self.icc(&a[1].clone(), from),
+                    ("ICCBased", 2) => self.icc(&a[1], from),
                     ("Indexed", 4) => {
-                        self.colour_space(&a[1].clone(), from, depth + 1);
+                        self.colour_space(&a[1], from, depth + 1);
                         match &a[3] {
                             Obj::Str(_) => {}
                             Obj::Ref(n) if self.is_stream(Some(*n)) => {
                                 self.roles.entry(*n).or_default().insert("a colour table");
                                 let at = format!("object {n} (a colour table)");
-                                let dict = self.objects[n].value.clone();
-                                self.keys(&at, &dict, &STREAM_KEYS);
+                                let objects = self.objects;
+                                let dict = &objects[n].value;
+                                self.keys(&at, dict, &STREAM_KEYS);
                                 self.decoded(*n, &at, false);
                             }
                             _ => self.problem(format!("{from}: an indexed colour space has a table that is neither a string nor a stream")),
                         }
                     }
                     ("Separation", 4) | ("DeviceN", 4) | ("DeviceN", 5) => {
-                        self.colour_space(&a[2].clone(), from, depth + 1);
-                        self.function(&a[3].clone(), from, 0);
+                        self.colour_space(&a[2], from, depth + 1);
+                        self.function(&a[3], from, 0);
                     }
-                    ("Pattern", 2) => self.colour_space(&a[1].clone(), from, depth + 1),
+                    ("Pattern", 2) => self.colour_space(&a[1], from, depth + 1),
                     _ => self.problem(format!(
                         "{from}: the colour space {kind} is outside the profile"
                     )),
@@ -1820,7 +1991,7 @@ impl Checker<'_> {
         }
     }
 
-    fn icc(&mut self, v: &Obj, from: &str) {
+    fn icc(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, n)) = self.enter(v, "an ICC profile", from) else {
             return;
         };
@@ -1830,12 +2001,12 @@ impl Checker<'_> {
         };
         let mut allowed = vec!["N", "Alternate", "Range", "Metadata"];
         allowed.extend(STREAM_KEYS);
-        self.keys(&at, &d, &allowed);
+        self.keys(&at, d, &allowed);
         if let Some(a) = d.get("Alternate") {
-            self.colour_space(&a.clone(), &at, 1);
+            self.colour_space(a, &at, 1);
         }
         if let Some(m) = d.get("Metadata") {
-            self.metadata(&m.clone(), &at);
+            self.metadata(m, &at);
         }
         if let Some((data, _)) = self.decoded(n, &at, false) {
             let size = data
@@ -1849,13 +2020,13 @@ impl Checker<'_> {
         }
     }
 
-    fn ext_gstate(&mut self, v: &Obj, from: &str) {
+    fn ext_gstate(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, _)) = self.enter(v, "a graphics state", from) else {
             return;
         };
         self.keys(
             &at,
-            &d,
+            d,
             &[
                 "Type",
                 "LW",
@@ -1903,29 +2074,29 @@ impl Checker<'_> {
         for key in ["BG", "BG2", "UCR", "UCR2"] {
             if let Some(f) = d.get(key) {
                 if self.doc.resolve(f).name() != Some("Default") {
-                    self.function(&f.clone(), &at, 0);
+                    self.function(f, &at, 0);
                 }
             }
         }
         if let Some(f) = d.get("Font") {
-            match self.doc.resolve(f).clone() {
+            match self.doc.resolve(f) {
                 Obj::Array(a) if a.len() == 2 => self.font(&a[0], &at),
                 _ => self.problem(format!("{at} has a /Font that is not a font and a size")),
             }
         }
         if let Some(s) = d.get("SMask") {
-            match self.doc.resolve(s).clone() {
+            match self.doc.resolve(s) {
                 Obj::Name(n) if n == "None" => {}
                 Obj::Dict(_) => {
-                    if let Some((sat, sd, _)) = self.enter(&s.clone(), "a soft mask", &at) {
-                        self.keys(&sat, &sd, &["Type", "S", "G", "BC", "TR"]);
+                    if let Some((sat, sd, _)) = self.enter(s, "a soft mask", &at) {
+                        self.keys(&sat, sd, &["Type", "S", "G", "BC", "TR"]);
                         if let Some(t) = sd.get("TR") {
                             if self.doc.resolve(t).name() != Some("Identity") {
                                 self.problem(format!("{sat} has a transfer function"));
                             }
                         }
                         match sd.get("G") {
-                            Some(g @ Obj::Ref(_)) => self.form(&g.clone(), &sat),
+                            Some(g @ Obj::Ref(_)) => self.form(g, &sat),
                             _ => self.problem(format!("{sat} has no group /G")),
                         }
                     }
@@ -1937,15 +2108,15 @@ impl Checker<'_> {
         }
     }
 
-    fn function(&mut self, v: &Obj, from: &str, depth: usize) {
+    fn function(&mut self, v: &'a Obj, from: &str, depth: usize) {
         if depth > 8 {
             self.problem(format!("{from}: functions are nested too deep"));
             return;
         }
         // An array of functions (one for each colour component).
-        if let Obj::Array(list) = self.doc.resolve(v).clone() {
+        if let Obj::Array(list) = self.doc.resolve(v) {
             for f in list {
-                self.function(&f, from, depth + 1);
+                self.function(f, from, depth + 1);
             }
             return;
         }
@@ -1960,20 +2131,20 @@ impl Checker<'_> {
         if self.is_stream(n) {
             self.problem(format!(
                 "{at} is a function of type {} whose data is a stream (sampled or PostScript), which is outside the profile",
-                self.doc.dget(&d, "FunctionType").int().unwrap_or(-1)
+                self.doc.dget(d, "FunctionType").int().unwrap_or(-1)
             ));
             return;
         }
-        match self.doc.dget(&d, "FunctionType").int() {
+        match self.doc.dget(d, "FunctionType").int() {
             Some(2) => self.keys(
                 &at,
-                &d,
+                d,
                 &["FunctionType", "Domain", "Range", "C0", "C1", "N"],
             ),
             Some(3) => {
                 self.keys(
                     &at,
-                    &d,
+                    d,
                     &[
                         "FunctionType",
                         "Domain",
@@ -1984,10 +2155,10 @@ impl Checker<'_> {
                     ],
                 );
                 if let Some(fs) = d.get("Functions") {
-                    match self.doc.resolve(fs).clone() {
+                    match self.doc.resolve(fs) {
                         Obj::Array(list) => {
                             for f in list {
-                                self.function(&f, &at, depth + 1);
+                                self.function(f, &at, depth + 1);
                             }
                         }
                         _ => self.problem(format!("{at} has /Functions that is not an array")),
@@ -2001,11 +2172,11 @@ impl Checker<'_> {
         }
     }
 
-    fn pattern(&mut self, v: &Obj, from: &str) {
+    fn pattern(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, n)) = self.enter(v, "a pattern", from) else {
             return;
         };
-        match self.doc.dget(&d, "PatternType").int() {
+        match self.doc.dget(d, "PatternType").int() {
             Some(1) => {
                 let Some(n) = n.filter(|_| self.is_stream(n)) else {
                     self.problem(format!("{at} is a tiling pattern that is not a stream"));
@@ -2023,37 +2194,37 @@ impl Checker<'_> {
                     "Matrix",
                 ];
                 allowed.extend(STREAM_KEYS);
-                self.keys(&at, &d, &allowed);
+                self.keys(&at, d, &allowed);
                 if let Some(r) = d.get("Resources") {
-                    self.resources(&r.clone(), &at);
+                    self.resources(r, &at);
                 }
-                let res = d.get("Resources").map(|r| self.doc.resolve(r).clone());
+                let res = d.get("Resources").map(|r| self.doc.resolve(r));
                 if let Some((data, _)) = self.decoded(n, &at, false) {
-                    self.content(&at, &data, res.as_ref());
+                    self.content(&at, &data, res);
                 }
             }
             Some(2) => {
                 self.keys(
                     &at,
-                    &d,
+                    d,
                     &["Type", "PatternType", "Shading", "Matrix", "ExtGState"],
                 );
                 if let Some(s) = d.get("Shading") {
-                    self.shading(&s.clone(), &at);
+                    self.shading(s, &at);
                 }
                 if let Some(g) = d.get("ExtGState") {
-                    self.ext_gstate(&g.clone(), &at);
+                    self.ext_gstate(g, &at);
                 }
             }
             _ => self.problem(format!("{at} has no /PatternType 1 or 2")),
         }
     }
 
-    fn shading(&mut self, v: &Obj, from: &str) {
+    fn shading(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, n)) = self.enter(v, "a shading", from) else {
             return;
         };
-        let t = self.doc.dget(&d, "ShadingType").int();
+        let t = self.doc.dget(d, "ShadingType").int();
         if self.is_stream(n) || !matches!(t, Some(1..=3)) {
             self.problem(format!(
                 "{at} is a shading of type {}, and the profile has types 1 to 3 (a mesh is data that the check does not read)",
@@ -2063,7 +2234,7 @@ impl Checker<'_> {
         }
         self.keys(
             &at,
-            &d,
+            d,
             &[
                 "ShadingType",
                 "ColorSpace",
@@ -2078,23 +2249,23 @@ impl Checker<'_> {
             ],
         );
         if let Some(cs) = d.get("ColorSpace") {
-            self.colour_space(&cs.clone(), &at, 0);
+            self.colour_space(cs, &at, 0);
         }
         if let Some(f) = d.get("Function") {
-            self.function(&f.clone(), &at, 0);
+            self.function(f, &at, 0);
         }
     }
 
-    fn font(&mut self, v: &Obj, from: &str) {
+    fn font(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, _)) = self.enter(v, "a font", from) else {
             return;
         };
-        let sub = self.doc.dget(&d, "Subtype").name().unwrap_or("").to_owned();
+        let sub = self.doc.dget(d, "Subtype").name().unwrap_or("").to_owned();
         match sub.as_str() {
             "Type1" | "TrueType" | "MMType1" => {
                 self.keys(
                     &at,
-                    &d,
+                    d,
                     &[
                         "Type",
                         "Subtype",
@@ -2108,12 +2279,12 @@ impl Checker<'_> {
                         "ToUnicode",
                     ],
                 );
-                self.simple_encoding(&d, &at);
+                self.simple_encoding(d, &at);
             }
             "Type0" => {
                 self.keys(
                     &at,
-                    &d,
+                    d,
                     &[
                         "Type",
                         "Subtype",
@@ -2132,16 +2303,13 @@ impl Checker<'_> {
                             _ => 0,
                         })) =>
                     {
-                        self.cmap(&e.clone(), &at)
+                        self.cmap(e, &at)
                     }
                     _ => self.problem(format!(
                         "{at} has an /Encoding that is neither a name nor a CMap stream"
                     )),
                 }
-                match d
-                    .get("DescendantFonts")
-                    .map(|x| self.doc.resolve(x).clone())
-                {
+                match d.get("DescendantFonts").map(|x| self.doc.resolve(x)) {
                     Some(Obj::Array(a)) if a.len() == 1 => self.cid_font(&a[0], &at),
                     _ => self.problem(format!("{at} has no single descendant font")),
                 }
@@ -2149,7 +2317,7 @@ impl Checker<'_> {
             "Type3" => {
                 self.keys(
                     &at,
-                    &d,
+                    d,
                     &[
                         "Type",
                         "Subtype",
@@ -2167,25 +2335,26 @@ impl Checker<'_> {
                         "ToUnicode",
                     ],
                 );
-                self.simple_encoding(&d, &at);
+                self.simple_encoding(d, &at);
                 if let Some(r) = d.get("Resources") {
-                    self.resources(&r.clone(), &at);
+                    self.resources(r, &at);
                 }
-                let res = d.get("Resources").map(|r| self.doc.resolve(r).clone());
-                match d.get("CharProcs").map(|c| self.doc.resolve(c).clone()) {
-                    Some(Obj::Dict(procs)) => {
+                let res = d.get("Resources").map(|r| self.doc.resolve(r));
+                match d.get("CharProcs").map(|c| self.doc.resolve(c)) {
+                    Some(cp @ Obj::Dict(procs)) => {
+                        // A map of glyph names: each value is read as a glyph procedure.
+                        self.enter_dict(cp);
                         for (_, p) in procs {
-                            let Some((pat, pd, n)) = self.enter(&p, "a glyph procedure", &at)
-                            else {
+                            let Some((pat, pd, n)) = self.enter(p, "a glyph procedure", &at) else {
                                 continue;
                             };
                             let Some(n) = n.filter(|_| self.is_stream(n)) else {
                                 self.problem(format!("{pat} is not a stream"));
                                 continue;
                             };
-                            self.keys(&pat, &pd, &STREAM_KEYS);
+                            self.keys(&pat, pd, &STREAM_KEYS);
                             if let Some((data, _)) = self.decoded(n, &pat, false) {
-                                self.content(&pat, &data, res.as_ref());
+                                self.content(&pat, &data, res);
                             }
                         }
                     }
@@ -2197,22 +2366,22 @@ impl Checker<'_> {
             )),
         }
         if let Some(fd) = d.get("FontDescriptor") {
-            self.font_descriptor(&fd.clone(), &at);
+            self.font_descriptor(fd, &at);
         }
         if let Some(t) = d.get("ToUnicode") {
             if !matches!(self.doc.resolve(t), Obj::Name(_)) {
-                self.cmap(&t.clone(), &at);
+                self.cmap(t, &at);
             }
         }
     }
 
-    fn simple_encoding(&mut self, d: &Obj, at: &str) {
+    fn simple_encoding(&mut self, d: &'a Obj, at: &str) {
         let Some(e) = d.get("Encoding") else { return };
-        match self.doc.resolve(e).clone() {
+        match self.doc.resolve(e) {
             Obj::Name(_) => {}
             Obj::Dict(_) => {
-                if let Some((eat, ed, _)) = self.enter(&e.clone(), "an encoding", at) {
-                    self.keys(&eat, &ed, &["Type", "BaseEncoding", "Differences"]);
+                if let Some((eat, ed, _)) = self.enter(e, "an encoding", at) {
+                    self.keys(&eat, ed, &["Type", "BaseEncoding", "Differences"]);
                 }
             }
             _ => self.problem(format!(
@@ -2221,19 +2390,19 @@ impl Checker<'_> {
         }
     }
 
-    fn cid_font(&mut self, v: &Obj, from: &str) {
+    fn cid_font(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, _)) = self.enter(v, "a descendant font", from) else {
             return;
         };
         if !matches!(
-            self.doc.dget(&d, "Subtype").name(),
+            self.doc.dget(d, "Subtype").name(),
             Some("CIDFontType0" | "CIDFontType2")
         ) {
             self.problem(format!("{at} is not a CIDFontType0 or CIDFontType2 font"));
         }
         self.keys(
             &at,
-            &d,
+            d,
             &[
                 "Type",
                 "Subtype",
@@ -2248,22 +2417,25 @@ impl Checker<'_> {
             ],
         );
         if let Some(fd) = d.get("FontDescriptor") {
-            self.font_descriptor(&fd.clone(), &at);
+            self.font_descriptor(fd, &at);
+        }
+        if let Some(c) = d.get("CIDSystemInfo") {
+            self.shaped(c, &shapes::CID_SYSTEM_INFO, &format!("{at} /CIDSystemInfo"));
         }
         if let Some(m) = d.get("CIDToGIDMap") {
             if !matches!(self.doc.resolve(m), Obj::Name(n) if n == "Identity") {
-                self.data_stream(&m.clone(), "a CID-to-glyph map", &at);
+                self.data_stream(m, "a CID-to-glyph map", &at);
             }
         }
     }
 
-    fn font_descriptor(&mut self, v: &Obj, from: &str) {
+    fn font_descriptor(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, _)) = self.enter(v, "a font descriptor", from) else {
             return;
         };
         self.keys(
             &at,
-            &d,
+            d,
             &[
                 "Type",
                 "FontName",
@@ -2294,30 +2466,28 @@ impl Checker<'_> {
             ],
         );
         if let Some(s) = d.get("CIDSet") {
-            self.data_stream(&s.clone(), "a CID set", &at);
+            self.data_stream(s, "a CID set", &at);
+        }
+        if let Some(s) = d.get("Style") {
+            self.shaped(s, &shapes::FONT_STYLE, &format!("{at} /Style"));
         }
         for key in ["FontFile", "FontFile2", "FontFile3"] {
             let Some(f) = d.get(key) else { continue };
-            let Some((fat, fd, n)) = self.enter(&f.clone(), "a font program", &at) else {
+            let Some((fat, fd, n)) = self.enter(f, "a font program", &at) else {
                 continue;
             };
             let mut allowed = vec!["Length1", "Length2", "Length3", "Subtype", "Metadata"];
             allowed.extend(STREAM_KEYS);
-            self.keys(&fat, &fd, &allowed);
+            self.keys(&fat, fd, &allowed);
             if let Some(m) = fd.get("Metadata") {
-                self.metadata(&m.clone(), &fat);
+                self.metadata(m, &fat);
             }
             let Some(n) = n.filter(|_| self.is_stream(n)) else {
                 self.problem(format!("{fat} is not a stream"));
                 continue;
             };
             if let Some((data, _)) = self.decoded(n, &fat, false) {
-                let sub = self
-                    .doc
-                    .dget(&fd, "Subtype")
-                    .name()
-                    .unwrap_or("")
-                    .to_owned();
+                let sub = self.doc.dget(fd, "Subtype").name().unwrap_or("").to_owned();
                 let ok = match (key, sub.as_str()) {
                     ("FontFile", _) => data.starts_with(b"%!"),
                     ("FontFile2", _) => {
@@ -2338,7 +2508,7 @@ impl Checker<'_> {
         }
     }
 
-    fn cmap(&mut self, v: &Obj, from: &str) {
+    fn cmap(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, n)) = self.enter(v, "a character map", from) else {
             return;
         };
@@ -2348,10 +2518,17 @@ impl Checker<'_> {
         };
         let mut allowed = vec!["Type", "CMapName", "CIDSystemInfo", "WMode", "UseCMap"];
         allowed.extend(STREAM_KEYS);
-        self.keys(&at, &d, &allowed);
+        self.keys(&at, d, &allowed);
+        if let Some(c) = d.get("CIDSystemInfo") {
+            self.shaped_as(
+                c,
+                &shapes::CID_SYSTEM_INFOS,
+                &format!("{at} /CIDSystemInfo"),
+            );
+        }
         if let Some(u) = d.get("UseCMap") {
             if !matches!(self.doc.resolve(u), Obj::Name(_)) {
-                self.cmap(&u.clone(), &at);
+                self.cmap(u, &at);
             }
         }
         if let Some((data, _)) = self.decoded(n, &at, false) {
@@ -2365,7 +2542,7 @@ impl Checker<'_> {
     }
 
     /// A stream of binary data that a structure names (a CID-to-glyph map, a CID set).
-    fn data_stream(&mut self, v: &Obj, role: &'static str, from: &str) {
+    fn data_stream(&mut self, v: &'a Obj, role: &'static str, from: &str) {
         let Some((at, d, n)) = self.enter(v, role, from) else {
             return;
         };
@@ -2373,15 +2550,15 @@ impl Checker<'_> {
             self.problem(format!("{at} is not a stream"));
             return;
         };
-        self.keys(&at, &d, &STREAM_KEYS);
+        self.keys(&at, d, &STREAM_KEYS);
         self.decoded(n, &at, false);
     }
 
-    fn annotation(&mut self, v: &Obj, from: &str) {
+    fn annotation(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, _)) = self.enter(v, "an annotation", from) else {
             return;
         };
-        let sub = self.doc.dget(&d, "Subtype").name().unwrap_or("").to_owned();
+        let sub = self.doc.dget(d, "Subtype").name().unwrap_or("").to_owned();
         if !matches!(
             sub.as_str(),
             "Text"
@@ -2406,48 +2583,73 @@ impl Checker<'_> {
                 "{at} is an annotation of the subtype {}, which is outside the profile",
                 if sub.is_empty() { "none" } else { &sub }
             ));
+            self.enter_refused(d);
             return;
         }
         let mut allowed: Vec<&str> = ANNOT_KEYS.to_vec();
         if sub == "Widget" {
             allowed.extend(FIELD_KEYS);
         }
-        self.keys(&at, &d, &allowed);
-        self.annotation_parts(&at, &d);
+        self.keys(&at, d, &allowed);
+        self.annotation_parts(&at, d);
         if sub == "Widget" {
             if let Some(p) = d.get("Parent") {
-                self.field(&p.clone(), &at, 0);
+                self.field(p, &at, 0);
             }
-            self.field_parts(&at, &d);
+            self.field_parts(&at, d);
         } else {
             for key in ["Popup", "IRT", "Parent"] {
                 if let Some(p) = d.get(key) {
-                    self.annotation(&p.clone(), &at);
+                    self.annotation(p, &at);
                 }
             }
         }
     }
 
     /// The parts of an annotation: its appearances, actions and data.
-    fn annotation_parts(&mut self, at: &str, d: &Obj) {
+    /// The plain values of a page, an annotation or a field held to their shapes (see
+    /// [`shapes::PAGE_VALUES`]): text where a reader takes a name or numbers is refused.
+    fn plain_values(&mut self, at: &str, d: &'a Obj, schema: &'static shapes::Schema) {
+        for (k, x) in d.entries() {
+            if let Some(shape) = schema.shape(k) {
+                self.shaped_as(x, shape, &format!("{at} /{k}"));
+            }
+        }
+    }
+
+    fn annotation_parts(&mut self, at: &str, d: &'a Obj) {
+        self.plain_values(at, d, &shapes::ANNOT_VALUES);
+        for (key, schema) in [
+            ("BS", &shapes::BORDER_STYLE),
+            ("BE", &shapes::BORDER_EFFECT),
+        ] {
+            if let Some(x) = d.get(key) {
+                self.shaped(x, schema, &format!("{at} /{key}"));
+            }
+        }
         if let Some(ap) = d.get("AP") {
-            if let Some((aat, ad, _)) = self.enter(&ap.clone(), "an appearance dictionary", at) {
-                self.keys(&aat, &ad, &["N", "R", "D"]);
-                for (_, x) in ad.entries().to_vec() {
-                    match &x {
-                        Obj::Ref(n) if self.is_stream(Some(*n)) => self.form(&x, &aat),
-                        _ => match self.doc.resolve(&x).clone() {
-                            Obj::Dict(states) if matches!(x, Obj::Ref(_)) => {
+            if let Some((aat, ad, _)) = self.enter(ap, "an appearance dictionary", at) {
+                self.keys(&aat, ad, &["N", "R", "D"]);
+                for (_, x) in ad.entries() {
+                    match x {
+                        Obj::Ref(n) if self.is_stream(Some(*n)) => self.form(x, &aat),
+                        _ => match self.doc.resolve(x) {
+                            sd @ Obj::Dict(states) if matches!(x, Obj::Ref(_)) => {
                                 if let Obj::Ref(n) = x {
-                                    self.roles.entry(n).or_default().insert("appearance states");
+                                    self.roles
+                                        .entry(*n)
+                                        .or_default()
+                                        .insert("appearance states");
                                 }
+                                self.enter_dict(sd);
                                 for (_, s) in states {
-                                    self.form(&s, &aat);
+                                    self.form(s, &aat);
                                 }
                             }
-                            Obj::Dict(states) => {
+                            sd @ Obj::Dict(states) => {
+                                self.enter_dict(sd);
                                 for (_, s) in states {
-                                    self.form(&s, &aat);
+                                    self.form(s, &aat);
                                 }
                             }
                             _ => self.problem(format!(
@@ -2459,26 +2661,26 @@ impl Checker<'_> {
             }
         }
         if let Some(mk) = d.get("MK") {
-            if let Some((mat, md, _)) = self.enter(&mk.clone(), "appearance characteristics", at) {
+            if let Some((mat, md, _)) = self.enter(mk, "appearance characteristics", at) {
                 self.keys(
                     &mat,
-                    &md,
+                    md,
                     &[
                         "R", "BC", "BG", "CA", "RC", "AC", "I", "RI", "IX", "IF", "TP",
                     ],
                 );
                 for key in ["I", "RI", "IX"] {
                     if let Some(f) = md.get(key) {
-                        self.form(&f.clone(), &mat);
+                        self.form(f, &mat);
                     }
                 }
             }
         }
         if let Some(a) = d.get("A") {
-            self.action(&a.clone(), at, 0);
+            self.action(a, at, 0);
         }
         if let Some(aa) = d.get("AA") {
-            self.actions(&aa.clone(), at);
+            self.actions(aa, at);
         }
         if let Some(p) = d.get("P") {
             if !matches!(p, Obj::Ref(_)) {
@@ -2487,16 +2689,17 @@ impl Checker<'_> {
         }
     }
 
-    fn field_parts(&mut self, at: &str, d: &Obj) {
+    fn field_parts(&mut self, at: &str, d: &'a Obj) {
+        self.plain_values(at, d, &shapes::FIELD_VALUES);
         if let Some(r) = d.get("DR") {
-            self.resources(&r.clone(), at);
+            self.resources(r, at);
         }
         if let Some(aa) = d.get("AA") {
-            self.actions(&aa.clone(), at);
+            self.actions(aa, at);
         }
     }
 
-    fn field(&mut self, v: &Obj, from: &str, depth: usize) {
+    fn field(&mut self, v: &'a Obj, from: &str, depth: usize) {
         if depth > 32 {
             self.problem(format!("{from}: form fields are nested too deep"));
             return;
@@ -2508,18 +2711,18 @@ impl Checker<'_> {
         let mut allowed: Vec<&str> = FIELD_KEYS.to_vec();
         if is_widget {
             allowed.extend(ANNOT_KEYS);
-            self.annotation_parts(&at, &d);
+            self.annotation_parts(&at, d);
         }
-        self.keys(&at, &d, &allowed);
-        self.field_parts(&at, &d);
+        self.keys(&at, d, &allowed);
+        self.field_parts(&at, d);
         if let Some(p) = d.get("Parent") {
-            self.field(&p.clone(), &at, depth + 1);
+            self.field(p, &at, depth + 1);
         }
         if let Some(kids) = d.get("Kids") {
-            match self.doc.resolve(kids).clone() {
+            match self.doc.resolve(kids) {
                 Obj::Array(list) => {
                     for k in list {
-                        self.field(&k, &at, depth + 1);
+                        self.field(k, &at, depth + 1);
                     }
                 }
                 _ => self.problem(format!("{at} has /Kids that is not an array")),
@@ -2527,13 +2730,13 @@ impl Checker<'_> {
         }
     }
 
-    fn acroform(&mut self, v: &Obj, from: &str) {
+    fn acroform(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, _)) = self.enter(v, "the interactive form", from) else {
             return;
         };
         self.keys(
             &at,
-            &d,
+            d,
             &[
                 "Fields",
                 "NeedAppearances",
@@ -2545,14 +2748,14 @@ impl Checker<'_> {
             ],
         );
         if let Some(r) = d.get("DR") {
-            self.resources(&r.clone(), &at);
+            self.resources(r, &at);
         }
         for key in ["Fields", "CO"] {
             if let Some(f) = d.get(key) {
-                match self.doc.resolve(f).clone() {
+                match self.doc.resolve(f) {
                     Obj::Array(list) => {
                         for x in list {
-                            self.field(&x, &at, 0);
+                            self.field(x, &at, 0);
                         }
                     }
                     _ => self.problem(format!("{at} has /{key} that is not an array")),
@@ -2562,30 +2765,30 @@ impl Checker<'_> {
     }
 
     /// An additional-actions dictionary.
-    fn actions(&mut self, v: &Obj, from: &str) {
+    fn actions(&mut self, v: &'a Obj, from: &str) {
         let Some((at, d, _)) = self.enter(v, "additional actions", from) else {
             return;
         };
-        for (_, a) in d.entries().to_vec() {
-            self.action(&a, &at, 0);
+        for (_, a) in d.entries() {
+            self.action(a, &at, 0);
         }
     }
 
-    fn action(&mut self, v: &Obj, from: &str, depth: usize) {
+    fn action(&mut self, v: &'a Obj, from: &str, depth: usize) {
         if depth > 16 {
             self.problem(format!("{from}: actions are chained too deep"));
             return;
         }
-        if let Obj::Array(list) = self.doc.resolve(v).clone() {
+        if let Obj::Array(list) = self.doc.resolve(v) {
             for a in list {
-                self.action(&a, from, depth + 1);
+                self.action(a, from, depth + 1);
             }
             return;
         }
         let Some((at, d, _)) = self.enter(v, "an action", from) else {
             return;
         };
-        let s = self.doc.dget(&d, "S").name().unwrap_or("").to_owned();
+        let s = self.doc.dget(d, "S").name().unwrap_or("").to_owned();
         let keys: &[&str] = match s.as_str() {
             "GoTo" => &["Type", "S", "Next", "D", "SD"],
             "GoToR" => &["Type", "S", "Next", "F", "D", "NewWindow", "SD"],
@@ -2600,13 +2803,14 @@ impl Checker<'_> {
                     "{at} is an action of the type {}, which is outside the profile",
                     if other.is_empty() { "none" } else { other }
                 ));
+                self.enter_refused(d);
                 return;
             }
         };
-        self.keys(&at, &d, keys);
-        for (k, x) in d.entries().to_vec() {
+        self.keys(&at, d, keys);
+        for (k, x) in d.entries() {
             match k.as_str() {
-                "Next" => self.action(&x, &at, depth + 1),
+                "Next" => self.action(x, &at, depth + 1),
                 "S" | "Type" => {}
                 _ => {}
             }
@@ -2621,6 +2825,8 @@ impl Checker<'_> {
         let mut issues: Vec<String> = Vec::new();
         let mut names: Vec<(&'static str, Vec<u8>)> = Vec::new();
         let mut inline_data: Vec<Range<usize>> = Vec::new();
+        // Where the property lists written in place begin (the only dictionaries content has).
+        let mut properties: Vec<usize> = Vec::new();
         let base = data.as_ptr() as usize;
         for_each_op(data, &mut |op| {
             if let Some((_, image)) = op.inline {
@@ -2680,11 +2886,28 @@ impl Checker<'_> {
                         names.push(("Pattern", n.clone()));
                     }
                 }
-                b"BDC" | b"DP" => {
-                    if let Some(Operand::Name(n)) = op.args.get(1) {
-                        names.push(("Properties", n.clone()));
+                b"BDC" | b"DP" => match (op.args.first(), op.args.get(1)) {
+                    (_, Some(Operand::Name(n))) => names.push(("Properties", n.clone())),
+                    // A property list written in place is a dictionary of the file like any
+                    // other: held to the list of its kind (a layer for `/OC`).
+                    (Some(Operand::Name(tag)), Some(Operand::Dict(r))) => {
+                        properties.push(r.start);
+                        match pdfobj::parse(data, r.start) {
+                            Some((d, end)) if end == r.end && d.is_dict() => {
+                                let shape = shapes::marked_content(tag, &d);
+                                for p in shapes::misfits(&d, shape, &|_| Obj::Null, "it") {
+                                    issues.push(format!(
+                                        "a property list in place (of /{}): {p}",
+                                        String::from_utf8_lossy(tag)
+                                    ));
+                                }
+                            }
+                            _ => issues
+                                .push("a property list in place that cannot be read".to_owned()),
+                        }
                     }
-                }
+                    _ => {}
+                },
                 b"BI" => {
                     if let Some((dict, image)) = op.inline {
                         if let Err(why) = inline_image(dict, image) {
@@ -2695,7 +2918,7 @@ impl Checker<'_> {
                 _ => {}
             }
         });
-        if let Some(why) = content_dict_lint(data, &inline_data) {
+        if let Some(why) = content_dict_lint(data, &inline_data, &properties) {
             issues.push(why);
         }
         if let Some(what) = comment_or_bad_string(data, &inline_data) {
@@ -2735,6 +2958,211 @@ impl Checker<'_> {
     // --- after the structure ----------------------------------------------------------------------
 
     /// Every dictionary of every object, whatever its role: no banned key and no banned action.
+    /// Optional content groups and membership dictionaries hold only the keys of the specification,
+    /// at every level (see [`shapes`]).
+    fn shaped_objects(&mut self) {
+        let doc = self.doc;
+        let resolve = |x: &Obj| doc.resolve(x).clone();
+        let mut out = Vec::new();
+        // Every `/OC` value, in place or by a reference, is a layer dictionary.
+        fn oc_values<'v>(o: &'v Obj, depth: usize, out: &mut Vec<&'v Obj>) {
+            if depth > 64 {
+                return;
+            }
+            match o {
+                Obj::Dict(d) => {
+                    for (k, x) in d {
+                        if k == "OC" {
+                            out.push(x);
+                        }
+                        oc_values(x, depth + 1, out);
+                    }
+                }
+                Obj::Array(a) => a.iter().for_each(|x| oc_values(x, depth + 1, out)),
+                _ => {}
+            }
+        }
+        let mut seen = shapes::Checked::default();
+        for (n, o) in self.objects.iter() {
+            let mut values = Vec::new();
+            oc_values(&o.value, 0, &mut values);
+            for x in values {
+                out.extend(shapes::misfits_seen(
+                    x,
+                    &shapes::Shape::Layer,
+                    &resolve,
+                    &format!("the /OC of object {n}"),
+                    &mut seen,
+                ));
+            }
+            if let Some(schema) = shapes::schema_of_type(&o.value) {
+                out.extend(shapes::misfits_seen(
+                    &o.value,
+                    &shapes::Shape::Dict(schema),
+                    &resolve,
+                    &format!("object {n} ({})", schema.name),
+                    &mut seen,
+                ));
+            }
+        }
+        for p in out {
+            self.problem(p);
+        }
+        self.went_through(seen, "a layer");
+    }
+
+    /// A dictionary held to the keys of the specification at every level (see [`shapes`]).
+    fn shaped(&mut self, v: &'a Obj, schema: &'static shapes::Schema, at: &str) {
+        self.shaped_as(v, &shapes::Shape::Dict(schema), at);
+    }
+
+    /// A value held to a shape (see [`shapes`]): what does not fit is a problem, the dictionaries
+    /// it went through are entered, and the values it leaves to roles are read in them.
+    fn shaped_as(&mut self, v: &'a Obj, shape: &shapes::Shape, at: &str) {
+        let doc = self.doc;
+        let resolve = |x: &Obj| doc.resolve(x).clone();
+        let mut seen = shapes::Checked::default();
+        for p in shapes::misfits_seen(v, shape, &resolve, at, &mut seen) {
+            self.problem(p);
+        }
+        self.went_through(seen, at);
+    }
+
+    fn went_through(&mut self, seen: shapes::Checked, at: &str) {
+        for p in &seen.dicts {
+            self.enter_place(p);
+        }
+        for (k, _, p) in seen.roles {
+            // The value in the file, at its place (so that what the role enters is that one).
+            let Some(x) = self.at_place(&p) else {
+                self.problem(format!(
+                    "{at} has /{k}, which the profile cannot find in the file to read in its role"
+                ));
+                continue;
+            };
+            match k.as_str() {
+                "A" | "NA" | "PA" => self.action(x, at, 0),
+                "Metadata" => self.metadata(x, at),
+                _ => self.problem(format!(
+                    "{at} has /{k}, which no role of the profile reads there"
+                )),
+            }
+        }
+    }
+
+    /// The dictionaries that a reader finds by their place and that hold no drawing (outlines,
+    /// threads and beads, page labels, named destinations, the structure, navigation nodes,
+    /// developer extensions, the document information, signature locks and seed values, file
+    /// specifications of actions, marked-content properties): each held to its list (see
+    /// [`shapes`]), in place and as the objects their references name.
+    fn positioned(&mut self, trailer: &'a Obj) {
+        let doc = self.doc;
+        let resolve = |x: &Obj| doc.resolve(x).clone();
+        let objects = self.objects;
+        let mut roots: Vec<(&'a Obj, &'static shapes::Shape)> = Vec::new();
+        shapes::trailer_roots(trailer, &mut roots);
+        if let Some(cat) = trailer.get("Root").map(|r| doc.resolve(r)) {
+            shapes::catalog_roots(cat, &|x| doc.resolve(x), &mut roots);
+        }
+        for (n, roles) in &self.roles {
+            if roles.contains("a page") {
+                shapes::page_roots(&objects[n].value, &mut roots);
+            }
+        }
+        for o in objects.values() {
+            shapes::keyed_roots(&o.value, &mut roots);
+        }
+        for (v, shape) in roots.clone() {
+            self.shaped_as(v, shape, "a dictionary named by its place");
+        }
+        for (n, shape) in shapes::objects(&roots, &resolve) {
+            let Some(o) = objects.get(&n) else {
+                continue;
+            };
+            self.roles
+                .entry(n)
+                .or_default()
+                .insert("held to a list by its place");
+            self.shaped_as(&o.value, shape, &format!("object {n}"));
+        }
+    }
+
+    /// The closed world: every dictionary of every object (and every dictionary inside one) is one
+    /// that a role entered and held to a list of keys. A dictionary that no role reads could hold
+    /// any key, and what a key of no list holds is not what the check reads.
+    fn closed_world(&mut self, trailer: &'a Obj) {
+        fn first_outside(
+            c: &Checker<'_>,
+            n: u32,
+            o: &Obj,
+            at: &mut Vec<shapes::Seg>,
+            depth: usize,
+        ) -> Option<String> {
+            let here = |at: &[shapes::Seg]| {
+                at.iter()
+                    .map(|s| match s {
+                        shapes::Seg::Key(k) => format!(" /{k}"),
+                        shapes::Seg::Index(i) => format!(" [{i}]"),
+                    })
+                    .collect::<String>()
+            };
+            if depth > 64 {
+                return Some(here(at));
+            }
+            match o {
+                Obj::Dict(d) => {
+                    // Entered at this place: an equal dictionary elsewhere does not count.
+                    if !c.entered.contains(&(n, at.clone())) {
+                        return Some(here(at));
+                    }
+                    for (k, x) in d {
+                        at.push(shapes::Seg::Key(k.clone()));
+                        let r = first_outside(c, n, x, at, depth + 1);
+                        at.pop();
+                        if r.is_some() {
+                            return r;
+                        }
+                    }
+                    None
+                }
+                Obj::Array(a) => {
+                    for (i, x) in a.iter().enumerate() {
+                        at.push(shapes::Seg::Index(i));
+                        let r = first_outside(c, n, x, at, depth + 1);
+                        at.pop();
+                        if r.is_some() {
+                            return r;
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        // An object that nothing uses is refused as an orphan (see `orphans`), whatever it holds.
+        let reached = reached(self.objects, trailer);
+        let mut found = Vec::new();
+        for (n, o) in self.objects {
+            // A stream that no role explains is refused as such (see `orphans`).
+            if !reached.contains(n) || (o.body.is_some() && !self.roles.contains_key(n)) {
+                continue;
+            }
+            if let Some(at) = first_outside(self, *n, &o.value, &mut Vec::new(), 0) {
+                found.push((*n, at));
+            }
+        }
+        for (n, at) in found {
+            let place = if at.is_empty() {
+                String::new()
+            } else {
+                format!(" (at{at})")
+            };
+            self.problem(format!(
+                "object {n} holds a dictionary{place} that no role of the profile enters, so no list holds its keys"
+            ));
+        }
+    }
+
     fn banned(&mut self) {
         fn each(o: &Obj, out: &mut Vec<String>) {
             match o {
@@ -2742,6 +3170,12 @@ impl Checker<'_> {
                     for (k, x) in d {
                         if let Some((_, what)) = BANNED.iter().find(|(b, _)| b == k) {
                             out.push(format!("/{k} ({what})"));
+                        }
+                        // The kind of a dictionary is a name written in place: a reference to a
+                        // name would let a reader see a kind that a reader of names alone does
+                        // not (read below, where references can be followed).
+                        if let (true, Obj::Ref(t)) = (KIND_KEYS.contains(&k.as_str()), x) {
+                            out.push(format!("KIND {t} {k}"));
                         }
                         if let (true, Obj::Name(s)) = (k == "S", x) {
                             if BANNED_ACTIONS.contains(&s.as_str()) {
@@ -2762,6 +3196,17 @@ impl Checker<'_> {
             found.extend(list.into_iter().map(|w| (*n, w)));
         }
         for (n, what) in found {
+            if let Some(rest) = what.strip_prefix("KIND ") {
+                let mut parts = rest.split(' ');
+                let target = parts.next().and_then(|t| t.parse::<u32>().ok());
+                let key = parts.next().unwrap_or("");
+                if target.is_some_and(|t| matches!(self.doc.resolve(&Obj::Ref(t)), Obj::Name(_))) {
+                    self.problem(format!(
+                        "object {n} has its kind /{key} given by a reference to a name, which is outside the profile"
+                    ));
+                }
+                continue;
+            }
             self.problem(format!(
                 "object {n} has {what}, which is outside the profile"
             ));
@@ -2769,7 +3214,7 @@ impl Checker<'_> {
     }
 
     /// Objects that nothing uses, and streams that no structure explains.
-    fn orphans(&mut self, trailer: &Obj) {
+    fn orphans(&mut self, trailer: &'a Obj) {
         fn refs(o: &Obj, out: &mut Vec<u32>) {
             match o {
                 Obj::Ref(n) => out.push(*n),
@@ -2804,7 +3249,9 @@ impl Checker<'_> {
             .map(|(n, _)| *n)
             .collect();
         for n in xmp {
-            self.metadata(&Obj::Ref(n), "document data");
+            if let Some(e) = self.enter_object(n, "XMP metadata") {
+                self.metadata_in(e);
+            }
         }
         let streams: Vec<u32> = self
             .objects
@@ -2877,6 +3324,77 @@ enum ImageUse {
     Stencil,
 }
 
+/// The objects that a chain of references from the trailer reaches.
+fn reached(objects: &BTreeMap<u32, Object>, trailer: &Obj) -> BTreeSet<u32> {
+    fn refs(o: &Obj, out: &mut Vec<u32>) {
+        match o {
+            Obj::Ref(n) => out.push(*n),
+            Obj::Dict(d) => d.iter().for_each(|(_, x)| refs(x, out)),
+            Obj::Array(a) => a.iter().for_each(|x| refs(x, out)),
+            _ => {}
+        }
+    }
+    let mut reached = BTreeSet::new();
+    let mut todo = Vec::new();
+    refs(trailer, &mut todo);
+    while let Some(n) = todo.pop() {
+        if let Some(o) = objects.get(&n) {
+            if reached.insert(n) {
+                refs(&o.value, &mut todo);
+            }
+        }
+    }
+    reached
+}
+
+/// Where each dictionary and array of the objects of the file is, by its address: the object and
+/// the keys and indices down to it. Both readings of the objects are mapped (the objects the
+/// structure is read from, and every copy the scan for objects found, which `Doc::resolve` gives),
+/// so that what a role enters is tied to its place whichever reading handed it over.
+fn value_places(
+    objects: &BTreeMap<u32, Object>,
+    doc: &Doc<'_>,
+) -> HashMap<usize, (u32, Vec<shapes::Seg>)> {
+    fn walk(
+        n: u32,
+        v: &Obj,
+        path: &mut Vec<shapes::Seg>,
+        out: &mut HashMap<usize, (u32, Vec<shapes::Seg>)>,
+        depth: usize,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        match v {
+            Obj::Dict(d) => {
+                out.insert(v as *const Obj as usize, (n, path.clone()));
+                for (k, x) in d {
+                    path.push(shapes::Seg::Key(k.clone()));
+                    walk(n, x, path, out, depth + 1);
+                    path.pop();
+                }
+            }
+            Obj::Array(a) => {
+                out.insert(v as *const Obj as usize, (n, path.clone()));
+                for (i, x) in a.iter().enumerate() {
+                    path.push(shapes::Seg::Index(i));
+                    walk(n, x, path, out, depth + 1);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = HashMap::new();
+    for (n, o) in objects {
+        walk(*n, &o.value, &mut Vec::new(), &mut out, 0);
+    }
+    for e in doc.entries() {
+        walk(e.num, &e.value, &mut Vec::new(), &mut out, 0);
+    }
+    out
+}
+
 fn find(hay: &[u8], needle: &[u8]) -> bool {
     hay.windows(needle.len()).any(|w| w == needle)
 }
@@ -2893,8 +3411,10 @@ fn holds_ref(o: &Obj) -> bool {
 
 /// A dictionary in content (the properties of marked content) that names a key twice, has a name
 /// with a bad `#` escape, or a reference: what it is, or `None`. Strings and the data of inline
-/// images are skipped; a string that does not end is left to [`comment_or_bad_string`].
-fn content_dict_lint(data: &[u8], inline: &[Range<usize>]) -> Option<String> {
+/// images are skipped; a string that does not end is left to [`comment_or_bad_string`]. A
+/// dictionary that does not begin at one of `properties` (the property lists of `BDC` and `DP`) is
+/// one that no role of content reads, and is refused too.
+fn content_dict_lint(data: &[u8], inline: &[Range<usize>], properties: &[usize]) -> Option<String> {
     // The inline images are in the order of the stream.
     let mut next = 0;
     let mut i = 0;
@@ -2925,6 +3445,9 @@ fn content_dict_lint(data: &[u8], inline: &[Range<usize>]) -> Option<String> {
                     }
                     if !lint.ref_gens.is_empty() || holds_ref(&d) {
                         return Some("a dictionary with a reference (content has no objects to refer to, and readers take `N G R` there in their own ways)".to_owned());
+                    }
+                    if !properties.contains(&i) {
+                        return Some("a dictionary that is no property list of marked content (BDC, DP), so no role reads it".to_owned());
                     }
                     i = end.max(i + 2);
                 }
@@ -3061,6 +3584,22 @@ fn structure_keywords(d: &[u8]) -> Vec<&'static str> {
         }
     }
     out
+}
+
+/// Whether decoded data holds `obj` as a word (followed by white space, a delimiter or the end, and
+/// not the end of `endobj`) that is not the end of an object header [`structure_keywords`] finds.
+/// The self-check reads stream data that holds `obj` as a file inside the file, and every such word
+/// is to it an object header: one whose number it cannot read leaves the file unchecked.
+fn obj_word(d: &[u8]) -> bool {
+    if structure_keywords(d).contains(&"an object header (N G obj)") {
+        return false;
+    }
+    crate::find::find_all(d, b"obj").into_iter().any(|p| {
+        let word = d
+            .get(p + 3)
+            .is_none_or(|c| crate::strings::is_space(*c) || crate::strings::is_delim(*c));
+        word && !(p >= 3 && &d[p - 3..p] == b"end")
+    })
 }
 
 /// An inline image inside the profile: 8-bit gray or RGB (or a 1-bit stencil), no `/Decode`, no
@@ -3379,6 +3918,218 @@ mod tests {
     }
 
     #[test]
+    fn property_lists_in_content_and_plain_values_are_held_to_their_shapes() {
+        let inside = |content: &[u8]| {
+            let p = problems(&build(&page(content), "", b""));
+            assert!(p.is_empty(), "{}: {p:?}", String::from_utf8_lossy(content));
+        };
+        let outside = |content: &[u8], what: &str| {
+            let p = problems(&build(&page(content), "", b""));
+            assert!(
+                p.iter().any(|x| x.contains(what)),
+                "{}: expected {what:?} in {p:?}",
+                String::from_utf8_lossy(content)
+            );
+        };
+        inside(b"/Span <</ActualText (Hello)/Lang (en)>> BDC 0 g 72 400 50 50 re f EMC");
+        inside(b"/Artifact <</Type /Pagination/Subtype /Header/Attached [/Top]/BBox [0 0 10 10]>> BDC EMC");
+        inside(b"/OC <</Type /OCG/Name (Layer)>> BDC 0 g 72 400 50 50 re f EMC");
+        for (content, what) in [
+            (
+                &b"/Span <</ActualText (Hello)/AcmeNote (Secret)>> BDC EMC"[..],
+                "/AcmeNote",
+            ),
+            (b"/Acme <</AcmeNote (Secret)>> DP", "/AcmeNote"),
+            (
+                b"/OC <</Type /OCG/Name (Layer)/AcmeNote (Secret)>> BDC EMC",
+                "/AcmeNote",
+            ),
+            (b"/OC <</Name (Layer)/Usage <</Acme 1>>>> BDC EMC", "/Acme"),
+            (b"/Artifact <</Type /Secret>> BDC EMC", "/Type"),
+            // A dictionary that no operator takes as its property list.
+            (
+                b"0 g 72 400 50 50 re f <</AcmeNote (Secret)>>",
+                "no property list",
+            ),
+        ] {
+            outside(content, what);
+        }
+        // Plain values of pages and annotations: text where a reader takes a name or numbers.
+        let mut o = page(b"0 g 72 400 50 50 re f");
+        o[2].1 = b"<</Contents 4 0 R /MediaBox[ 0 0 612 792]/Parent 2 0 R /Resources<<>>/Tabs(SecretTabs)/Type/Page>>".to_vec();
+        let p = problems(&build(&o, "", b""));
+        assert!(p.iter().any(|x| x.contains("/Tabs")), "{p:?}");
+        // LibreOffice writes the tab order as a string: one of the names, no other text.
+        o[2].1 = b"<</Contents 4 0 R /MediaBox[ 0 0 612 792]/Parent 2 0 R /Resources<<>>/Tabs(S)/Type/Page>>".to_vec();
+        assert!(problems(&build(&o, "", b"")).is_empty());
+        o[2].1 = b"<</Annots[ 5 0 R]/Contents 4 0 R /MediaBox[ 0 0 612 792]/Parent 2 0 R /Resources<<>>/Tabs/S/Type/Page>>".to_vec();
+        for (c, ok) in [
+            ("/C[ 1 0 0]/IC[]", true),
+            ("/C(SecretColour)", false),
+            ("/C[ 1 0]", false),
+            ("/IC[(x)]", false),
+            ("/Type/Annotation", false),
+        ] {
+            let mut o = o.clone();
+            o.push((
+                5,
+                format!("<</Rect[ 0 0 10 10]/Subtype/Square/Type/Annot{c}>>").into_bytes(),
+            ));
+            let p = problems(&build(&o, "", b""));
+            assert_eq!(p.is_empty(), ok, "{c}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn every_dictionary_is_one_a_role_enters() {
+        let with = |catalog: &str, page_extra: &str, more: &[(u32, &str)], trailer: &str| {
+            let mut o = page(b"0 g 72 400 50 50 re f");
+            o[0].1 = format!("<</Pages 2 0 R /Type/Catalog{catalog}>>").into_bytes();
+            o[2].1 = format!(
+                "<</Contents 4 0 R /MediaBox[ 0 0 612 792]/Parent 2 0 R /Resources<<>>/Type/Page{page_extra}>>"
+            )
+            .into_bytes();
+            for (n, t) in more {
+                o.push((*n, t.as_bytes().to_vec()));
+            }
+            problems(&build(&o, trailer, b""))
+        };
+        let outside = |p: &[String], what: &str| {
+            assert!(
+                p.iter().any(|x| x.contains(what)),
+                "expected {what:?} in {p:?}"
+            )
+        };
+        // Inside: each dictionary that a reader finds by its place, held to its list.
+        for (catalog, page_extra, more, trailer) in [
+            (
+                "/Extensions<</ADBE<</BaseVersion/1.7/ExtensionLevel 3>>>>",
+                "",
+                vec![],
+                "",
+            ),
+            (
+                "/Outlines 5 0 R",
+                "",
+                vec![
+                    (5, "<</Count 1/First 6 0 R/Last 6 0 R/Type/Outlines>>"),
+                    (6, "<</Dest[ 3 0 R/Fit]/Parent 5 0 R/Title(Intro)>>"),
+                ],
+                "",
+            ),
+            (
+                "",
+                "/PresSteps<</Dur 1/Type/NavNode>>",
+                vec![],
+                "",
+            ),
+            (
+                "",
+                "",
+                vec![(5, "<</Author(A)/Title(T)>>")],
+                " /Info 5 0 R",
+            ),
+            (
+                "/StructTreeRoot 5 0 R",
+                "",
+                vec![
+                    (5, "<</K 6 0 R/ParentTree<</Nums[ 0[ 6 0 R]]>>/Type/StructTreeRoot>>"),
+                    (6, "<</A<</O/Layout/Placement/Block>>/K 0/P 5 0 R/Pg 3 0 R/S/P/Type/StructElem>>"),
+                ],
+                "",
+            ),
+        ] {
+            let p = with(catalog, page_extra, &more, trailer);
+            assert!(p.is_empty(), "{catalog} {page_extra}: {p:?}");
+        }
+        // A signed signature field: its signature (with the build properties of the program).
+        let mut o = page(b"0 g 72 400 50 50 re f");
+        o[0].1 = b"<</AcroForm<</Fields[ 5 0 R]/SigFlags 3>>/Pages 2 0 R /Type/Catalog>>".to_vec();
+        o[2].1 = b"<</Annots[ 5 0 R]/Contents 4 0 R /MediaBox[ 0 0 612 792]/Parent 2 0 R /Resources<<>>/Type/Page>>".to_vec();
+        o.push((
+            5,
+            b"<</FT/Sig/P 3 0 R/Rect[ 0 0 0 0]/Subtype/Widget/T(s)/Type/Annot/V 6 0 R>>".to_vec(),
+        ));
+        o.push((
+            6,
+            b"<</ByteRange[ 0 1 2 3]/Contents<00>/Filter/Adobe.PPKLite/M(D:20260101000000Z)/Prop_Build<</App<</Name/Acme/R 1>>>>/SubFilter/adbe.pkcs7.detached/Type/Sig>>".to_vec(),
+        ));
+        let p = problems(&build(&o, "", b""));
+        assert!(p.is_empty(), "{p:?}");
+        // Outside: a key of no list in each of them, and a dictionary that no role reads.
+        outside(
+            &with(
+                "/Extensions<</ADBE<</BaseVersion/1.7/ExtensionLevel 3/Acme(x)>>>>",
+                "",
+                &[],
+                "",
+            ),
+            "/ADBE",
+        );
+        outside(
+            &with(
+                "/Outlines 5 0 R",
+                "",
+                &[
+                    (5, "<</Count 1/First 6 0 R/Last 6 0 R/Type/Outlines>>"),
+                    (6, "<</Acme(x)/Parent 5 0 R/Title(Intro)>>"),
+                ],
+                "",
+            ),
+            "/Acme",
+        );
+        // A dictionary that no role reads is refused alone, and also when an equal one sits where
+        // a role reads it (here the document information): what was entered is tied to its place.
+        for trailer in ["", " /Info 5 0 R"] {
+            outside(
+                &with(
+                    "/URI<</Base(TwinText)>>",
+                    "",
+                    &[(5, "<</Base(TwinText)>>")],
+                    trailer,
+                ),
+                "no role of the profile enters",
+            );
+        }
+        // An outline item that only `/Last` names (no chain reaches it) is entered by no role.
+        outside(
+            &with(
+                "/Outlines 5 0 R",
+                "",
+                &[
+                    (5, "<</Count 1/Last 6 0 R/Type/Outlines>>"),
+                    (6, "<</Parent 5 0 R/Title(Intro)>>"),
+                ],
+                "",
+            ),
+            "no role of the profile enters",
+        );
+        outside(
+            &with("", "/PresSteps<</Acme(x)/Type/NavNode>>", &[], ""),
+            "/Acme",
+        );
+        outside(
+            &with("/URI<</Base(x)>>", "", &[], ""),
+            "no role of the profile enters",
+        );
+        outside(
+            &with(
+                "/StructTreeRoot 5 0 R",
+                "",
+                &[
+                    (5, "<</K 6 0 R/Type/StructTreeRoot>>"),
+                    (
+                        6,
+                        "<</A<</O/UserProperties/P[<</N(n)/V(x)>>]>>/K 0/P 5 0 R/S/P>>",
+                    ),
+                ],
+                "",
+            ),
+            "object 6 /A",
+        );
+    }
+
+    #[test]
     fn every_keyword_of_a_file_in_data_is_found_and_a_map_ends_with_one_eof_only() {
         let all = structure_keywords(
             b"x %%EOF 3 0 obj << /Type /Page >> trailer << /Root 1 0 R >> <</A 1>> stream\nxref\n0 1\n",
@@ -3393,6 +4144,11 @@ mod tests {
             assert!(all.contains(&want), "{want}: {all:?}");
         }
         assert!(structure_keywords(b"0 g 1 0 0 1 0 0 cm (upstream) Tj").is_empty());
+        // The word `obj` with no header that can be read: the self-check cannot place it.
+        assert!(obj_word(b"\x02G\0 0 obj\n"));
+        assert!(obj_word(b"obj"));
+        assert!(!obj_word(b"(upstream objects) Tj endobj"));
+        assert!(!obj_word(b"3 0 obj << >>"));
         // A character map with %%EOF in the middle, and the syntax of objects after it.
         let cmap = b"begincmap 1 beginbfchar <01> <0041> endbfchar endcmap\n%%EOF\n3 0 obj << >>\ntrailer << /Root 1 0 R >>\n";
         let mut objs = page(b"BT /F2 12 Tf 300 500 Td <01> Tj ET");
@@ -3447,6 +4203,34 @@ mod tests {
         assert!(jpeg_segments(&exif).is_err());
         let tail = [0xFF, 0xD8, 0xFF, 0xD9, 0x00];
         assert!(jpeg_segments(&tail).is_err());
+        let with = |seg: &[u8]| {
+            let mut j = vec![0xFF, 0xD8];
+            j.extend_from_slice(seg);
+            j.extend_from_slice(&[0xFF, 0xD9]);
+            j
+        };
+        // The bare JFIF header passes; one with a thumbnail, or longer, does not.
+        let bare = b"\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00";
+        assert!(jpeg_segments(&with(bare)).is_ok());
+        let thumb = b"\xFF\xE0\x00\x13JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x01\x01ABC";
+        assert!(jpeg_segments(&with(thumb)).is_err());
+        let declared = b"\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x01\x01";
+        assert!(jpeg_segments(&with(declared)).is_err());
+        let jfxx = b"\xFF\xE0\x00\x08JFXX\x00\x13";
+        assert!(jpeg_segments(&with(jfxx)).is_err());
+        // Adobe's header alone; an ICC profile.
+        let adobe = b"\xFF\xEE\x00\x0EAdobe\x00\x64\x00\x00\x00\x00\x01";
+        assert!(jpeg_segments(&with(adobe)).is_ok());
+        let adobe_more = b"\xFF\xEE\x00\x10Adobe\x00\x64\x00\x00\x00\x00\x01ab";
+        assert!(jpeg_segments(&with(adobe_more)).is_err());
+        assert!(jpeg_segments(&with(b"\xFF\xE2\x00\x10ICC_PROFILE\x00\x01\x01")).is_err());
+        let mut icc = b"\xFF\xE2\x00\x90ICC_PROFILE\x00\x01\x01".to_vec();
+        let mut header = vec![0u8; 128];
+        header[..4].copy_from_slice(&128u32.to_be_bytes());
+        header[36..40].copy_from_slice(b"acsp");
+        icc.extend(&header);
+        assert!(jpeg_segments(&with(&icc)).is_ok());
+        assert!(jpeg_segments(&with(b"\xFF\xE2\x00\x06MPF\x00")).is_err());
     }
     /// A JPEG of 150 bytes or so that declares `w` x `h` samples of `comps` components: one table,
     /// one-bit Huffman codes, and the scan cut short by its end (a decoder fills the rest).

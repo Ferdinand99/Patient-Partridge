@@ -67,6 +67,24 @@ export function describeError(error: AppErrorLike, fileName?: string): Described
         detail: `${file} uses a kind of protection that Patient Partridge does not support.`,
         action: "none",
       };
+    case "scrub_encrypted":
+      return {
+        title: "This PDF is encrypted",
+        detail: `Hidden data cannot be removed from ${file} while it is encrypted. Nothing was removed.`,
+        action: "none",
+      };
+    case "scrub_unreadable":
+      return {
+        title: "A part of the file could not be read",
+        detail: `A part of ${file} could not be read, so nothing was removed: hidden data is removed all at once or not at all.`,
+        action: "none",
+      };
+    case "scrub_unchecked":
+      return {
+        title: "The result could not be checked",
+        detail: `${file} holds something of a kind that the check before saving does not read (an image, an annotation or a structure), so nothing was removed. Making the pages flat takes such parts out.`,
+        action: "none",
+      };
     case "engine_stopped":
       return {
         title: "The PDF engine stopped",

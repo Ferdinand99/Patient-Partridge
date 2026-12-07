@@ -604,6 +604,25 @@ impl EnginePool {
         client.self_check(doc, spec)
     }
 
+    /// What a document holds of each place of a scrub (see `EngineClient::scrub_survey`).
+    pub fn scrub_survey(
+        &self,
+        handle: u64,
+    ) -> Result<partridge_protocol::ScrubReport, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.scrub_survey(doc)
+    }
+
+    /// Takes the places of `set` out of a document (see `EngineClient::scrub`).
+    pub fn scrub(
+        &self,
+        handle: u64,
+        set: partridge_protocol::ScrubSet,
+    ) -> Result<partridge_protocol::ScrubReport, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.scrub(doc, set)
+    }
+
     /// The scripts the engine of a document had no font for when PDFium asked.
     pub fn font_report(&self, handle: u64) -> Result<Vec<FontScript>, ClientError> {
         let (client, doc) = self.entry(handle)?;

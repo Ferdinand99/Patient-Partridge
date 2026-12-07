@@ -108,7 +108,7 @@ fn no_probe_of_the_review_is_called_clean() {
             .find(|c| c.name == format!("{name}.objstm"))
             .unwrap_or_else(|| panic!("{name}"));
         let spec = CheckSpec {
-            scrub: ScrubSet::ALL,
+            scrub: ScrubSet::SCRUBBED,
             ..CheckSpec::default()
         };
         report(
@@ -124,7 +124,7 @@ fn no_probe_of_the_review_is_called_clean() {
             .find(|c| c.name == format!("{name}.compressed"))
             .unwrap();
         let spec = CheckSpec {
-            scrub: ScrubSet::ALL,
+            scrub: ScrubSet::SCRUBBED,
             ..CheckSpec::default()
         };
         report(

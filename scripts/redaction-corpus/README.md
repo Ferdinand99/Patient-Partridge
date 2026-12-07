@@ -76,6 +76,17 @@ The chain runs in a mode (`redact_batch --mode`), which `run.txt` names:
   every hiding place but those must still hold its secret, and the verifier must find it where it
   is. This is the one run that shows that the verifier sees each hiding place, so CI keeps it for
   good.
+- **scrub**: the chain removes the hidden data of each file before the save (`Redact(Scrub)` with the
+  places of the verifier's `scrubbed` and the defaults of the dialog, see
+  [docs/redaction.md](../../docs/redaction.md)) and saves it the way the app saves it then, through
+  the self-check of the save (`save_as_checked`). The spec is the scrub (`scrubbed`, which also
+  forbids `/Dests`, `/PageLabels` and `/Threads`, and `scrubbed_places` with multimedia, checked by
+  what each dictionary is) and the needles of the document data (metadata, bookmarks, attachments:
+  `Marks::scrub_marks`); text, field values,
+  images and regions are left to the redaction of pages. So every file the engine scrubs must be
+  clean (exit 0, inside the canonical profile, nothing of the scrub left, and no other reader finds
+  a text of the spec), and a file it refuses (encrypted, or holding what the check cannot read) is
+  `refuse`. The column `scrub` of the manifest says which.
 - **redact**: the chain sends the marks to the engine before the save. The step that adds the
   redaction request to the engine (step 7) makes this mode work and adds a second run per system
   in CI, next to the passthrough run; the check judges each folder by the mode in its `run.txt`.
@@ -88,7 +99,7 @@ The chain runs in a mode (`redact_batch --mode`), which `run.txt` names:
 | `clean` | the verifier gives exit 1 or 2, a reader other than the verifier still finds a text of the spec, a reader fails, or the chain did not save the file | |
 | `leak` | the verifier gives exit 0 (a clean verdict on a file that still holds its secret), or exit 1 without the findings that the column `finding` names | exit 2, with the reason the verifier gives |
 | `gone` | the verifier gives exit 1, another reader still finds the text, or a reader fails | exit 2 |
-| `outside` | the verifier gives exit 1 or exit 0, another reader finds a text of the spec, the verifier reports a problem that the case does not name (`problem:` in the column `finding`), or a named problem is missing | exit 2 with only the named problems: the file holds what the canonical profile leaves out (own-features in passthrough, a requirement of the scrub), or what the verifier cannot draw (page-giant: a page too large to render) or follow (image-in-pattern: an image drawn through a tiling pattern), where failing closed is right |
+| `outside` | the verifier gives exit 1 or exit 0, another reader finds a text of the spec, the verifier reports a problem that the case does not name (`problem:` in the column `finding`, `scrub-problem:` for the mode scrub), or a named problem is missing | exit 2 with only the named problems: the file holds what the canonical profile leaves out (own-features in passthrough, a requirement of the scrub), or what the verifier cannot draw (page-giant: a page too large to render) or follow (image-in-pattern: an image drawn through a tiling pattern), where failing closed is right |
 | `refuse` | the chain saved the file | |
 
 The column `finding` pins what the verifier must report while a case leaks: each needle of the
@@ -150,9 +161,12 @@ the engine (`crates/engine/tests/selfcheck_probes.rs`, `selfcheck_rereview_probe
 tests of the self-check), and the canonical profile keeps every such file from being called
 clean.
 
-CI runs the chain in passthrough on every system and asks the check for that run
-(`--require-mode passthrough`): a folder of each system in that mode must be there, or the run
-fails before anything is checked. `proofs.sh` checks that CI does both.
+CI runs the chain in passthrough and in scrub on every system, each into a folder of its own
+(`redaction-outputs-<system>/<mode>`), and asks the check for both runs (`--require-mode
+passthrough --require-mode scrub`): a folder of each system in each mode must be there, or the run
+fails before anything is checked. `proofs.sh` checks that CI does both, and on a copy of the scrub
+folder that a file that still holds what the scrub removes, and a refusal where a saved file is
+wanted, fail the run.
 
 When the redaction engine can redact, the `redact` run holds the outputs to the `redact` column
 and saves through the self-check of the save itself (`save_as_checked`), which refuses a file it
@@ -163,21 +177,24 @@ nothing redacted to compare.
 
 ## Running it
 
-In CI, Linux, Windows and macOS each run the chain and keep their outputs as artifacts
-(`redaction-outputs-<system>`); the Linux job checks all three in the image and uploads the table
+In CI, Linux, Windows and macOS each run the chain in both modes and keep their outputs as
+artifacts (`redaction-outputs-<system>`, a folder per mode); the Linux job checks all six in the
+image and uploads the table
 and the reports of every file (`redaction-check`). To run it yourself, on Linux or in a container
 of `tools/redaction-verify/Dockerfile`:
 
 ```sh
 node scripts/fetch-pdfium.mjs
 cargo build -p partridge-engine
-cargo run -p partridge-engine-client --example redact_batch -- --mode passthrough \
-  --engine target/debug/partridge-engine --pdfium-dir vendor/pdfium/linux-x64 --out /tmp/redaction
+for mode in passthrough scrub; do
+  cargo run -p partridge-engine-client --example redact_batch -- --mode $mode \
+    --engine target/debug/partridge-engine --pdfium-dir vendor/pdfium/linux-x64 --out /tmp/redaction/$mode
+done
 (cd tools/redaction-verify && cargo build --release --locked)
 export VERIFIER_PDFIUM_DIR=$PWD/vendor/pdfium/linux-x64
 export REDACTION_VERIFY=$PWD/tools/redaction-verify/target/release/redaction-verify
-python3 scripts/redaction-corpus/check.py --table /tmp/redaction/table.md /tmp/redaction
-scripts/redaction-corpus/proofs.sh /tmp/redaction
+python3 scripts/redaction-corpus/check.py --table /tmp/redaction/table.md /tmp/redaction/passthrough /tmp/redaction/scrub
+scripts/redaction-corpus/proofs.sh /tmp/redaction/passthrough /tmp/redaction/scrub
 ```
 
 A folder made this way is named `redaction`, not `redaction-outputs-<system>`, so the check of the

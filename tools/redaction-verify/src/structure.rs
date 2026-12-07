@@ -7,6 +7,9 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 
+use partridge_pdftext::classify::{self, DictView};
+use partridge_pdftext::form;
+use partridge_pdftext::pdfobj::Obj;
 use serde_json::{Map, Value};
 
 use crate::layers::{push, Ctx};
@@ -54,9 +57,12 @@ pub fn run(ctx: &Ctx, rep: &mut Report) -> Result<()> {
             .push("structure: the qpdf JSON has no objects".into());
         return Ok(());
     };
+    let doc = form_doc(objects);
+    let tree = form::Form::read(&doc);
     let mut w = Walk {
         ctx,
         objects,
+        form_nodes: tree.numbers().collect(),
         metadata: BTreeSet::new(),
         rich: BTreeSet::new(),
         hits: Vec::new(),
@@ -77,6 +83,7 @@ pub fn run(ctx: &Ctx, rep: &mut Report) -> Result<()> {
             w.walk(v, &label);
         }
     }
+    form_places(ctx, objects, &mut w.hits);
     let metadata = std::mem::take(&mut w.metadata);
     let rich = std::mem::take(&mut w.rich);
     rep.hits.append(&mut w.hits);
@@ -92,11 +99,191 @@ pub fn run(ctx: &Ctx, rep: &mut Report) -> Result<()> {
 struct Walk<'a> {
     ctx: &'a Ctx<'a>,
     objects: &'a Map<String, Value>,
+    /// The nodes of the field tree (see `partridge_pdftext::form`): their values are those of
+    /// fields wherever they sit.
+    form_nodes: BTreeSet<u32>,
     /// Object numbers that a `/Metadata` entry points to.
     metadata: BTreeSet<String>,
     /// Streams that are the value of `/RC`, `/RV` or `/DS`.
     rich: BTreeSet<String>,
     hits: Vec<Hit>,
+}
+
+/// A dictionary of qpdf's JSON as the shared classifier reads it: keys `/Name`, name values
+/// `/Name`.
+struct Json<'a>(&'a Map<String, Value>);
+
+impl DictView for Json<'_> {
+    fn name_of(&self, key: &str) -> Option<&[u8]> {
+        self.0
+            .get(&format!("/{key}"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.strip_prefix('/'))
+            .map(str::as_bytes)
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.0.get(&format!("/{key}")).is_some_and(|v| !v.is_null())
+    }
+}
+
+/// A value of qpdf's JSON as a value of the shared reader (names `/N`, references `5 0 R`,
+/// strings `u:` or `b:`).
+fn to_obj(v: &Value, depth: usize) -> Obj {
+    if depth > 64 {
+        return Obj::Null;
+    }
+    match v {
+        Value::Null => Obj::Null,
+        Value::Bool(b) => Obj::Bool(*b),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Obj::Int(i),
+            None => Obj::Real(n.as_f64().unwrap_or(0.0)),
+        },
+        Value::String(s) => {
+            if let Some(name) = s.strip_prefix('/') {
+                Obj::Name(name.to_owned())
+            } else if let Some(n) = reference(s)
+                .and_then(|r| r.split(' ').next())
+                .and_then(|n| n.parse().ok())
+            {
+                Obj::Ref(n)
+            } else {
+                Obj::Str(s.as_bytes().to_vec())
+            }
+        }
+        Value::Array(a) => Obj::Array(a.iter().map(|x| to_obj(x, depth + 1)).collect()),
+        Value::Object(m) => Obj::Dict(
+            m.iter()
+                .map(|(k, x)| (k.trim_start_matches('/').to_owned(), to_obj(x, depth + 1)))
+                .collect(),
+        ),
+    }
+}
+
+/// The places "form" and "signatures" read as the field tree, with the reader the engine's scrub
+/// and self-check share (see `partridge_pdftext::form`): a dictionary is a node of the tree by
+/// where it sits as well as by its keys, and a signature when any reading of the tree makes it
+/// one.
+fn form_places(ctx: &Ctx, objects: &Map<String, Value>, hits: &mut Vec<Hit>) {
+    let wanted = |p: &str| ctx.spec.scrubbed_places.iter().any(|x| x == p);
+    if !wanted("form") && !wanted("signatures") {
+        return;
+    }
+    let doc = form_doc(objects);
+    let tree = form::Form::read(&doc);
+    let mut numbers: Vec<u32> = tree.numbers().collect();
+    numbers.sort_unstable();
+    form_hits(&tree, numbers, hits, &wanted);
+}
+
+/// The objects of qpdf's JSON as the shared reader of the form reads them.
+fn form_doc(objects: &Map<String, Value>) -> form::Objects {
+    let mut doc = form::Objects::default();
+    for (key, entry) in objects {
+        if key == "trailer" {
+            if let Some(Obj::Ref(n)) = entry
+                .get("value")
+                .map(|v| to_obj(v, 0))
+                .and_then(|t| t.get("Root").cloned())
+            {
+                doc.catalogs.push(n);
+            }
+            continue;
+        }
+        let Some(n) = key
+            .strip_prefix("obj:")
+            .and_then(|id| id.split(' ').next())
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let v = entry
+            .get("value")
+            .or_else(|| entry.get("stream").and_then(|s| s.get("dict")));
+        if let Some(v) = v {
+            doc.objs.insert(n, to_obj(v, 0));
+        }
+    }
+    doc
+}
+
+fn form_hits(
+    tree: &form::Form,
+    numbers: Vec<u32>,
+    hits: &mut Vec<Hit>,
+    wanted: &dyn Fn(&str) -> bool,
+) {
+    for n in numbers {
+        let Some(node) = tree.node(n) else { continue };
+        for (place, hit) in [("form", true), ("signatures", node.is_signature())] {
+            if hit && wanted(place) {
+                hits.push(Hit {
+                    layer: Layer::Structure,
+                    subject: Subject::Rule(format!(
+                        "the scrubbed place {place} holds object {n}, a node of the field tree"
+                    )),
+                    offset: None,
+                    location: format!("object {n}"),
+                    form: None,
+                });
+            }
+        }
+    }
+    if !tree.complete() && (wanted("form") || wanted("signatures")) {
+        hits.push(Hit {
+            layer: Layer::Structure,
+            subject: Subject::Rule("the field tree is too large to read whole".to_owned()),
+            offset: None,
+            location: "the form".to_owned(),
+            form: None,
+        });
+    }
+}
+
+/// The places of the scrub (see [`crate::SCRUB_PLACES`]) that a dictionary is, or that its key
+/// `key` belongs to.
+fn scrub_places(m: &Map<String, Value>, key: Option<&str>) -> Vec<&'static str> {
+    let d = Json(m);
+    let sub = classify::annotation_subtype(&d);
+    let annot = sub.is_some();
+    let widget = sub == Some("Widget");
+    let mut out = Vec::new();
+    match key {
+        None => {
+            match sub {
+                Some("Popup") => out.push("popups"),
+                Some("FreeText") => out.push("annot_contents"),
+                Some("Sound" | "Movie" | "Screen" | "RichMedia" | "3D") => out.push("media"),
+                _ => {}
+            }
+            if classify::is_field(&d) {
+                out.push("form");
+            }
+            if d.name_of("FT") == Some(b"Sig") {
+                out.push("signatures");
+            }
+            match classify::action_type(&d) {
+                Some("Sound" | "Movie" | "Rendition" | "GoTo3DView" | "RichMediaExecute") => {
+                    out.push("media")
+                }
+                Some(a) if classify::FIELD_ACTIONS.contains(&a) => out.push("form"),
+                _ => {}
+            }
+        }
+        Some(k) => out.extend(match k {
+            "/T" | "/CreationDate" if annot && !widget => Some("annot_authors"),
+            "/M" if annot => Some("annot_authors"),
+            "/Contents" if annot => Some("annot_contents"),
+            "/Subj" | "/RC" if annot && !widget => Some("annot_contents"),
+            "/Popup" if annot => Some("popups"),
+            "/AcroForm" => Some("form"),
+            "/SigFlags" => Some("signatures"),
+            "/3DD" | "/3DA" | "/RichMediaContent" | "/RichMediaSettings" => Some("media"),
+            _ => None,
+        }),
+    }
+    out
 }
 
 /// `5 0 R` as a string value of the JSON.
@@ -114,12 +301,47 @@ impl Walk<'_> {
     fn walk(&mut self, v: &Value, path: &str) {
         match v {
             Value::Object(m) => {
-                let is_field = m.contains_key("/FT")
+                let node = path
+                    .strip_prefix("object ")
+                    .and_then(|id| id.split(' ').next())
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| self.form_nodes.contains(&n));
+                let is_field = node
+                    || classify::is_field(&Json(m))
+                    || m.contains_key("/FT")
                     || m.get("/Subtype").and_then(Value::as_str) == Some("u:/Widget")
                     || m.get("/Subtype").and_then(Value::as_str) == Some("/Widget")
                     || (m.contains_key("/T") && m.contains_key("/Parent"));
+                for place in scrub_places(m, None) {
+                    if self.ctx.spec.scrubbed_places.iter().any(|p| p == place) {
+                        self.hits.push(Hit {
+                            layer: Layer::Structure,
+                            subject: Subject::Rule(format!(
+                                "the scrubbed place {place} holds this dictionary"
+                            )),
+                            offset: None,
+                            location: path.to_owned(),
+                            form: None,
+                        });
+                    }
+                }
                 for (k, val) in m {
                     let here = format!("{path} {k}");
+                    for place in scrub_places(m, Some(k.as_str())) {
+                        if self.ctx.spec.scrubbed_places.iter().any(|p| p == place)
+                            && !self.is_empty(val, 0)
+                        {
+                            self.hits.push(Hit {
+                                layer: Layer::Structure,
+                                subject: Subject::Rule(format!(
+                                    "{k} of the scrubbed place {place} is present and not empty"
+                                )),
+                                offset: None,
+                                location: here.clone(),
+                                form: None,
+                            });
+                        }
+                    }
                     if let Some(n) = k.strip_prefix("n:/") {
                         self.name_bytes(n, &format!("{here} (key)"));
                     } else {

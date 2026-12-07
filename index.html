@@ -290,6 +290,9 @@
             <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
           </button>
         </div>
+        <div class="calm-line" id="scrub-line" role="status" hidden>
+          <p class="muted" id="scrub-text"></p>
+        </div>
         <div class="calm-line" id="protection-line" role="status" hidden>
           <p class="muted" id="protection-text"></p>
           <button class="btn btn-plain" id="protection-dismiss" type="button">Dismiss</button>
@@ -366,6 +369,10 @@
         <button class="menu-item" id="sign-button" type="button" role="menuitem" disabled hidden>
           <svg class="icon" aria-hidden="true"><use href="#i-seal"></use></svg>
           <span>Sign with a certificate…</span>
+        </button>
+        <button class="menu-item" id="scrub-button" type="button" role="menuitem" disabled hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-trash"></use></svg>
+          <span>Remove hidden data…</span>
         </button>
         <button class="menu-item" id="check-updates" type="button" role="menuitem">
           <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>

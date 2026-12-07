@@ -11,12 +11,15 @@
 
 pub mod canon;
 pub mod carve;
+pub mod classify;
 pub mod content;
 pub mod find;
 pub mod fold;
 pub mod fonts;
+pub mod form;
 pub mod ops;
 pub mod pdfobj;
 pub mod roles;
+pub mod shapes;
 pub mod strings;
 pub mod textdec;

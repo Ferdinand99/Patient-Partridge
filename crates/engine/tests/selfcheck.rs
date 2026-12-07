@@ -308,7 +308,7 @@ fn a_needle_never_comes_back_out() {
     ];
     let spec = || CheckSpec {
         needles: vec![Needle::text(NeedleKind::Text, secret)],
-        scrub: ScrubSet::ALL,
+        scrub: ScrubSet::SCRUBBED,
         ..CheckSpec::default()
     };
     let c = case("doc-info.plain");

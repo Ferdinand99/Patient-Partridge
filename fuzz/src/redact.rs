@@ -4,8 +4,8 @@
 use arbitrary::{Result, Unstructured};
 use partridge_protocol::{
     CheckRegion, CheckSpec, Finding, Needle, NeedleKind, Place, RedactRequest, RedactResponse,
-    ScrubSet, Unchecked, Verdict, IMAGE_HASH_LEN, MAX_CHECK_REGIONS, MAX_FINDINGS, MAX_NEEDLES,
-    MAX_NEEDLE_LEN,
+    ScrubReport, ScrubSet, Unchecked, Verdict, IMAGE_HASH_LEN, MAX_CHECK_REGIONS, MAX_FINDINGS,
+    MAX_NEEDLES, MAX_NEEDLE_LEN, MAX_REPORT_PAGES,
 };
 
 use crate::chance;
@@ -83,11 +83,44 @@ pub fn arb_check_spec(u: &mut Unstructured) -> Result<CheckSpec> {
     Ok(spec)
 }
 
+pub fn arb_scrub_set(u: &mut Unstructured) -> Result<ScrubSet> {
+    Ok(ScrubSet::from_bits(u.arbitrary::<u32>()? & ScrubSet::ALL.bits()).unwrap_or(ScrubSet::NONE))
+}
+
 pub fn arb_redact_request(u: &mut Unstructured) -> Result<RedactRequest> {
-    Ok(RedactRequest::Check {
-        doc: u.arbitrary()?,
-        spec: arb_check_spec(u)?,
+    Ok(match u.int_in_range(0..=2u8)? {
+        0 => RedactRequest::Check {
+            doc: u.arbitrary()?,
+            spec: arb_check_spec(u)?,
+        },
+        1 => RedactRequest::Survey {
+            doc: u.arbitrary()?,
+        },
+        _ => RedactRequest::Scrub {
+            doc: u.arbitrary()?,
+            set: arb_scrub_set(u)?,
+        },
     })
+}
+
+/// A report in the shape the protocol carries: places in order, each once, each with something;
+/// now and then the most pages.
+pub fn arb_scrub_report(u: &mut Unstructured) -> Result<ScrubReport> {
+    let mut report = ScrubReport::default();
+    for place in ScrubSet::PLACES {
+        if u.arbitrary()? {
+            report.add(place, u.int_in_range(1..=u32::MAX)?);
+        }
+    }
+    report.hidden_layers = u.arbitrary()?;
+    let pages = if chance(u, 20)? {
+        MAX_REPORT_PAGES
+    } else {
+        u.int_in_range(0..=4usize)?
+    };
+    report.hidden_pages = (0..pages).map(|_| u.arbitrary()).collect::<Result<_>>()?;
+    report.hidden_pages_total = u.int_in_range(pages as u32..=u32::MAX)?;
+    Ok(report)
 }
 
 pub fn arb_verdict(u: &mut Unstructured) -> Result<Verdict> {
@@ -118,7 +151,40 @@ pub fn arb_verdict(u: &mut Unstructured) -> Result<Verdict> {
 }
 
 pub fn arb_redact_response(u: &mut Unstructured) -> Result<RedactResponse> {
-    Ok(RedactResponse::Checked(arb_verdict(u)?))
+    Ok(match u.int_in_range(0..=2u8)? {
+        0 => RedactResponse::Checked(arb_verdict(u)?),
+        1 => RedactResponse::Surveyed(arb_scrub_report(u)?),
+        _ => RedactResponse::Scrubbed(arb_scrub_report(u)?),
+    })
+}
+
+fn check_report_caps(report: &ScrubReport) {
+    assert!(
+        report.counts.len() <= ScrubSet::PLACES.len(),
+        "{} places",
+        report.counts.len()
+    );
+    assert!(
+        report
+            .counts
+            .windows(2)
+            .all(|w| w[0].0.bits() < w[1].0.bits()),
+        "places out of order or twice"
+    );
+    assert!(
+        report
+            .counts
+            .iter()
+            .all(|(p, c)| p.name().is_some() && *c > 0),
+        "a place that is none, or a count of nothing"
+    );
+    assert!(
+        report.hidden_pages.len() <= MAX_REPORT_PAGES
+            && report.hidden_pages.len() as u64 <= u64::from(report.hidden_pages_total),
+        "{} pages of {}",
+        report.hidden_pages.len(),
+        report.hidden_pages_total
+    );
 }
 
 /// Panics when a request is outside the caps.
@@ -153,6 +219,12 @@ pub fn check_redact_request_caps(request: &RedactRequest) {
                 "an unknown part of the scrub"
             );
         }
+        RedactRequest::Survey { .. } => {}
+        RedactRequest::Scrub { set, .. } => assert_eq!(
+            ScrubSet::from_bits(set.bits()),
+            Some(*set),
+            "an unknown part of the scrub"
+        ),
     }
 }
 
@@ -172,6 +244,9 @@ pub fn check_redact_response_caps(response: &RedactResponse) {
             );
         }
         RedactResponse::Checked(_) => {}
+        RedactResponse::Surveyed(report) | RedactResponse::Scrubbed(report) => {
+            check_report_caps(report)
+        }
     }
 }
 

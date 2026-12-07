@@ -2,7 +2,8 @@
 // Anything that touches the outside world (the engine, the file dialog, the window title, the
 // storage) comes in through `AppDeps`, so tests can run the whole flow with fakes.
 
-import type { CertSignApi, OpenedDocument, OutlineEntry, SavedFile, SavedPosition } from "../lib/api";
+import type { CertSignApi, OpenedDocument, OutlineEntry, SavedFile, SavedPosition, ScrubApi } from "../lib/api";
+import { askScrub, scrubSummary, STAYS_ACTIVE } from "./scrubdialog";
 import { CERT_WORDS, type SignedFile } from "../lib/certsign";
 import type { SignaturesInfo, StaleReason } from "../lib/signatures";
 import { PALETTE, PEN_WIDTHS, type Annotation, type Tool } from "../lib/annotations";
@@ -103,7 +104,8 @@ export interface AppDeps {
     quitApp(): Promise<void>;
     stayOpen(): Promise<void>;
   } & Partial<AnnotatorApi> &
-    Partial<CertSignApi> & {
+    Partial<CertSignApi> &
+    Partial<ScrubApi> & {
       /** The annotations of a page. Without it, and without the other annotation calls, the annotation bar is off. */
       listAnnotations?(doc: number, page: number): Promise<Annotation[]>;
     };
@@ -193,6 +195,12 @@ interface Tab {
    * until the file is opened again, because any change would break the signature.
    */
   signedHere: boolean;
+  /**
+   * True once hidden data was removed from the document: until it is closed every save removes the
+   * same kinds again (the engine and the check of the save hold them), which a line under the
+   * toolbar says.
+   */
+  scrubbed: boolean;
 }
 
 /**
@@ -657,6 +665,10 @@ export class App {
       this.menu.close();
       void this.signWithCertificate();
     });
+    byId(this.root, "scrub-button").addEventListener("click", () => {
+      this.menu.close();
+      void this.removeHiddenData();
+    });
     this.zoomIn.addEventListener("click", () => this.active?.view.stepZoom(1));
     this.zoomOut.addEventListener("click", () => this.active?.view.stepZoom(-1));
     this.zoomSelect.addEventListener("change", () => this.onZoomSelect());
@@ -1084,6 +1096,7 @@ export class App {
       fontsTold: false,
       pinAsked: false,
       signedHere: false,
+      scrubbed: false,
     };
     tab.view = new DocumentView(
       { doc: opened.doc, pages: opened.pages },
@@ -2334,11 +2347,13 @@ export class App {
     if (!active) {
       this.pageInput.value = "";
       this.pageTotal.textContent = "";
+      this.syncScrubLine();
       this.drawTitle();
       this.buildZoomOptions(null);
       return;
     }
     this.pageTotal.textContent = `/ ${active.view.pageCount}`;
+    this.syncScrubLine();
     this.drawTitle();
     this.showZoom(active.view.zoomValue, active.view.zoomMode);
     this.showCurrentPage();
@@ -2383,6 +2398,84 @@ export class App {
     const signButton = byId<HTMLButtonElement>(this.root, "sign-button");
     signButton.hidden = !(api.signPickCertificate && api.signLoadCertificate && api.signDocument);
     signButton.disabled = !active || active.view.pageCount === 0 || this.signOpen;
+    const scrubButton = byId<HTMLButtonElement>(this.root, "scrub-button");
+    scrubButton.hidden = !(api.scrubSurvey && api.scrubApply);
+    scrubButton.disabled = !active || active.view.pageCount === 0 || this.scrubOpen || active.signedHere;
+  }
+
+  private scrubOpen = false;
+
+  /** The line under the toolbar that says that hidden-data removal stays active for the document in front. */
+  private syncScrubLine(): void {
+    const line = this.root.getElementById("scrub-line");
+    if (!line) return;
+    const on = this.active?.scrubbed ?? false;
+    line.hidden = !on;
+    const text = this.root.getElementById("scrub-text");
+    const words = `Hidden data was removed from this document. ${STAYS_ACTIVE}`;
+    // Set only when it changes: the line is a live region, and a screen reader reads it again at
+    // every change (not at every switch of tabs).
+    if (text && on && text.textContent !== words) text.textContent = words;
+  }
+
+  /**
+   * Removes hidden data from the document in front ("Fjern skjulte data"): the engine counts what
+   * the document holds, the person ticks what goes, and the engine takes it out in one rewrite of
+   * the document. The steps back before it are gone (they would bring the data back), the document
+   * counts as changed, and every save of it is checked against what was removed (in the app
+   * process). Changes under way are made first, as before a page tool.
+   */
+  async removeHiddenData(): Promise<void> {
+    const tab = this.active;
+    const api = this.deps.api;
+    if (!tab || tab.view.pageCount === 0 || this.scrubOpen || tab.signedHere) return;
+    if (!api.scrubSurvey || !api.scrubApply) return;
+    this.scrubOpen = true;
+    this.syncSaveButtons();
+    try {
+      if (!(await this.settleBeforePages(tab.doc))) return;
+      let survey;
+      try {
+        survey = await api.scrubSurvey(tab.doc);
+      } catch (e) {
+        const text = describeError(toAppError(e), tab.name);
+        await showNotice(this.noticeLayer, {
+          title: "Hidden data could not be counted",
+          detail: `${text.title}. ${text.detail}`,
+          buttons: [{ id: "ok", label: "OK", primary: true }],
+        });
+        return;
+      }
+      const places = await askScrub({ layer: this.noticeLayer, name: tab.name, survey });
+      if (!places) return;
+      let report;
+      try {
+        report = await api.scrubApply(tab.doc, places);
+      } catch (e) {
+        const text = describeError(toAppError(e), tab.name);
+        await showNotice(this.noticeLayer, {
+          title: text.title,
+          detail: text.detail,
+          buttons: [{ id: "ok", label: "OK", primary: true }],
+        });
+        return;
+      }
+      // The engine loaded the document anew: a step back would bring the data back.
+      tab.history.reset();
+      tab.history.markUnsaved();
+      tab.scrubbed = true;
+      this.syncScrubLine();
+      this.applyPages(tab.doc, tab.sidebarDoc.pages);
+      this.announce(scrubSummary(report));
+      await showNotice(this.noticeLayer, {
+        title: "Hidden data removed",
+        detail: scrubSummary(report),
+        buttons: [{ id: "ok", label: "OK", primary: true }],
+      });
+    } finally {
+      this.scrubOpen = false;
+      this.syncSaveButtons();
+    }
   }
 
   private signOpen = false;

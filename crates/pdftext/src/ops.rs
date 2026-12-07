@@ -130,7 +130,7 @@ fn fits(k: K, a: &Operand) -> bool {
         (Text, Operand::Array(items)) => items
             .iter()
             .all(|x| matches!(x, Operand::Str(_)) || matches!(x, Operand::Num(v) if v.is_finite())),
-        (NameOrDict, Operand::Name(_) | Operand::Other) => true,
+        (NameOrDict, Operand::Name(_) | Operand::Dict(_)) => true,
         _ => false,
     }
 }

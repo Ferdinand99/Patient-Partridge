@@ -16,7 +16,7 @@ use partridge_pdftext::carve as pcarve;
 use partridge_pdftext::fold as pfold;
 use partridge_pdftext::fold::{could_match, strip_markup, Segment};
 use partridge_pdftext::strings as pstrings;
-use partridge_pdftext::{content, fonts, pdfobj, roles, textdec};
+use partridge_pdftext::{classify, content, fonts, form, pdfobj, roles, textdec};
 use partridge_protocol::{CheckSpec, Place, ScrubSet, Unchecked};
 
 use super::bytes::{
@@ -170,6 +170,7 @@ pub(crate) fn read(
     for object in &carving.objects {
         reader.object(file, object, 0);
     }
+    form_rules(&mut reader, &all_trailers);
     for t in &all_trailers {
         if spec.scrub.contains(ScrubSet::INFO)
             && t.get(b"Info").is_some_and(|v| !reader.is_empty(v))
@@ -695,28 +696,277 @@ const SCRUB_KEYS: [(&[u8], ScrubSet); 15] = [
 /// references undone too.
 const MARKUP_KEYS: [&[u8]; 3] = [b"RC", b"RV", b"DS"];
 
-/// A dictionary of a form field or of a widget: a field type, a parent, the subtype of a widget, or
-/// a name with kids or a value (a field and its widget merged at the top of the form).
-fn is_field(dict: &Dict) -> bool {
-    dict.get(b"FT").is_some()
-        || dict.get(b"Parent").is_some()
-        || dict.is_name(b"Subtype", b"Widget")
-        || (dict.get(b"T").is_some()
-            && (dict.get(b"Kids").is_some()
-                || dict.get(b"V").is_some()
-                || dict.get(b"DV").is_some()))
+impl classify::DictView for Dict {
+    fn name_of(&self, key: &str) -> Option<&[u8]> {
+        match self.get(key.as_bytes()) {
+            Some(Obj::Name(n)) => Some(n),
+            _ => None,
+        }
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.get(key.as_bytes()).is_some_and(|v| *v != Obj::Null)
+    }
 }
 
-/// The scrub that a dictionary itself is a place of: an action that launches a program or runs a
-/// script, an attachment (a file attachment annotation, an embedded file).
-fn scrubbed_kind(dict: &Dict) -> Option<ScrubSet> {
-    if dict.is_name(b"S", b"Launch") || dict.is_name(b"S", b"JavaScript") {
-        return Some(ScrubSet::SCRIPTS);
+/// A dictionary of a form field or of a widget, as the scrub reads it (shared code).
+fn is_field(dict: &Dict) -> bool {
+    classify::is_field(dict)
+}
+
+/// A dictionary of an annotation, as the scrub reads it (shared code).
+fn is_annotation(dict: &Dict) -> bool {
+    classify::is_annotation(dict)
+}
+
+/// The scrubs that a dictionary itself is a place of: an action that launches a program, runs a
+/// script, plays media or follows a thread; an attachment (a file attachment annotation, an
+/// embedded file); a pop-up, a widget of the form, a multimedia annotation.
+fn scrubbed_kinds(dict: &Dict) -> Vec<ScrubSet> {
+    let mut out = Vec::new();
+    let s = |v: &str| classify::action_type(dict) == Some(v) || dict.is_name(b"S", v.as_bytes());
+    if s("Launch") || s("JavaScript") {
+        out.push(ScrubSet::SCRIPTS);
+    }
+    if s("Rendition") || s("Movie") || s("Sound") || s("GoTo3DView") || s("RichMediaExecute") {
+        out.push(ScrubSet::MEDIA);
+    }
+    if s("Thread") {
+        out.push(ScrubSet::THREADS);
+    }
+    // An action that names form fields goes with the whole form.
+    if classify::action_type(dict).is_some_and(|a| classify::FIELD_ACTIONS.contains(&a)) {
+        out.push(ScrubSet::FORM);
     }
     if dict.is_name(b"Subtype", b"FileAttachment") || dict.is_name(b"Type", b"EmbeddedFile") {
-        return Some(ScrubSet::ATTACHMENTS);
+        out.push(ScrubSet::ATTACHMENTS);
     }
-    None
+    if is_annotation(dict) {
+        let sub = |v: &[u8]| dict.is_name(b"Subtype", v);
+        if sub(b"Popup") {
+            out.push(ScrubSet::POPUPS);
+        }
+        if sub(b"Widget") {
+            out.push(ScrubSet::FORM);
+        }
+        if sub(b"Screen") || sub(b"Movie") || sub(b"Sound") || sub(b"RichMedia") || sub(b"3D") {
+            out.push(ScrubSet::MEDIA);
+        }
+        // A free text comment draws the text of the comment.
+        if sub(b"FreeText") {
+            out.push(ScrubSet::ANNOT_CONTENTS);
+        }
+    }
+    if dict.is_name(b"FT", b"Sig") {
+        out.push(ScrubSet::SIGNATURES);
+    }
+    out
+}
+
+/// The part of the scrub that the entry `key` of `dict` belongs to, for the places that depend on
+/// what the dictionary is (protocol 15): the author and text of an annotation (not of a form
+/// field, whose `/T` is its name), its pop-up, the threads of a page.
+fn scrubbed_entry(dict: &Dict, key: &[u8]) -> Option<ScrubSet> {
+    let annot = is_annotation(dict);
+    let widget = annot && dict.is_name(b"Subtype", b"Widget");
+    Some(match key {
+        b"Dests" => ScrubSet::DESTINATIONS,
+        b"PageLabels" => ScrubSet::PAGE_LABELS,
+        b"Threads" => ScrubSet::THREADS,
+        b"B" if dict.is_name(b"Type", b"Page") => ScrubSet::THREADS,
+        b"T" | b"CreationDate" if annot && !widget => ScrubSet::ANNOT_AUTHORS,
+        b"M" if annot => ScrubSet::ANNOT_AUTHORS,
+        b"Contents" if annot => ScrubSet::ANNOT_CONTENTS,
+        // The rich text of a comment is its text.
+        b"RC" if annot && !widget => ScrubSet::ANNOT_CONTENTS,
+        // Who made a layer, and the names of the people it is for.
+        b"User" | b"CreatorInfo" => ScrubSet::PIECE_INFO,
+        b"Subj" if annot && !widget => ScrubSet::ANNOT_CONTENTS,
+        b"Popup" if annot => ScrubSet::POPUPS,
+        b"AcroForm" => ScrubSet::FORM,
+        b"SigFlags" => ScrubSet::SIGNATURES,
+        b"3DD" | b"3DA" | b"RichMediaContent" | b"RichMediaSettings" => ScrubSet::MEDIA,
+        _ => return None,
+    })
+}
+
+/// The objects of the file (every copy of each, from every revision) as the shared reading of
+/// the form sees them.
+struct IndexGraph<'a> {
+    index: &'a Index,
+    trailers: &'a [&'a Dict],
+}
+
+impl IndexGraph<'_> {
+    fn refs_of(&self, v: &Obj) -> Vec<u32> {
+        let refs = |list: &[Obj]| -> Vec<u32> {
+            list.iter()
+                .filter_map(|x| match x {
+                    Obj::Ref(n, _) => Some(*n),
+                    _ => None,
+                })
+                .collect()
+        };
+        match v {
+            Obj::Array(a) => refs(a),
+            Obj::Ref(n, _) => {
+                let arrays: Vec<u32> = self
+                    .index
+                    .get(n)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|o| match o {
+                        Obj::Array(a) => Some(refs(a)),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                if arrays.is_empty() {
+                    vec![*n]
+                } else {
+                    arrays
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl form::FormGraph for IndexGraph<'_> {
+    type D = Dict;
+
+    fn dicts(&self, n: u32) -> Vec<&Dict> {
+        self.index
+            .get(&n)
+            .into_iter()
+            .flatten()
+            .filter_map(|o| match o {
+                Obj::Dict(d) => Some(d),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn refs(&self, d: &Dict, key: &str) -> Vec<u32> {
+        d.get(key.as_bytes())
+            .map(|v| self.refs_of(v))
+            .unwrap_or_default()
+    }
+
+    fn dicts_at<'a>(&'a self, d: &'a Dict, key: &str) -> Vec<&'a Dict> {
+        match d.get(key.as_bytes()) {
+            Some(Obj::Dict(x)) => vec![x],
+            Some(Obj::Ref(n, _)) => self.dicts(*n),
+            _ => Vec::new(),
+        }
+    }
+
+    fn int(&self, d: &Dict, key: &str) -> Option<i64> {
+        match d.get(key.as_bytes()) {
+            Some(Obj::Int(i)) => Some(*i),
+            Some(Obj::Ref(n, _)) => self
+                .index
+                .get(n)
+                .into_iter()
+                .flatten()
+                .find_map(|o| match o {
+                    Obj::Int(i) => Some(*i),
+                    _ => None,
+                }),
+            _ => None,
+        }
+    }
+
+    fn each_dict(&self, f: &mut dyn FnMut(Option<u32>, &Dict)) {
+        fn walk(o: &Obj, depth: usize, f: &mut dyn FnMut(Option<u32>, &Dict)) {
+            if depth > 64 {
+                return;
+            }
+            match o {
+                Obj::Dict(d) => {
+                    f(None, d);
+                    for (_, v) in &d.0 {
+                        walk(v, depth + 1, f);
+                    }
+                }
+                Obj::Array(a) => a.iter().for_each(|x| walk(x, depth + 1, f)),
+                _ => {}
+            }
+        }
+        for (&n, copies) in self.index {
+            for o in copies {
+                match o {
+                    Obj::Dict(d) => {
+                        f(Some(n), d);
+                        for (_, v) in &d.0 {
+                            walk(v, 1, f);
+                        }
+                    }
+                    o => walk(o, 1, f),
+                }
+            }
+        }
+    }
+
+    fn catalogs(&self) -> Vec<&Dict> {
+        self.trailers
+            .iter()
+            .flat_map(|t| self.dicts_at(t, "Root"))
+            .collect()
+    }
+}
+
+/// The rules of the form, read as a tree with the shared reading of the form (as the scrub reads
+/// it): with "what was typed or chosen", a value on any node of the tree, or an appearance on a
+/// node that is not a button by every reading of it; with "signature fields", a node that any
+/// reading makes a signature; with "the whole form", any node.
+fn form_rules(reader: &mut Reader<'_>, trailers: &[&Dict]) {
+    let set = reader.spec.scrub;
+    if !(set.contains(ScrubSet::FIELD_VALUES)
+        || set.contains(ScrubSet::SIGNATURES)
+        || set.contains(ScrubSet::FORM))
+    {
+        return;
+    }
+    let g = IndexGraph {
+        index: &reader.index,
+        trailers,
+    };
+    let tree = form::Form::read(&g);
+    let mut found = u32::from(!tree.complete());
+    let nonempty = |v: Option<&Obj>| match v {
+        None | Some(Obj::Null) => false,
+        Some(Obj::Dict(x)) => !x.0.is_empty(),
+        Some(Obj::Array(a)) => !a.is_empty(),
+        Some(Obj::Str(s)) => !s.is_empty(),
+        Some(_) => true,
+    };
+    for n in tree.numbers() {
+        let Some(node) = tree.node(n) else { continue };
+        for d in form::FormGraph::dicts(&g, n) {
+            if set.contains(ScrubSet::FIELD_VALUES) {
+                // Not `/SV` and `/Lock`: what a signature field asks of a signature stays with
+                // the field (it goes with the signature fields).
+                for key in [&b"V"[..], b"DV", b"RV", b"I"] {
+                    if nonempty(d.get(key)) {
+                        found += 1;
+                    }
+                }
+                if nonempty(d.get(b"AP")) && !node.is_button() {
+                    found += 1;
+                }
+            }
+            if set.contains(ScrubSet::SIGNATURES) && node.is_signature() {
+                found += 1;
+            }
+            if set.contains(ScrubSet::FORM) {
+                found += 1;
+            }
+        }
+    }
+    for _ in 0..found.min(1_000) {
+        reader.report.found(Place::Scrub, None);
+    }
 }
 
 fn is_empty_direct(value: &Obj) -> bool {
@@ -740,6 +990,18 @@ impl Reader<'_> {
                 None => !self.objstm_failed,
             },
             v => is_empty_direct(v),
+        }
+    }
+
+    /// Whether a value is a dictionary, or a reference to an object some copy of which is one.
+    fn is_dict(&self, value: &Obj) -> bool {
+        match value {
+            Obj::Dict(_) => true,
+            Obj::Ref(n, _) => self
+                .index
+                .get(n)
+                .is_some_and(|copies| copies.iter().any(|c| matches!(c, Obj::Dict(_)))),
+            _ => false,
         }
     }
 
@@ -1092,7 +1354,7 @@ impl Reader<'_> {
 
     fn walk_dict(&mut self, dict: &Dict, depth: usize) {
         let field = is_field(dict);
-        if let Some(part) = scrubbed_kind(dict) {
+        for part in scrubbed_kinds(dict) {
             if self.spec.scrub.contains(part) {
                 self.report.found(Place::Scrub, None);
             }
@@ -1105,6 +1367,21 @@ impl Reader<'_> {
                     && (part != ScrubSet::FIELD_VALUES || field)
                     && !self.is_empty(value)
                 {
+                    self.report.found(Place::Scrub, None);
+                }
+            }
+            // The information of an article thread goes with the document's properties (no `/I`
+            // but a thread's holds a dictionary).
+            if key.as_slice() == b"I"
+                && !field
+                && self.spec.scrub.contains(ScrubSet::INFO)
+                && self.is_dict(value)
+                && !self.is_empty(value)
+            {
+                self.report.found(Place::Scrub, None);
+            }
+            if let Some(part) = scrubbed_entry(dict, key) {
+                if self.spec.scrub.contains(part) && !self.is_empty(value) {
                     self.report.found(Place::Scrub, None);
                 }
             }

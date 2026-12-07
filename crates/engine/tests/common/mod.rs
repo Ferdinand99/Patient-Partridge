@@ -4,6 +4,7 @@
 //! test can make fail, change or slow down while the document is open.
 
 pub mod designer;
+pub mod rewrite;
 
 use std::fs::File;
 use std::io;

@@ -1,4 +1,5 @@
-//! Redaction, from the app's side: the self-check of a file (`Redact(Check)`).
+//! Redaction, from the app's side: the self-check of a file (`Redact(Check)`), and the scrub of
+//! hidden data (`Redact(Survey)` and `Redact(Scrub)`).
 //!
 //! The needles of a check are secrets. They go to the engine and nowhere else: the request is
 //! checked here (every needle must be one the protocol carries whole, so that none is dropped on the
@@ -7,7 +8,7 @@
 
 use partridge_protocol::{
     CheckSpec, ErrorCode, Finding, RedactRequest, RedactResponse, RequestBody, ResponseBody,
-    Unchecked, Verdict, MAX_CHECK_REGIONS, MAX_NEEDLES,
+    ScrubReport, ScrubSet, Unchecked, Verdict, MAX_CHECK_REGIONS, MAX_NEEDLES,
 };
 
 use crate::{ClientError, EngineClient};
@@ -94,6 +95,35 @@ impl EngineClient {
             move |doc| RequestBody::Redact(RedactRequest::Check { doc, spec }),
             |body| match body {
                 ResponseBody::Redact(RedactResponse::Checked(verdict)) => Ok(verdict),
+                other => Err(other),
+            },
+        )
+    }
+
+    /// What the engine's document `doc` holds of each place of a scrub, and its hidden layers.
+    /// Changes nothing.
+    pub fn scrub_survey(&self, doc: u64) -> Result<ScrubReport, ClientError> {
+        self.call(
+            doc,
+            "survey of hidden data",
+            move |doc| RequestBody::Redact(RedactRequest::Survey { doc }),
+            |body| match body {
+                ResponseBody::Redact(RedactResponse::Surveyed(report)) => Ok(report),
+                other => Err(other),
+            },
+        )
+    }
+
+    /// Takes the places of `set` (and those every scrub takes) out of the engine's document `doc`,
+    /// in one full rewrite, and keeps them out of every later save of it. Nothing is removed when
+    /// the engine refuses (`ScrubEncrypted`, `ScrubUnreadable`, `ScrubUnchecked`).
+    pub fn scrub(&self, doc: u64, set: ScrubSet) -> Result<ScrubReport, ClientError> {
+        self.call(
+            doc,
+            "removal of hidden data",
+            move |doc| RequestBody::Redact(RedactRequest::Scrub { doc, set }),
+            |body| match body {
+                ResponseBody::Redact(RedactResponse::Scrubbed(report)) => Ok(report),
                 other => Err(other),
             },
         )

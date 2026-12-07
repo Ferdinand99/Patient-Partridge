@@ -33,6 +33,7 @@ pub mod metadata;
 pub mod pages;
 pub mod pagetree;
 pub mod save;
+pub mod scrub;
 pub mod selfcheck;
 pub mod sigcheck;
 pub mod sigmark;
@@ -186,7 +187,10 @@ fn changes_the_document(body: &RequestBody) -> bool {
             | RequestBody::ListFormFields { .. }
             | RequestBody::ListAnnots { .. }
             | RequestBody::Author(_)
-            | RequestBody::Redact(_)
+            | RequestBody::Redact(
+                partridge_protocol::RedactRequest::Check { .. }
+                    | partridge_protocol::RedactRequest::Survey { .. }
+            )
     )
 }
 
@@ -222,7 +226,10 @@ fn keeps_fill_snapshots(body: &RequestBody) -> bool {
             | RequestBody::FormInfo { .. }
             | RequestBody::ListFormFields { .. }
             | RequestBody::SetFormField { .. }
-            | RequestBody::Redact(_)
+            | RequestBody::Redact(
+                partridge_protocol::RedactRequest::Check { .. }
+                    | partridge_protocol::RedactRequest::Survey { .. }
+            )
     )
 }
 
@@ -244,7 +251,8 @@ fn pins_the_file(body: &RequestBody) -> bool {
         | RequestBody::UpdateAnnot { .. }
         | RequestBody::RemoveAnnot { .. }
         | RequestBody::RestoreAnnot { .. }
-        | RequestBody::Author(AuthorRequest::Apply { .. }) => true,
+        | RequestBody::Author(AuthorRequest::Apply { .. })
+        | RequestBody::Redact(partridge_protocol::RedactRequest::Scrub { .. }) => true,
         RequestBody::Pages(request) => matches!(
             request,
             PagesRequest::Delete { .. }
@@ -308,6 +316,9 @@ pub struct Engine {
     /// The description of a document after its last fill (see `fill_once`): dropped by any request
     /// that may change the document other than a fill (see `keeps_fill_snapshots`).
     fill_snapshots: HashMap<u32, changecheck::Snapshot>,
+    /// The places a scrub took out of each document: every save of it is written by the scrub's
+    /// writer with them taken out again (see the `scrub` module), whatever changed since.
+    scrubs: HashMap<u32, partridge_protocol::ScrubSet>,
     /// Test builds only: the next rollback of a fill puts back a copy that lost an annotation.
     #[cfg(debug_assertions)]
     spoil_rollback: bool,
@@ -371,6 +382,7 @@ impl Engine {
             pin_limit: MAX_SAVE_BYTES as u64,
             unexpected: HashSet::new(),
             fill_snapshots: HashMap::new(),
+            scrubs: HashMap::new(),
             #[cfg(debug_assertions)]
             spoil_rollback: false,
             #[cfg(debug_assertions)]
@@ -578,6 +590,7 @@ impl Engine {
                 self.author_bytes.remove(&doc);
                 self.unexpected.remove(&doc);
                 self.fill_snapshots.remove(&doc);
+                self.scrubs.remove(&doc);
                 Ok(ResponseBody::Closed)
             }
             RequestBody::Pages(request) => pages::handle(self, pdfium, request, progress),
@@ -626,6 +639,16 @@ impl Engine {
                 Ok(ResponseBody::Redact(
                     partridge_protocol::RedactResponse::Checked(verdict),
                 ))
+            }
+            RequestBody::Redact(partridge_protocol::RedactRequest::Survey { doc }) => {
+                let bytes = self.scrub_input(pdfium, doc, progress)?;
+                let report = scrub::survey(&bytes).map_err(scrub::ScrubError::into_failure)?;
+                Ok(ResponseBody::Redact(
+                    partridge_protocol::RedactResponse::Surveyed(report),
+                ))
+            }
+            RequestBody::Redact(partridge_protocol::RedactRequest::Scrub { doc, set }) => {
+                self.scrub(pdfium, doc, set, progress)
             }
             RequestBody::Outline { doc } => {
                 let document = self.document(doc)?;
@@ -737,8 +760,16 @@ impl Engine {
                 self.check_source(progress)?;
                 // Written twice, so that what nothing refers to is not in the file (see there).
                 let password = self.passwords.get(&doc).map(|s| s.0.as_str());
-                let bytes = save::serialise_clean(pdfium, document, password, progress)?;
+                let mut bytes = save::serialise_clean(pdfium, document, password, progress)?;
                 self.check_source(progress)?;
+                // A scrubbed document is written by the scrub's writer, with what it took out taken
+                // out again: one full rewrite in the shape the self-check reads.
+                // Its file identifier is made anew, at random, so that it ties the file to no other.
+                if let Some(set) = self.scrubs.get(&doc) {
+                    bytes = scrub::apply(&bytes, set)
+                        .map_err(scrub::ScrubError::into_save_failure)
+                        .and_then(scrub::with_fresh_id)?;
+                }
                 let size = bytes.len() as u32;
                 self.saves.insert(doc, bytes);
                 Ok(ResponseBody::SaveReady { size })
@@ -900,6 +931,52 @@ impl Engine {
                 Ok(ResponseBody::Annot { item })
             }
         }
+    }
+
+    /// The document as a save writes it, for the scrub to read: refused for an encrypted document
+    /// (V7), and only when the file behind it is still what was read.
+    fn scrub_input(
+        &self,
+        pdfium: &'static Pdfium,
+        doc: u32,
+        progress: &mut dyn FnMut(u32),
+    ) -> Result<Vec<u8>, Failure> {
+        let document = self.document(doc)?;
+        if save::security_revision(document) != 0 {
+            return Err(scrub::ScrubError::Encrypted.into_failure());
+        }
+        self.check_source(progress)?;
+        let password = self.passwords.get(&doc).map(|s| s.0.as_str());
+        let bytes = save::serialise_clean(pdfium, document, password, progress)?;
+        self.check_source(progress)?;
+        Ok(bytes)
+    }
+
+    /// Takes the places of `set` out of the document: the document is written out, scrubbed in one
+    /// full rewrite, and loaded in its place. The copies kept for a step back are let go of (a step
+    /// back would bring what was taken out back), and every later save is scrubbed again.
+    fn scrub(
+        &mut self,
+        pdfium: &'static Pdfium,
+        doc: u32,
+        set: partridge_protocol::ScrubSet,
+        progress: &mut dyn FnMut(u32),
+    ) -> Result<ResponseBody, Failure> {
+        let bytes = self.scrub_input(pdfium, doc, progress)?;
+        let set = set.union(self.scrubs.get(&doc).copied().unwrap_or_default());
+        let (out, report) =
+            scrub::apply_report(&bytes, set).map_err(scrub::ScrubError::into_failure)?;
+        drop(bytes);
+        pages::replace_document(self, pdfium, doc, None, out)?;
+        self.tools.entry(doc).or_default().forget_snapshots();
+        self.annots.remove(&doc);
+        self.author_bytes.remove(&doc);
+        self.fill_snapshots.remove(&doc);
+        self.scrubs
+            .insert(doc, set.union(partridge_protocol::ScrubSet::REQUIRED));
+        Ok(ResponseBody::Redact(
+            partridge_protocol::RedactResponse::Scrubbed(report),
+        ))
     }
 
     /// Test builds only: lets a test change an open document the way a later editing feature
@@ -1658,6 +1735,10 @@ mod tests {
             }),
             RequestBody::Pages(PagesRequest::Restore { doc, snapshot: 1 }),
             RequestBody::Pages(PagesRequest::ImportEnd { doc, at: 0 }),
+            RequestBody::Redact(partridge_protocol::RedactRequest::Scrub {
+                doc,
+                set: partridge_protocol::ScrubSet::DEFAULT,
+            }),
         ];
         for body in &changes {
             assert!(pins_the_file(body), "{body:?}");
@@ -1685,6 +1766,7 @@ mod tests {
                 pages: vec![0],
             }),
             RequestBody::Pages(PagesRequest::ImportBegin { doc, size: 1 }),
+            RequestBody::Redact(partridge_protocol::RedactRequest::Survey { doc }),
             RequestBody::Close { doc },
         ];
         for body in &reads {

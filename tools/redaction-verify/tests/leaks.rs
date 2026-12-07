@@ -776,6 +776,84 @@ fn each_scrubbed_key_is_found_on_its_own() {
 }
 
 #[test]
+fn each_scrubbed_place_is_found_by_what_the_dictionary_is() {
+    // One file per place, with something of that place in it; checked with that place alone, and
+    // with every other place (which must not find it).
+    let annot =
+        |extra: &str| format!("<< /Type /Annot /Subtype /Text /Rect [10 10 20 20]{extra} >>");
+    let cases: [(&str, String); 9] = [
+        ("annot_authors", annot(" /T (Kari Nordmann)")),
+        ("annot_contents", annot(" /Contents (a note)")),
+        ("annot_contents", annot(" /RC (<p>a note</p>)")),
+        (
+            "annot_contents",
+            "<< /Type /Annot /Subtype /FreeText /Rect [10 10 20 20] /DA (/Helv 9 Tf) >>".into(),
+        ),
+        (
+            "popups",
+            annot(" /Popup << /Type /Annot /Subtype /Popup /Rect [0 0 1 1] >>"),
+        ),
+        (
+            "form",
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /FT /Tx /T (name) >>".into(),
+        ),
+        (
+            "signatures",
+            "<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /FT /Sig /T (sig) >>".into(),
+        ),
+        (
+            "media",
+            "<< /Type /Annot /Subtype /Screen /Rect [10 10 20 20] >>".into(),
+        ),
+        (
+            "form",
+            "<< /Type /Annot /Subtype /Link /Rect [10 10 20 20] /A << /S /ResetForm >> >>".into(),
+        ),
+    ];
+    for (place, dict) in cases {
+        let mut pdf = Pdf::new("1.7");
+        pdf.obj(1, b"<< /Type /Catalog /Pages 2 0 R >>");
+        pdf.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        pdf.obj(
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Annots [5 0 R] >>",
+        );
+        pdf.stream(4, "", b"0 0 m 1 1 l S");
+        pdf.obj(5, dict.as_bytes());
+        pdf.xref("/Root 1 0 R");
+        let dir = Dir::new();
+        let path = dir.put("place.pdf", &pdf.buf);
+        let spec = Spec {
+            scrubbed_places: vec![place.to_owned()],
+            ..Spec::default()
+        };
+        let r = verify(&path, &spec, &Options::default()).unwrap();
+        assert!(
+            r.rules_hit().iter().any(|x| x.contains(place)),
+            "{place} in {dict}: {:?}",
+            r.rules_hit()
+        );
+        let others: Vec<String> = redaction_verify::SCRUB_PLACES
+            .iter()
+            .filter(|p| **p != place && !(place == "signatures" && **p == "form"))
+            .map(|p| (*p).to_owned())
+            .collect();
+        let spec = Spec {
+            scrubbed_places: others,
+            ..Spec::default()
+        };
+        let r = verify(&path, &spec, &Options::default()).unwrap();
+        assert!(
+            r.rules_hit().is_empty(),
+            "{place} in {dict}: found by another place: {:?}",
+            r.rules_hit()
+        );
+    }
+    // A place the verifier does not know is refused.
+    assert!(Spec::from_json(r#"{"scrubbed_places": ["everything"]}"#).is_err());
+}
+
+#[test]
 fn a_scrubbed_file_passes_the_scrub_rules() {
     let dir = Dir::new();
     let mut emptied = Doc::bare();
@@ -888,4 +966,47 @@ fn the_spec_reads_from_json() {
             .unwrap()
             .single_revision
     );
+}
+
+#[test]
+fn the_form_places_read_the_field_tree_by_position() {
+    // A nameless node of the calculation order with a value, and a widget that a signature field
+    // lists while its own parent is a check box.
+    let mut pdf = Pdf::new("1.7");
+    pdf.obj(
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [9 0 R] /CO [7 0 R] >> >>",
+    );
+    pdf.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Annots [6 0 R] >>",
+    );
+    pdf.stream(4, "", b"0 0 m 1 1 l S");
+    pdf.obj(
+        6,
+        b"<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /Parent 8 0 R >>",
+    );
+    pdf.obj(7, b"<< /V (calculated) >>");
+    pdf.obj(8, b"<< /FT /Btn /T (box) >>");
+    pdf.obj(9, b"<< /FT /Sig /T (sig) /Kids [6 0 R] >>");
+    pdf.xref("/Root 1 0 R");
+    let dir = Dir::new();
+    let path = dir.put("tree.pdf", &pdf.buf);
+    for place in ["form", "signatures"] {
+        let spec = Spec {
+            scrubbed_places: vec![place.to_owned()],
+            ..Spec::default()
+        };
+        let r = verify(&path, &spec, &Options::default()).unwrap();
+        let tree: Vec<String> = r
+            .rules_hit()
+            .into_iter()
+            .filter(|x| x.contains("node of the field tree"))
+            .collect();
+        // Every node under the whole form (the widget, both fields and the nameless node); the
+        // widget and its signature field under the signatures.
+        let want = if place == "form" { 4 } else { 2 };
+        assert_eq!(tree.len(), want, "{place}: {tree:?}");
+    }
 }

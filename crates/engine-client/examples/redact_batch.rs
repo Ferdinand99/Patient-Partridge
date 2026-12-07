@@ -5,7 +5,7 @@
 //! them on Linux (`scripts/redaction-corpus/check.py`).
 //!
 //! ```text
-//! redact_batch --mode passthrough|redact --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]
+//! redact_batch --mode passthrough|scrub|redact --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]
 //! ```
 //!
 //! - `--mode`: what the chain does between opening and saving (below).
@@ -35,6 +35,12 @@
 //!   find it where it is (the column `finding` of `scripts/redaction-corpus/manifest.tsv`). This
 //!   is the one run that shows that the verifier sees each hiding place, so CI keeps it after the
 //!   redaction engine exists.
+//! - `scrub`: the hidden data of the document is removed before the save (`Redact(Scrub)` with the
+//!   places of the verifier's `scrubbed` and the defaults of the dialog), and the file is saved the
+//!   way the app saves it then: with its self-check against the scrub (`save_as_checked`). The spec
+//!   is the scrub and the needles of the document data (`Marks::scrub_marks`); the outputs are
+//!   held to the column `scrub` of the manifest. A file the engine refuses to scrub (encrypted, or
+//!   holding what the check cannot read) is `refused`. CI runs this mode next to passthrough.
 //! - `redact`: [`redact`] sends the marks to the engine before the save, and the outputs are held
 //!   to the column `redact` of the manifest. The redaction request is built by later steps; until
 //!   then this mode stops at once. CI adds a run in this mode next to the passthrough run.
@@ -46,7 +52,7 @@ use std::process::ExitCode;
 
 use partridge_engine_client::{
     describe_findings, describe_unchecked, sandbox_in_force, ClientError, EngineConfig, EnginePool,
-    SandboxPolicy, SaveOptions, Verdict,
+    SandboxPolicy, SaveOptions, ScrubSet, Verdict,
 };
 use partridge_testkit::redact::{redaction_cases, Case, Marks};
 
@@ -72,6 +78,7 @@ fn self_check(pool: &EnginePool, marks: &Marks, output: &Path) -> String {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Passthrough,
+    Scrub,
     Redact,
 }
 
@@ -79,15 +86,29 @@ impl Mode {
     fn name(self) -> &'static str {
         match self {
             Mode::Passthrough => "passthrough",
+            Mode::Scrub => "scrub",
             Mode::Redact => "redact",
+        }
+    }
+
+    /// What must be gone from the saved file in this mode.
+    fn marks(self, case: &Case) -> Marks {
+        match self {
+            Mode::Scrub => case.marks.scrub_marks(),
+            Mode::Passthrough | Mode::Redact => case.marks.clone(),
         }
     }
 }
 
+/// What the scrub mode takes out: the places of the verifier's `scrubbed` and the defaults of the
+/// dialog.
+fn scrub_set() -> ScrubSet {
+    ScrubSet::SCRUBBED.union(ScrubSet::DEFAULT)
+}
+
 /// Why the chain did not save a case.
 enum Outcome {
-    /// The engine declined the file. Only the redaction request can say so, and there is none yet.
-    #[allow(dead_code)]
+    /// The engine declined the file (the scrub, and later the redaction request).
     Refused(String),
     Failed(String),
 }
@@ -96,9 +117,16 @@ enum Outcome {
 /// it is, so the save that follows writes the file as PDFium reads it (a full rewrite with nothing
 /// taken out). The later steps put the request to the engine here for `Mode::Redact`, and return
 /// `Outcome::Refused` for a file the engine declines (an encrypted one, say).
-fn redact(_pool: &EnginePool, _handle: u64, _marks: &Marks, mode: Mode) -> Result<(), Outcome> {
+fn redact(pool: &EnginePool, handle: u64, _marks: &Marks, mode: Mode) -> Result<(), Outcome> {
     match mode {
         Mode::Passthrough => Ok(()),
+        Mode::Scrub => match pool.scrub(handle, scrub_set()) {
+            Ok(_) => Ok(()),
+            Err(ClientError::Engine { code, message }) => {
+                Err(Outcome::Refused(format!("{}: {message}", code.name())))
+            }
+            Err(e) => Err(Outcome::Failed(format!("scrub: {}", error_text(&e)))),
+        },
         Mode::Redact => unreachable!("main refuses the mode redact until the engine can redact"),
     }
 }
@@ -128,6 +156,7 @@ fn args() -> Result<Args, String> {
             "--mode" => {
                 mode = Some(match value()?.as_str() {
                     "passthrough" => Mode::Passthrough,
+                    "scrub" => Mode::Scrub,
                     "redact" => Mode::Redact,
                     other => return Err(format!("unknown mode {other}")),
                 })
@@ -136,7 +165,7 @@ fn args() -> Result<Args, String> {
         }
     }
     Ok(Args {
-        mode: mode.ok_or("--mode is needed (passthrough or redact)")?,
+        mode: mode.ok_or("--mode is needed (passthrough, scrub or redact)")?,
         engine: engine.ok_or("--engine is needed")?,
         pdfium: pdfium.ok_or("--pdfium-dir is needed")?,
         out: out.ok_or("--out is needed")?,
@@ -167,14 +196,21 @@ fn run_case(
         }
     };
     let sandbox = pool.info(handle).ok().map(|i| i.sandbox);
-    let result = redact(pool, handle, &case.marks, mode).and_then(|()| {
+    let marks = mode.marks(case);
+    let result = redact(pool, handle, &marks, mode).and_then(|()| {
         // A redaction writes the file again, which breaks any signature it has: the app asks the
         // person first, and the corpus has said yes (a signed file of the kit, a signature field).
         let options = SaveOptions {
             allow_signed: true,
             ..SaveOptions::default()
         };
-        pool.save_as(handle, output, options)
+        // After a scrub the app saves with the self-check of the scrub; passthrough saves as it
+        // is (the self-check would rightly refuse what the hiding places still hold).
+        let saved = match mode {
+            Mode::Scrub => pool.save_as_checked(handle, output, options, &marks.check_spec()),
+            Mode::Passthrough | Mode::Redact => pool.save_as(handle, output, options),
+        };
+        saved
             .map(|_| ())
             .map_err(|e| Outcome::Failed(format!("save: {}", error_text(&e))))
     });
@@ -188,7 +224,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("redact_batch: {e}");
             eprintln!(
-                "usage: redact_batch --mode passthrough|redact --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]"
+                "usage: redact_batch --mode passthrough|scrub|redact --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]"
             );
             return ExitCode::from(2);
         }
@@ -224,8 +260,9 @@ fn main() -> ExitCode {
         let output = args.out.join(format!("{}.pdf", case.name));
         let spec = args.out.join(format!("{}.json", case.name));
         let keep = args.out.join(format!("{}.keep.tsv", case.name));
+        let marks = args.mode.marks(&case);
         let written = fs::write(&input, &case.pdf)
-            .and_then(|()| fs::write(&spec, case.marks.spec_json()))
+            .and_then(|()| fs::write(&spec, marks.spec_json()))
             .and_then(|()| match case.marks.keep_tsv() {
                 k if k.is_empty() => Ok(()),
                 k => fs::write(&keep, k),
@@ -250,7 +287,7 @@ fn main() -> ExitCode {
             Err(Outcome::Failed(why)) => ("failed", why),
         };
         let checked = if status == "saved" {
-            self_check(&pool, &case.marks, &output)
+            self_check(&pool, &marks, &output)
         } else {
             // No stale output of an earlier run may pass for this one.
             let _ = fs::remove_file(&output);

@@ -26,7 +26,7 @@ use partridge_protocol::{
 };
 use partridge_protocol::{
     CheckRegion, CheckSpec, Finding, Needle, NeedleKind, Place, RedactRequest, RedactResponse,
-    ScrubSet, Unchecked, Verdict,
+    ScrubReport, ScrubSet, Unchecked, Verdict,
 };
 use partridge_testkit as kit;
 
@@ -102,7 +102,7 @@ fn requests() -> Vec<(&'static str, Request)> {
                 RequestBody::Redact(RedactRequest::Check {
                     doc: 1,
                     spec: CheckSpec {
-                        scrub: ScrubSet::ALL,
+                        scrub: ScrubSet::SCRUBBED,
                         needles: vec![
                             Needle::text(NeedleKind::Text, "Ola Nordmann"),
                             Needle::text(NeedleKind::Field, "Kari æøå"),
@@ -117,6 +117,20 @@ fn requests() -> Vec<(&'static str, Request)> {
                             fill: [0, 0, 0],
                         }],
                     },
+                }),
+            ),
+        ),
+        (
+            "redact_survey",
+            b(12, RequestBody::Redact(RedactRequest::Survey { doc: 1 })),
+        ),
+        (
+            "redact_scrub",
+            b(
+                12,
+                RequestBody::Redact(RedactRequest::Scrub {
+                    doc: 1,
+                    set: ScrubSet::DEFAULT,
                 }),
             ),
         ),
@@ -804,6 +818,28 @@ fn responses() -> Vec<(&'static str, Response)> {
             ),
         ),
         (
+            "redact_scrubbed",
+            b(
+                12,
+                ResponseBody::Redact(RedactResponse::Scrubbed({
+                    let mut r = ScrubReport::default();
+                    r.add(ScrubSet::INFO, 1);
+                    r.add(ScrubSet::THUMBNAILS, 3);
+                    r.hidden_layers = 1;
+                    r.hidden_pages_total = 2;
+                    r.hidden_pages = vec![0, 4];
+                    r
+                })),
+            ),
+        ),
+        (
+            "redact_surveyed_nothing",
+            b(
+                12,
+                ResponseBody::Redact(RedactResponse::Surveyed(ScrubReport::default())),
+            ),
+        ),
+        (
             "redact_checked_unchecked",
             b(
                 12,
@@ -1459,7 +1495,7 @@ fn main() {
             continue;
         }
         let scrub = if case.marks.scrub {
-            ScrubSet::ALL
+            ScrubSet::SCRUBBED
         } else {
             ScrubSet::NONE
         };
@@ -1473,9 +1509,42 @@ fn main() {
         ("absent_xmp", kit::xmp_pdf_with(true, true, true)),
     ] {
         let planted = name.starts_with("planted");
-        let seed = partridge_fuzz::selfcheck_seed("Ola Nordmann", planted, ScrubSet::ALL, &pdf);
+        let seed =
+            partridge_fuzz::selfcheck_seed("Ola Nordmann", planted, ScrubSet::SCRUBBED, &pdf);
         write(&dir, "selfcheck", name, &seed);
     }
+
+    // The scrub: the files of the redaction corpus in the shape PDFium writes (one classic table,
+    // or a table with an update after it), with the parts of the scrub of the corpus run first,
+    // and a few with every part, with none and with the form.
+    for case in partridge_testkit::redact::redaction_cases() {
+        if case.pdf.len() > 60_000 || case.name.ends_with(".objstm") {
+            continue;
+        }
+        let set = match case.name.len() % 4 {
+            0 => ScrubSet::ALL,
+            1 => ScrubSet::NONE,
+            _ => ScrubSet::SCRUBBED.union(ScrubSet::DEFAULT),
+        };
+        let mut seed = set.bits().to_le_bytes().to_vec();
+        seed.extend_from_slice(&case.pdf);
+        write(&dir, "scrub", &case.name.replace('.', "_"), &seed);
+    }
+    // What the target found before, so that every run starts from it: a font program that holds
+    // the word `obj` with no header that can be read.
+    write(
+        &dir,
+        "scrub",
+        "found_obj_word_in_font",
+        include_bytes!("../../../crates/engine/tests/fixtures/scrub/fuzz-obj-word.bin"),
+    );
+    // A radio button whose off appearance names an object the file does not have.
+    write(
+        &dir,
+        "scrub",
+        "found_off_state_of_nothing",
+        include_bytes!("../../../crates/engine/tests/fixtures/scrub/fuzz-off-state.bin"),
+    );
 
     for (name, bytes) in &metadata_seeds {
         write(&dir, "metadata_check", &format!("{name}.pdf"), bytes);

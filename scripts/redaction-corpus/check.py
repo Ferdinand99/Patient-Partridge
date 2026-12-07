@@ -23,7 +23,8 @@ manifest.tsv must be there. It checks:
   verdicts against the verifier's exits.
 
 With --require-mode MODE (repeatable), every system among the folders must have a folder of that
-mode: CI asks for passthrough, the one run that shows that the verifier sees each hiding place.
+mode: CI asks for passthrough, the one run that shows that the verifier sees each hiding place, and
+scrub, the run of the removal of hidden data.
 
 What each verdict means depends on what manifest.tsv expects of the case in the mode the chain ran
 in (run.txt): see README.md. The run fails (exit status 1) when a result is not what the case must
@@ -49,7 +50,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 # pdftoppm, pdfimages, pdfinfo and pdffonts are run by the verifier, the others by this check too.
 TOOLS = ["qpdf", "pdftotext", "pdftoppm", "pdfimages", "pdfinfo", "pdffonts", "pdf2txt.py"]
-MODES = ("passthrough", "redact")
+MODES = ("passthrough", "redact", "scrub")
 EXPECTATIONS = ("clean", "leak", "gone", "refuse", "outside")
 # The needle kinds of a spec, and the names the verifier gives them in its findings.
 NEEDLE_KINDS = {"text": "text", "metadata": "metadata", "fields": "field", "bookmarks": "bookmark",
@@ -83,7 +84,7 @@ def parse_finding(text):
             out.append(("none", None, None))
         elif token == "keep":
             out.append(("keep", None, None))
-        elif token.startswith("rule:") or token.startswith("problem:"):
+        elif token.startswith(("rule:", "problem:", "scrub-problem:")):
             kind, _, value = token.partition(":")
             if not value.strip():
                 raise ValueError(f"{token!r} names no text")
@@ -102,12 +103,14 @@ def read_manifest(path):
         if not line.strip() or line.startswith("#"):
             continue
         parts = line.split("\t")
-        if len(parts) != 7:
-            fail(f"{path}:{n}: want name, class, passthrough, redact, input, chain, finding")
-        name, cls, passthrough, redact, inp, chain, finding = parts
+        if len(parts) != 8:
+            fail(f"{path}:{n}: want name, class, passthrough, redact, scrub, input, chain, finding")
+        name, cls, passthrough, redact, scrub, inp, chain, finding = parts
         if cls not in ("own", "corpus"):
             fail(f"{path}:{n}: class {cls!r}")
-        for e in (passthrough, redact):
+        if scrub in ("leak", "gone"):
+            fail(f"{path}:{n}: the scrub mode has clean, refuse and outside only (its spec holds what it removes)")
+        for e in (passthrough, redact, scrub):
             if e not in EXPECTATIONS:
                 fail(f"{path}:{n}: expectation {e!r}")
         if inp not in ("valid", "damaged"):
@@ -125,9 +128,11 @@ def read_manifest(path):
             fail(f"{path}:{n}: no-needles needs a rule that the verifier must report")
         if "outside" in (passthrough, redact) and "problem" not in kinds:
             fail(f"{path}:{n}: a case that may be outside the profile names the problems it may have")
+        if scrub == "outside" and "scrub-problem" not in kinds:
+            fail(f"{path}:{n}: a case that may be outside the profile after a scrub names its scrub-problem: items")
         if name in cases:
             fail(f"{path}:{n}: {name} twice")
-        cases[name] = {"class": cls, "passthrough": passthrough, "redact": redact, "input": inp,
+        cases[name] = {"class": cls, "passthrough": passthrough, "redact": redact, "scrub": scrub, "input": inp,
                        "chain": chain, "finding": finding}
     return cases
 
@@ -196,7 +201,7 @@ def missing_findings(out, spec, finding):
     needle_hits = [l for l in leaks if re.search(r" (\S+ #\d+) \[sha256 [0-9a-f]+\] at ", l)]
     lacking = []
     for kind, a, b in finding:
-        if kind in ("problem", "keep"):
+        if kind in ("problem", "scrub-problem", "keep"):
             continue
         if kind == "none":
             if needle_hits:
@@ -345,7 +350,8 @@ def check_case(d, name, m, mode, status, detail, selfcheck, verifier, logs):
             return red("the verifier found a leak")
         if seen:
             return red("another reader finds a text of the spec: " + ", ".join(seen))
-        named = [a for k, a, _ in m["finding"] if k == "problem"]
+        wanted = "scrub-problem" if mode == "scrub" else "problem"
+        named = [a for k, a, _ in m["finding"] if k == wanted]
         others = [p for p in problems if not any(t in p for t in named)]
         if others:
             return red(f"a problem the manifest does not name: {others[0][:200]}")
@@ -432,7 +438,12 @@ def main():
                          "verifier": "", "qpdf": "", "readers": "", "selfcheck": "", "verdict": "red",
                          "note": note})
 
+        # A folder of a system, or a folder of one mode inside it (redaction-outputs-linux/scrub).
         folder = re.fullmatch(r"redaction-outputs-(\w+)", d.name)
+        if d.name in MODES:
+            folder = re.fullmatch(r"redaction-outputs-(\w+)", d.parent.name)
+            if d.name != mode:
+                run_red(f"the folder is of the mode {d.name}, but the run says {mode}")
         if folder and folder.group(1) != system:
             run_red(f"the folder is of {folder.group(1)}, but the run says {platform}")
         if "platform" not in run_txt:

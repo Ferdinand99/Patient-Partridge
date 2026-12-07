@@ -42,7 +42,7 @@ pub use signatures::*;
 mod signatures_tests;
 
 /// Version of this protocol. Both sides check it in the `Hello` exchange.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 /// Largest frame (payload) either side accepts: 128 MiB, enough for the biggest allowed bitmap.
 pub const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
@@ -301,6 +301,16 @@ pub enum ErrorCode {
     /// the engine refuses more changes of that kind, and the document may be written to a new file
     /// but not over the original (`DocInfo` says `unexpected`).
     EditUnexpectedKept = 27,
+    /// The document is encrypted: hidden data is not removed from it (the scrub reads every object
+    /// and writes the file again, which it cannot do without the key).
+    ScrubEncrypted = 100,
+    /// A part of the document could not be read, so nothing was removed (the scrub is never done
+    /// half way).
+    ScrubUnreadable = 101,
+    /// The document holds something the scrub cannot make checkable (an image kind, an annotation
+    /// kind, a structure outside the shape the engine writes), so nothing was removed: the file it
+    /// would write could not be checked before it is saved.
+    ScrubUnchecked = 102,
 }
 
 impl ErrorCode {
@@ -345,6 +355,9 @@ impl ErrorCode {
             21 => ErrorCode::SaveMetadataNotEncrypted,
             26 => ErrorCode::EditUnexpected,
             27 => ErrorCode::EditUnexpectedKept,
+            100 => ErrorCode::ScrubEncrypted,
+            101 => ErrorCode::ScrubUnreadable,
+            102 => ErrorCode::ScrubUnchecked,
             _ => return None,
         })
     }
@@ -391,6 +404,9 @@ impl ErrorCode {
             ErrorCode::SaveMetadataNotEncrypted => "save_metadata_not_encrypted",
             ErrorCode::EditUnexpected => "edit_unexpected",
             ErrorCode::EditUnexpectedKept => "edit_unexpected_kept",
+            ErrorCode::ScrubEncrypted => "scrub_encrypted",
+            ErrorCode::ScrubUnreadable => "scrub_unreadable",
+            ErrorCode::ScrubUnchecked => "scrub_unchecked",
         }
     }
 }
@@ -477,7 +493,7 @@ pub enum RequestBody {
     Sign(SignRequest),
     /// The form designer: make, change and take away form fields (see the `author` module).
     Author(AuthorRequest),
-    /// Redaction: the self-check of a file (see the `redact` module).
+    /// Redaction: the self-check of a file, and the scrub of hidden data (see the `redact` module).
     Redact(RedactRequest),
     /// The annotations of one page that the reader can show and change: markup (highlight,
     /// underline, strike-out), notes, drawings and stamps, and a few kinds that can only be removed.
@@ -3490,14 +3506,15 @@ mod tags {
             (sign::FIRST_RESPONSE_TAG, sign::LAST_RESPONSE_TAG),
             (220, 221)
         );
-        // The redaction ranges are new in protocol 14: no tag of them was in use before.
+        // The redaction ranges are new in protocol 14 and grew in 15 (the scrub): no tag of them
+        // was in use before.
         assert_eq!(
             (redact::FIRST_REQUEST_TAG, redact::LAST_REQUEST_TAG),
-            (120, 120)
+            (120, 122)
         );
         assert_eq!(
             (redact::FIRST_RESPONSE_TAG, redact::LAST_RESPONSE_TAG),
-            (230, 230)
+            (230, 232)
         );
         // Every error code reads back as itself and has a name of its own.
         let mut names = std::collections::HashSet::new();
@@ -3514,13 +3531,13 @@ mod tags {
         // The codes of the annotations and forms, and those of the page tools, are all there.
         for raw in [
             18u8, 19, 20, 21, 24, 25, 26, 27, 50, 51, 52, 53, 54, 55, 56, 70, 71, 90, 91, 92, 93,
-            94,
+            94, 100, 101, 102,
         ] {
             assert!(
                 ErrorCode::from_u8(raw).is_some(),
                 "error code {raw} is missing"
             );
         }
-        assert_eq!(PROTOCOL_VERSION, 14);
+        assert_eq!(PROTOCOL_VERSION, 15);
     }
 }
