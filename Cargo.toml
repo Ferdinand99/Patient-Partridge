@@ -32,3 +32,16 @@ opt-level = 3
 
 [profile.dev.package.ring]
 opt-level = 3
+
+# The engine and the shared text reader, optimised in the tests: making a page flat draws,
+# compresses and checks an image of millions of samples, which unoptimised took most of the time
+# of the test jobs. Debug assertions and overflow checks stay on.
+[profile.test.package.partridge-engine]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
+
+[profile.test.package.partridge-pdftext]
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
