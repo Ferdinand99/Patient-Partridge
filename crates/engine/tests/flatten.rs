@@ -204,6 +204,34 @@ fn what_was_on_a_flat_page_is_in_no_layer_of_the_file() {
 }
 
 #[test]
+fn a_widget_that_a_page_which_stays_also_lists_stays() {
+    let look = s(
+        "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 3 0 R >> >>",
+        b"/Tx BMC BT /F1 10 Tf 2 5 Td (Listed Twice) Tj ET EMC",
+    );
+    let raw = pdf(
+        &[("", " /Annots [20 0 R]"), ("", " /Annots [20 0 R]")],
+        [300, 300],
+        " /AcroForm << /Fields [20 0 R] >>",
+        &[
+            (
+                20,
+                v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (twice) /V (Listed Twice) /Rect [10 10 210 30] /AP << /N 21 0 R >> >>"),
+            ),
+            (21, look),
+        ],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    flatten(e, doc, spec(vec![0])).unwrap();
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    assert!(kit::text_in_file(&out, "Listed Twice"));
+    assert_eq!(String::from_utf8_lossy(&out).matches("/Widget").count(), 1);
+}
+
+#[test]
 fn a_field_shown_on_a_page_that_stays_keeps_its_value() {
     // One field with a widget on each page: making the first flat leaves it on the second.
     let look = s(
@@ -510,10 +538,19 @@ fn an_encrypted_document_becomes_a_flat_copy_without_its_password() {
     let mut guard = engine();
     let e = &mut guard.0;
     let doc = open(e, &raw, Some("secret")).unwrap();
-    assert_eq!(
-        flatten(e, doc, spec(vec![0])),
-        Err(ErrorCode::ScrubEncrypted)
-    );
+    match ask(
+        e,
+        RequestBody::Redact(RedactRequest::Flatten {
+            doc,
+            spec: spec(vec![0]),
+        }),
+    ) {
+        ResponseBody::Error { code, message } => {
+            assert_eq!(code, ErrorCode::ScrubEncrypted);
+            assert!(message.contains("flat copy"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
     let report = flatten(
         e,
         doc,
@@ -551,10 +588,11 @@ fn a_flatten_cannot_be_taken_back() {
     // A page change keeps a copy to go back to.
     let snapshot = match ask(
         e,
-        RequestBody::Pages(PagesRequest::Rotate {
+        RequestBody::Pages(PagesRequest::InsertBlank {
             doc,
-            pages: vec![1],
-            turns: 1,
+            at: 2,
+            width: 300.0,
+            height: 300.0,
         }),
     ) {
         ResponseBody::Pages(partridge_protocol::PagesResponse::Changed { snapshot, .. }) => {
@@ -562,6 +600,7 @@ fn a_flatten_cannot_be_taken_back() {
         }
         other => panic!("{other:?}"),
     };
+    assert_ne!(snapshot, 0, "the change kept no copy");
     flatten(e, doc, spec(vec![0])).unwrap();
     let back = ask(
         e,
