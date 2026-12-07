@@ -23,8 +23,10 @@ manifest.tsv must be there. It checks:
   verdicts against the verifier's exits.
 
 With --require-mode MODE (repeatable), every system among the folders must have a folder of that
-mode: CI asks for passthrough, the one run that shows that the verifier sees each hiding place, and
-scrub, the run of the removal of hidden data.
+mode: CI asks for passthrough, the one run that shows that the verifier sees each hiding place,
+scrub, the run of the removal of hidden data, and flatten, the run in which every page is made flat
+(with the regions of the case burned in). In the mode flatten no text or image must stay: a page
+made flat keeps nothing of its own, so the texts that must stay are not looked for.
 
 What each verdict means depends on what manifest.tsv expects of the case in the mode the chain ran
 in (run.txt): see README.md. The run fails (exit status 1) when a result is not what the case must
@@ -50,7 +52,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 # pdftoppm, pdfimages, pdfinfo and pdffonts are run by the verifier, the others by this check too.
 TOOLS = ["qpdf", "pdftotext", "pdftoppm", "pdfimages", "pdfinfo", "pdffonts", "pdf2txt.py"]
-MODES = ("passthrough", "redact", "scrub")
+MODES = ("passthrough", "redact", "scrub", "flatten")
 EXPECTATIONS = ("clean", "leak", "gone", "refuse", "outside")
 # The needle kinds of a spec, and the names the verifier gives them in its findings.
 NEEDLE_KINDS = {"text": "text", "metadata": "metadata", "fields": "field", "bookmarks": "bookmark",
@@ -103,14 +105,16 @@ def read_manifest(path):
         if not line.strip() or line.startswith("#"):
             continue
         parts = line.split("\t")
-        if len(parts) != 8:
-            fail(f"{path}:{n}: want name, class, passthrough, redact, scrub, input, chain, finding")
-        name, cls, passthrough, redact, scrub, inp, chain, finding = parts
+        if len(parts) != 9:
+            fail(f"{path}:{n}: want name, class, passthrough, redact, scrub, flatten, input, chain, finding")
+        name, cls, passthrough, redact, scrub, flatten, inp, chain, finding = parts
         if cls not in ("own", "corpus"):
             fail(f"{path}:{n}: class {cls!r}")
         if scrub in ("leak", "gone"):
             fail(f"{path}:{n}: the scrub mode has clean, refuse and outside only (its spec holds what it removes)")
-        for e in (passthrough, redact, scrub):
+        if flatten in ("leak", "gone"):
+            fail(f"{path}:{n}: the flatten mode has clean, refuse and outside only (its spec holds what it removes)")
+        for e in (passthrough, redact, scrub, flatten):
             if e not in EXPECTATIONS:
                 fail(f"{path}:{n}: expectation {e!r}")
         if inp not in ("valid", "damaged"):
@@ -128,12 +132,12 @@ def read_manifest(path):
             fail(f"{path}:{n}: no-needles needs a rule that the verifier must report")
         if "outside" in (passthrough, redact) and "problem" not in kinds:
             fail(f"{path}:{n}: a case that may be outside the profile names the problems it may have")
-        if scrub == "outside" and "scrub-problem" not in kinds:
+        if "outside" in (scrub, flatten) and "scrub-problem" not in kinds:
             fail(f"{path}:{n}: a case that may be outside the profile after a scrub names its scrub-problem: items")
         if name in cases:
             fail(f"{path}:{n}: {name} twice")
-        cases[name] = {"class": cls, "passthrough": passthrough, "redact": redact, "scrub": scrub, "input": inp,
-                       "chain": chain, "finding": finding}
+        cases[name] = {"class": cls, "passthrough": passthrough, "redact": redact, "scrub": scrub,
+                       "flatten": flatten, "input": inp, "chain": chain, "finding": finding}
     return cases
 
 
@@ -292,7 +296,8 @@ def check_case(d, name, m, mode, status, detail, selfcheck, verifier, logs):
 
     gone_texts = []
     keep_path = d / f"{name}.keep.tsv"
-    wants_keep = any(k == "keep" for k, _, _ in m["finding"])
+    # A page made flat keeps nothing of its own: what must stay in the other modes is not looked for.
+    wants_keep = mode != "flatten" and any(k == "keep" for k, _, _ in m["finding"])
     if wants_keep and not keep_path.is_file():
         return red("the manifest says something must stay, but the keep file is missing")
     if keep_path.is_file() and not wants_keep:
@@ -350,7 +355,7 @@ def check_case(d, name, m, mode, status, detail, selfcheck, verifier, logs):
             return red("the verifier found a leak")
         if seen:
             return red("another reader finds a text of the spec: " + ", ".join(seen))
-        wanted = "scrub-problem" if mode == "scrub" else "problem"
+        wanted = "scrub-problem" if mode in ("scrub", "flatten") else "problem"
         named = [a for k, a, _ in m["finding"] if k == wanted]
         others = [p for p in problems if not any(t in p for t in named)]
         if others:

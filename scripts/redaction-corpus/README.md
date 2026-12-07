@@ -87,6 +87,15 @@ The chain runs in a mode (`redact_batch --mode`), which `run.txt` names:
   clean (exit 0, inside the canonical profile, nothing of the scrub left, and no other reader finds
   a text of the spec), and a file it refuses (encrypted, or holding what the check cannot read) is
   `refuse`. The column `scrub` of the manifest says which.
+- **flatten**: the chain makes every page flat (`Redact(Flatten)` at 150 dpi in colour, with the
+  regions of the case burned into the images, see
+  [docs/redaction.md](../../docs/redaction.md#making-pages-flat)), then removes the hidden data as
+  in `scrub`, and saves through the self-check of the save. The pages' own images and annotations
+  go with the pages, so a file that the scrub alone refuses for what its pages hold (an image in
+  JPEG 2000, JBIG2 or CCITT, a stencil mask, an unapplied redaction annotation) is saved here. The spec is every needle and region of the case and the scrub
+  (`Marks::flatten_marks`): a page made flat holds nothing of its own, so every file must be clean
+  (exit 0), and the texts that must stay in the other modes are not looked for. A file the engine
+  refuses to scrub or to make flat is `refuse`. The column `flatten` of the manifest says which.
 - **redact**: the chain sends the marks to the engine before the save. The step that adds the
   redaction request to the engine (step 7) makes this mode work and adds a second run per system
   in CI, next to the passthrough run; the check judges each folder by the mode in its `run.txt`.
@@ -161,12 +170,12 @@ the engine (`crates/engine/tests/selfcheck_probes.rs`, `selfcheck_rereview_probe
 tests of the self-check), and the canonical profile keeps every such file from being called
 clean.
 
-CI runs the chain in passthrough and in scrub on every system, each into a folder of its own
-(`redaction-outputs-<system>/<mode>`), and asks the check for both runs (`--require-mode
-passthrough --require-mode scrub`): a folder of each system in each mode must be there, or the run
-fails before anything is checked. `proofs.sh` checks that CI does both, and on a copy of the scrub
-folder that a file that still holds what the scrub removes, and a refusal where a saved file is
-wanted, fail the run.
+CI runs the chain in passthrough, in scrub and in flatten on every system, each into a folder of its
+own (`redaction-outputs-<system>/<mode>`), and asks the check for all three runs (`--require-mode
+passthrough --require-mode scrub --require-mode flatten`): a folder of each system in each mode
+must be there, or the run fails before anything is checked. `proofs.sh` checks that CI does all
+three, and on copies of the scrub and flatten folders that a file that still holds what the scrub
+removes, a page that was not made flat, and a refusal where a saved file is wanted, fail the run.
 
 When the redaction engine can redact, the `redact` run holds the outputs to the `redact` column
 and saves through the self-check of the save itself (`save_as_checked`), which refuses a file it
@@ -177,8 +186,8 @@ nothing redacted to compare.
 
 ## Running it
 
-In CI, Linux, Windows and macOS each run the chain in both modes and keep their outputs as
-artifacts (`redaction-outputs-<system>`, a folder per mode); the Linux job checks all six in the
+In CI, Linux, Windows and macOS each run the chain in the three modes and keep their outputs as
+artifacts (`redaction-outputs-<system>`, a folder per mode); the Linux job checks all nine in the
 image and uploads the table
 and the reports of every file (`redaction-check`). To run it yourself, on Linux or in a container
 of `tools/redaction-verify/Dockerfile`:
@@ -186,15 +195,15 @@ of `tools/redaction-verify/Dockerfile`:
 ```sh
 node scripts/fetch-pdfium.mjs
 cargo build -p partridge-engine
-for mode in passthrough scrub; do
+for mode in passthrough scrub flatten; do
   cargo run -p partridge-engine-client --example redact_batch -- --mode $mode \
     --engine target/debug/partridge-engine --pdfium-dir vendor/pdfium/linux-x64 --out /tmp/redaction/$mode
 done
 (cd tools/redaction-verify && cargo build --release --locked)
 export VERIFIER_PDFIUM_DIR=$PWD/vendor/pdfium/linux-x64
 export REDACTION_VERIFY=$PWD/tools/redaction-verify/target/release/redaction-verify
-python3 scripts/redaction-corpus/check.py --table /tmp/redaction/table.md /tmp/redaction/passthrough /tmp/redaction/scrub
-scripts/redaction-corpus/proofs.sh /tmp/redaction/passthrough /tmp/redaction/scrub
+python3 scripts/redaction-corpus/check.py --table /tmp/redaction/table.md /tmp/redaction/passthrough   /tmp/redaction/scrub /tmp/redaction/flatten
+scripts/redaction-corpus/proofs.sh /tmp/redaction/passthrough /tmp/redaction/scrub /tmp/redaction/flatten
 ```
 
 A folder made this way is named `redaction`, not `redaction-outputs-<system>`, so the check of the
