@@ -436,10 +436,15 @@ jobs:
       - name: Allow user namespaces (Linux)
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      # The engine and the shared text reader are optimised (debug assertions stay on): the mode
+      # flatten draws, compresses and checks an image of every page of the corpus, which in an
+      # unoptimised engine takes most of the job's time.
       - name: Build the engine and the batch
         run: |
-          cargo build -p partridge-engine --locked
           cargo build -p partridge-engine-client --example redact_batch --locked
+          cargo build -p partridge-engine --locked \
+            --config 'profile.dev.package.partridge-engine.opt-level=2' \
+            --config 'profile.dev.package.partridge-pdftext.opt-level=2'
       - name: Run the corpus through the chain
         run: |
           exe=""
