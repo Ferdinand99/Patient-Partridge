@@ -977,6 +977,91 @@ pub(crate) fn forget_snapshot(engine: &mut Engine, doc: u32, token: u32) {
     }
 }
 
+/// A copy of a document for taking back one change that is made at once (a picture moved or
+/// resized), and not kept for the reader to undo it by. It is not in the queue of the page tools, so it
+/// takes none of its places; it is dropped when the change is done.
+pub(crate) struct Kept {
+    bytes: Vec<u8>,
+    pages: usize,
+    digest: Option<u64>,
+}
+
+/// Takes a [`Kept`] copy of the document. `None` when the document is too big to keep a copy of (the
+/// limit of the undo steps of the page tools).
+pub(crate) fn keep_private(
+    engine: &mut Engine,
+    doc: u32,
+    progress: &mut dyn FnMut(u32),
+) -> Result<Option<Kept>, Failure> {
+    let limit = tools(engine, doc).max_undo_bytes;
+    let sizes = page_sizes(engine.document(doc)?);
+    Ok(serialise(engine, doc, limit, progress)?.map(|bytes| Kept {
+        bytes,
+        pages: sizes.len(),
+        digest: Some(sizes_digest(&sizes)),
+    }))
+}
+
+/// The copy read in again as a document of its own, to try a change on (it is not the document the
+/// reader has open, and goes when it is dropped).
+pub(crate) fn open_private(
+    engine: &Engine,
+    pdfium: &'static Pdfium,
+    doc: u32,
+    kept: &Kept,
+) -> Result<PdfDocument<'static>, Failure> {
+    let password = password_of(engine, doc);
+    load_copy(
+        pdfium,
+        kept.bytes.clone(),
+        password_str(&password),
+        kept.pages,
+        kept.digest,
+    )
+}
+
+/// The copy kept under this token, read in again as a document of its own (see [`open_private`]).
+pub(crate) fn open_snapshot(
+    engine: &Engine,
+    pdfium: &'static Pdfium,
+    doc: u32,
+    token: u32,
+) -> Result<PdfDocument<'static>, Failure> {
+    let kept = engine
+        .tools
+        .get(&doc)
+        .and_then(|t| t.snapshots.iter().find(|s| s.token == token))
+        .map(|s| Kept {
+            bytes: s.bytes.clone(),
+            pages: s.pages,
+            digest: s.digest,
+        })
+        .ok_or_else(|| failed("the copy of the document is not kept"))?;
+    open_private(engine, pdfium, doc, &kept)
+}
+
+/// A change went wrong after a [`Kept`] copy was made: the document is put back from it, as
+/// [`recover`] does from a snapshot (and the document is closed when it cannot be).
+pub(crate) fn recover_private(
+    engine: &mut Engine,
+    pdfium: &'static Pdfium,
+    doc: u32,
+    kept: Kept,
+    original: Failure,
+) -> Failure {
+    let password = password_of(engine, doc);
+    // The form environment holds the handle of the document it was made for; it goes first.
+    engine.forms.remove(&doc);
+    put_back(
+        engine,
+        pdfium,
+        doc,
+        (kept.bytes, kept.pages, kept.digest),
+        password,
+        original,
+    )
+}
+
 /// Takes a copy of the document for taking the change back. 0 when the document is too big to
 /// keep a copy of.
 pub(crate) fn take_snapshot(

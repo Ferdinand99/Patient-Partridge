@@ -140,3 +140,31 @@ fn a_file_that_is_not_a_good_jpeg_is_refused_by_the_engine_and_the_engine_goes_o
         .unwrap_err();
     assert_eq!(code_of(stale), ErrorCode::EditStale);
 }
+
+#[test]
+fn a_page_with_pictures_drawn_far_off_is_listed_and_the_engine_goes_on() {
+    // A picture drawn two million points to the right, and one at 900,000: the first is left out of
+    // the list (its box is not a number the protocol carries), the second is listed, and a move that
+    // would take it past the limit is refused. The client decodes every answer, and the engine is
+    // the one that was started.
+    let content = "q 100 0 0 100 2000000 500 cm /Im1 Do Q
+q 100 0 0 100 900000 400 cm /Im1 Do Q
+q 100 0 0 100 72 300 cm /Im1 Do Q
+";
+    let dir = Dir::new("far");
+    let path = dir.write("a.pdf", &kit::pictures_with_content_pdf(content));
+    let pool = EnginePool::new(config(), 6);
+    let (handle, _) = pool.open(&text(&path), None).unwrap();
+    let items = pool.list_objects(handle, 0).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].index, 1);
+    let e = pool
+        .move_image(handle, 0, items[0].index, items[0].token, 500_000.0, 0.0)
+        .unwrap_err();
+    assert_eq!(code_of(e), ErrorCode::EditRefused);
+    assert_eq!(pool.list_objects(handle, 0).unwrap(), items);
+    let moved = pool
+        .move_image(handle, 0, items[1].index, items[1].token, 5.0, 5.0)
+        .unwrap();
+    assert!((moved.rect[0] - items[1].rect[0] - 5.0).abs() < 0.1);
+}

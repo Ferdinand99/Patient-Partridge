@@ -551,9 +551,16 @@ fn a_delete_of_a_document_too_big_to_keep_a_copy_of_is_refused_and_changes_nothi
         code_of(replace(e, doc, 0, &items[0], RGB_48X32)),
         ErrorCode::EditRefused
     );
+    // A move and a resize are taken back from a copy too.
+    assert_eq!(
+        code_of(mv(e, doc, 0, &items[0], 1.0, 1.0)),
+        ErrorCode::EditRefused
+    );
+    assert_eq!(
+        code_of(resize(e, doc, 0, &items[0], [80.0, 90.0, 200.0, 190.0])),
+        ErrorCode::EditRefused
+    );
     assert_eq!(pictures(e, doc, 0), items);
-    // A move needs no copy.
-    changed(mv(e, doc, 0, &items[0], 1.0, 1.0));
 }
 
 // ---- replace -----------------------------------------------------------------------------------
@@ -848,28 +855,266 @@ fn a_replacement_that_is_not_whole_or_not_next_is_refused() {
     assert_eq!(code_of(begin(e, 100)), ErrorCode::EditStale);
 }
 
+// ---- what PDFium can write back --------------------------------------------------------------
+
+fn message_of(body: ResponseBody) -> String {
+    match body {
+        ResponseBody::Error { message, .. } => message,
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+fn open_beside(e: &mut Engine, neighbour: kit::Neighbour) -> u32 {
+    open(e, &kit::pictures_beside_pdf(neighbour), None).unwrap()
+}
+
+/// Every tool on the picture at `index` of a page, each one refused.
+fn each_tool(e: &mut Engine, doc: u32, items: &[ObjectInfo]) -> Vec<ResponseBody> {
+    vec![
+        mv(e, doc, 0, &items[0], 20.0, 10.0),
+        resize(e, doc, 0, &items[0], [80.0, 90.0, 200.0, 190.0]),
+        delete(e, doc, 0, &items[0]),
+        replace(e, doc, 0, &items[0], RGB_48X32),
+    ]
+}
+
+#[test]
+fn a_page_pdfium_cannot_write_back_is_refused_up_front_by_every_tool() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for neighbour in kit::Neighbour::ALL {
+        if neighbour.survives_a_rewrite() {
+            continue;
+        }
+        let doc = open_beside(e, neighbour);
+        let items = pictures(e, doc, 0);
+        assert!(items.len() >= 2, "{neighbour:?}");
+        let before = Shot::take(e, doc, 0, 612, 792);
+        let (text_before, _) = page_text(e, doc, 0);
+        for response in each_tool(e, doc, &items) {
+            assert_eq!(
+                code_of(response.clone()),
+                ErrorCode::EditRefused,
+                "{neighbour:?}: {response:?}"
+            );
+            let message = message_of(response);
+            assert!(
+                message.starts_with("this page can't be edited safely"),
+                "{neighbour:?}: {message}"
+            );
+        }
+        // Nothing was touched: the list, the drawing, the text, the mark, and no step was kept.
+        assert_eq!(pictures(e, doc, 0), items, "{neighbour:?}");
+        assert!(
+            Shot::take(e, doc, 0, 612, 792).rgba == before.rgba,
+            "{neighbour:?}: the page is drawn differently"
+        );
+        assert_eq!(page_text(e, doc, 0).0, text_before);
+        assert!(!doc_unexpected(e, doc));
+        assert_eq!(
+            code_of(restore_any(e, doc, 1)),
+            ErrorCode::SnapshotGone,
+            "{neighbour:?}: a step was kept"
+        );
+        ask(e, RequestBody::Close { doc });
+    }
+}
+
+/// A restore of a step that does not exist.
+fn restore_any(e: &mut Engine, doc: u32, snapshot: u32) -> ResponseBody {
+    ask(
+        e,
+        RequestBody::Pages(PagesRequest::Restore { doc, snapshot }),
+    )
+}
+
+#[test]
+fn a_page_pdfium_writes_back_as_it_draws_it_is_edited_and_nothing_else_changes() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for neighbour in kit::Neighbour::ALL {
+        if !neighbour.survives_a_rewrite() {
+            continue;
+        }
+        let doc = open_beside(e, neighbour);
+        let items = pictures(e, doc, 0);
+        let before = Shot::take(e, doc, 0, 612, 792);
+        let moved = changed(mv(e, doc, 0, &items[0], 0.0, 40.0));
+        assert_box(
+            moved.rect,
+            [
+                items[0].rect[0],
+                items[0].rect[1] + 40.0,
+                items[0].rect[2],
+                items[0].rect[3] + 40.0,
+            ],
+            &format!("{neighbour:?}"),
+        );
+        // Below the pictures (the neighbour is drawn there) nothing moved.
+        let after = Shot::take(e, doc, 0, 612, 792);
+        for y in 400..792usize {
+            for x in 0..612usize {
+                assert_eq!(
+                    before.pixel(x, y),
+                    after.pixel(x, y),
+                    "{neighbour:?} at {x},{y}"
+                );
+            }
+        }
+        let (item, snapshot) = replaced(replace(e, doc, 0, &moved, RGB_48X32));
+        assert_ne!(snapshot, 0);
+        assert_eq!(item.format, ImageFormat::Jpeg);
+        ask(e, RequestBody::Close { doc });
+    }
+}
+
+#[test]
+fn a_change_that_only_the_drawing_of_the_page_shows_is_found_and_taken_back() {
+    // A stroked line drawn with other dashes is a change no object reports (its segments, its
+    // place and its colours are the same); the drawing of the page is what shows it.
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open_beside(e, kit::Neighbour::Dashes);
+    let items = pictures(e, doc, 0);
+    let before = Shot::take(e, doc, 0, 612, 792);
+    for tool in 0..4 {
+        spoil_next_for_tests(Spoil::DashOther);
+        let response = match tool {
+            0 => mv(e, doc, 0, &items[0], 20.0, 0.0),
+            1 => resize(e, doc, 0, &items[0], [80.0, 100.0, 200.0, 180.0]),
+            2 => delete(e, doc, 0, &items[0]),
+            _ => replace(e, doc, 0, &items[0], RGB_48X32),
+        };
+        assert_eq!(
+            code_of(response.clone()),
+            ErrorCode::EditUnexpected,
+            "tool {tool}"
+        );
+        let message = message_of(response);
+        assert!(
+            message.contains("outside the picture"),
+            "tool {tool}: found by the drawing of the page: {message}"
+        );
+        assert_eq!(pictures(e, doc, 0), items);
+        assert!(
+            Shot::take(e, doc, 0, 612, 792).rgba == before.rgba,
+            "tool {tool}"
+        );
+        assert!(!doc_unexpected(e, doc));
+    }
+}
+
+#[test]
+fn a_change_that_only_the_state_of_an_object_shows_is_found_by_the_check_of_the_objects() {
+    // A blend mode that draws the same over a white page: the page looks as it did, and the object
+    // reports that it is drawn with transparency (the check of the objects sees it, the drawing
+    // does not).
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open_beside(e, kit::Neighbour::Dashes);
+    let items = pictures(e, doc, 0);
+    for tool in 0..4 {
+        spoil_next_for_tests(Spoil::BlendOther);
+        let response = match tool {
+            0 => mv(e, doc, 0, &items[0], 20.0, 0.0),
+            1 => resize(e, doc, 0, &items[0], [80.0, 100.0, 200.0, 180.0]),
+            2 => delete(e, doc, 0, &items[0]),
+            _ => replace(e, doc, 0, &items[0], RGB_48X32),
+        };
+        assert_eq!(
+            code_of(response.clone()),
+            ErrorCode::EditUnexpected,
+            "tool {tool}"
+        );
+        let message = message_of(response);
+        assert!(
+            message.contains("of a page changed"),
+            "tool {tool}: found by the check of the objects: {message}"
+        );
+        assert_eq!(pictures(e, doc, 0), items);
+    }
+}
+
+// ---- a picture far off the page --------------------------------------------------------------
+
+/// A page with its picture drawn `x` points to the right.
+fn picture_at(x: f64) -> Vec<u8> {
+    let content =
+        format!("q 100 0 0 100 {x} 500 cm /Im1 Do Q\nq 100 0 0 100 72 300 cm /Im1 Do Q\n");
+    kit::pictures_with_content_pdf(&content)
+}
+
+#[test]
+fn pictures_drawn_beyond_the_limit_of_the_protocol_are_left_out_of_the_list() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for x in [2.0e6, -3.0e6, 1.0e9, 2.0e9] {
+        let doc = open(e, &picture_at(x), None).unwrap();
+        let items = pictures(e, doc, 0);
+        // The picture on the page is listed, the one that is not is not, and every box is one the
+        // protocol carries.
+        assert_eq!(items.len(), 1, "{x}");
+        assert_eq!(items[0].index, 1, "{x}");
+        let encoded = partridge_protocol::Response {
+            id: 1,
+            body: ResponseBody::Edit(EditResponse::Objects {
+                items: items.clone(),
+            }),
+        }
+        .encode();
+        assert!(partridge_protocol::Response::decode(encoded).is_ok(), "{x}");
+        ask(e, RequestBody::Close { doc });
+    }
+}
+
+#[test]
+fn a_move_or_a_resize_that_ends_beyond_the_limit_is_refused_before_anything_is_changed() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &picture_at(900_000.0), None).unwrap();
+    let items = pictures(e, doc, 0);
+    assert_eq!(items.len(), 2);
+    let far = &items[0];
+    assert_eq!(
+        code_of(mv(e, doc, 0, far, 500_000.0, 0.0)),
+        ErrorCode::EditRefused
+    );
+    assert_eq!(
+        code_of(resize(
+            e,
+            doc,
+            0,
+            far,
+            [900_000.0, 90.0, 1_500_000.0, 190.0]
+        )),
+        ErrorCode::EditRefused
+    );
+    assert_eq!(pictures(e, doc, 0), items);
+    // Within the limit it is as usual.
+    changed(mv(e, doc, 0, far, 50_000.0, 0.0));
+}
+
 // ---- the check of a change ---------------------------------------------------------------------
 
 #[test]
-fn a_move_that_also_moved_another_object_is_found_and_the_document_is_marked() {
+fn a_move_that_also_moved_another_object_is_found_and_taken_back_from_the_copy() {
     let mut guard = engine();
     let e = &mut guard.0;
     let doc = open_pictures(e);
     let items = pictures(e, doc, 0);
+    let (text_before, _) = page_text(e, doc, 0);
     spoil_next_for_tests(Spoil::MoveOther);
-    // Another object moved too and the engine cannot put that one back: the picture is put back,
-    // the page is still not what it was, and the document says so.
+    // Another object moved too: the document is put back from the copy kept before the change, as
+    // it was, and is not marked.
     assert_eq!(
         code_of(mv(e, doc, 0, &items[1], 20.0, 0.0)),
-        ErrorCode::EditUnexpectedKept
+        ErrorCode::EditUnexpected
     );
-    assert!(doc_unexpected(e, doc));
-    // No more pictures are changed, and the list shows nothing that can be done.
-    assert_eq!(
-        code_of(mv(e, doc, 0, &items[2], 1.0, 1.0)),
-        ErrorCode::EditRefused
-    );
-    assert!(pictures(e, doc, 0).iter().all(|p| p.abilities == 0));
+    assert_eq!(pictures(e, doc, 0), items);
+    assert_eq!(page_text(e, doc, 0).0, text_before);
+    assert!(!doc_unexpected(e, doc));
+    // And the next change is made as usual.
+    changed(mv(e, doc, 0, &items[2], 1.0, 1.0));
 }
 
 #[test]
@@ -894,17 +1139,20 @@ fn a_move_that_went_too_far_is_taken_back_and_the_document_is_as_it_was() {
 }
 
 #[test]
-fn a_resize_that_also_changed_another_object_is_found() {
+fn a_resize_that_also_took_another_object_off_is_found_and_taken_back() {
     let mut guard = engine();
     let e = &mut guard.0;
     let doc = open_pictures(e);
     let items = pictures(e, doc, 0);
     spoil_next_for_tests(Spoil::DeleteOther);
+    let (text_before, _) = page_text(e, doc, 0);
     assert_eq!(
         code_of(resize(e, doc, 0, &items[1], [300.0, 242.0, 400.0, 342.0])),
-        ErrorCode::EditUnexpectedKept
+        ErrorCode::EditUnexpected
     );
-    assert!(doc_unexpected(e, doc));
+    assert_eq!(pictures(e, doc, 0), items);
+    assert_eq!(page_text(e, doc, 0).0, text_before);
+    assert!(!doc_unexpected(e, doc));
 }
 
 #[test]
@@ -1041,13 +1289,14 @@ fn a_saved_file_holds_the_changes_of_every_kind_and_the_text() {
 /// Documents that real programs made, which hold pictures: every tool either does what it was asked
 /// to, or is refused or taken back without a mark on the document, and the text of the page stays.
 #[test]
-fn real_documents_with_pictures_take_every_tool_or_refuse_it_cleanly() {
+fn real_documents_with_pictures_take_every_tool() {
+    // Real files (cairo and tesseract: fonts, a Flate picture, a clip, thousands of operators): the
+    // rewrite of the page passes the drawing check, and each tool does what it says.
     let mut guard = engine();
     let e = &mut guard.0;
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/real-documents/producers");
     let mut with_pictures = 0;
-    let mut changed_something = 0;
     for name in ["cairo-pango-emoji.pdf", "tesseract-ocr.pdf"] {
         let bytes = std::fs::read(folder.join(name)).unwrap();
         let doc = open(e, &bytes, None).unwrap();
@@ -1057,54 +1306,43 @@ fn real_documents_with_pictures_take_every_tool_or_refuse_it_cleanly() {
         }
         with_pictures += 1;
         let text = page_text(e, doc, 0).0;
-        let first = items[0];
-        let outcomes = [
-            mv(e, doc, 0, &first, 3.0, -2.0),
-            replace(e, doc, 0, &first, RGB_48X32),
-        ];
-        for (n, body) in outcomes.into_iter().enumerate() {
-            match body {
-                ResponseBody::Edit(_) => changed_something += 1,
-                ResponseBody::Error { code, message } => assert!(
-                    matches!(
-                        code,
-                        ErrorCode::EditRefused | ErrorCode::EditUnexpected | ErrorCode::EditStale
-                    ),
-                    "{name}, step {n}: {code:?} {message}"
-                ),
-                other => panic!("{other:?}"),
-            }
-            assert!(!doc_unexpected(e, doc), "{name}: the document was marked");
-            assert_eq!(
-                page_text(e, doc, 0).0,
-                text,
-                "{name}: the text of the page changed"
-            );
-            // Whatever happened, the page lists the same number of pictures.
-            assert_eq!(pictures(e, doc, 0).len(), items.len(), "{name}");
-        }
-        let now = pictures(e, doc, 0);
-        match delete(e, doc, 0, &now[0]) {
-            ResponseBody::Edit(EditResponse::Removed { snapshot }) => {
-                assert_eq!(pictures(e, doc, 0).len(), items.len() - 1);
-                restore(e, doc, snapshot);
-                assert_eq!(pictures(e, doc, 0).len(), items.len());
-            }
-            ResponseBody::Error { code, .. } => assert!(matches!(
-                code,
-                ErrorCode::EditRefused | ErrorCode::EditUnexpected
-            )),
-            other => panic!("{other:?}"),
-        }
-        assert!(!doc_unexpected(e, doc));
+        let moved = changed(mv(e, doc, 0, &items[0], 3.0, -2.0));
+        assert_box(
+            moved.rect,
+            [
+                items[0].rect[0] + 3.0,
+                items[0].rect[1] - 2.0,
+                items[0].rect[2] + 3.0,
+                items[0].rect[3] - 2.0,
+            ],
+            name,
+        );
+        let sized = changed(resize(
+            e,
+            doc,
+            0,
+            &moved,
+            [
+                moved.rect[0],
+                moved.rect[1],
+                moved.rect[2] - 2.0,
+                moved.rect[3] - 2.0,
+            ],
+        ));
+        let (new, _) = replaced(replace(e, doc, 0, &sized, RGB_48X32));
+        assert_eq!(new.format, ImageFormat::Jpeg);
+        let ResponseBody::Edit(EditResponse::Removed { snapshot }) = delete(e, doc, 0, &new) else {
+            panic!("{name}: not removed");
+        };
+        assert_eq!(pictures(e, doc, 0).len(), items.len() - 1, "{name}");
+        restore(e, doc, snapshot);
+        assert_eq!(pictures(e, doc, 0).len(), items.len(), "{name}");
+        assert!(!doc_unexpected(e, doc), "{name}: the document was marked");
+        assert_eq!(page_text(e, doc, 0).0, text, "{name}: the text changed");
     }
     assert!(
         with_pictures >= 1,
         "no real document with a picture was found"
-    );
-    assert!(
-        changed_something >= 1,
-        "no tool did anything to a real document"
     );
 }
 

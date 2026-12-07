@@ -22,8 +22,8 @@ use std::os::raw::{c_float, c_int, c_uint, c_ulong, c_void};
 use std::ptr;
 
 use partridge_protocol::{
-    object_ability, ErrorCode, ImageFormat, ObjectInfo, ObjectKind, MAX_OBJECTS_LISTED,
-    MAX_OBJECT_SIDE, MIN_OBJECT_SIDE,
+    object_ability, ErrorCode, ImageFormat, ObjectInfo, ObjectKind, MAX_EDIT_COORDINATE,
+    MAX_OBJECTS_LISTED, MAX_OBJECT_SIDE, MIN_OBJECT_SIDE,
 };
 use pdfium_render::prelude::*;
 use ring::digest;
@@ -530,6 +530,13 @@ pub(crate) fn token_of(image: &Image) -> u64 {
     ])
 }
 
+/// Whether a box on the drawn page is one the protocol can carry: every number is finite and within
+/// the limit of [`MAX_EDIT_COORDINATE`].
+pub(crate) fn rect_fits(rect: [f32; 4]) -> bool {
+    rect.iter()
+        .all(|v| v.is_finite() && v.abs() <= MAX_EDIT_COORDINATE)
+}
+
 /// The pictures of a page, in the order of the page.
 pub(crate) fn list(
     document: &PdfDocument<'_>,
@@ -541,12 +548,19 @@ pub(crate) fn list(
     let mut items = Vec::new();
     for i in 0..raw.count() {
         if let Some(image) = raw.image(i as u32, &mut budget)? {
+            let info = raw.info(&image, abilities);
+            // A picture drawn so far off the page that its box is not a number the window can be
+            // told (or past the limit of the protocol) is left out: it cannot be seen, and a box
+            // the window cannot read would stop the engine.
+            if !rect_fits(info.rect) {
+                continue;
+            }
             if items.len() >= MAX_OBJECTS_LISTED {
                 return refused(format!(
                     "the page holds more than {MAX_OBJECTS_LISTED} pictures, which is more than the picture tools list"
                 ));
             }
-            items.push(raw.info(&image, abilities));
+            items.push(info);
         }
     }
     Ok(items)
@@ -560,15 +574,58 @@ fn named(raw: &RawPage<'_>, index: u32, token: u64) -> Result<Image, Failure> {
     }
 }
 
-/// Checks that the picture at `index` is the one with this token.
+/// Checks that the picture at `index` is the one with this token, and gives it.
 pub(crate) fn verify(
     document: &PdfDocument<'_>,
     page: u32,
     index: u32,
     token: u64,
-) -> Result<(), Failure> {
+) -> Result<Image, Failure> {
     let raw = RawPage::load(document, page)?;
-    named(&raw, index, token).map(|_| ())
+    named(&raw, index, token)
+}
+
+/// What a replacement needs of the picture before anything is kept or changed: it is the one with
+/// this token, it is not in a layer that can be switched off, and a picture of `pixels` fits in it.
+pub(crate) fn prepare_replace(
+    document: &PdfDocument<'_>,
+    page: u32,
+    index: u32,
+    token: u64,
+    pixels: [u32; 2],
+) -> Result<Image, Failure> {
+    let raw = RawPage::load(document, page)?;
+    let before = named(&raw, index, token)?;
+    let Some(old) = raw.object(index) else {
+        return stale();
+    };
+    if raw.in_layer(old) {
+        return refused(
+            "the picture is part of a layer that can be switched off, and a new picture would not be",
+        );
+    }
+    if fit(before.matrix, pixels).is_none() {
+        return refused("the picture has no size to put the new one in");
+    }
+    Ok(before)
+}
+
+/// Writes the page of a copy again with one of its pictures marked as changed and nothing else
+/// different, as a change does (PDFium rewrites the stream that holds a changed object), to see
+/// whether the page comes out as it went in.
+pub(crate) fn touch(document: &PdfDocument<'_>, page: u32, index: u32) -> Result<(), Failure> {
+    let raw = RawPage::load(document, page)?;
+    let Some(object) = raw.object(index) else {
+        return refused("the picture is not on the page");
+    };
+    // SAFETY: the object belongs to the loaded page.
+    if unsafe { raw.b.FPDFPageObj_GetType(object) } != OBJ_IMAGE {
+        return refused("the picture is not on the page");
+    }
+    // The same call a move makes, with a transform that moves nothing: PDFium marks the object as
+    // changed, and writes the content it belongs to again.
+    raw.transform(object, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    raw.regenerate()
 }
 
 /// What to do to a picture.
@@ -618,12 +675,6 @@ fn transform_of(change: Change, bounds: [f32; 4]) -> Result<[f64; 6], Failure> {
     }
 }
 
-/// The transform that undoes `t`, when it is a scale and a shift.
-fn inverse_of(t: [f64; 6]) -> [f64; 6] {
-    let (sx, sy) = (t[0], t[3]);
-    [1.0 / sx, 0.0, 0.0, 1.0 / sy, -t[4] / sx, -t[5] / sy]
-}
-
 impl RawPage<'_> {
     fn transform(&self, object: FPDF_PAGEOBJECT, t: [f64; 6]) {
         // SAFETY: the object belongs to the loaded page. The picture and its clip move together, so
@@ -668,34 +719,6 @@ pub(crate) fn change(
     raw.transform(object, t);
     raw.regenerate()?;
     Ok(before)
-}
-
-/// Puts a picture back to what it was after a change that went wrong: the matrix is set to the one
-/// it had, and the clip is moved back by the opposite transform.
-pub(crate) fn put_back(
-    document: &PdfDocument<'_>,
-    page: u32,
-    index: u32,
-    before: &Image,
-    change: Change,
-) -> Result<(), Failure> {
-    let raw = RawPage::load(document, page)?;
-    let Some(object) = raw.object(index) else {
-        return refused("the picture is not on the page");
-    };
-    let t = transform_of(change, before.bounds)?;
-    // Only the clip is moved back by the opposite of the change; the picture itself gets the
-    // matrix it had, to the last bit.
-    // SAFETY: the object belongs to the loaded page.
-    let inv = inverse_of(t);
-    unsafe {
-        raw.b
-            .FPDFPageObj_TransformClipPath(object, inv[0], inv[1], inv[2], inv[3], inv[4], inv[5]);
-    }
-    if !raw.set_matrix(object, before.matrix) {
-        return refused("PDFium could not put the picture back");
-    }
-    raw.regenerate()
 }
 
 /// Takes the picture at `index` (the one with this token) off the page and writes the page again.
@@ -908,6 +931,25 @@ pub(crate) fn spoil(document: &PdfDocument<'_>, page: u32, index: u32, kind: sup
                     raw.b.FPDFPageObj_Transform(o, 1.0, 0.0, 0.0, 1.0, 5.0, 5.0);
                 }
             }
+            super::Spoil::DashOther => {
+                let path = (0..raw.count() as u32)
+                    .filter(|i| *i != index)
+                    .filter_map(|i| raw.object(i))
+                    .find(|o| raw.b.FPDFPageObj_GetType(*o) == 2);
+                if let Some(o) = path {
+                    let dashes: [c_float; 2] = [1.0, 40.0];
+                    raw.b.FPDFPageObj_SetDashArray(o, dashes.as_ptr(), 2, 0.0);
+                }
+            }
+            super::Spoil::BlendOther => {
+                let path = (0..raw.count() as u32)
+                    .filter(|i| *i != index)
+                    .filter_map(|i| raw.object(i))
+                    .find(|o| raw.b.FPDFPageObj_GetType(*o) == 2);
+                if let Some(o) = path {
+                    raw.b.FPDFPageObj_SetBlendMode(o, "Multiply");
+                }
+            }
             super::Spoil::DeleteOther => {
                 if let Some(o) = other.and_then(|i| raw.object(i)) {
                     if raw.b.FPDFPage_RemoveObject(raw.page, o) != 0 {
@@ -1014,13 +1056,19 @@ mod tests {
     }
 
     #[test]
-    fn the_inverse_of_a_resize_undoes_it() {
-        let t = [2.0, 0.0, 0.0, 0.5, -180.0, -70.0];
-        let inv = inverse_of(t);
-        for (x, y) in [(100.0, 200.0), (0.0, 0.0), (-5.5, 12.25)] {
-            let (u, v) = (t[0] * x + t[4], t[3] * y + t[5]);
-            assert!((inv[0] * u + inv[4] - x).abs() < 1e-9);
-            assert!((inv[3] * v + inv[5] - y).abs() < 1e-9);
+    fn a_box_the_protocol_can_carry_is_finite_and_within_the_limit() {
+        assert!(rect_fits([0.0, 0.0, 612.0, 792.0]));
+        assert!(rect_fits([-1.0e6, -1.0e6, 1.0e6, 1.0e6]));
+        assert!(!rect_fits([0.0, 0.0, 1_000_000.1, 10.0]));
+        assert!(!rect_fits([-1_000_000.1, 0.0, 10.0, 10.0]));
+        assert!(!rect_fits([0.0, -1_000_001.0, 10.0, 10.0]));
+        assert!(!rect_fits([0.0, 0.0, 10.0, 2.0e6]));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for at in 0..4 {
+                let mut r = [0.0, 0.0, 10.0, 10.0];
+                r[at] = bad;
+                assert!(!rect_fits(r), "{bad} at {at}");
+            }
         }
     }
 

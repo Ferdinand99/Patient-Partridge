@@ -12,18 +12,25 @@
 //!    that the picture itself is read and held to what was asked: the same data (a move or a
 //!    resize does not touch it), the box that was asked for, the same make of clip; a
 //!    replacement holds the bytes that were sent, without the extras of the file, in a box inside the old one.
-//! 3. A change that did more than it was asked to is taken back. A move or a resize is put back
-//!    by the opposite change, and the page is described a third time to see that it is as it was.
-//!    A delete or a replacement is put back from a copy of the document made before the change
-//!    (the same copy that takes the change back for the reader), and so a document that is too
-//!    big to keep a copy of is not changed at all. When a change cannot be taken back, the
-//!    document is marked (the same mark as a form fill that did more than it should have): it takes
-//!    no more changes of its own kind, and may be written to a new file but not over the original.
+//! 3. The page is drawn before and after ([`guard`]), and nothing may look different outside the
+//!    boxes of the picture before and after. PDFium writes a page again from its objects when one
+//!    is changed, and what it cannot write (a soft mask, the spacing of words, a gradient, a pattern,
+//!    an inline image) is lost without any object reporting it.
+//! 4. Before anything is changed a copy of the document is kept, and the change is tried first on a
+//!    copy of that copy: the page is written again with the picture touched and nothing more, and
+//!    drawn. A page that PDFium cannot write back as it is (it is drawn differently) is refused up
+//!    front, with the document untouched.
+//! 5. A change that did more than it was asked to is taken back by putting the document back from the
+//!    copy kept before it (for a delete or a replacement the same copy takes the change back for the
+//!    reader, and so a document too big to keep a copy of is not changed at all). When the copy
+//!    cannot be put back the document is closed, as with the page tools: what is left is neither the
+//!    old document nor the new one.
 //!
 //! A JPEG that replaces a picture arrives in pieces and is held in memory until it is whole. It is
 //! checked ([`jpeg::check`]) before PDFium sees a byte of it: its header must say a size within a
 //! drawing's limits, grey or colour, baseline or progressive, with one start of frame.
 
+pub mod guard;
 pub mod image;
 pub mod jpeg;
 
@@ -59,6 +66,12 @@ pub enum Spoil {
     DeleteOther,
     /// The picture itself is moved a little further than it was asked to be.
     MoveTarget,
+    /// The dashes of a stroked line of the page are changed (a change that no object of the page
+    /// reports, and only the drawing of the page shows).
+    DashOther,
+    /// A stroked line of the page gets a blend mode that draws the same over a white page (a change
+    /// that only the object's own state shows, not the drawing).
+    BlendOther,
 }
 
 #[cfg(debug_assertions)]
@@ -97,14 +110,28 @@ pub(crate) fn handle(
             token,
             dx,
             dy,
-        } => place(engine, doc, page, index, token, Op::Move(dx, dy))?,
+        } => place(
+            engine,
+            pdfium,
+            doc,
+            Target { page, index, token },
+            Op::Move(dx, dy),
+            progress,
+        )?,
         EditRequest::ResizeImage {
             doc,
             page,
             index,
             token,
             rect,
-        } => place(engine, doc, page, index, token, Op::Resize(rect))?,
+        } => place(
+            engine,
+            pdfium,
+            doc,
+            Target { page, index, token },
+            Op::Resize(rect),
+            progress,
+        )?,
         EditRequest::DeleteObject {
             doc,
             page,
@@ -199,14 +226,202 @@ fn bounds_near(a: [f32; 4], b: [f64; 4]) -> bool {
     a.iter().zip(b).all(|(x, y)| near(*x, y))
 }
 
-fn place(
-    engine: &mut Engine,
+/// The change went wrong or did more than it was asked to: the failure that says so.
+fn deviation(what: &str) -> Failure {
+    (
+        ErrorCode::EditUnexpected,
+        format!("the change did more than it was asked to ({what}), so it was taken back"),
+    )
+}
+
+/// A page that PDFium cannot write back as it is.
+fn unsafe_page(why: &str) -> Failure {
+    (
+        ErrorCode::EditRefused,
+        format!(
+            "this page can't be edited safely: {why}; PDFium would not write it back the way it is drawn, so the picture was not changed"
+        ),
+    )
+}
+
+/// What is kept to take a change back.
+enum Backup {
+    /// A step of the undo queue of the page tools: it takes a delete or a replacement back for the
+    /// reader too, and is given to the window.
+    Queued(u32),
+    /// A copy for this change only (a move or a resize, which the window takes back by moving
+    /// again), dropped when the change is done.
+    Private(pages::Kept),
+}
+
+impl Backup {
+    /// A step of the undo queue. A document too big to keep a copy of is not changed.
+    fn queued(
+        engine: &mut Engine,
+        doc: u32,
+        progress: &mut dyn FnMut(u32),
+    ) -> Result<Backup, Failure> {
+        let snapshot = pages::take_snapshot(engine, doc, progress)?;
+        if snapshot == 0 {
+            return Err(too_big());
+        }
+        Ok(Backup::Queued(snapshot))
+    }
+
+    fn private(
+        engine: &mut Engine,
+        doc: u32,
+        progress: &mut dyn FnMut(u32),
+    ) -> Result<Backup, Failure> {
+        match pages::keep_private(engine, doc, progress)? {
+            Some(kept) => Ok(Backup::Private(kept)),
+            None => Err(too_big()),
+        }
+    }
+
+    /// The copy as a document of its own, to try the change on.
+    fn scratch(
+        &self,
+        engine: &Engine,
+        pdfium: &'static Pdfium,
+        doc: u32,
+    ) -> Result<PdfDocument<'static>, Failure> {
+        match self {
+            Backup::Queued(token) => pages::open_snapshot(engine, pdfium, doc, *token),
+            Backup::Private(kept) => pages::open_private(engine, pdfium, doc, kept),
+        }
+    }
+
+    /// The change was made and stays: the step of the undo queue (when there is one) goes to the window.
+    fn done(self) -> u32 {
+        match self {
+            Backup::Queued(token) => token,
+            Backup::Private(_) => 0,
+        }
+    }
+
+    /// Nothing was changed: the copy is let go of.
+    fn release(self, engine: &mut Engine, doc: u32) {
+        if let Backup::Queued(token) = self {
+            pages::forget_snapshot(engine, doc, token);
+        }
+    }
+
+    /// The change went wrong: the document is put back from the copy, and the failure to give is the
+    /// one that happened (or that the document was closed, when it cannot be put back).
+    fn restore(
+        self,
+        engine: &mut Engine,
+        pdfium: &'static Pdfium,
+        doc: u32,
+        failure: Failure,
+    ) -> Failure {
+        match self {
+            Backup::Queued(token) => {
+                // The form environment holds the handle of the document it was made for; it goes first.
+                engine.forms.remove(&doc);
+                let failure = pages::recover(engine, pdfium, doc, token, failure);
+                if engine.docs.contains_key(&doc) {
+                    pages::forget_snapshot(engine, doc, token);
+                }
+                failure
+            }
+            Backup::Private(kept) => pages::recover_private(engine, pdfium, doc, kept, failure),
+        }
+    }
+}
+
+fn too_big() -> Failure {
+    (
+        ErrorCode::EditRefused,
+        "the document is too big for this change to be taken back, so the picture was not changed"
+            .to_string(),
+    )
+}
+
+/// The page as it is drawn now, and as the check describes it, before a change.
+struct Before {
+    look: guard::Look,
+    snapshot: Snapshot,
+}
+
+fn before_of(document: &PdfDocument<'_>, page: u32) -> Result<Before, Failure> {
+    Ok(Before {
+        look: guard::look(document, page).map_err(|why| unreadable(&why))?,
+        snapshot: describe(document, page).map_err(|why| unreadable(&why))?,
+    })
+}
+
+/// Tries the change on the copy first: the copy is read in as a document of its own, drawn, written
+/// again with the picture touched, and drawn again. It must be drawn as the page is now, and the
+/// same after it was written again. A page PDFium cannot write back as it is is refused.
+fn rehearse(
+    engine: &Engine,
+    pdfium: &'static Pdfium,
     doc: u32,
     page: u32,
     index: u32,
+    backup: &Backup,
+    live: &guard::Look,
+) -> Result<(), Failure> {
+    let scratch = backup
+        .scratch(engine, pdfium, doc)
+        .map_err(|(_, why)| unsafe_page(&why))?;
+    let copy = guard::look(&scratch, page).map_err(|why| unreadable(&why))?;
+    let n = guard::differing_outside(live, &copy, &[]);
+    if n != 0 {
+        return Err(unsafe_page(&looks(n, "a copy of the document")));
+    }
+    image::touch(&scratch, page, index).map_err(|(_, why)| unsafe_page(&why))?;
+    let rewritten = guard::look(&scratch, page).map_err(|why| unreadable(&why))?;
+    let n = guard::differing_outside(&copy, &rewritten, &[]);
+    if n != 0 {
+        return Err(unsafe_page(&looks(n, "the page written again")));
+    }
+    Ok(())
+}
+
+fn looks(pixels: usize, what: &str) -> String {
+    if pixels == usize::MAX {
+        format!("{what} is drawn at another size")
+    } else {
+        format!("{what} is drawn differently ({pixels} pixels)")
+    }
+}
+
+/// The page after the change is drawn as it was before, but for the boxes (`[left, top, right,
+/// bottom]` on the drawn page) of the picture before and after.
+fn unchanged_elsewhere(
+    document: &PdfDocument<'_>,
+    page: u32,
+    before: &guard::Look,
+    boxes: &[[f32; 4]],
+) -> Result<(), String> {
+    let after = guard::look(document, page)
+        .map_err(|why| format!("the page could not be drawn again: {why}"))?;
+    match guard::differing_outside(before, &after, boxes) {
+        0 => Ok(()),
+        n => Err(format!("{} outside the picture", looks(n, "the page"))),
+    }
+}
+
+/// The picture a request names: its place in the list of the objects of a page, and its token.
+#[derive(Debug, Clone, Copy)]
+struct Target {
+    page: u32,
+    index: u32,
     token: u64,
+}
+
+fn place(
+    engine: &mut Engine,
+    pdfium: &'static Pdfium,
+    doc: u32,
+    target: Target,
     op: Op,
+    progress: &mut dyn FnMut(u32),
 ) -> Result<EditResponse, Failure> {
+    let Target { page, index, token } = target;
     if let Op::Resize(rect) = op {
         if !(rect[0] < rect[2] && rect[1] < rect[3]) {
             return fail(
@@ -217,44 +432,57 @@ fn place(
     }
     ready(engine, doc, page)?;
     engine.edit_uploads.remove(&doc);
-    let verdict = {
+    // What is asked is looked at before anything is kept or changed: the picture is the one named,
+    // and the box it ends up in is one the window can be told.
+    let (change, old, expected, boxes) = {
         let document = engine.document(doc)?;
         let frame = image::frame_of(document, page)?;
+        let old = image::verify(document, page, index, token)?;
         let change = match op {
             Op::Move(dx, dy) => {
                 image::Change::Move(frame.page_vector(f64::from(dx), f64::from(dy)))
             }
             Op::Resize(rect) => image::Change::Place(frame.page_rect(rect)),
         };
-        let before = describe(document, page).map_err(|why| unreadable(&why))?;
-        let old = image::change(document, page, index, token, change)?;
-        spoiled(document, page, index);
         let expected = image::expected_bounds(change, old.bounds)?;
-        match check_placed(document, page, index, &before, &old, expected) {
-            Ok(item) => return Ok(EditResponse::Changed { item }),
-            Err(what) => {
-                // Taken back: the picture gets the matrix it had, and the page is described again.
-                let back = image::put_back(document, page, index, &old, change);
-                let exact =
-                    back.is_ok() && check_restored(document, page, index, &before, &old).is_ok();
-                (what, exact)
-            }
+        let was = frame.drawn_rect(old.bounds);
+        let will = frame.drawn_rect(expected.map(|v| v as f32));
+        if !image::rect_fits(was) || !image::rect_fits(will) {
+            return fail(
+                ErrorCode::EditRefused,
+                "the picture cannot be put there: it would be too far from the page",
+            );
+        }
+        (change, old, expected, [was, will])
+    };
+    let backup = Backup::private(engine, doc, progress)?;
+    let before = match before_of(engine.document(doc)?, page) {
+        Ok(before) => before,
+        Err(failure) => {
+            backup.release(engine, doc);
+            return Err(failure);
         }
     };
-    let (what, exact) = verdict;
-    if exact {
-        fail(
-            ErrorCode::EditUnexpected,
-            format!("the change did more than it was asked to ({what}), so it was taken back"),
-        )
-    } else {
-        let words = format!(
-            "changing the picture did more than it was asked to ({what}), and could not be taken back"
-        );
-        match engine.keep_unexpected(doc, words) {
-            Err(failure) => Err(failure),
-            Ok(_) => fail(ErrorCode::Internal, "the document was not marked"),
+    if let Err(failure) = rehearse(engine, pdfium, doc, page, index, &backup, &before.look) {
+        backup.release(engine, doc);
+        return Err(failure);
+    }
+    let outcome = (|| -> Result<EditResponse, Failure> {
+        let document = engine.document(doc)?;
+        image::change(document, page, index, token, change)?;
+        spoiled(document, page, index);
+        let item = check_placed(document, page, index, &before.snapshot, &old, expected)
+            .map_err(|what| deviation(&what))?;
+        unchanged_elsewhere(document, page, &before.look, &boxes)
+            .map_err(|what| deviation(&what))?;
+        Ok(EditResponse::Changed { item })
+    })();
+    match outcome {
+        Ok(response) => {
+            backup.release(engine, doc);
+            Ok(response)
         }
+        Err(failure) => Err(backup.restore(engine, pdfium, doc, failure)),
     }
 }
 
@@ -332,31 +560,6 @@ fn is_what_was_sent(
     Ok(())
 }
 
-/// The page after a change was taken back: nothing differs from before but the numbers of the
-/// picture's own matrix, which is the one it had.
-fn check_restored(
-    document: &PdfDocument<'_>,
-    page: u32,
-    index: u32,
-    before: &Snapshot,
-    old: &image::Image,
-) -> Result<(), String> {
-    let after = describe(document, page)?;
-    let target = Item::Object { page, index };
-    if let Some(d) = changecheck::diff(before, &after, &Expect::Replaced(target))
-        .into_iter()
-        .next()
-    {
-        return Err(d.to_string());
-    }
-    let (now, _) = image::read(document, page, index).map_err(|(_, why)| why)?;
-    let back = old.bounds.map(f64::from);
-    if now.data != old.data || now.pixels != old.pixels || !bounds_near(now.bounds, back) {
-        return Err("the picture is not as it was".to_string());
-    }
-    Ok(())
-}
-
 // ---- delete ------------------------------------------------------------------------------------
 
 fn delete(
@@ -372,71 +575,51 @@ fn delete(
     engine.edit_uploads.remove(&doc);
     // The picture is looked at before anything is kept or changed, so that a stale request costs
     // nothing.
-    image::verify(engine.document(doc)?, page, index, token)?;
-    let snapshot = copy_for_undo(engine, doc, progress)?;
+    let was = {
+        let document = engine.document(doc)?;
+        let frame = image::frame_of(document, page)?;
+        let old = image::verify(document, page, index, token)?;
+        frame.drawn_rect(old.bounds)
+    };
+    if !image::rect_fits(was) {
+        return fail(
+            ErrorCode::EditRefused,
+            "the picture is too far from the page to be changed here",
+        );
+    }
+    let backup = Backup::queued(engine, doc, progress)?;
+    let before = match before_of(engine.document(doc)?, page) {
+        Ok(before) => before,
+        Err(failure) => {
+            backup.release(engine, doc);
+            return Err(failure);
+        }
+    };
+    if let Err(failure) = rehearse(engine, pdfium, doc, page, index, &backup, &before.look) {
+        backup.release(engine, doc);
+        return Err(failure);
+    }
     let outcome = (|| -> Result<(), Failure> {
         let document = engine.document(doc)?;
-        let before = describe(document, page).map_err(|why| unreadable(&why))?;
         image::delete(document, page, index, token)?;
         spoiled(document, page, index);
         let after = describe(document, page)
             .map_err(|why| deviation(&format!("the page could not be read again: {why}")))?;
         let removed = Expect::Removed([Item::Object { page, index }].into_iter().collect());
-        match changecheck::diff(&before, &after, &removed)
+        if let Some(d) = changecheck::diff(&before.snapshot, &after, &removed)
             .into_iter()
             .next()
         {
-            Some(d) => Err(deviation(&d.to_string())),
-            None => Ok(()),
+            return Err(deviation(&d.to_string()));
         }
+        unchanged_elsewhere(document, page, &before.look, &[was]).map_err(|what| deviation(&what))
     })();
     match outcome {
-        Ok(()) => Ok(EditResponse::Removed { snapshot }),
-        Err(failure) => Err(put_back_from_copy(engine, pdfium, doc, snapshot, failure)),
+        Ok(()) => Ok(EditResponse::Removed {
+            snapshot: backup.done(),
+        }),
+        Err(failure) => Err(backup.restore(engine, pdfium, doc, failure)),
     }
-}
-
-/// The failure that says a change did more than it was asked to and was taken back.
-fn deviation(what: &str) -> Failure {
-    (
-        ErrorCode::EditUnexpected,
-        format!("the change did more than it was asked to ({what}), so it was taken back"),
-    )
-}
-
-/// A copy of the document before a delete or a replacement, which takes it back for the reader and
-/// for the engine when the change goes wrong. A document too big to keep a copy of is not changed.
-fn copy_for_undo(
-    engine: &mut Engine,
-    doc: u32,
-    progress: &mut dyn FnMut(u32),
-) -> Result<u32, Failure> {
-    let snapshot = pages::take_snapshot(engine, doc, progress)?;
-    if snapshot == 0 {
-        return fail(
-            ErrorCode::EditRefused,
-            "the document is too big for this change to be taken back, so the picture was not changed",
-        );
-    }
-    Ok(snapshot)
-}
-
-/// A change went wrong after the copy was made: the document is put back from it. A change that
-/// was refused before anything was touched leaves the document as it is, and the copy is let go of.
-fn put_back_from_copy(
-    engine: &mut Engine,
-    pdfium: &'static Pdfium,
-    doc: u32,
-    snapshot: u32,
-    failure: Failure,
-) -> Failure {
-    // The form environment holds the handle of the document it was made for; it goes first.
-    engine.forms.remove(&doc);
-    let failure = pages::recover(engine, pdfium, doc, snapshot, failure);
-    if engine.docs.contains_key(&doc) {
-        pages::forget_snapshot(engine, doc, snapshot);
-    }
-    failure
 }
 
 // ---- replace -----------------------------------------------------------------------------------
@@ -460,7 +643,7 @@ fn begin(
     }
     // The picture is looked at now, so that a file of 64 MiB is not sent for a picture that is not
     // there.
-    image::verify(engine.document(doc)?, page, index, token)?;
+    image::prepare_replace(engine.document(doc)?, page, index, token, [1, 1])?;
     let mut bytes = Vec::new();
     if bytes.try_reserve_exact(size).is_err() {
         return fail(ErrorCode::EditRefused, "no memory for the picture");
@@ -530,24 +713,39 @@ fn end(
         Err(why) => return fail(ErrorCode::EditRefused, why.words().to_string()),
     };
     let (page, index, token) = (upload.page, upload.index, upload.token);
-    image::verify(engine.document(doc)?, page, index, token)?;
-    let snapshot = copy_for_undo(engine, doc, progress)?;
+    let size = [info.width, info.height];
+    let was = {
+        let document = engine.document(doc)?;
+        let frame = image::frame_of(document, page)?;
+        let old = image::prepare_replace(document, page, index, token, size)?;
+        frame.drawn_rect(old.bounds)
+    };
+    if !image::rect_fits(was) {
+        return fail(
+            ErrorCode::EditRefused,
+            "the picture is too far from the page to be changed here",
+        );
+    }
+    let backup = Backup::queued(engine, doc, progress)?;
+    let before = match before_of(engine.document(doc)?, page) {
+        Ok(before) => before,
+        Err(failure) => {
+            backup.release(engine, doc);
+            return Err(failure);
+        }
+    };
+    if let Err(failure) = rehearse(engine, pdfium, doc, page, index, &backup, &before.look) {
+        backup.release(engine, doc);
+        return Err(failure);
+    }
     let outcome = (|| -> Result<ObjectInfo, Failure> {
         let document = engine.document(doc)?;
-        let before = describe(document, page).map_err(|why| unreadable(&why))?;
-        let replaced = image::replace(
-            document,
-            page,
-            index,
-            token,
-            &clean,
-            [info.width, info.height],
-        )?;
+        let replaced = image::replace(document, page, index, token, &clean, size)?;
         spoiled(document, page, index);
         let after = describe(document, page)
             .map_err(|why| deviation(&format!("the page could not be read again: {why}")))?;
         let target = Expect::Replaced(Item::Object { page, index });
-        if let Some(d) = changecheck::diff(&before, &after, &target)
+        if let Some(d) = changecheck::diff(&before.snapshot, &after, &target)
             .into_iter()
             .next()
         {
@@ -556,13 +754,17 @@ fn end(
         let (now, item) = image::read(document, page, index).map_err(|(_, why)| deviation(&why))?;
         // The new picture is the JPEG that was sent (without the extras the check took out of it), stored
         // as it was handed over, with the size its header says, drawn inside the box of the old one.
-        is_what_was_sent(&now, &clean, [info.width, info.height], replaced.bounds)
-            .map_err(deviation)?;
+        is_what_was_sent(&now, &clean, size, replaced.bounds).map_err(deviation)?;
+        unchanged_elsewhere(document, page, &before.look, &[was])
+            .map_err(|what| deviation(&what))?;
         Ok(item)
     })();
     match outcome {
-        Ok(item) => Ok(EditResponse::Replaced { item, snapshot }),
-        Err(failure) => Err(put_back_from_copy(engine, pdfium, doc, snapshot, failure)),
+        Ok(item) => Ok(EditResponse::Replaced {
+            item,
+            snapshot: backup.done(),
+        }),
+        Err(failure) => Err(backup.restore(engine, pdfium, doc, failure)),
     }
 }
 
