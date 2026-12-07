@@ -392,7 +392,7 @@ impl Writer<'_> {
     /// sample, in RGB or in grey, Flate).
     fn flat(&self, out: &mut Vec<u8>, k: u32) {
         let f = &self.s.flats[(k / 2) as usize];
-        if k % 2 == 0 {
+        if k.is_multiple_of(2) {
             self.put_flate(out, &[], &flat_content(&f.matrix));
         } else {
             let name = |s: &str| Obj::Name(s.to_owned());

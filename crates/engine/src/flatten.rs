@@ -91,7 +91,7 @@ fn shown(b: [f32; 4], turns: u8, x: f32, y: f32) -> (f32, f32) {
 /// the visible box `b` turned `turns` that the box `r` covers once grown by 1 pt and one pixel:
 /// every pixel whose square meets the grown box.
 pub fn burned_pixels(b: [f32; 4], turns: u8, w: u32, h: u32, r: [f32; 4]) -> Option<[u32; 4]> {
-    let (sw, sh) = if turns % 2 == 0 {
+    let (sw, sh) = if turns.is_multiple_of(2) {
         (b[2] - b[0], b[3] - b[1])
     } else {
         (b[3] - b[1], b[2] - b[0])
@@ -122,7 +122,7 @@ pub fn burned_pixels(b: [f32; 4], turns: u8, w: u32, h: u32, r: [f32; 4]) -> Opt
 pub fn samples(bgra: &[u8], w: u32, h: u32, gray: bool, burns: &[([u32; 4], [u8; 3])]) -> Vec<u8> {
     let per = if gray { 1 } else { 3 };
     let mut out = Vec::with_capacity(w as usize * h as usize * per);
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         // BGRA: blue first, red third (PDFium's own order, which it was told not to reverse).
         let (b, g, r) = (px[0], px[1], px[2]);
         if gray {
@@ -177,7 +177,7 @@ fn draw(
         .map_err(|_| failed("a page could not be read"))?;
     let visible = pages::visible_box(&page).ok_or_else(|| failed("a page has no box"))?;
     let turns = pages::turns_of(page.rotation().unwrap_or(PdfPageRenderRotation::None));
-    let (sw, sh) = if turns % 2 == 0 {
+    let (sw, sh) = if turns.is_multiple_of(2) {
         (visible[2] - visible[0], visible[3] - visible[1])
     } else {
         (visible[3] - visible[1], visible[2] - visible[0])
@@ -318,7 +318,7 @@ pub fn check_flat(pdfium: &Pdfium, bytes: &[u8], flats: &[FlatPage]) -> Result<(
         if size != (Some(f.width as Pixels), Some(f.height as Pixels)) {
             return Err(failed("the image of a flat page is not the one drawn"));
         }
-        if page.annotations().len() != 0 {
+        if !page.annotations().is_empty() {
             return Err(failed("a flat page still has an annotation"));
         }
         let chars = crate::text::page_chars(&page, false)
@@ -456,7 +456,7 @@ mod tests {
             |m: [f64; 6], s: f64, t: f64| (m[0] * s + m[2] * t + m[4], m[1] * s + m[3] * t + m[5]);
         for turns in 0..4u8 {
             let m = matrix(b, turns);
-            let (sw, sh) = if turns % 2 == 0 {
+            let (sw, sh) = if turns.is_multiple_of(2) {
                 (100.0, 200.0)
             } else {
                 (200.0, 100.0)

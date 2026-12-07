@@ -105,7 +105,13 @@ fn distance(a: &Shot, b: &Shot) -> (f64, f64) {
     assert_eq!(a.rgba.len(), b.rgba.len());
     let mut sum = 0u64;
     let mut far = 0usize;
-    for (p, q) in a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)) {
+    for (p, q) in a
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.rgba.as_chunks::<4>().0)
+    {
         let d: Vec<u64> = (0..3).map(|i| p[i].abs_diff(q[i]) as u64).collect();
         sum += d.iter().sum::<u64>();
         if d.iter().any(|x| *x > 64) {
