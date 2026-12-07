@@ -421,6 +421,11 @@ pub struct Scrubber<'g> {
     /// The places the dictionary being written lost something of: each counts once for it (a
     /// field, a comment, a page), not once per key.
     pending: BTreeSet<u32>,
+    /// True while the list of article threads of the catalog is written: a dictionary written in
+    /// place there is a thread.
+    in_threads: bool,
+    /// The list of article threads, when it is an object of its own.
+    threads_list: Option<u32>,
 }
 
 impl<'g> Scrubber<'g> {
@@ -440,6 +445,11 @@ impl<'g> Scrubber<'g> {
             positioned: positioned_objects(g),
             dests: None,
             pending: BTreeSet::new(),
+            in_threads: false,
+            threads_list: match g.objs[&g.root].value.get("Threads") {
+                Some(Obj::Ref(n)) => Some(*n),
+                _ => None,
+            },
         }
     }
 
@@ -568,7 +578,10 @@ impl<'g> Scrubber<'g> {
             // place it went with (they still count for the others, such as the value of a field
             // that goes with the whole form).
             let before = gone_as.get(&n).map(|&p| (p, self.report.count(p)));
-            let value = self.tx(&l.value, Some(n), 0)?;
+            self.in_threads = self.threads_list == Some(n);
+            let value = self.tx(&l.value, Some(n), 0);
+            self.in_threads = false;
+            let value = value?;
             if let Some((place, count)) = before {
                 self.report.counts.retain(|(p, _)| *p != place);
                 if count > 0 {
@@ -883,6 +896,14 @@ impl<'g> Scrubber<'g> {
         let action = classify::action_type(whole).map(str::to_owned);
         let type3 = name_is(whole, "Subtype", "Type3");
         let pages_node = name_is(whole, "Type", "Pages");
+        // An article thread: by its type, by its place (named by the catalog's `/Threads`), or
+        // written in place in that list. Its `/I` is the thread's information; no other `/I` is
+        // (a button's `/MK /I` is its icon).
+        let thread = name_is(whole, "Type", "Thread")
+            || owner
+                .and_then(|n| self.positioned.get(&n))
+                .is_some_and(|s| shapes::is_thread(s))
+            || (owner.is_none() && self.in_threads);
         let node = if field || widget {
             self.node(owner, whole)
         } else {
@@ -933,8 +954,8 @@ impl<'g> Scrubber<'g> {
                 }
                 "V" | "DV" | "I" if field => self.takes(ScrubSet::FIELD_VALUES),
                 // The information of an article thread (its title, author, dates, producer): the
-                // document's properties for that thread. No other `/I` holds a dictionary.
-                "I" if g.resolve(v).is_dict() => self.takes(ScrubSet::INFO),
+                // document's properties for that thread.
+                "I" if thread && g.resolve(v).is_dict() => self.takes(ScrubSet::INFO),
                 // The seed value (`/SV`) and the lock (`/Lock`) of a signature field are not what
                 // was typed or chosen: they are what the author of the form asks of a signature
                 // made in it. They stay, cut to their lists (below), and go with the field when
@@ -1114,7 +1135,11 @@ impl<'g> Scrubber<'g> {
                         .find(|(p, _)| p == k)
                         .unwrap()
                         .1;
-                    match self.shaped(v, shape, depth)? {
+                    let outer = self.in_threads;
+                    self.in_threads = k == "Threads";
+                    let shaped = self.shaped(v, shape, depth);
+                    self.in_threads = outer;
+                    match shaped? {
                         Some(x) => x,
                         None => continue,
                     }

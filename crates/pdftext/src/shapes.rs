@@ -581,6 +581,12 @@ fn thread(_: &Obj) -> &'static Shape {
     &THREAD_SHAPE
 }
 
+/// Whether `shape` is the one an article thread is given by its place (named by the catalog's
+/// `/Threads`): the dictionary whose `/I` is the thread's information.
+pub fn is_thread(shape: &Shape) -> bool {
+    std::ptr::eq(shape, &THREAD_SHAPE)
+}
+
 fn bead(_: &Obj) -> &'static Shape {
     &BEAD_SHAPE
 }

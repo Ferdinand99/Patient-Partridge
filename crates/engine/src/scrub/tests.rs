@@ -983,3 +983,105 @@ fn an_off_appearance_that_names_nothing_is_no_off_state() {
         "a second scrub changed the bytes"
     );
 }
+
+/// "Document properties" takes the information of an article thread (its `/I`), and only that: the
+/// icon of a push button (`/MK /I`, a form) is no thread's information and stays, and the
+/// self-check, which reads the rule by the same place, does not take it for one.
+#[test]
+fn the_icon_of_a_push_button_is_not_the_information_of_a_thread() {
+    let icon = s(
+        "/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Resources << >>",
+        b"0 0 1 rg 0 0 20 20 re f",
+    );
+    let objs = doc(
+        " /AcroForm << /Fields [10 0 R] >> /Threads [12 0 R << /Type /Thread /F 13 0 R /I << /Title (DirectThreadInfo) >> >>]",
+        " /Annots [10 0 R] /B [13 0 R]",
+        TEXT,
+        &[
+            (
+                10,
+                v("<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (Go) /Rect [10 10 30 30] /MK << /TP 1 /I 11 0 R >> /AP << /N 11 0 R >> >>"),
+            ),
+            (11, icon),
+            (
+                12,
+                v("<< /Type /Thread /F 13 0 R /I << /Title (ThreadInfo) >> >>"),
+            ),
+            (
+                13,
+                v("<< /Type /Bead /T 12 0 R /N 13 0 R /V 13 0 R /P 3 0 R /R [0 0 100 100] >>"),
+            ),
+        ],
+    );
+    let out = apply(&file(&objs, "", false, &[]), &ScrubSet::INFO).unwrap();
+    let text = String::from_utf8_lossy(&out);
+    // The icon stays, named by the button.
+    assert!(text.contains("/MK <</TP 1/I "), "{text}");
+    // The information of both threads (by a reference and in place) goes.
+    assert!(!text.contains("ThreadInfo"), "{text}");
+    let emptied = CheckSpec {
+        scrub: ScrubSet::INFO.union(ScrubSet::REQUIRED),
+        ..CheckSpec::default()
+    };
+    assert_eq!(selfcheck::scan(&out, &emptied), Verdict::Clean);
+}
+
+/// The self-check's rule for thread information is tied to the place as the scrub's is: a file that
+/// keeps a button's icon is clean for "document properties", one that keeps a thread's information
+/// (by a reference, or written in place in `/Threads`) is not.
+#[test]
+fn the_self_check_reads_thread_information_by_its_place() {
+    let icon = s(
+        "/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Resources << >>",
+        b"0 0 1 rg 0 0 20 20 re f",
+    );
+    let button = (
+        10,
+        v("<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (Go) /Rect [10 10 30 30] /MK << /TP 1 /I 11 0 R >> /AP << /N 11 0 R >> >>"),
+    );
+    let info = CheckSpec {
+        scrub: ScrubSet::INFO,
+        ..CheckSpec::default()
+    };
+    let objs = doc(
+        " /AcroForm << /Fields [10 0 R] >>",
+        " /Annots [10 0 R]",
+        TEXT,
+        &[button.clone(), (11, icon.clone())],
+    );
+    let kept = apply(&file(&objs, "", false, &[]), &ScrubSet::NONE).unwrap();
+    assert!(String::from_utf8_lossy(&kept).contains("/MK <</TP 1/I "));
+    assert_eq!(selfcheck::scan(&kept, &info), Verdict::Clean);
+    let bead = (
+        13,
+        v("<< /Type /Bead /T 12 0 R /N 13 0 R /V 13 0 R /P 3 0 R /R [0 0 100 100] >>"),
+    );
+    for (threads, extra) in [
+        (
+            " /Threads [12 0 R]",
+            vec![
+                (12, v("<< /F 13 0 R /I << /Title (Story) >> >>")),
+                bead.clone(),
+            ],
+        ),
+        (" /Threads [<< /I << /Title (Story) >> >>]", vec![]),
+    ] {
+        let page = if extra.is_empty() { "" } else { " /B [13 0 R]" };
+        let objs = doc(threads, page, TEXT, &extra);
+        let kept = apply(&file(&objs, "", false, &[]), &ScrubSet::NONE).unwrap();
+        assert!(
+            String::from_utf8_lossy(&kept).contains("(Story)"),
+            "{threads}"
+        );
+        assert!(
+            matches!(selfcheck::scan(&kept, &info), Verdict::Found(_)),
+            "{threads}"
+        );
+        let out = apply(&file(&objs, "", false, &[]), &ScrubSet::INFO).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&out).contains("(Story)"),
+            "{threads}"
+        );
+        assert_eq!(selfcheck::scan(&out, &info), Verdict::Clean, "{threads}");
+    }
+}
