@@ -9,10 +9,14 @@
 //!   input is not a prefix of it, and it is inside the canonical profile (one revision, one
 //!   classic table, nothing that nothing uses, the allowlist of the verifier and the self-check);
 //! - the self-check finds none of the places it emptied (the two agree);
-//! - a second scrub of its own result gives the same bytes (it is idempotent).
+//! - a second scrub of its own result gives the same bytes (it is idempotent);
+//! - with a page made flat (the page named by bits 24 and 25 of the first four bytes, drawn as an
+//!   image of two by one pixels; `apply_flat`): the same answer for the same bytes, and a result
+//!   inside the canonical profile in which the self-check finds none of the emptied places, and that
+//!   a scrub without flat pages gives back as it is.
 
 use libfuzzer_sys::fuzz_target;
-use partridge_engine::scrub::{apply, profile_problems, ScrubSet};
+use partridge_engine::scrub::{apply, apply_flat, profile_problems, FlatPage, ScrubSet};
 use partridge_engine::selfcheck::{scan, Verdict};
 use partridge_protocol::CheckSpec;
 
@@ -20,8 +24,9 @@ fuzz_target!(|data: &[u8]| {
     let Some((head, file)) = data.split_first_chunk::<4>() else {
         return;
     };
-    let set = ScrubSet::from_bits(u32::from_le_bytes(*head) & ScrubSet::ALL.bits())
-        .unwrap_or(ScrubSet::NONE);
+    let bits = u32::from_le_bytes(*head);
+    let set = ScrubSet::from_bits(bits & ScrubSet::ALL.bits()).unwrap_or(ScrubSet::NONE);
+    flat(file, set, (bits >> 24 & 3) as usize);
     let first = apply(file, &set);
     assert_eq!(
         first,
@@ -52,3 +57,41 @@ fuzz_target!(|data: &[u8]| {
     let again = apply(&out, &set).expect("a scrubbed file can be scrubbed again");
     assert_eq!(again, out, "a second scrub changed the bytes");
 });
+
+/// The scrub with page `index` made flat.
+fn flat(file: &[u8], set: ScrubSet, index: usize) {
+    let page = || FlatPage {
+        index,
+        width: 2,
+        height: 1,
+        gray: false,
+        samples: vec![255, 0, 0, 0, 0, 255],
+        matrix: [612.0, 0.0, 0.0, 792.0, 0.0, 0.0],
+    };
+    let first = apply_flat(file, set, &[page()], None);
+    let again = apply_flat(file, set, &[page()], None);
+    assert_eq!(
+        first.as_ref().map(|r| &r.0),
+        again.as_ref().map(|r| &r.0),
+        "the answer of a flatten is not the same for the same bytes"
+    );
+    let Ok((out, _, _)) = first else {
+        return;
+    };
+    let problems = profile_problems(&out);
+    assert!(
+        problems.is_empty(),
+        "the flattened result is outside the profile: {problems:?}"
+    );
+    let emptied = CheckSpec {
+        scrub: set.union(ScrubSet::REQUIRED),
+        ..CheckSpec::default()
+    };
+    assert_eq!(
+        scan(&out, &emptied),
+        Verdict::Clean,
+        "a place the flatten's scrub empties holds something"
+    );
+    let plain = apply(&out, &set).expect("a flattened file can be scrubbed again");
+    assert_eq!(plain, out, "a scrub of a flattened file changed the bytes");
+}
