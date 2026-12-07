@@ -363,15 +363,19 @@ describe("pages from other files", () => {
 });
 
 describe("turning pages into images", () => {
-  const result = { pages: 2, lowered: 0, lowestDpi: 150, textPages: 2, links: 1, annotations: 0, fields: 3 };
+  const result = { pages: 2, lowered: 0, lowestDpi: 150, textPages: 2, links: 1, annotations: 0, fields: 3, structure: false };
 
   function withFlatten(flatten: (doc: number, pages: number[], options: object) => Promise<typeof result>) {
     const t = setup();
     const pagesFlatten = vi.fn(flatten);
     (t.api as unknown as { pagesFlatten: typeof pagesFlatten }).pagesFlatten = pagesFlatten;
     const flattened: number[] = [];
-    t.host.flattened = (doc) => flattened.push(doc);
-    return { ...t, pagesFlatten, flattened };
+    const lines: string[] = [];
+    t.host.flattened = (doc, line) => {
+      flattened.push(doc);
+      lines.push(line);
+    };
+    return { ...t, pagesFlatten, flattened, lines };
   }
 
   it("is offered only when the app can do it", () => {
@@ -389,6 +393,10 @@ describe("turning pages into images", () => {
     expect(t.history.canUndo).toBe(false);
     expect(t.history.dirty).toBe(true);
     expect(t.flattened).toEqual([5]);
+    // The line under the toolbar says what went from which pages.
+    expect(t.lines).toEqual([
+      "Pages 2, 4 were turned into images: their text, drawings, images, comments, links and form fields were removed.",
+    ]);
     expect(t.applied.at(-1)).toEqual({ doc: 5, pages: 10, show: 1 });
     const said = t.announced.join(" ");
     expect(said).toMatch(/2 pages turned into images/);

@@ -97,6 +97,12 @@ export function describeError(error: AppErrorLike, fileName?: string): Described
         detail: `A page of ${file} could not be drawn, or the result did not pass the check that only an image is left on it, so no page was changed.`,
         action: "none",
       };
+    case "flatten_needs_scrub":
+      return {
+        title: "Remove hidden data first",
+        detail: `${file} holds something beside its pages that the check before saving does not read. Remove hidden data first, then turn the pages into images. No page was changed.`,
+        action: "none",
+      };
     case "flatten_invalid":
       return {
         title: "The pages could not be turned into images",

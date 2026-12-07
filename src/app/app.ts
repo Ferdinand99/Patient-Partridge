@@ -4,6 +4,7 @@
 
 import type { CertSignApi, OpenedDocument, OutlineEntry, SavedFile, SavedPosition, ScrubApi } from "../lib/api";
 import { askScrub, scrubSummary, STAYS_ACTIVE } from "./scrubdialog";
+import { FLATTEN_STAYS_ACTIVE } from "./flattendialog";
 import { CERT_WORDS, type SignedFile } from "../lib/certsign";
 import type { SignaturesInfo, StaleReason } from "../lib/signatures";
 import { PALETTE, PEN_WIDTHS, type Annotation, type Tool } from "../lib/annotations";
@@ -201,6 +202,11 @@ interface Tab {
    * toolbar says.
    */
   scrubbed: boolean;
+  /**
+   * What turning pages into images removed from the document, one sentence per time (the same line
+   * says it): the engine scrubs and checks every save from then on too.
+   */
+  flattenNotes: string[];
 }
 
 /**
@@ -509,10 +515,10 @@ export class App {
         pickFiles: () => deps.pickFiles(),
         announce: (text) => this.announcePages(text),
         // Every later save is scrubbed and checked, as after removing hidden data.
-        flattened: (doc) => {
+        flattened: (doc, note) => {
           const tab = this.tabs.find((t) => t.doc === doc);
           if (!tab) return;
-          tab.scrubbed = true;
+          tab.flattenNotes.push(note);
           this.syncScrubLine();
         },
         layer: this.noticeLayer,
@@ -1104,6 +1110,7 @@ export class App {
       pinAsked: false,
       signedHere: false,
       scrubbed: false,
+      flattenNotes: [],
     };
     tab.view = new DocumentView(
       { doc: opened.doc, pages: opened.pages },
@@ -2416,10 +2423,15 @@ export class App {
   private syncScrubLine(): void {
     const line = this.root.getElementById("scrub-line");
     if (!line) return;
-    const on = this.active?.scrubbed ?? false;
+    const tab = this.active;
+    const notes = tab?.flattenNotes ?? [];
+    const on = (tab?.scrubbed ?? false) || notes.length > 0;
     line.hidden = !on;
     const text = this.root.getElementById("scrub-text");
-    const words = `Hidden data was removed from this document. ${STAYS_ACTIVE}`;
+    const words = [
+      ...notes,
+      tab?.scrubbed ? `Hidden data was removed from this document. ${STAYS_ACTIVE}` : FLATTEN_STAYS_ACTIVE,
+    ].join(" ");
     // Set only when it changes: the line is a live region, and a screen reader reads it again at
     // every change (not at every switch of tabs).
     if (text && on && text.textContent !== words) text.textContent = words;

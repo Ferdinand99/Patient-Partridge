@@ -21,7 +21,11 @@ export interface FlattenChoice {
 
 /** What turning pages into images means, in words for the box. */
 export const FLATTEN_NOTE =
-  "Each page becomes an image of itself as it is shown, and nothing else stays on it: its text can no longer be selected, copied or searched, and its links, comments and form fields go. This cannot be taken back with Undo.";
+  "Each page becomes an image of itself as it is shown, and nothing else stays on it: its text can no longer be selected, copied or searched, and its links, comments and form fields go, and so does what only these pages used (fonts, images). When the tags of the document (the structure tree) describe these pages, the tags go too. Document properties, XMP metadata and bookmark titles stay: they belong to the whole document; remove them with Remove hidden data. This cannot be taken back with Undo.";
+
+/** What every save does from then on, in words for the line under the toolbar. */
+export const FLATTEN_STAYS_ACTIVE =
+  "Until the document is closed, every save also removes thumbnails, private data of other programs, attached files, scripts, multimedia and earlier versions of the file, and is checked before it is written.";
 
 /** Shows the box. Resolves with the choice, or null when cancelled. */
 export function askFlatten(request: FlattenRequest): Promise<FlattenChoice | null> {
@@ -136,6 +140,21 @@ export function askFlatten(request: FlattenRequest): Promise<FlattenChoice | nul
   });
 }
 
+/**
+ * What turning pages into images removed, in one sentence for the line under the toolbar. `pages`
+ * are counted from 0; null for a flat copy of every page.
+ */
+export function flattenLine(r: FlattenResult, pages: number[] | null): string {
+  const which =
+    pages === null
+      ? "Every page was turned into an image"
+      : pages.length === 1
+        ? `Page ${pages[0] + 1} was turned into an image`
+        : `Pages ${pages.map((p) => p + 1).join(", ")} were turned into images`;
+  const gone = ["text", "drawings", "images", "comments", "links", "form fields"];
+  return `${which}: ${pages !== null && pages.length === 1 ? "its" : "their"} ${gone.slice(0, -1).join(", ")} and ${gone[gone.length - 1]} were removed${r.structure ? ", with the tags of the document (the structure tree)" : ""}.`;
+}
+
 /** What turning pages into images did, in a few sentences for a message. */
 export function flattenSummary(r: FlattenResult): string {
   const parts = [`${pagesWord(r.pages)} turned into images.`];
@@ -150,6 +169,9 @@ export function flattenSummary(r: FlattenResult): string {
         ? "The text of 1 page can no longer be selected, copied or searched."
         : `The text of ${r.textPages} pages can no longer be selected, copied or searched.`,
     );
+  }
+  if (r.structure) {
+    parts.push("The tags of the document (the structure tree) described these pages, so they were removed as well.");
   }
   if (r.lowered > 0) {
     parts.push(

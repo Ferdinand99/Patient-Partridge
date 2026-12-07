@@ -80,6 +80,8 @@ export interface FlattenResult {
   links: number;
   annotations: number;
   fields: number;
+  /** The tags of the document (the structure tree) described these pages, and were removed. */
+  structure: boolean;
 }
 
 /** The resolutions the person can choose, and the one chosen unless they choose another. */

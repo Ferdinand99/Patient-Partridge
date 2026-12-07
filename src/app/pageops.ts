@@ -23,7 +23,7 @@ import type { DesignOp } from "../lib/formdesign";
 import { showBusyBox, type BusyBox } from "./busybox";
 import type { Edit, EditHistory } from "./history";
 import type { NoticeOptions, NoticeResult } from "./notice";
-import { flattenSummary } from "./flattendialog";
+import { flattenLine, flattenSummary } from "./flattendialog";
 
 /** The document in front, as far as the page tools care. */
 export interface PageTarget {
@@ -68,7 +68,7 @@ export interface PageHost {
    * Pages of a document were turned into images: every later save of it is held to the check of
    * what went with them (the app shows that the document is in that state).
    */
-  flattened?(doc: number): void;
+  flattened?(doc: number, note: string): void;
 }
 
 export interface PageOpsHooks {
@@ -264,7 +264,7 @@ export class PageOps {
       // The engine loaded the document anew: a step back would bring the pages back.
       t.history.reset();
       t.history.markUnsaved();
-      this.host.flattened?.(t.doc);
+      this.host.flattened?.(t.doc, flattenLine(r, all ? null : sorted));
       const show = all ? 0 : sorted[0];
       this.host.applyPages(t.doc, t.pages, show);
       const summary = flattenSummary(r);

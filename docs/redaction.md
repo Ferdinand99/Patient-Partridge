@@ -147,14 +147,26 @@ How it is done (`crates/engine/src/flatten.rs`):
    its boxes, its rotation and its `/UserUnit`, and nothing else of its own (no annotation, no
    bead, no tag, no group, no action). The annotations that only flat pages list go, and so does
    every field whose widgets were all on them, with its value; a field that a page which stays
-   also shows keeps its value there.
+   also shows keeps its value there. Every page that stays, and every form, tiling pattern,
+   appearance and Type 3 font, keeps only the resources its own content names (each its own
+   copy, so a dictionary the pages shared no longer carries what only a flat page used), and the
+   nodes of the page tree lose theirs; content whose use of its resources cannot be read for sure
+   refuses the flatten. When the structure tree describes a flat page, the whole tree and
+   `/MarkInfo` go (its alternative and actual texts are the page's content), and the result says
+   so. A form left without fields goes. What belongs to the whole document (document properties,
+   XMP metadata, bookmark titles, named destinations) stays: Remove hidden data takes it out, and
+   the box of the flatten says so. When the scrub that comes with the flatten cannot make
+   something outside the pages checkable, nothing changes and the message says to remove hidden
+   data first, then make the pages flat.
 3. Before the result takes the place of the document, each flat page must hold exactly one object,
    an image of the size drawn, no text and no annotation (as PDFium reads it), and the self-check of
    the result (the scrub, and the burned boxes as regions) must be clean. Anything else, and
    nothing changes.
 
-Every later save of the document is scrubbed and checked, as after removing hidden data (the line
-under the toolbar says so).
+Every later save of the document is scrubbed and checked, as after removing hidden data. The line
+under the toolbar says which pages were turned into images and what went from them (their text,
+drawings, images, comments, links and form fields, and the tags when they went), and that every
+save also removes the kinds every scrub removes.
 
 A document protected by a password cannot be made flat in place (the scrub cannot write it). The
 page tool offers a flat copy instead: a new document made of the images of all its pages and
