@@ -163,7 +163,8 @@ What it removes and how is in [redaction.md](redaction.md). Its edges:
 - *Later work.* Until the document is closed, every save removes the chosen kinds again, also from fields filled and comments added after the removal (the box and a line under the toolbar say so).
 - *Pages are untouched.* Text, images and drawings on the pages are not removed, nor the fonts they use.
 - *No step back.* Undo cannot bring removed data back, and the steps before the removal are gone; open the file again to get it back before saving.
-- *Counts.* The box counts what a person counts (entries of the document properties, bookmarks, named destinations, threads, thumbnails, attached files, comments, fields, signature fields, multimedia); for XMP, the structure, page labels, private data and scripts it says only whether they are there. Earlier versions of the file are not counted: the engine reads the document as it is now, and any save drops them.
+- *Counts.* The box counts what a person counts (entries of the document properties, bookmarks, named destinations, threads, thumbnails, attached files, comments, fields (a field with several widgets, such as a group of radio buttons, counts once), signature fields, multimedia); for XMP, the structure, page labels, private data and scripts it says only whether they are there. Earlier versions of the file are not counted: the engine reads the document as it is now, and any save drops them.
+- *Colour profiles of images.* An ICC profile in a JPEG stays when its header is that of a profile: it gives the colours. Its text tags (a description, a copyright) stay with it; they name the profile, not the document.
 - *Destinations of other files.* A go-to action into another file (`/GoToR`) keeps the name of its destination.
 
 ## Quitting with unsaved changes

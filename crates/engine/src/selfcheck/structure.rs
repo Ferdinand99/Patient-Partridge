@@ -16,7 +16,7 @@ use partridge_pdftext::carve as pcarve;
 use partridge_pdftext::fold as pfold;
 use partridge_pdftext::fold::{could_match, strip_markup, Segment};
 use partridge_pdftext::strings as pstrings;
-use partridge_pdftext::{classify, content, fonts, pdfobj, roles, textdec};
+use partridge_pdftext::{classify, content, fonts, form, pdfobj, roles, textdec};
 use partridge_protocol::{CheckSpec, Place, ScrubSet, Unchecked};
 
 use super::bytes::{
@@ -790,11 +790,136 @@ fn scrubbed_entry(dict: &Dict, key: &[u8]) -> Option<ScrubSet> {
     })
 }
 
-/// The rules of the form that need the tree of the form (read from `/AcroForm /Fields` down through
-/// `/Kids`, as readers build it, and up through `/Parent`): with the values of fields scrubbed, no
-/// widget or field of a type other than a button (or of a type that cannot be told) may keep an
-/// appearance (it shows the value); with the signatures, no widget or field of a signature may stay;
-/// with the whole form, no field may stay.
+/// The objects of the file (every copy of each, from every revision) as the shared reading of
+/// the form sees them.
+struct IndexGraph<'a> {
+    index: &'a Index,
+    trailers: &'a [&'a Dict],
+}
+
+impl IndexGraph<'_> {
+    fn refs_of(&self, v: &Obj) -> Vec<u32> {
+        let refs = |list: &[Obj]| -> Vec<u32> {
+            list.iter()
+                .filter_map(|x| match x {
+                    Obj::Ref(n, _) => Some(*n),
+                    _ => None,
+                })
+                .collect()
+        };
+        match v {
+            Obj::Array(a) => refs(a),
+            Obj::Ref(n, _) => {
+                let arrays: Vec<u32> = self
+                    .index
+                    .get(n)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|o| match o {
+                        Obj::Array(a) => Some(refs(a)),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                if arrays.is_empty() {
+                    vec![*n]
+                } else {
+                    arrays
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl form::FormGraph for IndexGraph<'_> {
+    type D = Dict;
+
+    fn dicts(&self, n: u32) -> Vec<&Dict> {
+        self.index
+            .get(&n)
+            .into_iter()
+            .flatten()
+            .filter_map(|o| match o {
+                Obj::Dict(d) => Some(d),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn refs(&self, d: &Dict, key: &str) -> Vec<u32> {
+        d.get(key.as_bytes())
+            .map(|v| self.refs_of(v))
+            .unwrap_or_default()
+    }
+
+    fn dicts_at<'a>(&'a self, d: &'a Dict, key: &str) -> Vec<&'a Dict> {
+        match d.get(key.as_bytes()) {
+            Some(Obj::Dict(x)) => vec![x],
+            Some(Obj::Ref(n, _)) => self.dicts(*n),
+            _ => Vec::new(),
+        }
+    }
+
+    fn int(&self, d: &Dict, key: &str) -> Option<i64> {
+        match d.get(key.as_bytes()) {
+            Some(Obj::Int(i)) => Some(*i),
+            Some(Obj::Ref(n, _)) => self
+                .index
+                .get(n)
+                .into_iter()
+                .flatten()
+                .find_map(|o| match o {
+                    Obj::Int(i) => Some(*i),
+                    _ => None,
+                }),
+            _ => None,
+        }
+    }
+
+    fn each_dict(&self, f: &mut dyn FnMut(Option<u32>, &Dict)) {
+        fn walk(o: &Obj, depth: usize, f: &mut dyn FnMut(Option<u32>, &Dict)) {
+            if depth > 64 {
+                return;
+            }
+            match o {
+                Obj::Dict(d) => {
+                    f(None, d);
+                    for (_, v) in &d.0 {
+                        walk(v, depth + 1, f);
+                    }
+                }
+                Obj::Array(a) => a.iter().for_each(|x| walk(x, depth + 1, f)),
+                _ => {}
+            }
+        }
+        for (&n, copies) in self.index {
+            for o in copies {
+                match o {
+                    Obj::Dict(d) => {
+                        f(Some(n), d);
+                        for (_, v) in &d.0 {
+                            walk(v, 1, f);
+                        }
+                    }
+                    o => walk(o, 1, f),
+                }
+            }
+        }
+    }
+
+    fn catalogs(&self) -> Vec<&Dict> {
+        self.trailers
+            .iter()
+            .flat_map(|t| self.dicts_at(t, "Root"))
+            .collect()
+    }
+}
+
+/// The rules of the form, read as a tree with the shared reading of the form (as the scrub reads
+/// it): with "what was typed or chosen", a value on any node of the tree, or an appearance on a
+/// node that is not a button by every reading of it; with "signature fields", a node that any
+/// reading makes a signature; with "the whole form", any node.
 fn form_rules(reader: &mut Reader<'_>, trailers: &[&Dict]) {
     let set = reader.spec.scrub;
     if !(set.contains(ScrubSet::FIELD_VALUES)
@@ -803,116 +928,33 @@ fn form_rules(reader: &mut Reader<'_>, trailers: &[&Dict]) {
     {
         return;
     }
-    let index = &reader.index;
-    let dicts = |n: u32| -> Vec<&Dict> {
-        index
-            .get(&n)
-            .map(|copies| {
-                copies
-                    .iter()
-                    .filter_map(|o| match o {
-                        Obj::Dict(d) => Some(d),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+    let g = IndexGraph {
+        index: &reader.index,
+        trailers,
     };
-    let resolve = |v: &Obj| -> Vec<Dict> {
-        match v {
-            Obj::Dict(d) => vec![d.clone()],
-            Obj::Ref(n, _) => dicts(*n).into_iter().cloned().collect(),
-            _ => Vec::new(),
-        }
+    let tree = form::Form::read(&g);
+    let mut found = u32::from(!tree.complete());
+    let nonempty = |v: Option<&Obj>| match v {
+        None | Some(Obj::Null) => false,
+        Some(Obj::Dict(x)) => !x.0.is_empty(),
+        Some(Obj::Array(a)) => !a.is_empty(),
+        Some(Obj::Str(s)) => !s.is_empty(),
+        Some(_) => true,
     };
-    // The tree from the top: object number to the field type it has or inherits.
-    let mut tree: HashMap<u32, Option<Vec<u8>>> = HashMap::new();
-    let mut todo: Vec<(u32, Option<Vec<u8>>, usize)> = Vec::new();
-    for t in trailers {
-        for cat in t.get(b"Root").map(resolve).unwrap_or_default() {
-            for form in cat.get(b"AcroForm").map(resolve).unwrap_or_default() {
-                let fields = match form.get(b"Fields") {
-                    Some(Obj::Array(a)) => a.clone(),
-                    Some(Obj::Ref(n, _)) => index
-                        .get(n)
-                        .and_then(|c| {
-                            c.iter().find_map(|o| match o {
-                                Obj::Array(a) => Some(a.clone()),
-                                _ => None,
-                            })
-                        })
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
-                };
-                for f in fields {
-                    if let Obj::Ref(n, _) = f {
-                        todo.push((n, None, 0));
+    for n in tree.numbers() {
+        let Some(node) = tree.node(n) else { continue };
+        for d in form::FormGraph::dicts(&g, n) {
+            if set.contains(ScrubSet::FIELD_VALUES) {
+                for key in [&b"V"[..], b"DV", b"RV", b"I"] {
+                    if nonempty(d.get(key)) {
+                        found += 1;
                     }
                 }
-            }
-        }
-    }
-    while let Some((n, inherited, depth)) = todo.pop() {
-        if depth > 64 || tree.contains_key(&n) || tree.len() > 1_000_000 {
-            continue;
-        }
-        let copies = dicts(n);
-        let ft = copies
-            .iter()
-            .find_map(|d| match d.get(b"FT") {
-                Some(Obj::Name(f)) => Some(f.clone()),
-                _ => None,
-            })
-            .or(inherited);
-        tree.insert(n, ft.clone());
-        for d in copies {
-            if let Some(Obj::Array(kids)) = d.get(b"Kids") {
-                for k in kids {
-                    if let Obj::Ref(k, _) = k {
-                        todo.push((*k, ft.clone(), depth + 1));
-                    }
+                if nonempty(d.get(b"AP")) && !node.is_button() {
+                    found += 1;
                 }
             }
-        }
-    }
-    // The type of a field: its own, from the top, or from its parents.
-    let field_type = |n: u32, d: &Dict| -> Option<Vec<u8>> {
-        if let Some(Obj::Name(f)) = d.get(b"FT") {
-            return Some(f.clone());
-        }
-        if let Some(Some(f)) = tree.get(&n) {
-            return Some(f.clone());
-        }
-        let mut cur: Dict = d.clone();
-        for _ in 0..64 {
-            let parent = cur.get(b"Parent").map(resolve)?.into_iter().next()?;
-            if let Some(Obj::Name(f)) = parent.get(b"FT") {
-                return Some(f.clone());
-            }
-            cur = parent;
-        }
-        None
-    };
-    let mut found = 0u32;
-    for (&n, copies) in index {
-        for o in copies {
-            let Obj::Dict(d) = o else { continue };
-            let in_tree = tree.contains_key(&n);
-            let widget = classify::is_widget(d);
-            let field = classify::is_field(d) || in_tree;
-            if !field && !widget {
-                continue;
-            }
-            let ft = field_type(n, d);
-            let shows = d.get(b"AP").is_some_and(|ap| match ap {
-                Obj::Null => false,
-                Obj::Dict(x) => !x.0.is_empty(),
-                _ => true,
-            });
-            if set.contains(ScrubSet::FIELD_VALUES) && shows && ft.as_deref() != Some(b"Btn") {
-                found += 1;
-            }
-            if set.contains(ScrubSet::SIGNATURES) && ft.as_deref() == Some(b"Sig") {
+            if set.contains(ScrubSet::SIGNATURES) && node.is_signature() {
                 found += 1;
             }
             if set.contains(ScrubSet::FORM) {

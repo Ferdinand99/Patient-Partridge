@@ -19,8 +19,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use partridge_pdftext::classify;
 use partridge_pdftext::pdfobj::{Obj, NULL};
+use partridge_pdftext::{classify, form, shapes};
 use partridge_protocol::{ScrubReport, ScrubSet};
 
 use super::read::{Loaded, Source};
@@ -172,105 +172,107 @@ fn names_place(key: &str) -> ScrubSet {
     }
 }
 
-/// The keys of the viewer preferences that the specification gives (anything else is private
-/// data of an application).
-const VIEWER_KEYS: [&str; 18] = [
-    "HideToolbar",
-    "HideMenubar",
-    "HideWindowUI",
-    "FitWindow",
-    "CenterWindow",
-    "DisplayDocTitle",
-    "NonFullScreenPageMode",
-    "Direction",
-    "ViewArea",
-    "ViewClip",
-    "PrintArea",
-    "PrintClip",
-    "PrintScaling",
-    "Duplex",
-    "PickTrayByPDFSize",
-    "PrintPageRange",
-    "NumCopies",
-    "Enforce",
-];
-
-/// The keys of an optional content group that stay (its `/Usage` without who made it, see
-/// [`USAGE_KEYS`]).
-const OCG_KEYS: [&str; 4] = ["Type", "Name", "Intent", "Usage"];
-
-/// The keys of the usage of a group that stay: not `/User` (the names of people) and not
-/// `/CreatorInfo` (the program and what it made).
-const USAGE_KEYS: [&str; 6] = ["Language", "Export", "Zoom", "Print", "View", "PageElement"];
-
-/// The keys of an optional content membership dictionary.
-const OCMD_KEYS: [&str; 4] = ["Type", "OCGs", "P", "VE"];
-
-/// The keys of `/OCProperties`.
-const OCPROPERTIES_KEYS: [&str; 3] = ["OCGs", "D", "Configs"];
-
-/// The keys of a configuration of optional content: not `/Creator` (the program or person that
-/// made it).
-const CONFIG_KEYS: [&str; 10] = [
-    "Name",
-    "BaseState",
-    "ON",
-    "OFF",
-    "Intent",
-    "AS",
-    "Order",
-    "ListMode",
-    "RBGroups",
-    "Locked",
-];
-
 /// Explicit destinations by the name (`/Dests` of the catalog) and by the string (the `/Dests` tree
 /// of `/Names`) that names them.
 type Dests = (HashMap<Vec<u8>, Obj>, HashMap<Vec<u8>, Obj>);
 
-/// A field as the tree of the form gives it, from `/AcroForm /Fields` down through `/Kids` (the
-/// way readers build it), with what it inherits.
-#[derive(Debug, Clone, Default)]
-struct FieldNode {
-    ft: Option<String>,
-    ff: i64,
+fn refs_of(g: &Graph, v: &Obj) -> Vec<u32> {
+    let list = match v {
+        Obj::Ref(n) => match g.objs.get(n).map(|l| &l.value) {
+            Some(Obj::Array(a)) => a.as_slice(),
+            _ => return vec![*n],
+        },
+        Obj::Array(a) => a.as_slice(),
+        _ => return Vec::new(),
+    };
+    list.iter()
+        .filter_map(|x| match x {
+            Obj::Ref(n) => Some(*n),
+            _ => None,
+        })
+        .collect()
 }
 
-/// The fields of the form, by object number, read from the top: every node and widget that the
-/// tree of `/AcroForm /Fields` reaches, with the type and the flags it has or inherits.
-fn field_tree(g: &Graph) -> HashMap<u32, FieldNode> {
-    let mut out = HashMap::new();
-    let cat = &g.objs[&g.root].value;
-    let fields = g.get(g.get(cat, "AcroForm"), "Fields").clone();
-    let Obj::Array(top) = fields else {
+/// The document as the shared reading of the form sees it.
+impl form::FormGraph for Graph {
+    type D = Obj;
+
+    fn dicts(&self, n: u32) -> Vec<&Obj> {
+        self.objs
+            .get(&n)
+            .map(|l| &l.value)
+            .filter(|o| o.is_dict())
+            .into_iter()
+            .collect()
+    }
+
+    fn refs(&self, d: &Obj, key: &str) -> Vec<u32> {
+        d.get(key).map(|v| refs_of(self, v)).unwrap_or_default()
+    }
+
+    fn dicts_at<'a>(&'a self, d: &'a Obj, key: &str) -> Vec<&'a Obj> {
+        match self.get(d, key) {
+            o @ Obj::Dict(_) => vec![o],
+            _ => Vec::new(),
+        }
+    }
+
+    fn int(&self, d: &Obj, key: &str) -> Option<i64> {
+        self.get(d, key).int()
+    }
+
+    fn each_dict(&self, f: &mut dyn FnMut(Option<u32>, &Obj)) {
+        fn walk(o: &Obj, depth: usize, f: &mut dyn FnMut(Option<u32>, &Obj)) {
+            if depth > MAX_DEPTH {
+                return;
+            }
+            match o {
+                Obj::Dict(d) => {
+                    f(None, o);
+                    for (_, v) in d {
+                        walk(v, depth + 1, f);
+                    }
+                }
+                Obj::Array(a) => a.iter().for_each(|x| walk(x, depth + 1, f)),
+                _ => {}
+            }
+        }
+        for (n, l) in &self.objs {
+            match &l.value {
+                o @ Obj::Dict(d) => {
+                    f(Some(*n), o);
+                    for (_, v) in d {
+                        walk(v, 1, f);
+                    }
+                }
+                o => walk(o, 1, f),
+            }
+        }
+    }
+
+    fn catalogs(&self) -> Vec<&Obj> {
+        self.dicts(self.root)
+    }
+}
+
+/// The streams an appearance dictionary draws with: its normal, rollover and down appearances,
+/// each a stream or a dictionary of states.
+fn appearance_streams(g: &Graph, ap: &Obj) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Obj::Dict(entries) = g.resolve(ap) else {
         return out;
     };
-    let mut todo: Vec<(Obj, FieldNode, usize)> = top
-        .into_iter()
-        .map(|f| (f, FieldNode::default(), 0))
-        .collect();
-    while let Some((v, inherited, depth)) = todo.pop() {
-        let Obj::Ref(n) = v else { continue };
-        if depth > MAX_DEPTH || out.contains_key(&n) || out.len() > MAX_NAMES {
-            continue;
-        }
-        let Some(l) = g.objs.get(&n) else { continue };
-        let d = &l.value;
-        if !d.is_dict() {
-            continue;
-        }
-        let node = FieldNode {
-            ft: g
-                .get(d, "FT")
-                .name()
-                .map(str::to_owned)
-                .or(inherited.ft.clone()),
-            ff: g.get(d, "Ff").int().unwrap_or(inherited.ff),
-        };
-        out.insert(n, node.clone());
-        if let Obj::Array(kids) = g.get(d, "Kids") {
-            for k in kids {
-                todo.push((k.clone(), node.clone(), depth + 1));
+    for (_, x) in entries {
+        match x {
+            Obj::Ref(n) if g.is_stream(*n) => out.push(*n),
+            _ => {
+                if let Obj::Dict(states) = g.resolve(x) {
+                    for (_, st) in states {
+                        if let Obj::Ref(n) = st {
+                            out.push(*n);
+                        }
+                    }
+                }
             }
         }
     }
@@ -291,8 +293,11 @@ pub struct Scrubber<'g> {
     /// The new value of each object.
     pub out: BTreeMap<u32, Obj>,
     pages: HashSet<u32>,
-    /// The fields of the form, read from the top (see [`field_tree`]).
-    fields: HashMap<u32, FieldNode>,
+    /// The appearance streams of the free text comments that go: an annotation that kept drawing
+    /// with one of them would still show the comment's text.
+    free_looks: HashSet<u32>,
+    /// The field tree of the form, as every reader may build it (see [`form::Form`]).
+    form: form::Form,
     /// Named destinations: by name (the `/Dests` dictionary of the catalog) and by string (the
     /// `/Dests` tree of `/Names`), each the explicit destination it names.
     dests: Option<Dests>,
@@ -312,7 +317,8 @@ impl<'g> Scrubber<'g> {
             merged: Vec::new(),
             out: BTreeMap::new(),
             pages: g.pages().into_iter().collect(),
-            fields: field_tree(g),
+            form: form::Form::read(g),
+            free_looks: HashSet::new(),
             dests: None,
             pending: BTreeSet::new(),
         }
@@ -333,55 +339,14 @@ impl<'g> Scrubber<'g> {
         self.set.contains(place)
     }
 
-    /// The type of the field of a field or widget: its own, the one the tree of the form gives it
-    /// from the top, or the one of its parents.
-    fn field_type(&self, owner: Option<u32>, d: &Obj) -> Option<String> {
-        if let Some(ft) = self.g.get(d, "FT").name() {
-            return Some(ft.to_owned());
-        }
-        if let Some(ft) = owner
-            .and_then(|n| self.fields.get(&n))
-            .and_then(|f| f.ft.clone())
-        {
-            return Some(ft);
-        }
-        let mut cur = d;
-        for _ in 0..MAX_DEPTH {
-            if let Some(ft) = self.g.get(cur, "FT").name() {
-                return Some(ft.to_owned());
-            }
-            match cur.get("Parent").map(|p| self.g.resolve(p)) {
-                Some(p @ Obj::Dict(_)) => cur = p,
-                _ => return None,
-            }
-        }
-        None
+    /// The node of the form a dictionary is (by its object, or by its own keys), if any.
+    fn node(&self, owner: Option<u32>, d: &Obj) -> Option<form::Node> {
+        self.form.node_of(owner, d)
     }
 
-    /// The flags of a field, from itself, the tree of the form or its parents.
-    fn field_flags(&self, owner: Option<u32>, d: &Obj) -> i64 {
-        if let Some(f) = self.g.get(d, "Ff").int() {
-            return f;
-        }
-        if let Some(f) = owner.and_then(|n| self.fields.get(&n)) {
-            return f.ff;
-        }
-        let mut cur = d;
-        for _ in 0..MAX_DEPTH {
-            if let Some(f) = self.g.get(cur, "Ff").int() {
-                return f;
-            }
-            match cur.get("Parent").map(|p| self.g.resolve(p)) {
-                Some(p @ Obj::Dict(_)) => cur = p,
-                _ => return 0,
-            }
-        }
-        0
-    }
-
-    /// Whether a dictionary is a field or a widget: by itself, or as a node of the tree of the form.
+    /// Whether a dictionary is a field or a widget: by itself, or by where it sits in the form.
     fn is_field(&self, owner: Option<u32>, d: &Obj) -> bool {
-        classify::is_field(d) || owner.is_some_and(|n| self.fields.contains_key(&n))
+        classify::is_field(d) || owner.is_some_and(|n| self.form.is_node(n))
     }
 
     /// Whether a dictionary goes as a whole, the place it belongs to, and whether it is counted
@@ -397,28 +362,38 @@ impl<'g> Scrubber<'g> {
                 "Popup" => ScrubSet::POPUPS,
                 // A free text comment draws its text: it goes with the text of comments.
                 "FreeText" => ScrubSet::ANNOT_CONTENTS,
-                // A signature counts as a signature, also when the whole form goes.
+                // A signature counts as a signature, also when the whole form goes: when any
+                // reading of the form makes it one.
                 "Widget"
                     if self.set.contains(ScrubSet::SIGNATURES)
-                        && self.field_type(owner, d).as_deref() == Some("Sig") =>
+                        && self.node(owner, d).is_some_and(|n| n.is_signature()) =>
                 {
                     ScrubSet::SIGNATURES
                 }
                 "Widget" => ScrubSet::FORM,
                 _ => return None,
             };
-            return self.set.contains(place).then_some((place, true));
+            // A widget is counted as a field when it is its own field (it names no parent);
+            // otherwise its field counts.
+            let counted = sub != "Widget" || self.g.get(d, "Parent") == &NULL;
+            return self.set.contains(place).then_some((place, counted));
         }
         if self.is_field(owner, d) {
+            // A field counts once: a field whose kids are all widgets, or one with no kids (a
+            // node with fields below it is counted through them).
+            let terminal = form::FormGraph::refs(self.g, d, "Kids").iter().all(|k| {
+                self.g
+                    .objs
+                    .get(k)
+                    .is_some_and(|l| classify::is_widget(&l.value))
+            });
             if self.set.contains(ScrubSet::SIGNATURES)
-                && self.field_type(owner, d).as_deref() == Some("Sig")
+                && self.node(owner, d).is_some_and(|n| n.is_signature())
             {
-                return Some((ScrubSet::SIGNATURES, false));
+                return Some((ScrubSet::SIGNATURES, terminal));
             }
             if self.set.contains(ScrubSet::FORM) {
-                // A node with kids is counted through its widgets; one without is a field alone.
-                let alone = !self.g.get(d, "Kids").array().is_some_and(|k| !k.is_empty());
-                return Some((ScrubSet::FORM, alone));
+                return Some((ScrubSet::FORM, terminal));
             }
         }
         if let Some(s) = classify::action_type(d) {
@@ -449,19 +424,38 @@ impl<'g> Scrubber<'g> {
             return Err(ScrubError::Unreadable("the document has no pages"));
         }
         // What goes as a whole, first, so that the lists that name it can leave it out.
+        let mut gone_as: HashMap<u32, ScrubSet> = HashMap::new();
         for (&n, l) in &g.objs {
             if l.data.is_some() || n == g.root || self.pages.contains(&n) {
                 continue;
             }
             if let Some((place, counted)) = self.drop_kind(Some(n), &l.value) {
                 self.dropped.insert(n);
+                gone_as.insert(n, place);
                 if counted {
                     self.report.add(place, 1);
                 }
             }
         }
+        for (&n, &place) in &gone_as {
+            let d = &g.objs[&n].value;
+            if place == ScrubSet::ANNOT_CONTENTS && name_is(d, "Subtype", "FreeText") {
+                self.free_looks
+                    .extend(appearance_streams(g, g.get(d, "AP")));
+            }
+        }
         for (&n, l) in &g.objs {
+            // What goes was counted as a whole above: its own keys do not count again for the
+            // place it went with (they still count for the others, such as the value of a field
+            // that goes with the whole form).
+            let before = gone_as.get(&n).map(|&p| (p, self.report.count(p)));
             let value = self.tx(&l.value, Some(n), 0)?;
+            if let Some((place, count)) = before {
+                self.report.counts.retain(|(p, _)| *p != place);
+                if count > 0 {
+                    self.report.add(place, count);
+                }
+            }
             self.out.insert(n, value);
         }
         Ok(())
@@ -472,7 +466,24 @@ impl<'g> Scrubber<'g> {
             return Err(ScrubError::Unreadable("values nested too deep"));
         }
         Ok(match v {
-            Obj::Dict(d) => Obj::Dict(self.tx_dict(v, d, owner, depth)?),
+            Obj::Dict(d) => match shapes::schema_of_type(v) {
+                // Optional content groups and membership dictionaries: the keys of the
+                // specification, at every level.
+                Some(schema) => {
+                    let g = self.g;
+                    let mut dropped = 0;
+                    let fitted =
+                        shapes::fit_dictionary(v, schema, &|x| g.resolve(x).clone(), &mut dropped);
+                    if dropped > 0 {
+                        self.report.add(ScrubSet::PIECE_INFO, 1);
+                    }
+                    match &fitted {
+                        Obj::Dict(fd) => Obj::Dict(self.tx_dict(&fitted, fd, owner, depth)?),
+                        _ => Obj::Dict(self.tx_dict(v, d, owner, depth)?),
+                    }
+                }
+                None => Obj::Dict(self.tx_dict(v, d, owner, depth)?),
+            },
             Obj::Array(a) => Obj::Array(
                 a.iter()
                     .map(|x| self.tx(x, None, depth + 1))
@@ -653,50 +664,24 @@ impl<'g> Scrubber<'g> {
         Ok(Obj::Dict(keep))
     }
 
-    /// A dictionary with only the keys of `allowed` (written in its place, also when it was given by
-    /// reference). What goes is private data of an application.
-    fn only_keys(&mut self, v: &Obj, allowed: &[&str], depth: usize) -> Result<Obj, ScrubError> {
-        let Obj::Dict(entries) = self.g.resolve(v) else {
-            return self.tx(v, None, depth + 1);
-        };
-        let mut keep = Vec::new();
-        for (k, x) in entries.clone() {
-            if !allowed.contains(&k.as_str()) && self.takes(ScrubSet::PIECE_INFO) {
-                continue;
-            }
-            keep.push((k, self.tx(&x, None, depth + 1)?));
+    /// A value cut to the shape the specification gives it (see [`shapes::fit`]): what goes is
+    /// private data of an application. `None` when nothing of it has the shape.
+    fn shaped(
+        &mut self,
+        v: &Obj,
+        shape: &shapes::Shape,
+        depth: usize,
+    ) -> Result<Option<Obj>, ScrubError> {
+        let g = self.g;
+        let mut dropped = 0;
+        let fitted = shapes::fit(v, shape, &|x| g.resolve(x).clone(), &mut dropped);
+        if dropped > 0 {
+            self.takes(ScrubSet::PIECE_INFO);
         }
-        Ok(Obj::Dict(keep))
-    }
-
-    /// `/OCProperties` with the keys of the specification, and its configurations without who made
-    /// them.
-    fn oc_properties(&mut self, v: &Obj, depth: usize) -> Result<Obj, ScrubError> {
-        let Obj::Dict(entries) = self.g.resolve(v) else {
-            return self.tx(v, None, depth + 1);
-        };
-        let mut keep = Vec::new();
-        for (k, x) in entries.clone() {
-            let value = match k.as_str() {
-                "D" => self.only_keys(&x, &CONFIG_KEYS, depth + 1)?,
-                "Configs" => match self.g.resolve(&x).clone() {
-                    Obj::Array(list) => Obj::Array(
-                        list.iter()
-                            .map(|c| self.only_keys(c, &CONFIG_KEYS, depth + 2))
-                            .collect::<Result<_, _>>()?,
-                    ),
-                    _ => self.tx(&x, None, depth + 1)?,
-                },
-                _ if !OCPROPERTIES_KEYS.contains(&k.as_str())
-                    && self.takes(ScrubSet::PIECE_INFO) =>
-                {
-                    continue
-                }
-                _ => self.tx(&x, None, depth + 1)?,
-            };
-            keep.push((k, value));
+        match fitted {
+            Some(x) => Ok(Some(self.tx(&x, None, depth + 1)?)),
+            None => Ok(None),
         }
-        Ok(Obj::Dict(keep))
     }
 
     /// The name dictionary without the trees that go. The named destinations and the attached
@@ -757,18 +742,16 @@ impl<'g> Scrubber<'g> {
         let action = classify::action_type(whole).map(str::to_owned);
         let type3 = name_is(whole, "Subtype", "Type3");
         let pages_node = name_is(whole, "Type", "Pages");
-        let ocg = name_is(whole, "Type", "OCG");
-        let ocmd = name_is(whole, "Type", "OCMD");
-        let ft = if field {
-            self.field_type(owner, whole)
+        let node = if field || widget {
+            self.node(owner, whole)
         } else {
             None
         };
-        let push_button =
-            ft.as_deref() == Some("Btn") && self.field_flags(owner, whole) & (1 << 16) != 0;
-        // The appearance of a field shows what was typed or chosen, but for a button's, whose state
-        // is set to off. A field of no known type is taken for one that shows its value.
-        let shows_value = (widget || field) && ft.as_deref() != Some("Btn");
+        // A button by every reading of the form (its appearance shows a state, which is set to
+        // off). A field of no known type, or of several, is taken for one that shows its value.
+        let button = node.as_ref().is_some_and(form::Node::is_button);
+        let push_button = node.as_ref().is_some_and(form::Node::is_push_button);
+        let shows_value = (widget || field) && !button;
         let mut out = Vec::with_capacity(entries.len());
         for (k, v) in entries {
             let gone = match k.as_str() {
@@ -778,8 +761,14 @@ impl<'g> Scrubber<'g> {
                 }
                 "SpiderInfo" if catalog => self.takes(ScrubSet::PIECE_INFO),
                 // Optional content: who made a group or a configuration, and keys of no reader.
-                _ if ocg && !OCG_KEYS.contains(&k.as_str()) => self.takes(ScrubSet::PIECE_INFO),
-                _ if ocmd && !OCMD_KEYS.contains(&k.as_str()) => self.takes(ScrubSet::PIECE_INFO),
+                // Data of other programs on pages and annotations: geospatial viewports and
+                // measures, colours of the boxes for prepress, transitions of a presentation.
+                _ if page && shapes::PAGE_PRIVATE.contains(&k.as_str()) => {
+                    self.takes(ScrubSet::PIECE_INFO)
+                }
+                _ if annot && shapes::ANNOT_PRIVATE.contains(&k.as_str()) => {
+                    self.takes(ScrubSet::PIECE_INFO)
+                }
                 "Thumb" => self.takes(ScrubSet::THUMBNAILS),
                 "AF" | "EF" | "RF" | "EmbeddedFiles" | "Collection" => {
                     self.takes(ScrubSet::ATTACHMENTS)
@@ -802,8 +791,16 @@ impl<'g> Scrubber<'g> {
                     self.takes(ScrubSet::RICH_TEXT) | self.takes(ScrubSet::FIELD_VALUES)
                 }
                 "V" | "DV" | "I" if field => self.takes(ScrubSet::FIELD_VALUES),
-                "Opt" if field && ft.as_deref() == Some("Btn") => {
-                    self.takes(ScrubSet::FIELD_VALUES)
+                "Opt" if field && button => self.takes(ScrubSet::FIELD_VALUES),
+                // An appearance that a free text comment that goes drew with as well.
+                "AP" if annot
+                    && !self.free_looks.is_empty()
+                    && !owner.is_some_and(|n| self.dropped.contains(&n))
+                    && appearance_streams(g, v)
+                        .iter()
+                        .any(|n| self.free_looks.contains(n)) =>
+                {
+                    self.takes(ScrubSet::ANNOT_CONTENTS)
                 }
                 // Counted with the value it shows (on the field), or by itself when neither the
                 // widget nor its parent holds one (the appearance is then all there is of it).
@@ -868,7 +865,7 @@ impl<'g> Scrubber<'g> {
             let value = match k.as_str() {
                 "AS" if widget
                     && self.set.contains(ScrubSet::FIELD_VALUES)
-                    && ft.as_deref() == Some("Btn")
+                    && button
                     && !push_button =>
                 {
                     // The state that shows the value: off, when the appearance has one.
@@ -910,9 +907,40 @@ impl<'g> Scrubber<'g> {
                     self.tx(v, None, depth + 1)?
                 }
                 "Names" if catalog => self.names(v, depth)?,
-                "ViewerPreferences" if catalog => self.only_keys(v, &VIEWER_KEYS, depth)?,
-                "OCProperties" if catalog => self.oc_properties(v, depth)?,
-                "Usage" if ocg => self.only_keys(v, &USAGE_KEYS, depth)?,
+                "ViewerPreferences" if catalog => {
+                    match self.shaped(
+                        v,
+                        &shapes::Shape::Dict(&shapes::VIEWER_PREFERENCES),
+                        depth,
+                    )? {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                }
+                "OCProperties" if catalog => {
+                    match self.shaped(v, &shapes::Shape::Dict(&shapes::OC_PROPERTIES), depth)? {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                }
+                "MarkInfo" if catalog => {
+                    match self.shaped(v, &shapes::Shape::Dict(&shapes::MARK_INFO), depth)? {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                }
+                "BS" if annot => {
+                    match self.shaped(v, &shapes::Shape::Dict(&shapes::BORDER_STYLE), depth)? {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                }
+                "BE" if annot => {
+                    match self.shaped(v, &shapes::Shape::Dict(&shapes::BORDER_EFFECT), depth)? {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                }
                 "Properties" if self.set.contains(ScrubSet::STRUCTURE) => {
                     self.properties(v, depth)?
                 }

@@ -522,3 +522,75 @@ fn private_data_of_layers_and_viewer_settings_goes() {
         assert!(text.contains(kept), "{kept}");
     }
 }
+
+#[test]
+fn things_are_counted_once_and_the_form_counts_fields() {
+    // One free text comment (with its text) and one file attachment comment (with its file), which
+    // share an appearance: one of each.
+    let objs = doc(
+        "",
+        " /Annots [10 0 R 11 0 R]",
+        TEXT,
+        &[
+            (
+                10,
+                v("<< /Type /Annot /Subtype /FreeText /Rect [100 100 200 120] /DA (/Helv 10 Tf 0 g) /Contents (note) /AP << /N 13 0 R >> >>"),
+            ),
+            (
+                11,
+                v("<< /Type /Annot /Subtype /FileAttachment /Rect [10 10 30 30] /FS << /Type /Filespec /F (a.txt) /EF << /F 12 0 R >> >> /AP << /N 13 0 R >> >>"),
+            ),
+            (12, s("/Type /EmbeddedFile", b"attached")),
+            (13, s("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", b"0 0 1 1 re f")),
+        ],
+    );
+    let r = survey(&file(&objs, "", false, &[])).unwrap();
+    assert_eq!(
+        (
+            r.count(ScrubSet::ANNOT_CONTENTS),
+            r.count(ScrubSet::ATTACHMENTS)
+        ),
+        (1, 1),
+        "{r:?}"
+    );
+    // A group of three radio buttons and a text field with two widgets: two fields, two values.
+    let mut extra = vec![(
+        10,
+        v("<< /FT /Btn /Ff 49152 /T (choice) /V /B /Kids [11 0 R 12 0 R 13 0 R] >>"),
+    )];
+    for n in 11..=13 {
+        extra.push((
+            n,
+            v("<< /Type /Annot /Subtype /Widget /Parent 10 0 R /Rect [10 10 20 20] /P 3 0 R /AS /Off /AP << /N << /A 17 0 R /Off 17 0 R >> >> >>"),
+        ));
+    }
+    extra.push((
+        14,
+        v("<< /FT /Tx /T (text) /V (typed) /Kids [15 0 R 16 0 R] >>"),
+    ));
+    for n in 15..=16 {
+        extra.push((
+            n,
+            v("<< /Type /Annot /Subtype /Widget /Parent 14 0 R /Rect [100 100 200 120] /P 3 0 R /AP << /N 17 0 R >> >>"),
+        ));
+    }
+    extra.push((
+        17,
+        s(
+            "/Type /XObject /Subtype /Form /BBox [0 0 1 1]",
+            b"0 0 1 1 re f",
+        ),
+    ));
+    let objs = doc(
+        " /AcroForm << /Fields [10 0 R 14 0 R] >>",
+        " /Annots [11 0 R 12 0 R 13 0 R 15 0 R 16 0 R]",
+        TEXT,
+        &extra,
+    );
+    let r = survey(&file(&objs, "", false, &[])).unwrap();
+    assert_eq!(
+        (r.count(ScrubSet::FORM), r.count(ScrubSet::FIELD_VALUES)),
+        (2, 2),
+        "{r:?}"
+    );
+}

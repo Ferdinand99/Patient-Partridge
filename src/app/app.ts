@@ -2412,7 +2412,10 @@ export class App {
     const on = this.active?.scrubbed ?? false;
     line.hidden = !on;
     const text = this.root.getElementById("scrub-text");
-    if (text && on) text.textContent = `Hidden data was removed from this document. ${STAYS_ACTIVE}`;
+    const words = `Hidden data was removed from this document. ${STAYS_ACTIVE}`;
+    // Set only when it changes: the line is a live region, and a screen reader reads it again at
+    // every change (not at every switch of tabs).
+    if (text && on && text.textContent !== words) text.textContent = words;
   }
 
   /**

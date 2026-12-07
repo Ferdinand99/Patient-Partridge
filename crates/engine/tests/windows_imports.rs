@@ -11,8 +11,12 @@
 #![cfg(windows)]
 
 use std::fs;
+use std::path::{Path, PathBuf};
 
 /// The libraries the engine imports (the list that is known to start in the sandbox every time).
+/// `bcryptprimitives.dll` is not in the registry's list of known libraries; it is mapped as a
+/// known library because `kernel32.dll` and the standard library load it already (its
+/// `ProcessPrng` is the system's random source).
 const ALLOWED: &[&str] = &[
     "kernel32.dll",
     "ws2_32.dll",
@@ -22,6 +26,10 @@ const ALLOWED: &[&str] = &[
     "ntdll.dll",
     "bcryptprimitives.dll",
 ];
+
+/// What PDFium, which the engine loads when it starts, may import besides: `gdi32.dll` is a known
+/// library.
+const PDFIUM_ALLOWED: &[&str] = &["gdi32.dll"];
 
 fn u16_at(b: &[u8], at: usize) -> usize {
     u16::from_le_bytes([b[at], b[at + 1]]) as usize
@@ -78,15 +86,96 @@ fn imported(bytes: &[u8], delay: bool) -> Vec<String> {
     names
 }
 
+/// The libraries a program imports (at start and on first use) that are not on `allowed`.
+fn outside(bytes: &[u8], allowed: &[&[&str]]) -> Vec<String> {
+    imported(bytes, false)
+        .into_iter()
+        .chain(imported(bytes, true))
+        .filter(|l| !allowed.iter().any(|a| a.contains(&l.as_str())))
+        .collect()
+}
+
 #[test]
 fn the_engine_imports_only_libraries_the_system_maps_without_a_file() {
     let bytes = fs::read(env!("CARGO_BIN_EXE_partridge-engine")).unwrap();
-    let now = imported(&bytes, false);
-    assert!(!now.is_empty(), "no import table was found");
-    for library in now.iter().chain(imported(&bytes, true).iter()) {
-        assert!(
-            ALLOWED.contains(&library.as_str()),
-            "the engine imports {library}; in its sandbox it may fail to load it. Imported: {now:?}"
-        );
+    assert!(
+        !imported(&bytes, false).is_empty(),
+        "no import table was found"
+    );
+    let bad = outside(&bytes, &[ALLOWED]);
+    assert!(
+        bad.is_empty(),
+        "the engine imports {bad:?}; in its sandbox it may fail to load them"
+    );
+}
+
+/// PDFium is loaded when the engine starts, from the folder the app ships it in: what it imports
+/// is loaded then too.
+#[test]
+fn pdfium_imports_only_libraries_the_system_maps_without_a_file() {
+    fn find(dir: &Path, depth: usize) -> Option<PathBuf> {
+        if depth > 4 {
+            return None;
+        }
+        for entry in fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find(&path, depth + 1) {
+                    return Some(found);
+                }
+            } else if path
+                .file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("pdfium.dll"))
+            {
+                return Some(path);
+            }
+        }
+        None
     }
+    let vendor = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/pdfium");
+    let Some(library) = find(&vendor, 0) else {
+        panic!("no pdfium.dll under {}", vendor.display());
+    };
+    let bytes = fs::read(&library).unwrap();
+    assert!(
+        !imported(&bytes, false).is_empty(),
+        "no import table was found"
+    );
+    let bad = outside(&bytes, &[ALLOWED, PDFIUM_ALLOWED]);
+    assert!(
+        bad.is_empty(),
+        "PDFium imports {bad:?}; in the engine's sandbox it may fail to load them"
+    );
+}
+
+/// The reading of the tables finds what a program of the system imports, on first use too: a
+/// library that is not on the list would fail the tests above.
+#[test]
+fn a_library_off_the_list_is_found_also_when_it_is_loaded_on_first_use() {
+    let system =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("System32");
+    let mut checked = 0;
+    for program in ["notepad.exe", "cmd.exe", "explorer.exe", "mmc.exe"] {
+        let Ok(bytes) = fs::read(system.join(program)) else {
+            continue;
+        };
+        let delayed = imported(&bytes, true);
+        if delayed.is_empty() {
+            continue;
+        }
+        assert!(
+            !outside(&bytes, &[ALLOWED]).is_empty(),
+            "{program} imports only listed libraries: {delayed:?}"
+        );
+        assert!(
+            delayed.iter().any(|l| !ALLOWED.contains(&l.as_str())),
+            "{program}: {delayed:?}"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked > 0,
+        "no program of the system with libraries loaded on first use"
+    );
 }

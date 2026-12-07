@@ -967,3 +967,46 @@ fn the_spec_reads_from_json() {
             .single_revision
     );
 }
+
+#[test]
+fn the_form_places_read_the_field_tree_by_position() {
+    // A nameless node of the calculation order with a value, and a widget that a signature field
+    // lists while its own parent is a check box.
+    let mut pdf = Pdf::new("1.7");
+    pdf.obj(
+        1,
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [9 0 R] /CO [7 0 R] >> >>",
+    );
+    pdf.obj(2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    pdf.obj(
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Annots [6 0 R] >>",
+    );
+    pdf.stream(4, "", b"0 0 m 1 1 l S");
+    pdf.obj(
+        6,
+        b"<< /Type /Annot /Subtype /Widget /Rect [10 10 20 20] /Parent 8 0 R >>",
+    );
+    pdf.obj(7, b"<< /V (calculated) >>");
+    pdf.obj(8, b"<< /FT /Btn /T (box) >>");
+    pdf.obj(9, b"<< /FT /Sig /T (sig) /Kids [6 0 R] >>");
+    pdf.xref("/Root 1 0 R");
+    let dir = Dir::new();
+    let path = dir.put("tree.pdf", &pdf.buf);
+    for place in ["form", "signatures"] {
+        let spec = Spec {
+            scrubbed_places: vec![place.to_owned()],
+            ..Spec::default()
+        };
+        let r = verify(&path, &spec, &Options::default()).unwrap();
+        let tree: Vec<String> = r
+            .rules_hit()
+            .into_iter()
+            .filter(|x| x.contains("node of the field tree"))
+            .collect();
+        // Every node under the whole form (the widget, both fields and the nameless node); the
+        // widget and its signature field under the signatures.
+        let want = if place == "form" { 4 } else { 2 };
+        assert_eq!(tree.len(), want, "{place}: {tree:?}");
+    }
+}

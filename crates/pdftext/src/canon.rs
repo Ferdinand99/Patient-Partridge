@@ -65,6 +65,7 @@ use std::ops::Range;
 use crate::carve;
 use crate::content::{for_each_op, Operand};
 use crate::pdfobj::{self, Doc, Obj};
+use crate::shapes;
 
 /// The most problems that are listed; the rest are counted.
 const MAX_LISTED: usize = 12;
@@ -153,6 +154,7 @@ fn problems_within(buf: &[u8], jpeg_budget: usize) -> Vec<String> {
             c.scans_agree(xref_at);
             c.trailer(&trailer);
             c.banned();
+            c.shaped_objects();
             c.orphans(&trailer);
             c.strings();
             problems.extend(c.problems);
@@ -681,6 +683,28 @@ fn coding(doc: &Doc, dict: &Obj, allow_dct: bool) -> Result<Coding, String> {
     }
 }
 
+/// Whether the body of an APP2 segment is a part of an ICC profile: `ICC_PROFILE`, its number
+/// and the count of parts, and (in the first part) the header of a profile: its size, and the
+/// signature `acsp` at byte 36. A profile is kept for the colours it gives; its text tags (a
+/// description, a copyright) name the profile, as an embedded profile of an image does.
+pub fn icc_chunk(body: &[u8]) -> bool {
+    let Some(rest) = body.strip_prefix(b"ICC_PROFILE\0") else {
+        return false;
+    };
+    let [seq, count, data @ ..] = rest else {
+        return false;
+    };
+    if *seq == 0 || seq > count {
+        return false;
+    }
+    if *seq > 1 {
+        return !data.is_empty();
+    }
+    data.len() >= 128
+        && &data[36..40] == b"acsp"
+        && u32::from_be_bytes([data[0], data[1], data[2], data[3]]) >= 128
+}
+
 /// The JPEG segments of the image only: no application segment other than the bare JFIF header
 /// (no thumbnail: its size is 0 by 0 and nothing follows it), Adobe's header of 12 bytes and an ICC
 /// profile (`ICC_PROFILE`), no comment, nothing after the end.
@@ -734,7 +758,7 @@ fn jpeg_segments(d: &[u8]) -> Result<(), String> {
                             .to_owned(),
                     );
                 }
-                if m == 0xE2 && !d[i + 2..].starts_with(b"ICC_PROFILE\0") {
+                if m == 0xE2 && !icc_chunk(&d[i + 2..i + len]) {
                     return Err(
                         "its JPEG data has an APP2 segment that is not an ICC profile".to_owned(),
                     );
@@ -844,7 +868,7 @@ struct Checker<'a> {
 /// Keys of every stream dictionary.
 const STREAM_KEYS: [&str; 3] = ["Length", "Filter", "DecodeParms"];
 
-const ANNOT_KEYS: [&str; 59] = [
+const ANNOT_KEYS: [&str; 58] = [
     "Type",
     "Subtype",
     "Rect",
@@ -898,7 +922,6 @@ const ANNOT_KEYS: [&str; 59] = [
     "Cap",
     "CP",
     "CO",
-    "Measure",
     "Path",
     "PA",
     "BM",
@@ -1151,6 +1174,15 @@ impl Checker<'_> {
                 "OutputIntents",
             ],
         );
+        for (key, schema) in [
+            ("ViewerPreferences", &shapes::VIEWER_PREFERENCES),
+            ("MarkInfo", &shapes::MARK_INFO),
+            ("OCProperties", &shapes::OC_PROPERTIES),
+        ] {
+            if let Some(x) = d.get(key) {
+                self.shaped(&x.clone(), schema, &format!("{at} /{key}"));
+            }
+        }
         // The output intents of PDF/A and PDF/X: dictionaries with an ICC profile.
         if let Some(oi) = d.get("OutputIntents") {
             match self.doc.resolve(oi).clone() {
@@ -1270,6 +1302,9 @@ impl Checker<'_> {
     }
 
     fn page(&mut self, at: &str, d: &Obj, res: &Obj) {
+        if let Some(t) = d.get("Trans") {
+            self.shaped(&t.clone(), &shapes::TRANSITION, &format!("{at} /Trans"));
+        }
         self.keys(
             at,
             d,
@@ -1283,7 +1318,6 @@ impl Checker<'_> {
                 "BleedBox",
                 "TrimBox",
                 "ArtBox",
-                "BoxColorInfo",
                 "Contents",
                 "Rotate",
                 "Group",
@@ -1300,7 +1334,6 @@ impl Checker<'_> {
                 "TemplateInstantiated",
                 "PresSteps",
                 "UserUnit",
-                "VP",
             ],
         );
         // The regions and the content are in units of the default user space; `/UserUnit` only
@@ -2446,6 +2479,14 @@ impl Checker<'_> {
 
     /// The parts of an annotation: its appearances, actions and data.
     fn annotation_parts(&mut self, at: &str, d: &Obj) {
+        for (key, schema) in [
+            ("BS", &shapes::BORDER_STYLE),
+            ("BE", &shapes::BORDER_EFFECT),
+        ] {
+            if let Some(x) = d.get(key) {
+                self.shaped(&x.clone(), schema, &format!("{at} /{key}"));
+            }
+        }
         if let Some(ap) = d.get("AP") {
             if let Some((aat, ad, _)) = self.enter(&ap.clone(), "an appearance dictionary", at) {
                 self.keys(&aat, &ad, &["N", "R", "D"]);
@@ -2751,6 +2792,36 @@ impl Checker<'_> {
     // --- after the structure ----------------------------------------------------------------------
 
     /// Every dictionary of every object, whatever its role: no banned key and no banned action.
+    /// Optional content groups and membership dictionaries hold only the keys of the specification,
+    /// at every level (see [`shapes`]).
+    fn shaped_objects(&mut self) {
+        let doc = self.doc;
+        let resolve = |x: &Obj| doc.resolve(x).clone();
+        let mut out = Vec::new();
+        for (n, o) in self.objects.iter() {
+            if let Some(schema) = shapes::schema_of_type(&o.value) {
+                out.extend(shapes::misfits(
+                    &o.value,
+                    &shapes::Shape::Dict(schema),
+                    &resolve,
+                    &format!("object {n} ({})", schema.name),
+                ));
+            }
+        }
+        for p in out {
+            self.problem(p);
+        }
+    }
+
+    /// A dictionary held to the keys of the specification at every level (see [`shapes`]).
+    fn shaped(&mut self, v: &Obj, schema: &'static shapes::Schema, at: &str) {
+        let doc = self.doc;
+        let resolve = |x: &Obj| doc.resolve(x).clone();
+        for p in shapes::misfits(v, &shapes::Shape::Dict(schema), &resolve, at) {
+            self.problem(p);
+        }
+    }
+
     fn banned(&mut self) {
         fn each(o: &Obj, out: &mut Vec<String>) {
             match o {
@@ -3483,7 +3554,13 @@ mod tests {
         assert!(jpeg_segments(&with(adobe)).is_ok());
         let adobe_more = b"\xFF\xEE\x00\x10Adobe\x00\x64\x00\x00\x00\x00\x01ab";
         assert!(jpeg_segments(&with(adobe_more)).is_err());
-        assert!(jpeg_segments(&with(b"\xFF\xE2\x00\x10ICC_PROFILE\x00\x01\x01")).is_ok());
+        assert!(jpeg_segments(&with(b"\xFF\xE2\x00\x10ICC_PROFILE\x00\x01\x01")).is_err());
+        let mut icc = b"\xFF\xE2\x00\x90ICC_PROFILE\x00\x01\x01".to_vec();
+        let mut header = vec![0u8; 128];
+        header[..4].copy_from_slice(&128u32.to_be_bytes());
+        header[36..40].copy_from_slice(b"acsp");
+        icc.extend(&header);
+        assert!(jpeg_segments(&with(&icc)).is_ok());
         assert!(jpeg_segments(&with(b"\xFF\xE2\x00\x06MPF\x00")).is_err());
     }
     /// A JPEG of 150 bytes or so that declares `w` x `h` samples of `comps` components: one table,

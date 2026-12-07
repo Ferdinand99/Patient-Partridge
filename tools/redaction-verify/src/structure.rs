@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 
 use partridge_pdftext::classify::{self, DictView};
+use partridge_pdftext::form;
+use partridge_pdftext::pdfobj::Obj;
 use serde_json::{Map, Value};
 
 use crate::layers::{push, Ctx};
@@ -78,6 +80,7 @@ pub fn run(ctx: &Ctx, rep: &mut Report) -> Result<()> {
             w.walk(v, &label);
         }
     }
+    form_places(ctx, objects, &mut w.hits);
     let metadata = std::mem::take(&mut w.metadata);
     let rich = std::mem::take(&mut w.rich);
     rep.hits.append(&mut w.hits);
@@ -115,6 +118,105 @@ impl DictView for Json<'_> {
 
     fn has(&self, key: &str) -> bool {
         self.0.get(&format!("/{key}")).is_some_and(|v| !v.is_null())
+    }
+}
+
+/// A value of qpdf's JSON as a value of the shared reader (names `/N`, references `5 0 R`,
+/// strings `u:` or `b:`).
+fn to_obj(v: &Value, depth: usize) -> Obj {
+    if depth > 64 {
+        return Obj::Null;
+    }
+    match v {
+        Value::Null => Obj::Null,
+        Value::Bool(b) => Obj::Bool(*b),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => Obj::Int(i),
+            None => Obj::Real(n.as_f64().unwrap_or(0.0)),
+        },
+        Value::String(s) => {
+            if let Some(name) = s.strip_prefix('/') {
+                Obj::Name(name.to_owned())
+            } else if let Some(n) = reference(s)
+                .and_then(|r| r.split(' ').next())
+                .and_then(|n| n.parse().ok())
+            {
+                Obj::Ref(n)
+            } else {
+                Obj::Str(s.as_bytes().to_vec())
+            }
+        }
+        Value::Array(a) => Obj::Array(a.iter().map(|x| to_obj(x, depth + 1)).collect()),
+        Value::Object(m) => Obj::Dict(
+            m.iter()
+                .map(|(k, x)| (k.trim_start_matches('/').to_owned(), to_obj(x, depth + 1)))
+                .collect(),
+        ),
+    }
+}
+
+/// The places "form" and "signatures" read as the field tree, with the reader the engine's scrub
+/// and self-check share (see `partridge_pdftext::form`): a dictionary is a node of the tree by
+/// where it sits as well as by its keys, and a signature when any reading of the tree makes it
+/// one.
+fn form_places(ctx: &Ctx, objects: &Map<String, Value>, hits: &mut Vec<Hit>) {
+    let wanted = |p: &str| ctx.spec.scrubbed_places.iter().any(|x| x == p);
+    if !wanted("form") && !wanted("signatures") {
+        return;
+    }
+    let mut doc = form::Objects::default();
+    for (key, entry) in objects {
+        if key == "trailer" {
+            if let Some(Obj::Ref(n)) = entry
+                .get("value")
+                .map(|v| to_obj(v, 0))
+                .and_then(|t| t.get("Root").cloned())
+            {
+                doc.catalogs.push(n);
+            }
+            continue;
+        }
+        let Some(n) = key
+            .strip_prefix("obj:")
+            .and_then(|id| id.split(' ').next())
+            .and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let v = entry
+            .get("value")
+            .or_else(|| entry.get("stream").and_then(|s| s.get("dict")));
+        if let Some(v) = v {
+            doc.objs.insert(n, to_obj(v, 0));
+        }
+    }
+    let tree = form::Form::read(&doc);
+    let mut numbers: Vec<u32> = tree.numbers().collect();
+    numbers.sort_unstable();
+    for n in numbers {
+        let Some(node) = tree.node(n) else { continue };
+        for (place, hit) in [("form", true), ("signatures", node.is_signature())] {
+            if hit && wanted(place) {
+                hits.push(Hit {
+                    layer: Layer::Structure,
+                    subject: Subject::Rule(format!(
+                        "the scrubbed place {place} holds object {n}, a node of the field tree"
+                    )),
+                    offset: None,
+                    location: format!("object {n}"),
+                    form: None,
+                });
+            }
+        }
+    }
+    if !tree.complete() && (wanted("form") || wanted("signatures")) {
+        hits.push(Hit {
+            layer: Layer::Structure,
+            subject: Subject::Rule("the field tree is too large to read whole".to_owned()),
+            offset: None,
+            location: "the form".to_owned(),
+            form: None,
+        });
     }
 }
 

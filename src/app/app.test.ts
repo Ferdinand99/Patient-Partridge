@@ -4069,7 +4069,15 @@ describe("App: removing hidden data", () => {
     const line = document.getElementById("scrub-line") as HTMLElement;
     expect(line.hidden).toBe(false);
     expect(line.textContent).toMatch(/every save removes the chosen kinds again/);
+    // The line is a live region: its words are set once, not again at every redraw of the chrome.
+    const words = document.getElementById("scrub-text") as HTMLElement;
+    let changes = 0;
+    const watch = new MutationObserver((records) => (changes += records.length));
+    watch.observe(words, { childList: true, characterData: true, subtree: true });
     key("z", { ctrlKey: true });
+    await flush();
+    watch.disconnect();
+    expect(changes).toBe(0);
     await flush();
     expect(undo).not.toHaveBeenCalled();
   });

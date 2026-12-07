@@ -577,6 +577,129 @@ pub fn cases() -> Vec<Case> {
             needle: "SecretSigner",
         },
         Case {
+            name: "widget of a text field that a check box lists too",
+            place: ScrubSet::FIELD_VALUES,
+            objs: doc(
+                " /AcroForm << /Fields [10 0 R 11 0 R] >>",
+                " /Annots [12 0 R]",
+                TEXT,
+                &[
+                    (10, v("<< /FT /Tx /T (name) /V (SecretShared) /Kids [12 0 R] >>")),
+                    (11, v("<< /FT /Btn /T (box) /Kids [12 0 R] >>")),
+                    (
+                        12,
+                        v("<< /Type /Annot /Subtype /Widget /Parent 10 0 R /Rect [100 100 200 120] /P 3 0 R /AP << /N 13 0 R >> >>"),
+                    ),
+                    (13, appearance("SecretShared")),
+                ],
+            ),
+            trailer: "",
+            needle: "SecretShared",
+        },
+        Case {
+            name: "widget under a check box from the top and a text field by its parent",
+            place: ScrubSet::FIELD_VALUES,
+            objs: doc(
+                " /AcroForm << /Fields [11 0 R] >>",
+                " /Annots [12 0 R]",
+                TEXT,
+                &[
+                    (10, v("<< /FT /Tx /T (name) /V (SecretByParent) >>")),
+                    (11, v("<< /FT /Btn /T (box) /Kids [12 0 R] >>")),
+                    (
+                        12,
+                        v("<< /Type /Annot /Subtype /Widget /Parent 10 0 R /Rect [100 100 200 120] /P 3 0 R /AP << /N 13 0 R >> >>"),
+                    ),
+                    (13, appearance("SecretByParent")),
+                ],
+            ),
+            trailer: "",
+            needle: "SecretByParent",
+        },
+        Case {
+            name: "signature widget that a text field lists too",
+            place: ScrubSet::SIGNATURES,
+            objs: doc(
+                " /AcroForm << /Fields [10 0 R 11 0 R] /SigFlags 3 >>",
+                " /Annots [12 0 R]",
+                TEXT,
+                &[
+                    (10, v("<< /FT /Sig /T (sig) /Kids [12 0 R] >>")),
+                    (11, v("<< /FT /Tx /T (other) /Kids [12 0 R] >>")),
+                    (
+                        12,
+                        v("<< /Type /Annot /Subtype /Widget /Parent 10 0 R /Rect [100 100 200 120] /P 3 0 R /AP << /N 13 0 R >> >>"),
+                    ),
+                    (13, appearance("SecretSignerLook")),
+                ],
+            ),
+            trailer: "",
+            needle: "SecretSignerLook",
+        },
+        Case {
+            name: "value on a nameless parent of a widget",
+            place: ScrubSet::FIELD_VALUES,
+            objs: doc(
+                " /AcroForm << /Fields [10 0 R] >>",
+                " /Annots [10 0 R]",
+                TEXT,
+                &[
+                    (
+                        10,
+                        v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Parent 11 0 R /Rect [100 100 200 120] /P 3 0 R >>"),
+                    ),
+                    (11, v("<< /V (SecretInherited) /DV (SecretInherited) >>")),
+                ],
+            ),
+            trailer: "",
+            needle: "SecretInherited",
+        },
+        Case {
+            name: "value on a nameless node of the calculation order",
+            place: ScrubSet::FIELD_VALUES,
+            objs: doc(
+                " /AcroForm << /Fields [10 0 R] /CO [11 0 R] >>",
+                " /Annots [10 0 R]",
+                TEXT,
+                &[
+                    (
+                        10,
+                        v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [100 100 200 120] /P 3 0 R >>"),
+                    ),
+                    (11, v("<< /V (SecretCalcOrder) >>")),
+                ],
+            ),
+            trailer: "",
+            needle: "SecretCalcOrder",
+        },
+        Case {
+            name: "private key one level down in the usage of a layer",
+            place: ScrubSet::PIECE_INFO,
+            objs: doc(
+                " /OCProperties << /OCGs [10 0 R] /D << /ON [10 0 R] /AS [<< /Event /View /Category [/Export] /OCGs [10 0 R] /AcmeNote (SecretAutoState) >>] >> >>",
+                "",
+                TEXT,
+                &[(
+                    10,
+                    v("<< /Type /OCG /Name (Layer) /Usage << /Export << /ExportState /ON /AcmeNote (SecretUsageNested) >> >> >>"),
+                )],
+            ),
+            trailer: "",
+            needle: "SecretUsageNested",
+        },
+        Case {
+            name: "viewport and measure of a page",
+            place: ScrubSet::PIECE_INFO,
+            objs: doc(
+                "",
+                " /VP [<< /Type /Viewport /BBox [0 0 300 300] /Name (SecretViewport) >>]",
+                TEXT,
+                &[],
+            ),
+            trailer: "",
+            needle: "SecretViewport",
+        },
+        Case {
             name: "value shown by a widget of no known type",
             place: ScrubSet::FIELD_VALUES,
             objs: doc(

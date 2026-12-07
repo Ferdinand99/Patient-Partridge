@@ -95,32 +95,21 @@ impl ScrubError {
 /// The bytes of a scrubbed file with both parts of its file identifier made anew at random, so that
 /// the identifier ties the file to no other (the one the scrub writes comes from the bytes).
 ///
-/// The random bytes come from the keys of the standard library's hasher, which it takes from the
-/// system's random source (`ProcessPrng` on Windows). The engine does not ask the system for them
-/// itself: on Windows that would import `bcrypt.dll`, which is not on the system's list of known
-/// libraries, and the engine could not start in its AppContainer (see `.cargo/config.toml`).
+/// The random bytes come from the system (`getrandom`: `ProcessPrng` on Windows, which the
+/// standard library imports already). Not ring's generator: on Windows it imports `bcrypt.dll`,
+/// which is not on the system's list of known libraries, and the engine could not start in its
+/// AppContainer (see `.cargo/config.toml` and `tests/windows_imports.rs`).
 pub fn with_fresh_id(bytes: Vec<u8>) -> Result<Vec<u8>, crate::Failure> {
-    use std::hash::{BuildHasher, Hasher};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static CALLS: AtomicU64 = AtomicU64::new(0);
-    let call = CALLS.fetch_add(1, Ordering::Relaxed);
-    let mut seed = Vec::with_capacity(64);
-    for part in 0..8u64 {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(call);
-        h.write_u64(part);
-        seed.extend_from_slice(&h.finish().to_le_bytes());
-    }
-    let digest = ring::digest::digest(&ring::digest::SHA256, &seed);
-    let mut random = [0u8; 32];
-    random.copy_from_slice(digest.as_ref());
-    write::fresh_id(bytes, &random).ok_or_else(|| {
+    let failed = || {
         (
             ErrorCode::SaveFailed,
             "the document could not be given a new file identifier, so nothing was written"
                 .to_string(),
         )
-    })
+    };
+    let mut random = [0u8; 32];
+    getrandom::fill(&mut random).map_err(|_| failed())?;
+    write::fresh_id(bytes, &random).ok_or_else(failed)
 }
 
 /// The document written again without the places of `set` (and of [`ScrubSet::REQUIRED`]).

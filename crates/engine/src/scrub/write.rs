@@ -322,7 +322,8 @@ pub fn clean_jpeg(d: &[u8]) -> Vec<u8> {
                     0xEE if body.starts_with(b"Adobe") && body.len() >= 12 => {
                         Some(body[..12].to_vec())
                     }
-                    0xE2 if body.starts_with(b"ICC_PROFILE\0") => Some(body.to_vec()),
+                    // An ICC profile, when it is one (see `canon::icc_chunk`).
+                    0xE2 if partridge_pdftext::canon::icc_chunk(body) => Some(body.to_vec()),
                     0xE0..=0xEF | 0xFE => None,
                     _ => Some(body.to_vec()),
                 };
@@ -627,7 +628,14 @@ mod tests {
         // A JFIF header with a 1 x 1 thumbnail ("TMB").
         jpeg.extend(seg(0xE0, b"JFIF\0\x01\x01\0\0\x01\0\x01\x01\x01TMB"));
         jpeg.extend(seg(0xE0, b"JFXX\0\x13thumbnail"));
-        jpeg.extend(seg(0xE2, b"ICC_PROFILE\0\x01\x01profile"));
+        let mut icc = b"ICC_PROFILE\0\x01\x01".to_vec();
+        let mut header = vec![0u8; 128];
+        header[..4].copy_from_slice(&128u32.to_be_bytes());
+        header[36..40].copy_from_slice(b"acsp");
+        header[100..107].copy_from_slice(b"profile");
+        icc.extend(&header);
+        jpeg.extend(seg(0xE2, &icc));
+        jpeg.extend(seg(0xE2, b"ICC_PROFILE\0\x01\x01notaprofile"));
         jpeg.extend(seg(0xEE, b"Adobe\0\x64\0\0\0\0\x01extra"));
         jpeg.extend(seg(0xE1, b"Exif\0\0thumbnail"));
         jpeg.extend(seg(0xFE, b"a comment"));
@@ -645,6 +653,7 @@ mod tests {
         assert!(!clean.windows(4).any(|w| w == b"JFXX"));
         assert!(!clean.windows(5).any(|w| w == b"extra"));
         assert!(clean.windows(7).any(|w| w == b"profile"));
+        assert!(!clean.windows(11).any(|w| w == b"notaprofile"));
         // The JFIF header is 16 bytes with a thumbnail of 0 by 0.
         let at = clean.windows(4).position(|w| w == b"JFIF").unwrap();
         assert_eq!(&clean[at - 2..at], &[0, 16]);
