@@ -1,0 +1,80 @@
+/* The picture tools: the boxes over the pictures of a page, the handles, and the bar.
+
+   Boxes are placed with percentages of the page (see src/viewer/editlayer.ts), so they are right at
+   every zoom. */
+
+.edit-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.edit-boxes {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.edit-box {
+  position: absolute;
+  box-sizing: border-box;
+  min-width: 4px;
+  min-height: 4px;
+  border: 1px dashed var(--brand);
+  border-radius: 2px;
+  background: transparent;
+  color: var(--brand);
+  pointer-events: auto;
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.edit-box:hover {
+  background: var(--brand-fill);
+}
+
+.edit-box:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.edit-box-picked {
+  border: 2px solid var(--brand);
+  background: var(--brand-ring);
+}
+
+.edit-handle {
+  position: absolute;
+  box-sizing: border-box;
+  width: 10px;
+  height: 10px;
+  border: 2px solid var(--brand);
+  border-radius: 2px;
+  background: var(--card);
+  touch-action: none;
+}
+
+.edit-handle:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+
+.edit-handle-nw { left: -6px; top: -6px; cursor: nwse-resize; }
+.edit-handle-n { left: calc(50% - 5px); top: -6px; cursor: ns-resize; }
+.edit-handle-ne { right: -6px; top: -6px; cursor: nesw-resize; }
+.edit-handle-e { right: -6px; top: calc(50% - 5px); cursor: ew-resize; }
+.edit-handle-se { right: -6px; bottom: -6px; cursor: nwse-resize; }
+.edit-handle-s { left: calc(50% - 5px); bottom: -6px; cursor: ns-resize; }
+.edit-handle-sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
+.edit-handle-w { left: -6px; top: calc(50% - 5px); cursor: ew-resize; }
+
+.picturebar-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+}

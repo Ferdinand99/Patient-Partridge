@@ -31,9 +31,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use partridge_protocol::{
-    read_frame_limited, write_request, AuthorRequest, ErrorCode, PageSize, Request, RequestBody,
-    Response, ResponseBody, ANNOT_INFO_MIN, MAX_ANNOTS_PER_PAGE, MAX_ANNOT_AUTHOR, MAX_ANNOT_TEXT,
-    MAX_AUTHOR_ANSWER_BYTES, MAX_COORDINATE, MAX_FORM_ANSWER_BYTES, MAX_FORM_NAME,
+    read_frame_limited, write_request, AuthorRequest, EditRequest, ErrorCode, PageSize, Request,
+    RequestBody, Response, ResponseBody, ANNOT_INFO_MIN, MAX_ANNOTS_PER_PAGE, MAX_ANNOT_AUTHOR,
+    MAX_ANNOT_TEXT, MAX_AUTHOR_ANSWER_BYTES, MAX_COORDINATE, MAX_FORM_ANSWER_BYTES, MAX_FORM_NAME,
     MAX_FORM_OPTIONS, MAX_FORM_VALUE, MAX_INK_POINTS, MAX_INK_STROKES, MAX_INK_WIDTH,
     MAX_MARKUP_CHARS, MAX_QUERY_LEN, MAX_SAVE_BYTES, MAX_SAVE_CHUNK, MAX_SIGNATURE_REPORT,
     MAX_STRING_LEN, MIN_INK_WIDTH, PROTOCOL_VERSION, SAVE_DATA_HEADER_LEN,
@@ -51,8 +51,12 @@ pub use partridge_protocol::{
 };
 
 mod author;
+mod edit;
 mod pages;
 pub use pages::{ExportError, Exported, PagesChanged, PagesCropped};
+pub use partridge_protocol::{
+    object_ability, ImageFormat, ObjectInfo, ObjectKind, MAX_REPLACE_BYTES,
+};
 mod redact;
 pub use partridge_protocol::{
     CheckRegion, CheckSpec, Finding, FlattenReport, FlattenShared, FlattenSpec, Needle, NeedleKind,
@@ -1626,6 +1630,13 @@ fn is_edit(body: &RequestBody) -> bool {
             | RequestBody::UpdateAnnot { .. }
             | RequestBody::RemoveAnnot { .. }
             | RequestBody::RestoreAnnot { .. }
+            | RequestBody::Edit(
+                EditRequest::MoveImage { .. }
+                    | EditRequest::ResizeImage { .. }
+                    | EditRequest::DeleteObject { .. }
+                    | EditRequest::ReplaceImageBegin { .. }
+                    | EditRequest::ReplaceImageEnd { .. },
+            )
     )
 }
 

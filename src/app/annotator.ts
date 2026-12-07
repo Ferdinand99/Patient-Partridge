@@ -106,6 +106,8 @@ export const CLEAN_REFUSALS = new Set([
   "annotations_not_allowed",
   "form_field_refused",
   "edit_unexpected",
+  "edit_stale",
+  "edit_refused",
   "source_changed",
   "source_unreadable",
 ]);

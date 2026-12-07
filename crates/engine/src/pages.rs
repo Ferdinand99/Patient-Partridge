@@ -965,9 +965,21 @@ fn tools(engine: &mut Engine, doc: u32) -> &mut PageTools {
     engine.tools.entry(doc).or_default()
 }
 
+/// The permissions of the document allow what a page holds to be changed.
+pub(crate) fn may_modify(document: &PdfDocument<'_>) -> bool {
+    permitted(document, Right::Modify).is_ok()
+}
+
+/// Lets go of a copy of the document that was kept for a change that did not happen.
+pub(crate) fn forget_snapshot(engine: &mut Engine, doc: u32, token: u32) {
+    if let Some(tools) = engine.tools.get_mut(&doc) {
+        tools.snapshots.retain(|s| s.token != token);
+    }
+}
+
 /// Takes a copy of the document for taking the change back. 0 when the document is too big to
 /// keep a copy of.
-fn take_snapshot(
+pub(crate) fn take_snapshot(
     engine: &mut Engine,
     doc: u32,
     progress: &mut dyn FnMut(u32),
@@ -1042,7 +1054,7 @@ fn load_copy(
 /// the document is too big, or the copy does not load), what is left is neither the old document nor
 /// the new one and must never be saved: the document is closed, and the failure says so. The window
 /// takes it as a lost document, like a stopped engine; the file on the disk is untouched.
-fn recover(
+pub(crate) fn recover(
     engine: &mut Engine,
     pdfium: &'static Pdfium,
     doc: u32,

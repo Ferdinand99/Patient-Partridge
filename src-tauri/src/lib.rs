@@ -12,6 +12,7 @@
 mod annotations;
 mod author;
 mod certsign;
+mod edit;
 mod forms;
 mod links;
 mod locate;
@@ -1070,6 +1071,11 @@ pub fn run() {
             annotations::update_annotation,
             annotations::remove_annotation,
             annotations::restore_annotation,
+            edit::list_pictures,
+            edit::move_picture,
+            edit::resize_picture,
+            edit::delete_picture,
+            edit::replace_picture,
             sigmarks::list_signature_marks,
             sigmarks::add_signature_mark,
             sigmarks::rename_signature_mark,

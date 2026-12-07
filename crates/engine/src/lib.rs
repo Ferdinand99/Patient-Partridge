@@ -26,6 +26,7 @@ use source::{GuardedReader, PinRefusal, SourceFile, SourceGuard};
 pub mod annots;
 pub mod author;
 pub mod changecheck;
+pub mod edit;
 pub mod flatten;
 pub mod fonts;
 pub mod form_actions;
@@ -188,6 +189,7 @@ fn changes_the_document(body: &RequestBody) -> bool {
             | RequestBody::ListFormFields { .. }
             | RequestBody::ListAnnots { .. }
             | RequestBody::Author(_)
+            | RequestBody::Edit(partridge_protocol::EditRequest::ListObjects { .. })
             | RequestBody::Redact(
                 partridge_protocol::RedactRequest::Check { .. }
                     | partridge_protocol::RedactRequest::Survey { .. }
@@ -253,6 +255,13 @@ fn pins_the_file(body: &RequestBody) -> bool {
         | RequestBody::RemoveAnnot { .. }
         | RequestBody::RestoreAnnot { .. }
         | RequestBody::Author(AuthorRequest::Apply { .. })
+        | RequestBody::Edit(
+            partridge_protocol::EditRequest::MoveImage { .. }
+            | partridge_protocol::EditRequest::ResizeImage { .. }
+            | partridge_protocol::EditRequest::DeleteObject { .. }
+            | partridge_protocol::EditRequest::ReplaceImageBegin { .. }
+            | partridge_protocol::EditRequest::ReplaceImageEnd { .. },
+        )
         | RequestBody::Redact(
             partridge_protocol::RedactRequest::Scrub { .. }
             | partridge_protocol::RedactRequest::Flatten { .. },
@@ -323,6 +332,8 @@ pub struct Engine {
     /// The places a scrub took out of each document: every save of it is written by the scrub's
     /// writer with them taken out again (see the `scrub` module), whatever changed since.
     scrubs: HashMap<u32, partridge_protocol::ScrubSet>,
+    /// The JPEG of a picture tool that is on its way for each document (see the `edit` module).
+    edit_uploads: edit::Uploads,
     /// Test builds only: the next rollback of a fill puts back a copy that lost an annotation.
     #[cfg(debug_assertions)]
     spoil_rollback: bool,
@@ -391,6 +402,7 @@ impl Engine {
             unexpected: HashSet::new(),
             fill_snapshots: HashMap::new(),
             scrubs: HashMap::new(),
+            edit_uploads: HashMap::new(),
             #[cfg(debug_assertions)]
             spoil_rollback: false,
             #[cfg(debug_assertions)]
@@ -625,6 +637,7 @@ impl Engine {
                 self.unexpected.remove(&doc);
                 self.fill_snapshots.remove(&doc);
                 self.scrubs.remove(&doc);
+                self.edit_uploads.remove(&doc);
                 Ok(ResponseBody::Closed)
             }
             RequestBody::Pages(request) => pages::handle(self, pdfium, request, progress),
@@ -648,6 +661,7 @@ impl Engine {
                 })
             }
             RequestBody::Author(request) => author::glue::handle(self, pdfium, request, progress),
+            RequestBody::Edit(request) => edit::handle(self, pdfium, request, progress),
             RequestBody::Redact(partridge_protocol::RedactRequest::Check { doc, spec }) => {
                 self.document(doc)?;
                 // The file must be what was read, and it is read whole (pinned) for the check: what
@@ -1787,6 +1801,35 @@ mod tests {
                     drop_shared: false,
                 },
             }),
+            RequestBody::Edit(partridge_protocol::EditRequest::MoveImage {
+                doc,
+                page: 0,
+                index: 0,
+                token: 0,
+                dx: 0.0,
+                dy: 0.0,
+            }),
+            RequestBody::Edit(partridge_protocol::EditRequest::ResizeImage {
+                doc,
+                page: 0,
+                index: 0,
+                token: 0,
+                rect: [0.0; 4],
+            }),
+            RequestBody::Edit(partridge_protocol::EditRequest::DeleteObject {
+                doc,
+                page: 0,
+                index: 0,
+                token: 0,
+            }),
+            RequestBody::Edit(partridge_protocol::EditRequest::ReplaceImageBegin {
+                doc,
+                page: 0,
+                index: 0,
+                token: 0,
+                size: 1,
+            }),
+            RequestBody::Edit(partridge_protocol::EditRequest::ReplaceImageEnd { doc }),
         ];
         for body in &changes {
             assert!(pins_the_file(body), "{body:?}");
@@ -1814,12 +1857,23 @@ mod tests {
                 pages: vec![0],
             }),
             RequestBody::Pages(PagesRequest::ImportBegin { doc, size: 1 }),
+            RequestBody::Edit(partridge_protocol::EditRequest::ListObjects { doc, page: 0 }),
+            RequestBody::Edit(partridge_protocol::EditRequest::ReplaceImageChunk {
+                doc,
+                offset: 0,
+                data: Vec::new(),
+            }),
+            RequestBody::Edit(partridge_protocol::EditRequest::ReplaceImageAbort { doc }),
             RequestBody::Redact(partridge_protocol::RedactRequest::Survey { doc }),
             RequestBody::Close { doc },
         ];
         for body in &reads {
             assert!(!pins_the_file(body), "{body:?}");
         }
+        // Listing the pictures of a page changes nothing, so what the designer kept stays.
+        assert!(!changes_the_document(&RequestBody::Edit(
+            partridge_protocol::EditRequest::ListObjects { doc, page: 0 }
+        )));
     }
 
     #[test]

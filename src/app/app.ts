@@ -45,6 +45,9 @@ import {
 import { AnnotBar } from "./annotbar";
 import { askCertificateSignature } from "./certsign";
 import { DesignBar } from "./designbar";
+import { PictureBar } from "./picturebar";
+import { PictureEditor } from "./picturetools";
+import type { PictureToolsApi } from "../lib/edit";
 import { FormDesigner } from "./formdesigner";
 import { EditHistory, type Edit } from "./history";
 import { MenuController } from "./menu";
@@ -110,6 +113,8 @@ export interface AppDeps {
       /** The annotations of a page. Without it, and without the other annotation calls, the annotation bar is off. */
       listAnnotations?(doc: number, page: number): Promise<Annotation[]>;
     };
+  /** The picture tools (move, resize, replace and delete a picture). Without it the button is not shown. */
+  edit?: PictureToolsApi;
   /** Shows the file dialog. Resolves with the chosen paths, or an empty list when cancelled. */
   pickFiles(): Promise<string[]>;
   setWindowTitle(title: string): void;
@@ -412,6 +417,9 @@ export class App {
   private readonly selectionProxy: HTMLElement;
   private readonly annotbar: AnnotBar;
   private readonly designbar: DesignBar;
+  private readonly picturebar: PictureBar;
+  /** The picture tools ("Edit pictures"), when the app process has them. */
+  private pictures: PictureEditor | null = null;
   /** The form designer ("Edit form"), when the app process has it. */
   private designer: FormDesigner | null = null;
   private readonly annotStatus: HTMLElement;
@@ -485,6 +493,13 @@ export class App {
       undo: () => void this.undoActive(),
       redo: () => void this.redoActive(),
     });
+    this.picturebar = new PictureBar(root, {
+      toggle: (open) => void this.setPicturing(open),
+      replace: () => this.pictures?.replacePicked(),
+      remove: () => this.pictures?.removePicked(),
+      undo: () => void this.undoActive(),
+      redo: () => void this.redoActive(),
+    });
     this.copyStatus = byId(root, "copy-status");
     this.printRoot = byId(root, "print-root");
     this.find = new FindBar(root, {
@@ -542,6 +557,18 @@ export class App {
       });
       this.pageOps = ops;
       this.pagePanel = new PagePanel(root, ops, host);
+      if (deps.edit) {
+        this.pictures = new PictureEditor(deps.edit, {
+          target: () => this.pictureTarget(this.active),
+          targetOf: (doc) => this.pictureTarget(this.tabs.find((t) => t.doc === doc) ?? null),
+          ops,
+          notice: (options) => showNotice(this.noticeLayer, options),
+          announce: (text) => this.announce(text),
+          changed: () => this.syncPictureBar(),
+          lost: host.lost,
+          pageChanged: (doc, page) => this.sidebar.pageChanged(doc, page),
+        });
+      }
       if (ops.canDesign) {
         this.designer = new FormDesigner(root, {
           target: () => {
@@ -581,6 +608,7 @@ export class App {
     tab.sidebarDoc.pages = pages;
     // The designer reads the fields again: it is told before the new layers ask for them.
     this.designer?.pagesChanged(doc);
+    this.pictures?.pagesChanged(doc);
     tab.view.replacePages(pages, show);
     // What the annotations of the tab keep by page number and by id means other things now.
     tab.annotator?.pagesChanged();
@@ -1324,6 +1352,7 @@ export class App {
     }
     this.syncChrome();
     void this.designer?.followTab();
+    this.pictures?.followTab();
     next.view.element.focus({ preventScroll: true });
   }
 
@@ -1527,6 +1556,7 @@ export class App {
     this.find.forget(tab.view);
     tab.annotator?.destroy();
     this.designer?.forget(tab.doc);
+    this.pictures?.forget(tab.doc);
     tab.view.destroy();
     this.sidebar.forget(tab.doc);
     this.signatures.forget(tab.doc);
@@ -1598,6 +1628,7 @@ export class App {
   private setAnnotating(open: boolean, focus = false): void {
     // The annotation tools and the form designer both take the pointer: one at a time.
     if (open && this.designer?.open) void this.setDesigning(false);
+    if (open && this.pictures?.open) void this.setPicturing(false);
     this.annotOpen = open;
     if (!open) {
       for (const tab of this.tabs) tab.annotator?.setTool("select");
@@ -1718,6 +1749,7 @@ export class App {
       redoLabel: tab?.history.redoLabel ?? null,
     });
     this.syncDesignBar();
+    this.syncPictureBar();
   }
 
   /** Opens or closes the form designer ("Edit form"). Opening it closes the annotation bar. */
@@ -1730,12 +1762,57 @@ export class App {
     }
     if (open) {
       if (this.annotOpen) this.setAnnotating(false);
+      if (this.pictures?.open) await this.setPicturing(false);
       await designer.openMode();
     } else {
       await designer.closeMode();
     }
     this.syncDesignBar();
     if (open && designer.open) this.designbar.focusBar();
+  }
+
+  /** The document in front, as the picture tools see it, or null. */
+  private pictureTarget(tab: Tab | null) {
+    return tab
+      ? { doc: tab.doc, name: tab.name, view: tab.view, history: tab.history, pages: tab.sidebarDoc.pages, signed: tab.signedHere }
+      : null;
+  }
+
+  /** Opens or closes the picture tools ("Edit pictures"). Opening them closes the annotation bar and the form designer. */
+  private async setPicturing(open: boolean): Promise<void> {
+    const pictures = this.pictures;
+    if (!pictures) return;
+    if (open && this.active?.signedHere) {
+      await this.tellSigned("the picture tools");
+      return;
+    }
+    if (open) {
+      if (this.annotOpen) this.setAnnotating(false);
+      if (this.designer?.open) await this.setDesigning(false);
+      pictures.openMode();
+    } else {
+      pictures.closeMode();
+    }
+    this.syncPictureBar();
+    if (open && pictures.open) this.picturebar.focusBar();
+  }
+
+  /** Brings the bar of the picture tools in step with the document in front. */
+  private syncPictureBar(): void {
+    const pictures = this.pictures;
+    const tab = this.active;
+    this.picturebar.render({
+      available: pictures !== null,
+      open: pictures?.open ?? false,
+      enabled: pictures !== null && tab !== null,
+      canReplace: pictures?.canReplace ?? false,
+      canRemove: pictures?.canRemove ?? false,
+      canUndo: tab?.history.canUndo ?? false,
+      canRedo: tab?.history.canRedo ?? false,
+      undoLabel: tab?.history.undoLabel ?? null,
+      redoLabel: tab?.history.redoLabel ?? null,
+      note: pictures?.note ?? null,
+    });
   }
 
   /** Brings the bar of the form designer in step with the document in front. */
