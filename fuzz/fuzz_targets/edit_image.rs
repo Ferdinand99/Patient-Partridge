@@ -3,8 +3,10 @@
 //! page, through the engine's own request handler, and the check of a JPEG that is to replace one.
 //!
 //! The first byte picks the kind of document: the test kit's page with pictures (upright, turned a
-//! quarter, turned three quarters, on two pages, with a picture in an optional content layer) or the
-//! same with bytes spoiled (a byte changed, the end cut off, a window overwritten). The rest of the
+//! quarter, turned three quarters, on two pages, with a picture in an optional content layer, and
+//! beside the pictures every kind of content that PDFium may lose when it writes a page again: a
+//! soft mask, word and character spacing, a shading, a pattern, an inline image, a blend mode, scaled
+//! text, dashes) or the same with bytes spoiled (a byte changed, the end cut off, a window overwritten). The rest of the
 //! bytes are a script of up to sixteen steps: list the pictures of a page, move, resize, delete or
 //! replace one (by a place and a token taken from the last list, or made up), take a delete or a
 //! replacement back with the copy the engine kept (or one that was never given out), and save the
@@ -14,8 +16,12 @@
 //! What is checked:
 //!
 //! - the check of a JPEG (`edit::jpeg::check`) on the input as it is: no panic; when it accepts, the
-//!   file starts and ends the way the check says, the size is inside the limits of a drawing, and
-//!   there are one or three components;
+//!   file starts and ends the way the check says, the size is inside the limits of a drawing, there
+//!   are one or three components, and few scans; the cleaner (`check_and_clean`) then gives a file
+//!   that passes the same check with the same answer (no scan dropped), has no extra left (no
+//!   comment, EXIF, thumbnail or other application data), and that it cleans to itself;
+//! - no change that is accepted changes the drawing of the page outside the boxes of the picture
+//!   before and after (the page is drawn before and after each step, in a document the kit made);
 //! - every answer is inside the caps and survives the encoder and the decoder of the protocol, and
 //!   an error is one of a short list (a picture that is not there, a refusal, a change that was
 //!   taken back or kept, a document that does not allow it, a copy that is gone, a page that does
@@ -63,6 +69,8 @@ struct State {
     engine: Engine,
     file: PathBuf,
     next_id: u32,
+    /// The size of each page of the document that is open, as it is drawn.
+    sizes: Vec<[f32; 2]>,
 }
 
 thread_local! {
@@ -70,13 +78,47 @@ thread_local! {
 }
 
 fn fixtures() -> Vec<Vec<u8>> {
-    vec![
+    let mut all = vec![
         kit::pictures_pdf(),
         kit::pictures_rotated_pdf(90),
         kit::pictures_rotated_pdf(270),
         kit::pictures_two_pages_pdf(),
         kit::picture_in_layer_pdf(),
-    ]
+    ];
+    all.extend(kit::Neighbour::ALL.map(kit::pictures_beside_pdf));
+    all
+}
+
+/// How many pixels of two drawings of a page differ outside the boxes (`[left, top, right, bottom]`
+/// on the drawn page, in points) by more than a hair. The drawings are `width` by `height` pixels
+/// of a page of `page` points, with a margin of six pixels around the boxes.
+fn differing_outside(
+    a: &[u8],
+    b: &[u8],
+    (width, height): (usize, usize),
+    page: [f32; 2],
+    boxes: &[[f32; 4]],
+) -> usize {
+    if a.len() != b.len() || a.len() != width * height * 4 {
+        return usize::MAX;
+    }
+    let (sx, sy) = (width as f32 / page[0], height as f32 / page[1]);
+    let inside = |x: usize, y: usize| {
+        boxes.iter().any(|r| {
+            let (x, y) = (x as f32, y as f32);
+            x >= r[0] * sx - 6.0 && x <= r[2] * sx + 6.0 && y >= r[1] * sy - 6.0 && y <= r[3] * sy + 6.0
+        })
+    };
+    let mut n = 0;
+    for y in 0..height {
+        for x in 0..width {
+            let at = (y * width + x) * 4;
+            if (0..4).any(|i| a[at + i].abs_diff(b[at + i]) > 16) && !inside(x, y) {
+                n += 1;
+            }
+        }
+    }
+    n
 }
 
 /// Bytes with a few of them changed, the end cut off, or a window overwritten.
@@ -185,6 +227,7 @@ impl State {
             file: std::env::temp_dir()
                 .join(format!("partridge-fuzz-edit-{}.pdf", std::process::id())),
             next_id: 1,
+            sizes: Vec::new(),
         }
     }
 
@@ -217,7 +260,10 @@ impl State {
         let file = std::fs::File::open(&self.file).expect("open the input file");
         self.engine.set_document(file);
         match self.ask(RequestBody::Open { password: None }) {
-            ResponseBody::Opened { doc, pages } => Some((doc, pages.len())),
+            ResponseBody::Opened { doc, pages } => {
+                self.sizes = pages.iter().map(|p| [p.width, p.height]).collect();
+                Some((doc, pages.len()))
+            }
             _ => None,
         }
     }
@@ -227,6 +273,21 @@ impl State {
             ResponseBody::Edit(EditResponse::Objects { items }) => Some(items),
             ResponseBody::Error { .. } => None,
             other => panic!("unexpected answer to ListObjects: {other:?}"),
+        }
+    }
+
+    /// The page drawn at half a pixel to the point, with its size in pixels.
+    fn shot(&mut self, doc: u32, page: u32) -> Option<(Vec<u8>, (usize, usize))> {
+        let [w, h] = *self.sizes.get(page as usize)?;
+        let (width, height) = ((w * 0.5).round().max(1.0) as u32, (h * 0.5).round().max(1.0) as u32);
+        match self.ask(RequestBody::Render {
+            doc,
+            page,
+            width,
+            height,
+        }) {
+            ResponseBody::Rendered { rgba, .. } => Some((rgba, (width as usize, height as usize))),
+            _ => None,
         }
     }
 
@@ -253,6 +314,20 @@ impl State {
             assert!(data[end + 2..]
                 .iter()
                 .all(|b| matches!(b, 0 | 9 | 10 | 13 | 32)));
+        }
+        // The cleaner on the input as it is.
+        if let Ok(info) = jpeg::check(data) {
+            let (cleaned_info, clean) =
+                jpeg::check_and_clean(data).expect("the cleaner refused a file the check accepts");
+            assert_eq!(cleaned_info, info);
+            assert_eq!(jpeg::check(&clean), Ok(info), "the cleaner changed the picture");
+            assert!(jpeg::extras(&clean).is_empty(), "an extra is left");
+            assert!(clean.len() <= data.len());
+            assert_eq!(
+                jpeg::check_and_clean(&clean).expect("a cleaned file is cleaned").1,
+                clean,
+                "the cleaner is not stable"
+            );
         }
         let Some((&first, rest)) = data.split_first() else {
             return;
@@ -303,6 +378,11 @@ impl State {
             };
             let step = u.int_in_range(0..=7u8).unwrap_or(0);
             let before = self.pictures(doc, page);
+            let drawn = if spoiled || !(1..=5).contains(&step) {
+                None
+            } else {
+                self.shot(doc, page)
+            };
             let answer = match step {
                 0 => {
                     let items = self.pictures(doc, page);
@@ -401,6 +481,7 @@ impl State {
                 &answer,
                 &chosen,
                 &before,
+                &drawn,
                 doc,
                 page,
                 &mut snapshots,
@@ -429,12 +510,27 @@ impl State {
         answer: &ResponseBody,
         chosen: &ObjectInfo,
         before: &Option<Vec<ObjectInfo>>,
+        drawn: &Option<(Vec<u8>, (usize, usize))>,
         doc: u32,
         page: u32,
         snapshots: &mut Vec<u32>,
         text_before: &Option<String>,
     ) {
         let after = self.pictures(doc, page);
+        // An accepted change leaves the drawing of the page as it was but for the boxes of the picture.
+        let boxes: Option<Vec<[f32; 4]>> = match answer {
+            ResponseBody::Edit(EditResponse::Changed { item } | EditResponse::Replaced { item, .. }) => {
+                Some(vec![chosen.rect, item.rect])
+            }
+            ResponseBody::Edit(EditResponse::Removed { .. }) => Some(vec![chosen.rect]),
+            _ => None,
+        };
+        if let (Some(boxes), Some((was, size))) = (boxes, drawn) {
+            if let (Some((now, _)), Some(page_size)) = (self.shot(doc, page), self.sizes.get(page as usize)) {
+                let n = differing_outside(was, &now, *size, *page_size, &boxes);
+                assert_eq!(n, 0, "an accepted change (step {step}) changed {n} pixels of the rest of the page");
+            }
+        }
         match answer {
             ResponseBody::Edit(EditResponse::Changed { item }) => {
                 assert_eq!(item.index, chosen.index, "another picture came back");

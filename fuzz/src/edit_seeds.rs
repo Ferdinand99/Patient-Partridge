@@ -141,9 +141,26 @@ pub fn write_edit_seeds(dir: &Path) {
     ] {
         write(dir, "edit_image", name, bytes);
     }
+    // A file with the extras of a camera and of a program (EXIF, a thumbnail, a comment, a profile
+    // that is not one), for the cleaner of the target.
+    let plain = &include_bytes!("../../crates/engine/tests/fixtures/edit/rgb-48x32.jpg")[..];
+    let mut extras = vec![0xFF, 0xD8];
+    for (code, body) in [
+        (0xE1u8, &b"Exif\0\0a place and a time"[..]),
+        (0xE0, b"JFXX\0\x10a thumbnail of the whole photo"),
+        (0xFE, b"a comment"),
+        (0xE2, b"ICC_PROFILE\0\x01\x01short"),
+        (0xED, b"Photoshop 3.0\0more"),
+    ] {
+        extras.extend([0xFF, code]);
+        extras.extend((body.len() as u16 + 2).to_be_bytes());
+        extras.extend(body);
+    }
+    extras.extend(&plain[2..]);
+    write(dir, "edit_image", "extras.jpg", &extras);
     // Scripts: the first byte picks the document, the rest is the steps (and the JPEG of a replacement).
     let mut state = 0x9e37_79b9u32;
-    for fixture in 0..10u8 {
+    for fixture in 0..28u8 {
         let mut script = vec![fixture];
         for _ in 0..200 {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
