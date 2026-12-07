@@ -128,7 +128,7 @@ export const PICTURE_WORDS = {
   deleteNote:
     "Deleting takes this picture off this place on this page. It is not redaction: if the same picture is drawn somewhere else, in this document or on another page, it stays there, and the file may keep other copies of it, such as the thumbnail of a page. Nothing here hides a picture for good.",
   replaceNote:
-    "A picture is replaced by a JPEG file only. It is fitted whole into the box of the old one, with its own proportions. Pictures drawn inside a form of the page are not listed, and a picture that belongs to a layer that can be switched off cannot be replaced.",
+    "A picture is replaced by a JPEG file only. It is fitted whole into the box of the old one, with its own proportions. Pictures drawn inside a form of the page are not listed, and a picture that belongs to a layer that can be switched off cannot be replaced. Replacing is not redaction: other places that draw the same picture keep the old one, and so does the file as long as one of them does.",
   signed:
     "This file was signed here. Changing a picture would break the signature, so the picture tools are off for it.",
   tooMany: "This page has more pictures than the picture tools list, so none of them can be edited here.",

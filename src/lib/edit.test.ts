@@ -3,6 +3,7 @@ import {
   KEEP_ON_PAGE,
   MAX_SIDE,
   MIN_SIDE,
+  PICTURE_WORDS,
   describePicture,
   describePictureError,
   moveRect,
@@ -103,6 +104,22 @@ describe("words", () => {
     expect(describePictureError({ code: "edit_file_too_big", message: "" }, "a.pdf").detail).toContain("64 MiB");
     // Anything else is the generic wording.
     expect(describePictureError({ code: "corrupt", message: "" }, "a.pdf").title).toBe("This file cannot be opened");
+  });
+
+  it("tells a page that cannot be written back safely in the words of the engine", () => {
+    const text = describePictureError(
+      { code: "edit_refused", message: "this page can't be edited safely: the page written again is drawn differently (31878 pixels); PDFium would not write it back the way it is drawn, so the picture was not changed" },
+      "a.pdf",
+    );
+    expect(text.title).toBe("The picture was not changed");
+    expect(text.detail.startsWith("This page can't be edited safely")).toBe(true);
+    expect(text.detail).toContain('"a.pdf" was not changed.');
+  });
+
+  it("says that replacing a picture is not redaction and that other places keep the old one", () => {
+    expect(PICTURE_WORDS.replaceNote).toContain("not redaction");
+    expect(PICTURE_WORDS.replaceNote).toContain("other places that draw the same picture keep the old one");
+    expect(PICTURE_WORDS.replaceNote).toContain("so does the file");
   });
 
   it("uses what the engine says as text, and the sentence is one", () => {
