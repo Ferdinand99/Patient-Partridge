@@ -59,7 +59,7 @@
 //! before. It only takes away the structures that those checks would have to understand in full
 //! to say "clean".
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use crate::carve;
@@ -147,6 +147,7 @@ fn problems_within(buf: &[u8], jpeg_budget: usize) -> Vec<String> {
                 objects: &objects,
                 doc: &doc,
                 roles: BTreeMap::new(),
+                entered: HashMap::new(),
                 seen: HashSet::new(),
                 problems: Vec::new(),
                 jpeg_left: jpeg_budget,
@@ -155,7 +156,9 @@ fn problems_within(buf: &[u8], jpeg_budget: usize) -> Vec<String> {
             c.trailer(&trailer);
             c.banned();
             c.shaped_objects();
+            c.positioned(&trailer);
             c.orphans(&trailer);
+            c.closed_world(&trailer);
             c.strings();
             problems.extend(c.problems);
         }
@@ -858,6 +861,9 @@ struct Checker<'a> {
     doc: &'a Doc<'a>,
     /// The roles that the walk from the trailer gave each object.
     roles: BTreeMap<u32, BTreeSet<&'static str>>,
+    /// The dictionaries that a role held to a list of keys, by their contents (see
+    /// [`Checker::closed_world`]).
+    entered: HashMap<u64, Vec<Obj>>,
     /// Objects already checked in a role.
     seen: HashSet<(u32, &'static str)>,
     problems: Vec<String>,
@@ -934,9 +940,9 @@ const ANNOT_KEYS: [&str; 58] = [
 
 /// The keys of a form field. `/DR` (default resources) belongs to the form by the specification,
 /// and writers put it on fields too; it is checked as resources wherever it is.
-const FIELD_KEYS: [&str; 20] = [
+const FIELD_KEYS: [&str; 21] = [
     "FT", "Parent", "Kids", "T", "TU", "TM", "Ff", "V", "DV", "AA", "DA", "Q", "DS", "RV", "Opt",
-    "TI", "I", "MaxLen", "Lock", "DR",
+    "TI", "I", "MaxLen", "Lock", "SV", "DR",
 ];
 
 impl Checker<'_> {
@@ -1050,15 +1056,67 @@ impl Checker<'_> {
 
     /// Checks the keys of a dictionary against the list of its role.
     fn keys(&mut self, at: &str, d: &Obj, allowed: &[&str]) {
-        for (k, _) in d.entries() {
+        self.enter_dict(d);
+        for (k, x) in d.entries() {
+            if allowed.contains(&k.as_str()) {
+                continue;
+            }
+            // What a key off the list holds is outside with it: one problem says so (the
+            // dictionaries in it are not named again by the closed world).
+            self.enter_refused(x);
             // A banned key is reported by the scan of every object (see `banned`).
-            if allowed.contains(&k.as_str()) || BANNED.iter().any(|(b, _)| b == k) {
+            if BANNED.iter().any(|(b, _)| b == k) {
                 continue;
             }
             self.problem(format!(
                 "{at} has the key /{k}, which is not one the profile knows for it"
             ));
         }
+    }
+
+    /// Takes every dictionary in a value that a problem already refuses (and in the objects its
+    /// references name) for entered: the file is outside the profile for it, and the closed world
+    /// does not name each dictionary in it again.
+    fn enter_refused(&mut self, v: &Obj) {
+        let mut todo = vec![(v.clone(), 0usize)];
+        let mut objects = HashSet::new();
+        while let Some((x, depth)) = todo.pop() {
+            if depth > 64 {
+                continue;
+            }
+            match &x {
+                Obj::Ref(n) => {
+                    if objects.insert(*n) {
+                        if let Some(o) = self.objects.get(n) {
+                            todo.push((o.value.clone(), depth + 1));
+                        }
+                    }
+                }
+                Obj::Dict(d) => {
+                    self.enter_dict(&x);
+                    todo.extend(d.iter().map(|(_, y)| (y.clone(), depth + 1)));
+                }
+                Obj::Array(a) => todo.extend(a.iter().map(|y| (y.clone(), depth + 1))),
+                _ => {}
+            }
+        }
+    }
+
+    /// Takes a dictionary for one that a role entered: its keys are held to a list (or, for a map
+    /// such as the fonts of resources, each of its values is read in a role).
+    fn enter_dict(&mut self, d: &Obj) {
+        if d.is_dict() {
+            let list = self.entered.entry(fingerprint(d)).or_default();
+            if !list.contains(d) {
+                list.push(d.clone());
+            }
+        }
+    }
+
+    fn is_entered(&self, d: &Obj) -> bool {
+        self.entered
+            .get(&fingerprint(d))
+            .is_some_and(|list| list.contains(d))
     }
 
     /// The decoded data of a stream object, or a problem.
@@ -1069,7 +1127,18 @@ impl Checker<'_> {
             return None;
         };
         let raw = &self.buf[body];
-        let coding = match coding(self.doc, &o.value, allow_dct) {
+        // The parameters of the filter, whose keys `coding` holds to its list (or refuses).
+        let doc = self.doc;
+        let parms: Vec<Obj> = match o.value.get("DecodeParms").map(|p| doc.resolve(p)) {
+            Some(Obj::Array(a)) => a.iter().map(|p| doc.resolve(p).clone()).collect(),
+            Some(p) => vec![p.clone()],
+            None => Vec::new(),
+        };
+        let coding = coding(self.doc, &o.value, allow_dct);
+        for p in &parms {
+            self.enter_dict(p);
+        }
+        let coding = match coding {
             Ok(c) => c,
             Err(why) => {
                 self.problem(format!("{at}: {why}"));
@@ -1477,6 +1546,10 @@ impl Checker<'_> {
                 self.problem(format!("{sat} is not a dictionary"));
                 continue;
             }
+            if key != "Properties" {
+                // A map of names: each value is read in its role below.
+                self.enter_dict(&sd);
+            }
             for (_, x) in sd.entries() {
                 match key {
                     "ExtGState" => self.ext_gstate(x, &sat),
@@ -1485,8 +1558,8 @@ impl Checker<'_> {
                     "Shading" => self.shading(x, &sat),
                     "XObject" => self.xobject(x, &sat),
                     "Font" => self.font(x, &sat),
-                    // Optional content and marked-content properties: data, which the scans of
-                    // every object read.
+                    // Optional content and marked-content properties: held to their lists
+                    // where every dictionary named by its place is (see `positioned`).
                     _ => {}
                 }
             }
@@ -2231,6 +2304,8 @@ impl Checker<'_> {
                 let res = d.get("Resources").map(|r| self.doc.resolve(r).clone());
                 match d.get("CharProcs").map(|c| self.doc.resolve(c).clone()) {
                     Some(Obj::Dict(procs)) => {
+                        // A map of glyph names: each value is read as a glyph procedure.
+                        self.enter_dict(&Obj::Dict(procs.clone()));
                         for (_, p) in procs {
                             let Some((pat, pd, n)) = self.enter(&p, "a glyph procedure", &at)
                             else {
@@ -2307,6 +2382,13 @@ impl Checker<'_> {
         if let Some(fd) = d.get("FontDescriptor") {
             self.font_descriptor(&fd.clone(), &at);
         }
+        if let Some(c) = d.get("CIDSystemInfo") {
+            self.shaped(
+                &c.clone(),
+                &shapes::CID_SYSTEM_INFO,
+                &format!("{at} /CIDSystemInfo"),
+            );
+        }
         if let Some(m) = d.get("CIDToGIDMap") {
             if !matches!(self.doc.resolve(m), Obj::Name(n) if n == "Identity") {
                 self.data_stream(&m.clone(), "a CID-to-glyph map", &at);
@@ -2352,6 +2434,9 @@ impl Checker<'_> {
         );
         if let Some(s) = d.get("CIDSet") {
             self.data_stream(&s.clone(), "a CID set", &at);
+        }
+        if let Some(s) = d.get("Style") {
+            self.shaped(&s.clone(), &shapes::FONT_STYLE, &format!("{at} /Style"));
         }
         for key in ["FontFile", "FontFile2", "FontFile3"] {
             let Some(f) = d.get(key) else { continue };
@@ -2406,6 +2491,13 @@ impl Checker<'_> {
         let mut allowed = vec!["Type", "CMapName", "CIDSystemInfo", "WMode", "UseCMap"];
         allowed.extend(STREAM_KEYS);
         self.keys(&at, &d, &allowed);
+        if let Some(c) = d.get("CIDSystemInfo") {
+            self.shaped_as(
+                &c.clone(),
+                &shapes::CID_SYSTEM_INFOS,
+                &format!("{at} /CIDSystemInfo"),
+            );
+        }
         if let Some(u) = d.get("UseCMap") {
             if !matches!(self.doc.resolve(u), Obj::Name(_)) {
                 self.cmap(&u.clone(), &at);
@@ -2463,6 +2555,7 @@ impl Checker<'_> {
                 "{at} is an annotation of the subtype {}, which is outside the profile",
                 if sub.is_empty() { "none" } else { &sub }
             ));
+            self.enter_refused(&d);
             return;
         }
         let mut allowed: Vec<&str> = ANNOT_KEYS.to_vec();
@@ -2506,11 +2599,13 @@ impl Checker<'_> {
                                 if let Obj::Ref(n) = x {
                                     self.roles.entry(n).or_default().insert("appearance states");
                                 }
+                                self.enter_dict(&Obj::Dict(states.clone()));
                                 for (_, s) in states {
                                     self.form(&s, &aat);
                                 }
                             }
                             Obj::Dict(states) => {
+                                self.enter_dict(&Obj::Dict(states.clone()));
                                 for (_, s) in states {
                                     self.form(&s, &aat);
                                 }
@@ -2665,6 +2760,7 @@ impl Checker<'_> {
                     "{at} is an action of the type {}, which is outside the profile",
                     if other.is_empty() { "none" } else { other }
                 ));
+                self.enter_refused(&d);
                 return;
             }
         };
@@ -2824,37 +2920,167 @@ impl Checker<'_> {
                 _ => {}
             }
         }
+        let mut seen = shapes::Checked::default();
         for (n, o) in self.objects.iter() {
             let mut values = Vec::new();
             oc_values(&o.value, 0, &mut values);
             for x in values {
-                out.extend(shapes::misfits(
+                out.extend(shapes::misfits_seen(
                     &x,
                     &shapes::Shape::Layer,
                     &resolve,
                     &format!("the /OC of object {n}"),
+                    &mut seen,
                 ));
             }
             if let Some(schema) = shapes::schema_of_type(&o.value) {
-                out.extend(shapes::misfits(
+                out.extend(shapes::misfits_seen(
                     &o.value,
                     &shapes::Shape::Dict(schema),
                     &resolve,
                     &format!("object {n} ({})", schema.name),
+                    &mut seen,
                 ));
             }
         }
         for p in out {
             self.problem(p);
         }
+        self.went_through(seen, "a layer");
     }
 
     /// A dictionary held to the keys of the specification at every level (see [`shapes`]).
     fn shaped(&mut self, v: &Obj, schema: &'static shapes::Schema, at: &str) {
+        self.shaped_as(v, &shapes::Shape::Dict(schema), at);
+    }
+
+    /// A value held to a shape (see [`shapes`]): what does not fit is a problem, the dictionaries
+    /// it went through are entered, and the values it leaves to roles are read in them.
+    fn shaped_as(&mut self, v: &Obj, shape: &shapes::Shape, at: &str) {
         let doc = self.doc;
         let resolve = |x: &Obj| doc.resolve(x).clone();
-        for p in shapes::misfits(v, &shapes::Shape::Dict(schema), &resolve, at) {
+        let mut seen = shapes::Checked::default();
+        for p in shapes::misfits_seen(v, shape, &resolve, at, &mut seen) {
             self.problem(p);
+        }
+        self.went_through(seen, at);
+    }
+
+    fn went_through(&mut self, seen: shapes::Checked, at: &str) {
+        for d in &seen.dicts {
+            self.enter_dict(d);
+        }
+        for (k, x) in seen.roles {
+            match k.as_str() {
+                "A" | "NA" | "PA" => self.action(&x, at, 0),
+                "Metadata" => self.metadata(&x, at),
+                _ => self.problem(format!(
+                    "{at} has /{k}, which no role of the profile reads there"
+                )),
+            }
+        }
+    }
+
+    /// The dictionaries that a reader finds by their place and that hold no drawing (outlines,
+    /// threads and beads, page labels, named destinations, the structure, navigation nodes,
+    /// developer extensions, the document information, signature locks and seed values, file
+    /// specifications of actions, marked-content properties): each held to its list (see
+    /// [`shapes`]), in place and as the objects their references name.
+    fn positioned(&mut self, trailer: &Obj) {
+        let doc = self.doc;
+        let resolve = |x: &Obj| doc.resolve(x).clone();
+        let mut roots = Vec::new();
+        shapes::trailer_roots(trailer, &mut roots);
+        if let Some(cat) = trailer.get("Root").map(|r| doc.resolve(r).clone()) {
+            shapes::catalog_roots(&cat, &resolve, &mut roots);
+        }
+        for (n, roles) in &self.roles {
+            if roles.contains("a page") {
+                shapes::page_roots(&self.objects[n].value, &mut roots);
+            }
+        }
+        for o in self.objects.values() {
+            shapes::keyed_roots(&o.value, &mut roots);
+        }
+        for (v, shape) in roots.clone() {
+            self.shaped_as(&v, shape, "a dictionary named by its place");
+        }
+        for (n, shape) in shapes::objects(&roots, &resolve) {
+            let Some(o) = self.objects.get(&n) else {
+                continue;
+            };
+            let value = o.value.clone();
+            self.roles
+                .entry(n)
+                .or_default()
+                .insert("held to a list by its place");
+            self.shaped_as(&value, shape, &format!("object {n}"));
+        }
+    }
+
+    /// The closed world: every dictionary of every object (and every dictionary inside one) is one
+    /// that a role entered and held to a list of keys. A dictionary that no role reads could hold
+    /// any key, and what a key of no list holds is not what the check reads.
+    fn closed_world(&mut self, trailer: &Obj) {
+        fn first_outside(
+            c: &Checker<'_>,
+            o: &Obj,
+            at: &mut Vec<String>,
+            depth: usize,
+        ) -> Option<String> {
+            if depth > 64 {
+                return Some(at.concat());
+            }
+            match o {
+                Obj::Dict(d) => {
+                    if !c.is_entered(o) {
+                        return Some(at.concat());
+                    }
+                    for (k, x) in d {
+                        at.push(format!(" /{k}"));
+                        let r = first_outside(c, x, at, depth + 1);
+                        at.pop();
+                        if r.is_some() {
+                            return r;
+                        }
+                    }
+                    None
+                }
+                Obj::Array(a) => {
+                    for (i, x) in a.iter().enumerate() {
+                        at.push(format!(" [{i}]"));
+                        let r = first_outside(c, x, at, depth + 1);
+                        at.pop();
+                        if r.is_some() {
+                            return r;
+                        }
+                    }
+                    None
+                }
+                _ => None,
+            }
+        }
+        // An object that nothing uses is refused as an orphan (see `orphans`), whatever it holds.
+        let reached = reached(self.objects, trailer);
+        let mut found = Vec::new();
+        for (n, o) in self.objects {
+            // A stream that no role explains is refused as such (see `orphans`).
+            if !reached.contains(n) || (o.body.is_some() && !self.roles.contains_key(n)) {
+                continue;
+            }
+            if let Some(at) = first_outside(self, &o.value, &mut Vec::new(), 0) {
+                found.push((*n, at));
+            }
+        }
+        for (n, at) in found {
+            let place = if at.is_empty() {
+                String::new()
+            } else {
+                format!(" (at{at})")
+            };
+            self.problem(format!(
+                "object {n} holds a dictionary{place} that no role of the profile enters, so no list holds its keys"
+            ));
         }
     }
 
@@ -3015,6 +3241,80 @@ enum ImageUse {
     Image,
     SoftMask,
     Stencil,
+}
+
+/// The objects that a chain of references from the trailer reaches.
+fn reached(objects: &BTreeMap<u32, Object>, trailer: &Obj) -> BTreeSet<u32> {
+    fn refs(o: &Obj, out: &mut Vec<u32>) {
+        match o {
+            Obj::Ref(n) => out.push(*n),
+            Obj::Dict(d) => d.iter().for_each(|(_, x)| refs(x, out)),
+            Obj::Array(a) => a.iter().for_each(|x| refs(x, out)),
+            _ => {}
+        }
+    }
+    let mut reached = BTreeSet::new();
+    let mut todo = Vec::new();
+    refs(trailer, &mut todo);
+    while let Some(n) = todo.pop() {
+        if let Some(o) = objects.get(&n) {
+            if reached.insert(n) {
+                refs(&o.value, &mut todo);
+            }
+        }
+    }
+    reached
+}
+
+/// A digest of a value, the same for equal values (see [`Checker::is_entered`], which compares
+/// the values whose digests are equal).
+fn fingerprint(o: &Obj) -> u64 {
+    use std::hash::Hasher;
+    fn feed(o: &Obj, h: &mut std::collections::hash_map::DefaultHasher) {
+        match o {
+            Obj::Null => h.write_u8(0),
+            Obj::Bool(b) => h.write_u8(if *b { 1 } else { 2 }),
+            Obj::Int(i) => {
+                h.write_u8(3);
+                h.write_i64(*i)
+            }
+            Obj::Real(r) => {
+                h.write_u8(4);
+                h.write_u64(r.to_bits())
+            }
+            Obj::Name(n) => {
+                h.write_u8(5);
+                h.write(n.as_bytes());
+                h.write_u8(0xff)
+            }
+            Obj::Str(s) => {
+                h.write_u8(6);
+                h.write_usize(s.len());
+                h.write(s)
+            }
+            Obj::Array(a) => {
+                h.write_u8(7);
+                h.write_usize(a.len());
+                a.iter().for_each(|x| feed(x, h))
+            }
+            Obj::Dict(d) => {
+                h.write_u8(8);
+                h.write_usize(d.len());
+                for (k, x) in d {
+                    h.write(k.as_bytes());
+                    h.write_u8(0xff);
+                    feed(x, h)
+                }
+            }
+            Obj::Ref(n) => {
+                h.write_u8(9);
+                h.write_u32(*n)
+            }
+        }
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    feed(o, &mut h);
+    h.finish()
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> bool {
@@ -3532,6 +3832,142 @@ mod tests {
             .replacen(&entry, &format!("{at:010} 00001 n"), 1);
         let p = problems(gen1.as_bytes());
         assert!(p.iter().any(|x| x.contains("generation 1")), "{p:?}");
+    }
+
+    #[test]
+    fn every_dictionary_is_one_a_role_enters() {
+        let with = |catalog: &str, page_extra: &str, more: &[(u32, &str)], trailer: &str| {
+            let mut o = page(b"0 g 72 400 50 50 re f");
+            o[0].1 = format!("<</Pages 2 0 R /Type/Catalog{catalog}>>").into_bytes();
+            o[2].1 = format!(
+                "<</Contents 4 0 R /MediaBox[ 0 0 612 792]/Parent 2 0 R /Resources<<>>/Type/Page{page_extra}>>"
+            )
+            .into_bytes();
+            for (n, t) in more {
+                o.push((*n, t.as_bytes().to_vec()));
+            }
+            problems(&build(&o, trailer, b""))
+        };
+        let outside = |p: &[String], what: &str| {
+            assert!(
+                p.iter().any(|x| x.contains(what)),
+                "expected {what:?} in {p:?}"
+            )
+        };
+        // Inside: each dictionary that a reader finds by its place, held to its list.
+        for (catalog, page_extra, more, trailer) in [
+            (
+                "/Extensions<</ADBE<</BaseVersion/1.7/ExtensionLevel 3>>>>",
+                "",
+                vec![],
+                "",
+            ),
+            (
+                "/Outlines 5 0 R",
+                "",
+                vec![
+                    (5, "<</Count 1/First 6 0 R/Last 6 0 R/Type/Outlines>>"),
+                    (6, "<</Dest[ 3 0 R/Fit]/Parent 5 0 R/Title(Intro)>>"),
+                ],
+                "",
+            ),
+            (
+                "",
+                "/PresSteps<</Dur 1/Type/NavNode>>",
+                vec![],
+                "",
+            ),
+            (
+                "",
+                "",
+                vec![(5, "<</Author(A)/Title(T)>>")],
+                " /Info 5 0 R",
+            ),
+            (
+                "/StructTreeRoot 5 0 R",
+                "",
+                vec![
+                    (5, "<</K 6 0 R/ParentTree<</Nums[ 0[ 6 0 R]]>>/Type/StructTreeRoot>>"),
+                    (6, "<</A<</O/Layout/Placement/Block>>/K 0/P 5 0 R/Pg 3 0 R/S/P/Type/StructElem>>"),
+                ],
+                "",
+            ),
+        ] {
+            let p = with(catalog, page_extra, &more, trailer);
+            assert!(p.is_empty(), "{catalog} {page_extra}: {p:?}");
+        }
+        // A signed signature field: its signature (with the build properties of the program).
+        let mut o = page(b"0 g 72 400 50 50 re f");
+        o[0].1 = b"<</AcroForm<</Fields[ 5 0 R]/SigFlags 3>>/Pages 2 0 R /Type/Catalog>>".to_vec();
+        o[2].1 = b"<</Annots[ 5 0 R]/Contents 4 0 R /MediaBox[ 0 0 612 792]/Parent 2 0 R /Resources<<>>/Type/Page>>".to_vec();
+        o.push((
+            5,
+            b"<</FT/Sig/P 3 0 R/Rect[ 0 0 0 0]/Subtype/Widget/T(s)/Type/Annot/V 6 0 R>>".to_vec(),
+        ));
+        o.push((
+            6,
+            b"<</ByteRange[ 0 1 2 3]/Contents<00>/Filter/Adobe.PPKLite/M(D:20260101000000Z)/Prop_Build<</App<</Name/Acme/R 1>>>>/SubFilter/adbe.pkcs7.detached/Type/Sig>>".to_vec(),
+        ));
+        let p = problems(&build(&o, "", b""));
+        assert!(p.is_empty(), "{p:?}");
+        // Outside: a key of no list in each of them, and a dictionary that no role reads.
+        outside(
+            &with(
+                "/Extensions<</ADBE<</BaseVersion/1.7/ExtensionLevel 3/Acme(x)>>>>",
+                "",
+                &[],
+                "",
+            ),
+            "/ADBE",
+        );
+        outside(
+            &with(
+                "/Outlines 5 0 R",
+                "",
+                &[
+                    (5, "<</Count 1/First 6 0 R/Last 6 0 R/Type/Outlines>>"),
+                    (6, "<</Acme(x)/Parent 5 0 R/Title(Intro)>>"),
+                ],
+                "",
+            ),
+            "/Acme",
+        );
+        // An outline item that only `/Last` names (no chain reaches it) is entered by no role.
+        outside(
+            &with(
+                "/Outlines 5 0 R",
+                "",
+                &[
+                    (5, "<</Count 1/Last 6 0 R/Type/Outlines>>"),
+                    (6, "<</Parent 5 0 R/Title(Intro)>>"),
+                ],
+                "",
+            ),
+            "no role of the profile enters",
+        );
+        outside(
+            &with("", "/PresSteps<</Acme(x)/Type/NavNode>>", &[], ""),
+            "/Acme",
+        );
+        outside(
+            &with("/URI<</Base(x)>>", "", &[], ""),
+            "no role of the profile enters",
+        );
+        outside(
+            &with(
+                "/StructTreeRoot 5 0 R",
+                "",
+                &[
+                    (5, "<</K 6 0 R/Type/StructTreeRoot>>"),
+                    (
+                        6,
+                        "<</A<</O/UserProperties/P[<</N(n)/V(x)>>]>>/K 0/P 5 0 R/S/P>>",
+                    ),
+                ],
+                "",
+            ),
+            "object 6 /A",
+        );
     }
 
     #[test]

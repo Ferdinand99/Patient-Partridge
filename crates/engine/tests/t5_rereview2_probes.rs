@@ -446,7 +446,6 @@ fn s02_subtype_and_field_type_by_reference() {
 /// item, a signature field's `/Lock`, an article thread's `/I`, a page's `/PresSteps`, the file
 /// specification of a go-to-remote action. "Private data of other programs" is always ticked.
 #[test]
-#[ignore = "the closed-world rule of the profile is not done yet (fix round 3 handover)"]
 fn s03_private_keys_in_dictionaries_the_profile_does_not_enter() {
     let mut results = Vec::new();
     let o = base(

@@ -308,6 +308,28 @@ fn layer_objects(g: &Graph) -> HashSet<u32> {
     seen
 }
 
+/// The objects that hold no drawing and that a reader finds by where they are named (outline
+/// items, threads and beads, page labels, named destinations, the structure, navigation nodes, the
+/// document information, marked-content properties), each with the shape its place gives it (see
+/// [`shapes::objects`]): cut to that shape wherever they are written.
+fn positioned_objects(g: &Graph) -> HashMap<u32, &'static shapes::Shape> {
+    let resolve = |x: &Obj| g.resolve(x).clone();
+    let mut roots = Vec::new();
+    shapes::trailer_roots(&g.trailer, &mut roots);
+    shapes::catalog_roots(&g.objs[&g.root].value, &resolve, &mut roots);
+    for p in g.pages() {
+        shapes::page_roots(&g.objs[&p].value, &mut roots);
+    }
+    for l in g.objs.values() {
+        shapes::keyed_roots(&l.value, &mut roots);
+    }
+    let mut out = HashMap::new();
+    for (n, shape) in shapes::objects(&roots, &resolve) {
+        out.entry(n).or_insert(shape);
+    }
+    out
+}
+
 /// Writes the kind of every dictionary (`/Type`, `/Subtype`, `/FT`, `/S`) as a name in place
 /// when it was given by a reference to a name, before anything is classified: the classifier, the
 /// profile and readers then read the same kind. A kind given by a reference to anything else stays
@@ -389,6 +411,8 @@ pub struct Scrubber<'g> {
     /// The objects that are layer dictionaries by where they are named (see
     /// [`layer_objects`]): cut to the schema of a group or a membership dictionary.
     layers: HashSet<u32>,
+    /// The objects held to a shape by where they are named (see [`positioned_objects`]).
+    positioned: HashMap<u32, &'static shapes::Shape>,
     /// The field tree of the form, as every reader may build it (see [`form::Form`]).
     form: form::Form,
     /// Named destinations: by name (the `/Dests` dictionary of the catalog) and by string (the
@@ -413,6 +437,7 @@ impl<'g> Scrubber<'g> {
             form: form::Form::read(g),
             free_looks: HashSet::new(),
             layers: layer_objects(g),
+            positioned: positioned_objects(g),
             dests: None,
             pending: BTreeSet::new(),
         }
@@ -558,6 +583,24 @@ impl<'g> Scrubber<'g> {
     fn tx(&mut self, v: &Obj, owner: Option<u32>, depth: usize) -> Result<Obj, ScrubError> {
         if depth > MAX_DEPTH * 4 {
             return Err(ScrubError::Unreadable("values nested too deep"));
+        }
+        if let (Obj::Dict(d), Some(shape)) = (
+            v,
+            owner
+                .filter(|n| !self.layers.contains(n))
+                .and_then(|n| self.positioned.get(&n).copied()),
+        ) {
+            // A dictionary that a reader finds by its place: the keys of its list, at every level.
+            let g = self.g;
+            let mut dropped = 0;
+            let fitted = shapes::fit(v, shape, &|x| g.resolve(x).clone(), &mut dropped);
+            if dropped > 0 {
+                self.report.add(ScrubSet::PIECE_INFO, 1);
+            }
+            return Ok(match &fitted {
+                Some(f @ Obj::Dict(fd)) => Obj::Dict(self.tx_dict(f, fd, owner, depth)?),
+                _ => Obj::Dict(self.tx_dict(v, d, owner, depth)?),
+            });
         }
         Ok(match v {
             Obj::Dict(d) => match owner
@@ -889,6 +932,9 @@ impl<'g> Scrubber<'g> {
                     self.takes(ScrubSet::RICH_TEXT) | self.takes(ScrubSet::FIELD_VALUES)
                 }
                 "V" | "DV" | "I" if field => self.takes(ScrubSet::FIELD_VALUES),
+                // The seed value of a signature field (what a signature made in it must be: its
+                // signers, reasons, certificates) and its lock (the fields it locks).
+                "SV" | "Lock" if field => self.takes(ScrubSet::FIELD_VALUES),
                 "Opt" if field && button => self.takes(ScrubSet::FIELD_VALUES),
                 // An appearance that a free text comment that goes drew with as well.
                 "AP" if annot
@@ -1045,11 +1091,42 @@ impl<'g> Scrubber<'g> {
                     }
                 }
                 "Properties" if self.set.contains(ScrubSet::STRUCTURE) => {
-                    self.properties(v, depth)?
+                    let kept = self.properties(v, depth)?;
+                    match self.shaped(&kept, &shapes::PROPERTIES, depth)? {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                }
+                // Dictionaries that a reader finds by their place, written in place here (those
+                // that a reference names are cut where they are written).
+                _ if catalog && shapes::CATALOG_PARTS.iter().any(|(p, _)| p == k) => {
+                    let shape = shapes::CATALOG_PARTS
+                        .iter()
+                        .find(|(p, _)| p == k)
+                        .unwrap()
+                        .1;
+                    match self.shaped(v, shape, depth)? {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                }
+                _ if page && shapes::PAGE_PARTS.iter().any(|(p, _)| p == k) => {
+                    let shape = shapes::PAGE_PARTS.iter().find(|(p, _)| p == k).unwrap().1;
+                    match self.shaped(v, shape, depth)? {
+                        Some(x) => x,
+                        None => continue,
+                    }
+                }
+                _ if shapes::keyed_shape(k, whole).is_some() => {
+                    let shape = shapes::keyed_shape(k, whole).unwrap();
+                    match self.shaped(v, shape, depth)? {
+                        Some(x) => x,
+                        None => continue,
+                    }
                 }
                 "Annots" | "Fields" | "CO" => self.pruned(v, depth)?,
                 "Kids" if !pages_node && field => self.pruned(v, depth)?,
-                "A" | "Next" => match self.action_value(v, depth)? {
+                "A" | "Next" | "NA" | "PA" => match self.action_value(v, depth)? {
                     Some(a) => a,
                     None => continue,
                 },

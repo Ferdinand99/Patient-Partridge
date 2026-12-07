@@ -671,3 +671,268 @@ fn a_font_program_that_holds_the_word_obj_is_refused() {
         }
     }
 }
+
+/// The dictionaries that a reader finds by their place (the closed world of the profile): each
+/// keeps the keys of its list only, in place and as the object a reference names, and the scrub is
+/// not refused for a key of a writer's own.
+#[test]
+fn dictionaries_found_by_their_place_keep_only_their_keys() {
+    let form = |stream: &str| {
+        s(
+            "/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << >>",
+            stream.as_bytes(),
+        )
+    };
+    // Name, what is ticked, the objects, the secret that must go, and what must stay.
+    type Case = (
+        &'static str,
+        ScrubSet,
+        Vec<(u32, partridge_testkit::scrub::O)>,
+        &'static str,
+        &'static str,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "outline item",
+            ScrubSet::NONE,
+            doc(
+                " /Outlines 10 0 R",
+                "",
+                TEXT,
+                &[
+                    (10, v("<< /Type /Outlines /First 11 0 R /Last 11 0 R /Count 1 >>")),
+                    (
+                        11,
+                        v("<< /Title (Intro) /Parent 10 0 R /Dest [3 0 R /Fit] /AcmeNote (SecretOutline) >>"),
+                    ),
+                ],
+            ),
+            "SecretOutline",
+            "(Intro)",
+        ),
+        (
+            "developer extensions",
+            ScrubSet::NONE,
+            doc(
+                " /Extensions << /ADBE << /BaseVersion /1.7 /ExtensionLevel 3 /AcmeNote (SecretExtension) >> >>",
+                "",
+                TEXT,
+                &[],
+            ),
+            "SecretExtension",
+            "/ExtensionLevel",
+        ),
+        (
+            "thread information",
+            ScrubSet::NONE,
+            doc(
+                " /Threads [10 0 R]",
+                " /B [11 0 R]",
+                TEXT,
+                &[
+                    (
+                        10,
+                        v("<< /Type /Thread /F 11 0 R /I << /Title (Story) /AcmeNote (SecretThread) >> >>"),
+                    ),
+                    (
+                        11,
+                        v("<< /Type /Bead /T 10 0 R /N 11 0 R /V 11 0 R /P 3 0 R /R [0 0 100 100] >>"),
+                    ),
+                ],
+            ),
+            "SecretThread",
+            "(Story)",
+        ),
+        (
+            "navigation node",
+            ScrubSet::NONE,
+            doc(
+                "",
+                " /PresSteps << /Type /NavNode /Dur 1 /AcmeNote (SecretNavigation) >>",
+                TEXT,
+                &[],
+            ),
+            "SecretNavigation",
+            "/NavNode",
+        ),
+        (
+            "file specification of a go-to-remote link",
+            ScrubSet::NONE,
+            doc(
+                "",
+                " /Annots [10 0 R]",
+                TEXT,
+                &[(
+                    10,
+                    v("<< /Type /Annot /Subtype /Link /Rect [10 10 120 30] /A << /S /GoToR /F << /Type /Filespec /F (other.pdf) /AcmeNote (SecretFileSpec) >> /D [0 /Fit] >> >>"),
+                )],
+            ),
+            "SecretFileSpec",
+            "(other.pdf)",
+        ),
+        (
+            "structure element and its attributes",
+            ScrubSet::NONE,
+            doc(
+                " /StructTreeRoot 10 0 R /MarkInfo << /Marked true >>",
+                "",
+                TEXT,
+                &[
+                    (10, v("<< /Type /StructTreeRoot /K 11 0 R >>")),
+                    (
+                        11,
+                        v("<< /Type /StructElem /S /P /P 10 0 R /Pg 3 0 R /K 0 /AcmeNote (SecretStructure) /A << /O /UserProperties /P [<< /N (n) /V (SecretProperty) >>] >> >>"),
+                    ),
+                ],
+            ),
+            "Secret",
+            "/StructElem",
+        ),
+        (
+            "marked-content properties of no type",
+            ScrubSet::NONE,
+            {
+                let mut o = doc(
+                    "",
+                    "",
+                    b"/OC /MC0 BDC BT /F1 12 Tf 72 200 Td (Hello) Tj ET EMC",
+                    &[(10, v("<< /Name (Layer) /AcmeNote (SecretProperties) >>"))],
+                );
+                o[2] = (
+                    3,
+                    v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 10 0 R >> >> /Contents 4 0 R >>"),
+                );
+                o
+            },
+            "SecretProperties",
+            "(Layer)",
+        ),
+        (
+            "lock and seed value of a signature field",
+            ScrubSet::FIELD_VALUES,
+            doc(
+                " /AcroForm << /Fields [10 0 R] /SigFlags 3 >>",
+                " /Annots [10 0 R]",
+                TEXT,
+                &[
+                    (
+                        10,
+                        v("<< /Type /Annot /Subtype /Widget /FT /Sig /T (sig) /Lock << /Type /SigFieldLock /Action /Include /Fields [(SecretLocked)] >> /SV 11 0 R /Rect [100 100 200 120] /P 3 0 R /AP << /N 12 0 R >> >>"),
+                    ),
+                    (11, v("<< /Type /SV /Reasons [(SecretReason)] >>")),
+                    (12, form("0 g 0 0 10 10 re f")),
+                ],
+            ),
+            "Secret",
+            "(sig)",
+        ),
+        (
+            "a layer of no type in place",
+            ScrubSet::NONE,
+            doc(
+                "",
+                " /Annots [10 0 R]",
+                TEXT,
+                &[
+                    (
+                        10,
+                        v("<< /Type /Annot /Subtype /Square /Rect [10 10 120 30] /OC << /Name (Layer) /AcmeNote (SecretInlineLayer) >> /AP << /N 11 0 R >> >>"),
+                    ),
+                    (11, form("0 g 0 0 10 10 re f")),
+                ],
+            ),
+            "SecretInlineLayer",
+            "(Layer)",
+        ),
+        (
+            "a typed group that only an action names",
+            ScrubSet::NONE,
+            doc(
+                "",
+                " /Annots [11 0 R]",
+                TEXT,
+                &[
+                    (10, v("<< /Type /OCG /Name (Layer) /AcmeNote (SecretActionLayer) >>")),
+                    (
+                        11,
+                        v("<< /Type /Annot /Subtype /Link /Rect [10 10 120 30] /A << /S /SetOCGState /State [/OFF 10 0 R] >> >>"),
+                    ),
+                ],
+            ),
+            "SecretActionLayer",
+            "(Layer)",
+        ),
+    ];
+    for (name, set, objs, secret, kept) in cases {
+        let out = match apply(&file(&objs, "", false, &[]), &set) {
+            Ok(out) => out,
+            Err(e) => panic!("{name}: {e:?}"),
+        };
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains(secret), "{name}: {text}");
+        assert!(text.contains(kept), "{name}: {kept} is gone: {text}");
+    }
+}
+
+/// The actions of a navigation node are actions like any other: with "scripts", a script goes.
+#[test]
+fn the_actions_of_a_navigation_node_go_with_scripts() {
+    let objs = doc(
+        "",
+        " /PresSteps << /Type /NavNode /NA << /S /JavaScript /JS (app.alert(1)) >> >>",
+        TEXT,
+        &[],
+    );
+    let out = apply(&file(&objs, "", false, &[]), &ScrubSet::SCRIPTS).unwrap();
+    let text = String::from_utf8_lossy(&out);
+    assert!(!text.contains("JavaScript"), "{text}");
+    assert!(text.contains("/NavNode"), "{text}");
+}
+
+/// An action's `/Fields` that names a page makes no node of the page (nor of the page tree): with
+/// "the whole form" the form goes and the scrub is not refused.
+#[test]
+fn an_action_that_names_a_page_as_a_field_does_not_pull_the_pages_into_the_form() {
+    let objs = doc(
+        " /AcroForm << /Fields [10 0 R] >>",
+        " /Annots [10 0 R 11 0 R]",
+        TEXT,
+        &[
+            (
+                10,
+                v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (SecretFieldValue) /Rect [10 10 120 30] /P 3 0 R >>"),
+            ),
+            (
+                11,
+                v("<< /Type /Annot /Subtype /Link /Rect [10 40 120 60] /A << /S /ResetForm /Fields [3 0 R] >> >>"),
+            ),
+        ],
+    );
+    let out = apply(&file(&objs, "", false, &[]), &ScrubSet::FORM).unwrap();
+    let text = String::from_utf8_lossy(&out);
+    assert!(!text.contains("SecretFieldValue"), "{text}");
+    assert!(text.contains("/Page"), "{text}");
+}
+
+/// A dictionary that no role of the profile reads (here the destination of a go-to action written
+/// as a dictionary) refuses the scrub: no list says which of its keys may stay.
+#[test]
+fn a_dictionary_that_no_role_reads_refuses_the_scrub() {
+    let objs = doc(
+        "",
+        " /Annots [10 0 R]",
+        TEXT,
+        &[(
+            10,
+            v("<< /Type /Annot /Subtype /Link /Rect [10 10 120 30] /A << /S /GoTo /D << /AcmeNote (SecretDestination) >> >> >>"),
+        )],
+    );
+    match apply(&file(&objs, "", false, &[]), &ScrubSet::NONE) {
+        Err(ScrubError::Unchecked(p)) => assert!(
+            p.iter()
+                .any(|x| x.contains("no role of the profile enters")),
+            "{p:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}

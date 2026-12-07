@@ -945,7 +945,7 @@ fn form_rules(reader: &mut Reader<'_>, trailers: &[&Dict]) {
         let Some(node) = tree.node(n) else { continue };
         for d in form::FormGraph::dicts(&g, n) {
             if set.contains(ScrubSet::FIELD_VALUES) {
-                for key in [&b"V"[..], b"DV", b"RV", b"I"] {
+                for key in [&b"V"[..], b"DV", b"RV", b"I", b"SV", b"Lock"] {
                     if nonempty(d.get(key)) {
                         found += 1;
                     }
