@@ -39,6 +39,14 @@ pub trait FormGraph {
     fn catalogs(&self) -> Vec<&Self::D>;
 }
 
+/// Whether `d` is a dictionary the field tree never takes for a node: a page, the page tree or the
+/// catalog (by its `/Type`), unless it is a widget (by its `/Subtype`, which is what readers draw).
+fn not_a_node(d: &impl DictView) -> bool {
+    d.name_of("Subtype") != Some(&b"Widget"[..])
+        && d.name_of("Type")
+            .is_some_and(|t| matches!(t, b"Page" | b"Pages" | b"Catalog"))
+}
+
 /// What the form knows of one node.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Node {
@@ -111,13 +119,11 @@ impl Form {
                 break;
             }
             let dicts = g.dicts(n);
-            // A dictionary of another kind (a page, the page tree, the catalog) is no node, and
-            // its edges are not followed, whatever names it (an action's `/Fields` may).
-            if dicts.is_empty()
-                || dicts
-                    .iter()
-                    .any(|d| d.name_of("Type").is_some_and(|t| t != b"Annot"))
-            {
+            // A page, the page tree or the catalog is no node, and its edges are not followed,
+            // whatever names it (an action's `/Fields` may). A widget is a node whatever its
+            // `/Type` says: readers draw an annotation by its subtype, so a widget written
+            // `/Type /Annotation` still shows what its field holds.
+            if dicts.is_empty() || dicts.iter().any(|d| not_a_node(*d)) {
                 continue;
             }
             let mut node = Node::default();
@@ -368,6 +374,34 @@ mod tests {
             assert!(f.is_node(n), "{n}");
         }
         assert!(!f.is_node(11));
+    }
+
+    #[test]
+    fn a_widget_is_a_node_whatever_its_type_and_a_page_never_is() {
+        for ty in ["/Type /Annotation", "/Type /Widget", "/Type /Page"] {
+            let d = doc(&[
+                (1, "<< /AcroForm << /Fields [6 0 R] >> >>"),
+                (6, "<< /FT /Sig /T (s) /Kids [7 0 R] >>"),
+                (
+                    7,
+                    &format!("<< {ty} /Subtype /Widget /Parent 6 0 R /Rect [0 0 1 1] >>"),
+                ),
+            ]);
+            let f = Form::read(&d);
+            assert!(f.node(7).is_some_and(Node::is_signature), "{ty}");
+        }
+        // A page, the page tree and the catalog that an action names as fields are no nodes, and
+        // the tree is not followed through them.
+        for ty in ["Page", "Pages", "Catalog"] {
+            let d = doc(&[
+                (1, "<< /OpenAction << /S /ResetForm /Fields [6 0 R] >> >>"),
+                (6, &format!("<< /Type /{ty} /Kids [7 0 R] /Parent 8 0 R >>")),
+                (7, "<< /Type /Page /Parent 6 0 R >>"),
+                (8, "<< /Type /Pages /Kids [6 0 R] >>"),
+            ]);
+            let f = Form::read(&d);
+            assert!(!f.is_node(6) && !f.is_node(7) && !f.is_node(8), "{ty}");
+        }
     }
 
     #[test]
