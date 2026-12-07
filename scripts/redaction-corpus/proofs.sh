@@ -79,7 +79,7 @@ for spoil in "text-run.plain|rule:|'rule:' names no text" \
   "own-simple|no-needles|no-needles needs a rule that the verifier must report"; do
   IFS='|' read -r case bad message <<<"$spoil"
   pattern="${case//./\\.}"
-  sed "s/^\($pattern\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t\).*/\1$bad/" "$here/manifest.tsv" >"$work/manifest.tsv"
+  sed "s/^\($pattern\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t\).*/\1$bad/" "$here/manifest.tsv" >"$work/manifest.tsv"
   grep -q "^$case	.*$bad\$" "$work/manifest.tsv" || fail "the manifest could not be spoiled for $case"
   set +e
   out=$("$python" "$here/check.py" --manifest "$work/manifest.tsv" "$dir" 2>&1)
