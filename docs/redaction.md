@@ -172,13 +172,25 @@ How it is done (`crates/engine/src/flatten.rs`):
    says so. When the scrub that comes with the flatten cannot make something outside the pages
    checkable, nothing changes and the message says to remove hidden data first, then make the
    pages flat.
-   Pages that stay and draw what a flat page drew (the same content stream, as a spread split into
-   two pages by their crop boxes; a form, an image or a tiling pattern their content draws, by
-   the names it uses, at any depth), whether they show it or not, and annotations on pages that
-   stay (hidden or not) whose appearance draws it, refuse the flatten (`gate::shared`; the answer
-   `FlattenShared` names their pages): nothing changes, and the box offers to make those pages
-   flat too, or to remove those annotations with the pages (`FlattenSpec::drop_shared`). Fonts are
-   not counted.
+   What a flat page drew must not stay, by whatever way (`gate::shared`, a closed world): every
+   object the flat page reaches in the file (its content, the resources it uses and everything
+   they lead to at any depth and by any key: forms, images and their soft and stencil masks,
+   patterns, shadings, the soft-mask groups of graphics states, the glyphs of Type 3 fonts and
+   what they draw; its annotations and everything they lead to, button icons and every appearance
+   state among them) that would still be written is held to who keeps it. Pages that stay (the
+   same content stream, as a spread split into two pages by their crop boxes; the same form,
+   image, pattern or font of Type 3; shown or not) and annotations that stay (hidden or not,
+   listed by a page or found only in the form's fields, named by their `/P`) refuse the flatten,
+   and the answer `FlattenShared` names their pages: nothing changes, and the box offers to make
+   those pages flat too, or to remove those annotations with the pages
+   (`FlattenSpec::drop_shared`). Anything else that keeps it (a bookmark, a named destination, a
+   node of the form, the catalog, a widget on no page) refuses the flatten plainly
+   (`flatten_shared_document`): remove hidden data first. Not counted: fonts that are not Type 3
+   (every page that writes in one shares it) and what only they name, the dictionary of a Type 3
+   font (its glyphs count), dictionaries of parameters (graphics states, soft masks, groups; what
+   they lead to counts), colour spaces, the layers a drawing belongs to, `/ProcSet`, the beads of
+   article threads, and the keys that lead up or back (`/Parent`, an annotation's `/P`, `/IRT`).
+   A resource that a flat page names but does not draw is not counted either.
 3. Before anything is written, a last check that does not lean on those rules (`scrub/gate.rs`):
    every object the flat pages reached in the file (their content, their own and inherited
    resources, the annotations that went with them, everything else they named, never going on
