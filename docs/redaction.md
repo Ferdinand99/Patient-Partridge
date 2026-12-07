@@ -142,7 +142,9 @@ How it is done (`crates/engine/src/flatten.rs`):
    the smoothing of a reader that draws the image). Each page is compressed (Flate) as soon as it
    is drawn, a row at a time, so the samples of many pages are never held at once. Before anything
    is drawn, the memory the work takes is counted (the samples of every page at worst, the biggest
-   drawing, and four copies of the document) against a budget of 2 GiB, below the engine's limit;
+   drawing, six times the document for PDFium's open document and the copies the rewrite and the
+   check work with, and the self-check's biggest image and page drawing) against a budget of 2 GiB,
+   below the engine's 3 GiB;
    while the pages are drawn, the images held so far are counted again. Over the budget, the
    flatten is refused (fewer pages at once, or a lower resolution) and nothing changes.
 2. The document is written out and written again by the scrub's writer (one full rewrite, see
@@ -170,6 +172,13 @@ How it is done (`crates/engine/src/flatten.rs`):
    says so. When the scrub that comes with the flatten cannot make something outside the pages
    checkable, nothing changes and the message says to remove hidden data first, then make the
    pages flat.
+   Pages that stay and draw what a flat page drew (the same content stream, as a spread split into
+   two pages by their crop boxes; a form, an image or a tiling pattern their content draws, by
+   the names it uses, at any depth), whether they show it or not, and annotations on pages that
+   stay (hidden or not) whose appearance draws it, refuse the flatten (`gate::shared`; the answer
+   `FlattenShared` names their pages): nothing changes, and the box offers to make those pages
+   flat too, or to remove those annotations with the pages (`FlattenSpec::drop_shared`). Fonts are
+   not counted.
 3. Before anything is written, a last check that does not lean on those rules (`scrub/gate.rs`):
    every object the flat pages reached in the file (their content, their own and inherited
    resources, the annotations that went with them, everything else they named, never going on
@@ -193,7 +202,8 @@ A document protected by a password cannot be made flat in place (the scrub canno
 page tool offers a flat copy instead: a new document made of the images of all its pages and
 nothing of the old file, which has no password. The person agrees to that first, as to a copy of
 pages without the password. The copy keeps each page's boxes, rotation and `/UserUnit` (read out
-of the document as PDFium writes it in the engine; numbers are never encrypted). It opens as a new
+of the document as PDFium writes it in the engine; numbers are never encrypted). A page whose
+`/UserUnit` is not a plain number from 0.01 to 75 000 refuses the copy (`flatten_user_unit`). It opens as a new
 tab with no file of its own, named "(flat copy)": Save asks for a name, and a save to the
 protected file without a name chosen is refused (`EnginePool::make_untitled`), so the copy never
 replaces the protected file unasked. The protected file is left as it is on the disk; the tab
