@@ -721,6 +721,85 @@ pub fn cases() -> Vec<Case> {
             needle: "SecretByReference",
         },
         Case {
+            name: "private key of a property list written in content",
+            place: ScrubSet::PIECE_INFO,
+            objs: doc(
+                "",
+                "",
+                b"/Span << /ActualText (Hello) /AcmeNote (SecretSpanKey) >> BDC BT /F1 12 Tf 72 200 Td (Hello) Tj ET EMC /Acme << /AcmeNote (SecretSpanKey) >> DP",
+                &[],
+            ),
+            trailer: "",
+            needle: "SecretSpanKey",
+        },
+        Case {
+            name: "private key of a layer written in content",
+            place: ScrubSet::PIECE_INFO,
+            objs: doc(
+                "",
+                "",
+                b"/OC << /Type /OCG /Name (Layer) /AcmeNote (SecretInlineLayer) >> BDC BT /F1 12 Tf 72 200 Td (Hello) Tj ET EMC",
+                &[],
+            ),
+            trailer: "",
+            needle: "SecretInlineLayer",
+        },
+        Case {
+            name: "text in plain values of a page and an annotation",
+            place: ScrubSet::PIECE_INFO,
+            objs: doc(
+                "",
+                " /Tabs (SecretPlainValue) /Annots [10 0 R]",
+                TEXT,
+                &[(
+                    10,
+                    v("<< /Type /Annot /Subtype /Square /Rect [10 10 30 30] /C (SecretPlainValue) /IC [(SecretPlainValue)] >>"),
+                )],
+            ),
+            trailer: "",
+            needle: "SecretPlainValue",
+        },
+        Case {
+            name: "signature widget whose type is not Annot",
+            place: ScrubSet::SIGNATURES,
+            objs: doc(
+                " /AcroForm << /Fields [10 0 R] /SigFlags 3 >>",
+                " /Annots [11 0 R]",
+                TEXT,
+                &[
+                    (10, v("<< /FT /Sig /T (sig) /Kids [11 0 R] >>")),
+                    (
+                        11,
+                        v("<< /Type /Annotation /Subtype /Widget /Parent 10 0 R /Rect [100 100 200 120] /P 3 0 R /AP << /N 12 0 R >> >>"),
+                    ),
+                    (12, appearance("SecretSignerLook")),
+                ],
+            ),
+            trailer: "",
+            needle: "SecretSignerLook",
+        },
+        Case {
+            name: "information of an article thread",
+            place: ScrubSet::INFO,
+            objs: doc(
+                " /Threads [10 0 R]",
+                " /B [11 0 R]",
+                TEXT,
+                &[
+                    (
+                        10,
+                        v("<< /Type /Thread /F 11 0 R /I << /Title (Story) /Author (SecretThreadAuthor) >> >>"),
+                    ),
+                    (
+                        11,
+                        v("<< /Type /Bead /T 10 0 R /N 11 0 R /V 11 0 R /P 3 0 R /R [0 0 100 100] >>"),
+                    ),
+                ],
+            ),
+            trailer: "",
+            needle: "SecretThreadAuthor",
+        },
+        Case {
             name: "viewport and measure of a page",
             place: ScrubSet::PIECE_INFO,
             objs: doc(

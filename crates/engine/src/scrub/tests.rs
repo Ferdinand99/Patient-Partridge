@@ -89,8 +89,9 @@ fn the_report_counts_what_was_taken_out_and_the_survey_what_is_there() {
         let survey = survey(&bytes).unwrap();
         let (_, report) = apply_report(&bytes, c.place).unwrap();
         if c.place != ScrubSet::ONE_REVISION {
-            // The survey does not read content streams for their tags.
-            if c.name != "tags in content" {
+            // The survey does not read content streams (for their tags or the property lists
+            // written in them).
+            if c.name != "tags in content" && !c.name.ends_with("written in content") {
                 assert!(
                     survey.count(c.place) > 0,
                     "survey of {}: {survey:?}",
