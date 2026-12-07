@@ -1244,6 +1244,34 @@ fn the_last_check_of_a_flatten_refuses_what_only_a_flat_page_used() {
     .unwrap();
     // The font too: page 1 names no resources now.
     assert_eq!(found, vec![3, 31]);
+    // The images and forms of page 1 an object of their own (40), which the catalog names too:
+    // reached that way, they lead on to nothing.
+    s.out
+        .insert(40, Obj::Dict(vec![("FmS".to_owned(), Obj::Ref(31))]));
+    let Some(Obj::Dict(page)) = s.out.get_mut(&6) else {
+        panic!("page 1 is not written")
+    };
+    page.push((
+        "Resources".to_owned(),
+        Obj::Dict(vec![("XObject".to_owned(), Obj::Ref(40))]),
+    ));
+    let Some(Obj::Dict(catalog)) = s.out.get_mut(&1) else {
+        panic!("no catalog")
+    };
+    catalog.retain(|(k, _)| k != "Other");
+    catalog.push(("Other".to_owned(), Obj::Ref(40)));
+    let mut found = Vec::new();
+    write::write(
+        &src,
+        &g,
+        &s,
+        ScrubSet::REQUIRED,
+        &mut |_| {},
+        Some(&mut found),
+    )
+    .unwrap();
+    // The form, and the font only the form names.
+    assert_eq!(found, vec![3, 31]);
 }
 
 /// The default resources of the form, when they are (or share) the pages' resources: only the
@@ -1355,7 +1383,9 @@ fn every_node_of_the_page_tree_loses_its_resources() {
         KEPT_PAGE,
         &[],
     );
-    flat_and_clean("root without parents", &root);
+    // The node keeps no `/Resources` at all: the two pages' own are all there are.
+    let resources = |out: &[u8]| String::from_utf8_lossy(out).matches("/Resources").count();
+    assert_eq!(resources(&flat_and_clean("root without parents", &root)), 2);
     let inner = file(
         &[
             (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
@@ -1391,7 +1421,10 @@ fn every_node_of_the_page_tree_loses_its_resources() {
         false,
         &[],
     );
-    flat_and_clean("root above a node without parent", &inner);
+    assert_eq!(
+        resources(&flat_and_clean("root above a node without parent", &inner)),
+        2
+    );
 }
 
 /// Resources of a dictionary that no content is read with keep none of their resources.
