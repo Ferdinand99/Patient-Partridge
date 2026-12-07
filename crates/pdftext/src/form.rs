@@ -390,6 +390,14 @@ mod tests {
             let f = Form::read(&d);
             assert!(f.node(7).is_some_and(Node::is_signature), "{ty}");
         }
+        // A field with a /Type of its own is still a node: only pages, the page tree and the
+        // catalog are kept out.
+        let d = doc(&[
+            (1, "<< /AcroForm << /Fields [6 0 R] >> >>"),
+            (6, "<< /Type /Field /FT /Sig /T (s) /Kids [7 0 R] >>"),
+            (7, "<< /Subtype /Widget /Parent 6 0 R /Rect [0 0 1 1] >>"),
+        ]);
+        assert!(Form::read(&d).node(7).is_some_and(Node::is_signature));
         // A page, the page tree and the catalog that an action names as fields are no nodes, and
         // the tree is not followed through them.
         for ty in ["Page", "Pages", "Catalog"] {
