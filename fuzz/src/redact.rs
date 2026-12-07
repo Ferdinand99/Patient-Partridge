@@ -3,8 +3,8 @@
 
 use arbitrary::{Result, Unstructured};
 use partridge_protocol::{
-    CheckRegion, CheckSpec, Finding, FlattenReport, FlattenSpec, Needle, NeedleKind, Place,
-    RedactRequest, RedactResponse, ScrubReport, ScrubSet, Unchecked, Verdict, FLATTEN_DPIS,
+    CheckRegion, CheckSpec, Finding, FlattenReport, FlattenShared, FlattenSpec, Needle, NeedleKind,
+    Place, RedactRequest, RedactResponse, ScrubReport, ScrubSet, Unchecked, Verdict, FLATTEN_DPIS,
     IMAGE_HASH_LEN, MAX_BURN, MAX_CHECK_REGIONS, MAX_FINDINGS, MAX_FLATTEN_PAGES, MAX_NEEDLES,
     MAX_NEEDLE_LEN, MAX_REPORT_PAGES,
 };
@@ -196,8 +196,18 @@ pub fn arb_verdict(u: &mut Unstructured) -> Result<Verdict> {
 }
 
 pub fn arb_redact_response(u: &mut Unstructured) -> Result<RedactResponse> {
-    Ok(match u.int_in_range(0..=3u8)? {
+    Ok(match u.int_in_range(0..=4u8)? {
         0 => RedactResponse::Checked(arb_verdict(u)?),
+        4 => {
+            let list = |u: &mut Unstructured| -> Result<Vec<u32>> {
+                let n = u.int_in_range(0..=8usize)?;
+                (0..n).map(|_| u.arbitrary()).collect()
+            };
+            RedactResponse::FlattenShared(FlattenShared {
+                pages: list(u)?,
+                annotation_pages: list(u)?,
+            })
+        }
         1 => RedactResponse::Surveyed(arb_scrub_report(u)?),
         2 => RedactResponse::Scrubbed(arb_scrub_report(u)?),
         _ => {
@@ -322,6 +332,11 @@ pub fn check_redact_response_caps(response: &RedactResponse) {
             );
             check_report_caps(&report.scrub)
         }
+        RedactResponse::FlattenShared(shared) => assert!(
+            shared.pages.len() <= MAX_FLATTEN_PAGES
+                && shared.annotation_pages.len() <= MAX_FLATTEN_PAGES,
+            "too many pages"
+        ),
     }
 }
 
