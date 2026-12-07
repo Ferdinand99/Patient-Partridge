@@ -865,6 +865,9 @@ struct Checker<'a> {
     jpeg_left: usize,
 }
 
+/// The keys that say what kind of dictionary a dictionary is.
+pub const KIND_KEYS: [&str; 4] = ["Type", "Subtype", "FT", "S"];
+
 /// Keys of every stream dictionary.
 const STREAM_KEYS: [&str; 3] = ["Length", "Filter", "DecodeParms"];
 
@@ -2798,7 +2801,35 @@ impl Checker<'_> {
         let doc = self.doc;
         let resolve = |x: &Obj| doc.resolve(x).clone();
         let mut out = Vec::new();
+        // Every `/OC` value, in place or by a reference, is a layer dictionary.
+        fn oc_values(o: &Obj, depth: usize, out: &mut Vec<Obj>) {
+            if depth > 64 {
+                return;
+            }
+            match o {
+                Obj::Dict(d) => {
+                    for (k, x) in d {
+                        if k == "OC" {
+                            out.push(x.clone());
+                        }
+                        oc_values(x, depth + 1, out);
+                    }
+                }
+                Obj::Array(a) => a.iter().for_each(|x| oc_values(x, depth + 1, out)),
+                _ => {}
+            }
+        }
         for (n, o) in self.objects.iter() {
+            let mut values = Vec::new();
+            oc_values(&o.value, 0, &mut values);
+            for x in values {
+                out.extend(shapes::misfits(
+                    &x,
+                    &shapes::Shape::Layer,
+                    &resolve,
+                    &format!("the /OC of object {n}"),
+                ));
+            }
             if let Some(schema) = shapes::schema_of_type(&o.value) {
                 out.extend(shapes::misfits(
                     &o.value,
@@ -2830,6 +2861,12 @@ impl Checker<'_> {
                         if let Some((_, what)) = BANNED.iter().find(|(b, _)| b == k) {
                             out.push(format!("/{k} ({what})"));
                         }
+                        // The kind of a dictionary is a name written in place: a reference to a
+                        // name would let a reader see a kind that a reader of names alone does
+                        // not (read below, where references can be followed).
+                        if let (true, Obj::Ref(t)) = (KIND_KEYS.contains(&k.as_str()), x) {
+                            out.push(format!("KIND {t} {k}"));
+                        }
                         if let (true, Obj::Name(s)) = (k == "S", x) {
                             if BANNED_ACTIONS.contains(&s.as_str()) {
                                 out.push(format!("an action of the type {s}"));
@@ -2849,6 +2886,17 @@ impl Checker<'_> {
             found.extend(list.into_iter().map(|w| (*n, w)));
         }
         for (n, what) in found {
+            if let Some(rest) = what.strip_prefix("KIND ") {
+                let mut parts = rest.split(' ');
+                let target = parts.next().and_then(|t| t.parse::<u32>().ok());
+                let key = parts.next().unwrap_or("");
+                if target.is_some_and(|t| matches!(self.doc.resolve(&Obj::Ref(t)), Obj::Name(_))) {
+                    self.problem(format!(
+                        "object {n} has its kind /{key} given by a reference to a name, which is outside the profile"
+                    ));
+                }
+                continue;
+            }
             self.problem(format!(
                 "object {n} has {what}, which is outside the profile"
             ));

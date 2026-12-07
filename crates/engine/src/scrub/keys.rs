@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use partridge_pdftext::pdfobj::{Obj, NULL};
-use partridge_pdftext::{classify, form, shapes};
+use partridge_pdftext::{canon, classify, form, shapes};
 use partridge_protocol::{ScrubReport, ScrubSet};
 
 use super::read::{Loaded, Source};
@@ -73,6 +73,7 @@ impl Graph {
             refs(&l.value, &mut todo);
             objs.insert(n, l);
         }
+        direct_kinds(&mut objs);
         let unreached = src.numbers().filter(|n| !objs.contains_key(n)).count() as u32;
         if !matches!(objs.get(&root), Some(l) if l.value.is_dict()) {
             return Err(ScrubError::Unreadable("the catalog is not a dictionary"));
@@ -255,6 +256,95 @@ impl form::FormGraph for Graph {
     }
 }
 
+/// The objects that readers take for layer dictionaries by where they are named: the groups and
+/// membership dictionaries that `/OCProperties` names (its groups, the states and order of its
+/// configurations), that a membership dictionary names, and the value of every `/OC`, whatever
+/// their `/Type` says (a dictionary of no type there is a group to PDFium and pdf.js).
+fn layer_objects(g: &Graph) -> HashSet<u32> {
+    let resolve = |x: &Obj| g.resolve(x).clone();
+    let mut todo = Vec::new();
+    if let Some(v) = g.objs[&g.root].value.get("OCProperties") {
+        shapes::layer_refs(
+            v,
+            &shapes::Shape::Dict(&shapes::OC_PROPERTIES),
+            &resolve,
+            &mut todo,
+        );
+    }
+    fn oc_values(o: &Obj, depth: usize, f: &mut dyn FnMut(&Obj)) {
+        if depth > MAX_DEPTH * 4 {
+            return;
+        }
+        match o {
+            Obj::Dict(d) => {
+                for (k, x) in d {
+                    if k == "OC" {
+                        f(x);
+                    }
+                    oc_values(x, depth + 1, f);
+                }
+            }
+            Obj::Array(a) => a.iter().for_each(|x| oc_values(x, depth + 1, f)),
+            _ => {}
+        }
+    }
+    for l in g.objs.values() {
+        oc_values(&l.value, 0, &mut |x| {
+            shapes::layer_refs(x, &shapes::Shape::Layer, &resolve, &mut todo)
+        });
+    }
+    let mut seen = HashSet::new();
+    while let Some(n) = todo.pop() {
+        if seen.len() > MAX_NAMES || !seen.insert(n) {
+            continue;
+        }
+        if let Some(l) = g.objs.get(&n) {
+            if l.value.is_dict() {
+                let schema = shapes::layer_schema(&l.value);
+                shapes::layer_refs(&l.value, &shapes::Shape::Dict(schema), &resolve, &mut todo);
+            }
+        }
+    }
+    seen
+}
+
+/// Writes the kind of every dictionary (`/Type`, `/Subtype`, `/FT`, `/S`) as a name in place
+/// when it was given by a reference to a name, before anything is classified: the classifier, the
+/// profile and readers then read the same kind. A kind given by a reference to anything else stays
+/// (the profile refuses it).
+fn direct_kinds(objs: &mut BTreeMap<u32, Loaded>) {
+    let names: HashMap<u32, Obj> = objs
+        .iter()
+        .filter(|(_, l)| matches!(l.value, Obj::Name(_)))
+        .map(|(&n, l)| (n, l.value.clone()))
+        .collect();
+    fn walk(o: &mut Obj, names: &HashMap<u32, Obj>, depth: usize) {
+        if depth > MAX_DEPTH * 4 {
+            return;
+        }
+        match o {
+            Obj::Dict(d) => {
+                for (k, x) in d.iter_mut() {
+                    if let Obj::Ref(n) = x {
+                        if canon::KIND_KEYS.contains(&k.as_str()) {
+                            if let Some(name) = names.get(n) {
+                                *x = name.clone();
+                            }
+                            continue;
+                        }
+                    }
+                    walk(x, names, depth + 1);
+                }
+            }
+            Obj::Array(a) => a.iter_mut().for_each(|x| walk(x, names, depth + 1)),
+            _ => {}
+        }
+    }
+    for l in objs.values_mut() {
+        walk(&mut l.value, &names, 0);
+    }
+}
+
 /// The streams an appearance dictionary draws with: its normal, rollover and down appearances,
 /// each a stream or a dictionary of states.
 fn appearance_streams(g: &Graph, ap: &Obj) -> Vec<u32> {
@@ -296,6 +386,9 @@ pub struct Scrubber<'g> {
     /// The appearance streams of the free text comments that go: an annotation that kept drawing
     /// with one of them would still show the comment's text.
     free_looks: HashSet<u32>,
+    /// The objects that are layer dictionaries by where they are named (see
+    /// [`layer_objects`]): cut to the schema of a group or a membership dictionary.
+    layers: HashSet<u32>,
     /// The field tree of the form, as every reader may build it (see [`form::Form`]).
     form: form::Form,
     /// Named destinations: by name (the `/Dests` dictionary of the catalog) and by string (the
@@ -319,6 +412,7 @@ impl<'g> Scrubber<'g> {
             pages: g.pages().into_iter().collect(),
             form: form::Form::read(g),
             free_looks: HashSet::new(),
+            layers: layer_objects(g),
             dests: None,
             pending: BTreeSet::new(),
         }
@@ -466,7 +560,11 @@ impl<'g> Scrubber<'g> {
             return Err(ScrubError::Unreadable("values nested too deep"));
         }
         Ok(match v {
-            Obj::Dict(d) => match shapes::schema_of_type(v) {
+            Obj::Dict(d) => match owner
+                .filter(|n| self.layers.contains(n))
+                .map(|_| shapes::layer_schema(v))
+                .or_else(|| shapes::schema_of_type(v))
+            {
                 // Optional content groups and membership dictionaries: the keys of the
                 // specification, at every level.
                 Some(schema) => {
@@ -929,6 +1027,11 @@ impl<'g> Scrubber<'g> {
                         None => continue,
                     }
                 }
+                // An inline layer dictionary (one by a reference is cut where it is written).
+                "OC" => match self.shaped(v, &shapes::Shape::Layer, depth)? {
+                    Some(x) => x,
+                    None => continue,
+                },
                 "BS" if annot => {
                     match self.shaped(v, &shapes::Shape::Dict(&shapes::BORDER_STYLE), depth)? {
                         Some(x) => x,

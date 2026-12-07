@@ -111,7 +111,13 @@ impl Form {
                 break;
             }
             let dicts = g.dicts(n);
-            if dicts.is_empty() {
+            // A dictionary of another kind (a page, the page tree, the catalog) is no node, and
+            // its edges are not followed, whatever names it (an action's `/Fields` may).
+            if dicts.is_empty()
+                || dicts
+                    .iter()
+                    .any(|d| d.name_of("Type").is_some_and(|t| t != b"Annot"))
+            {
                 continue;
             }
             let mut node = Node::default();

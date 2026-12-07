@@ -627,3 +627,23 @@ fn a_look_shared_with_a_free_text_comment_goes_with_it() {
     // The square stays, without the look.
     assert!(out.windows(7).any(|w| w == b"/Square"));
 }
+
+#[test]
+fn a_typed_group_named_only_by_the_resources_is_cut_too() {
+    // Named by `/Properties` of the page (for `/OC /MC0 BDC`) and by nothing else.
+    let mut objs = doc(
+        "",
+        "",
+        b"/OC /MC0 BDC BT /F1 12 Tf 10 10 Td (x) Tj ET EMC",
+        &[(
+            10,
+            v("<< /Type /OCG /Name (Layer) /AcmeNote (SecretOnlyInResources) >>"),
+        )],
+    );
+    objs[2] = (
+        3,
+        v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 5 0 R >> /Properties << /MC0 10 0 R >> >> /Contents 4 0 R >>"),
+    );
+    let out = apply(&file(&objs, "", false, &[]), &ScrubSet::NONE).unwrap();
+    assert!(!out.windows(21).any(|w| w == b"SecretOnlyInResources"));
+}

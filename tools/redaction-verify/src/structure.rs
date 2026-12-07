@@ -57,9 +57,12 @@ pub fn run(ctx: &Ctx, rep: &mut Report) -> Result<()> {
             .push("structure: the qpdf JSON has no objects".into());
         return Ok(());
     };
+    let doc = form_doc(objects);
+    let tree = form::Form::read(&doc);
     let mut w = Walk {
         ctx,
         objects,
+        form_nodes: tree.numbers().collect(),
         metadata: BTreeSet::new(),
         rich: BTreeSet::new(),
         hits: Vec::new(),
@@ -96,6 +99,9 @@ pub fn run(ctx: &Ctx, rep: &mut Report) -> Result<()> {
 struct Walk<'a> {
     ctx: &'a Ctx<'a>,
     objects: &'a Map<String, Value>,
+    /// The nodes of the field tree (see `partridge_pdftext::form`): their values are those of
+    /// fields wherever they sit.
+    form_nodes: BTreeSet<u32>,
     /// Object numbers that a `/Metadata` entry points to.
     metadata: BTreeSet<String>,
     /// Streams that are the value of `/RC`, `/RV` or `/DS`.
@@ -164,6 +170,15 @@ fn form_places(ctx: &Ctx, objects: &Map<String, Value>, hits: &mut Vec<Hit>) {
     if !wanted("form") && !wanted("signatures") {
         return;
     }
+    let doc = form_doc(objects);
+    let tree = form::Form::read(&doc);
+    let mut numbers: Vec<u32> = tree.numbers().collect();
+    numbers.sort_unstable();
+    form_hits(&tree, numbers, hits, &wanted);
+}
+
+/// The objects of qpdf's JSON as the shared reader of the form reads them.
+fn form_doc(objects: &Map<String, Value>) -> form::Objects {
     let mut doc = form::Objects::default();
     for (key, entry) in objects {
         if key == "trailer" {
@@ -190,9 +205,15 @@ fn form_places(ctx: &Ctx, objects: &Map<String, Value>, hits: &mut Vec<Hit>) {
             doc.objs.insert(n, to_obj(v, 0));
         }
     }
-    let tree = form::Form::read(&doc);
-    let mut numbers: Vec<u32> = tree.numbers().collect();
-    numbers.sort_unstable();
+    doc
+}
+
+fn form_hits(
+    tree: &form::Form,
+    numbers: Vec<u32>,
+    hits: &mut Vec<Hit>,
+    wanted: &dyn Fn(&str) -> bool,
+) {
     for n in numbers {
         let Some(node) = tree.node(n) else { continue };
         for (place, hit) in [("form", true), ("signatures", node.is_signature())] {
@@ -280,7 +301,13 @@ impl Walk<'_> {
     fn walk(&mut self, v: &Value, path: &str) {
         match v {
             Value::Object(m) => {
-                let is_field = classify::is_field(&Json(m))
+                let node = path
+                    .strip_prefix("object ")
+                    .and_then(|id| id.split(' ').next())
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .is_some_and(|n| self.form_nodes.contains(&n));
+                let is_field = node
+                    || classify::is_field(&Json(m))
                     || m.contains_key("/FT")
                     || m.get("/Subtype").and_then(Value::as_str) == Some("u:/Widget")
                     || m.get("/Subtype").and_then(Value::as_str) == Some("/Widget")

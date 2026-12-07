@@ -22,6 +22,10 @@ pub enum Shape {
     NameIn(&'static [&'static str]),
     /// A reference to an object (checked where that object is checked).
     Ref,
+    /// An optional content group or membership dictionary, in place or by a reference: held to
+    /// [`OCMD`] when its `/Type` is `/OCMD`, and to [`OCG`] otherwise (a dictionary of no type in
+    /// that place is a group to PDFium and pdf.js).
+    Layer,
     /// An array of values of a shape.
     ArrayOf(&'static Shape),
     /// One of several shapes.
@@ -47,8 +51,9 @@ impl Schema {
 
 const ON_OFF: Shape = Shape::NameIn(&["ON", "OFF"]);
 const BOXES: Shape = Shape::NameIn(&["MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox"]);
-const REFS: Shape = Shape::ArrayOf(&Shape::Ref);
-const INTENT: Shape = Shape::OneOf(&[Shape::Name, Shape::ArrayOf(&Shape::Name)]);
+const REFS: Shape = Shape::ArrayOf(&Shape::Layer);
+const INTENT_NAMES: Shape = Shape::NameIn(&["View", "Design", "All"]);
+const INTENT: Shape = Shape::OneOf(&[INTENT_NAMES, Shape::ArrayOf(&INTENT_NAMES)]);
 
 /// The viewer preferences of the catalog.
 pub static VIEWER_PREFERENCES: Schema = Schema {
@@ -79,7 +84,7 @@ pub static VIEWER_PREFERENCES: Schema = Schema {
         ("PickTrayByPDFSize", Shape::Bool),
         ("PrintPageRange", Shape::ArrayOf(&Shape::Int)),
         ("NumCopies", Shape::Int),
-        ("Enforce", Shape::ArrayOf(&Shape::Name)),
+        ("Enforce", Shape::ArrayOf(&Shape::NameIn(&["PrintScaling"]))),
     ],
 };
 
@@ -122,7 +127,15 @@ pub static OC_CONFIG: Schema = Schema {
 };
 
 /// An entry of the order of the groups: a group, the label of a list, or a list.
-pub static ORDER_ITEM: Shape = Shape::OneOf(&[Shape::Ref, Shape::Str, Shape::ArrayOf(&ORDER_ITEM)]);
+pub static ORDER_ITEM: Shape =
+    Shape::OneOf(&[Shape::Layer, Shape::Str, Shape::ArrayOf(&ORDER_ITEM)]);
+
+/// An entry of the visibility expression of a membership dictionary.
+pub static VE_ITEM: Shape = Shape::OneOf(&[
+    Shape::NameIn(&["And", "Or", "Not"]),
+    Shape::Layer,
+    Shape::ArrayOf(&VE_ITEM),
+]);
 
 /// A usage application of a configuration.
 pub static OC_AUTO_STATE: Schema = Schema {
@@ -185,7 +198,13 @@ pub static OC_USAGE: Schema = Schema {
             "Print",
             Shape::Dict(&Schema {
                 name: "print usage",
-                keys: &[("Subtype", Shape::Name), ("PrintState", ON_OFF)],
+                keys: &[
+                    (
+                        "Subtype",
+                        Shape::NameIn(&["Trapping", "PrintersMarks", "Watermark"]),
+                    ),
+                    ("PrintState", ON_OFF),
+                ],
             }),
         ),
         (
@@ -210,9 +229,9 @@ pub static OCMD: Schema = Schema {
     name: "optional content membership dictionary",
     keys: &[
         ("Type", Shape::NameIn(&["OCMD"])),
-        ("OCGs", Shape::Plain),
+        ("OCGs", Shape::OneOf(&[Shape::Layer, REFS])),
         ("P", Shape::NameIn(&["AllOn", "AnyOn", "AnyOff", "AllOff"])),
-        ("VE", Shape::Plain),
+        ("VE", Shape::ArrayOf(&VE_ITEM)),
     ],
 };
 
@@ -260,6 +279,65 @@ pub static TRANSITION: Schema = Schema {
 pub const PAGE_PRIVATE: [&str; 3] = ["VP", "BoxColorInfo", "Trans"];
 pub const ANNOT_PRIVATE: [&str; 1] = ["Measure"];
 
+/// The schema of a layer dictionary (see [`Shape::Layer`]).
+pub fn layer_schema(d: &Obj) -> &'static Schema {
+    match d.get("Type").and_then(Obj::name) {
+        Some("OCMD") => &OCMD,
+        _ => &OCG,
+    }
+}
+
+/// The objects that `v`, read as `shape`, names as layer dictionaries (see [`Shape::Layer`]):
+/// the scrub cuts those objects to the schema of a layer wherever they are written.
+pub fn layer_refs(v: &Obj, shape: &Shape, resolve: &dyn Fn(&Obj) -> Obj, out: &mut Vec<u32>) {
+    layer_refs_at(v, shape, resolve, out, 0);
+}
+
+fn layer_refs_at(
+    v: &Obj,
+    shape: &Shape,
+    resolve: &dyn Fn(&Obj) -> Obj,
+    out: &mut Vec<u32>,
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
+    match (shape, v) {
+        (Shape::Layer, Obj::Ref(n)) => out.push(*n),
+        (Shape::Layer, Obj::Dict(_)) => {
+            layer_refs_at(v, &Shape::Dict(layer_schema(v)), resolve, out, depth + 1)
+        }
+        (Shape::OneOf(shapes), _) => {
+            for s in shapes.iter() {
+                let mut d = 0;
+                if fit_at(v, s, resolve, &mut d, depth + 1).is_some() && d == 0 {
+                    return layer_refs_at(v, s, resolve, out, depth + 1);
+                }
+            }
+        }
+        (_, Obj::Ref(_)) if !matches!(shape, Shape::Ref | Shape::Plain) => {
+            let target = resolve(v);
+            if !matches!(target, Obj::Ref(_)) {
+                layer_refs_at(&target, shape, resolve, out, depth + 1);
+            }
+        }
+        (Shape::ArrayOf(inner), Obj::Array(a)) => {
+            for x in a {
+                layer_refs_at(x, inner, resolve, out, depth + 1);
+            }
+        }
+        (Shape::Dict(schema), Obj::Dict(entries)) => {
+            for (k, x) in entries {
+                if let Some(s) = schema.shape(k) {
+                    layer_refs_at(x, s, resolve, out, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The schema of a dictionary by its type, for one that is an object of its own.
 pub fn schema_of_type(d: &Obj) -> Option<&'static Schema> {
     match d.get("Type").and_then(Obj::name) {
@@ -302,7 +380,10 @@ fn fit_at(
         return None;
     }
     if let Obj::Ref(_) = v {
-        if !matches!(shape, Shape::Ref | Shape::Plain | Shape::OneOf(_)) {
+        if !matches!(
+            shape,
+            Shape::Ref | Shape::Plain | Shape::OneOf(_) | Shape::Layer
+        ) {
             let target = resolve(v);
             if matches!(target, Obj::Ref(_)) {
                 *dropped += 1;
@@ -318,7 +399,10 @@ fn fit_at(
         (Shape::Str, Obj::Str(_)) => Some(v.clone()),
         (Shape::Name, Obj::Name(_)) => Some(v.clone()),
         (Shape::NameIn(list), Obj::Name(n)) if list.contains(&n.as_str()) => Some(v.clone()),
-        (Shape::Ref, Obj::Ref(_)) => Some(v.clone()),
+        (Shape::Ref | Shape::Layer, Obj::Ref(_)) => Some(v.clone()),
+        (Shape::Layer, Obj::Dict(entries)) => {
+            Some(fit_dict(entries, layer_schema(v), resolve, dropped, depth))
+        }
         (Shape::ArrayOf(inner), Obj::Array(a)) => Some(Obj::Array(
             a.iter()
                 .filter_map(|x| fit_at(x, inner, resolve, dropped, depth + 1))
@@ -411,6 +495,8 @@ fn misfits_at(
     }
     let resolved;
     let v = if let (Obj::Ref(_), false) = (v, matches!(shape, Shape::OneOf(_))) {
+        // A layer by a reference is checked here, as the dictionary it names (a reference to
+        // anything else is not a layer).
         resolved = resolve(v);
         &resolved
     } else {
@@ -423,6 +509,17 @@ fn misfits_at(
         | (Shape::Str, Obj::Str(_))
         | (Shape::Name, Obj::Name(_)) => true,
         (Shape::NameIn(list), Obj::Name(n)) => list.contains(&n.as_str()),
+        (Shape::Layer, Obj::Dict(_)) => {
+            misfits_at(
+                v,
+                &Shape::Dict(layer_schema(v)),
+                resolve,
+                at,
+                out,
+                depth + 1,
+            );
+            true
+        }
         (Shape::ArrayOf(inner), Obj::Array(a)) => {
             for x in a {
                 misfits_at(x, inner, resolve, at, out, depth + 1);
@@ -485,7 +582,7 @@ mod tests {
 
     #[test]
     fn the_profile_names_what_does_not_fit() {
-        let none = |_: &Obj| Obj::Null;
+        let none = |_: &Obj| o("<< /Type /OCG /Name (L) >>");
         let v = o("<< /D << /ON [1 0 R] /AS [<< /Event /View /OCGs [1 0 R] /Acme (s) >>] >> >>");
         let p = misfits(&v, &Shape::Dict(&OC_PROPERTIES), &none, "x");
         assert_eq!(p.len(), 1, "{p:?}");
@@ -496,5 +593,10 @@ mod tests {
         assert_eq!(p.len(), 1, "{p:?}");
         let v = o("<< /W 1 /S /D /D [3 2] >>");
         assert!(misfits(&v, &Shape::Dict(&BORDER_STYLE), &none, "x").is_empty());
+        // A layer by a reference is checked as the dictionary it names.
+        let private = |_: &Obj| o("<< /Name (L) /Acme (s) >>");
+        let v = o("<< /OCGs [1 0 R] >>");
+        let p = misfits(&v, &Shape::Dict(&OC_PROPERTIES), &private, "x");
+        assert_eq!(p.len(), 1, "{p:?}");
     }
 }

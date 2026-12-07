@@ -688,6 +688,39 @@ pub fn cases() -> Vec<Case> {
             needle: "SecretUsageNested",
         },
         Case {
+            name: "private key of a layer group of no type",
+            place: ScrubSet::PIECE_INFO,
+            objs: doc(
+                " /OCProperties << /OCGs [10 0 R] /D << /ON [10 0 R] >> >>",
+                "",
+                TEXT,
+                &[(
+                    10,
+                    v("<< /Name (Layer) /AcmeNote (SecretUntypedLayer) >>"),
+                )],
+            ),
+            trailer: "",
+            needle: "SecretUntypedLayer",
+        },
+        Case {
+            name: "free text comment whose subtype is a reference",
+            place: ScrubSet::ANNOT_CONTENTS,
+            objs: doc(
+                "",
+                " /Annots [10 0 R]",
+                TEXT,
+                &[
+                    (
+                        10,
+                        v("<< /Type /Annot /Subtype 11 0 R /Rect [10 10 30 30] /Contents (SecretByReference) >>"),
+                    ),
+                    (11, v("/FreeText")),
+                ],
+            ),
+            trailer: "",
+            needle: "SecretByReference",
+        },
+        Case {
             name: "viewport and measure of a page",
             place: ScrubSet::PIECE_INFO,
             objs: doc(
