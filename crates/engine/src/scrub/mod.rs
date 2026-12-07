@@ -34,6 +34,9 @@ mod read;
 mod usage;
 mod write;
 
+/// The cleaner of the scrub for a JPEG, which the picture tools use for a JPEG they put in.
+pub(crate) use write::clean_jpeg;
+
 #[cfg(test)]
 mod tests;
 

@@ -22,13 +22,22 @@
 //!   the check does not know (a restart marker outside a scan, a start of image inside the file, the
 //!   number-of-lines marker that could change the height after the frame, the reserved ones);
 //! - inside a scan only stuffed bytes (`FF 00`), restart markers in range and fill bytes; the scan
-//!   ends at a marker the check knows.
+//!   ends at a marker the check knows;
+//! - few scans: at most [`MAX_PROGRESSIVE_SCANS`] in a progressive file and no more than one for
+//!   each component in a sequential one. libjpeg goes over every block of the picture for each scan
+//!   (an empty scan costs as much as a full one), so a file of many scans made of nothing would
+//!   hold a renderer for hours;
+//! - sampling factors whose ratios are whole (libjpeg refuses the others, and the picture would be
+//!   drawn blank).
 //!
 //! The data of the scans is not decoded here; whether it is good is for PDFium to say, and a
 //! picture that does not decode is drawn as blank. What decides how much memory it takes is
 //! the header, and that is what is checked.
 
 use partridge_protocol::{MAX_RENDER_PIXELS, MAX_RENDER_SIDE, MAX_REPLACE_BYTES};
+
+/// Most scans of a progressive file. Ordinary encoders write about ten.
+pub const MAX_PROGRESSIVE_SCANS: u32 = 64;
 
 /// What the check learned of a JPEG it accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +71,7 @@ pub enum Refusal {
     Components,
     Sampling,
     BadScan,
+    TooManyScans,
     NoScan,
     NoEnd,
     TrailingData,
@@ -85,8 +95,9 @@ impl Refusal {
             Refusal::ZeroSize => "the JPEG says it has no pixels",
             Refusal::TooBig => "the picture is too big (at most 16,384 pixels on a side and 24 million pixels)",
             Refusal::Components => "the JPEG is not grey or colour (CMYK and other kinds are not supported)",
-            Refusal::Sampling => "the JPEG has sampling factors that are out of range",
+            Refusal::Sampling => "the JPEG has sampling factors that are out of range or do not divide evenly",
             Refusal::BadScan => "a scan of the JPEG is not well formed",
+            Refusal::TooManyScans => "the JPEG has more scans than an ordinary picture has",
             Refusal::NoScan => "the JPEG has no picture data",
             Refusal::NoEnd => "the JPEG does not end with its end marker",
             Refusal::TrailingData => "the JPEG has data after its end",
@@ -104,37 +115,51 @@ pub fn check(bytes: &[u8]) -> Result<JpegInfo, Refusal> {
 }
 
 /// As [`check`], and the file without what it carries besides the picture: the comment, the EXIF
-/// data (where a camera writes the place and the time), the other application data and every other
-/// extra of a program. The JFIF header, the colour profile (`ICC_PROFILE`) and the marker of Adobe stay,
-/// because they say how the colours are read; the data of the picture is not touched, and the file
-/// that is given back passes the same check with the same answer (or it is refused).
+/// data (where a camera writes the place and the time), the thumbnails and the other application
+/// data and every other extra of a program. This is the cleaner of the scrub (`scrub::clean_jpeg`),
+/// so that a picture put in by this tool and one cleaned by the scrub are cleaned alike: the JFIF
+/// header stays without its thumbnail, a colour profile that is one (`ICC_PROFILE`) and the marker of
+/// Adobe cut to what it says about the colours stay. The data of the picture is not touched: the
+/// file that is given back passes the same check with the same answer, has no extra left, and
+/// otherwise is refused.
 pub fn check_and_clean(bytes: &[u8]) -> Result<(JpegInfo, Vec<u8>), Refusal> {
-    let mut drops = Vec::new();
-    let info = walk(bytes, &mut drops)?;
-    let mut clean = Vec::with_capacity(bytes.len());
-    let mut from = 0usize;
-    for (start, end) in drops {
-        clean.extend_from_slice(&bytes[from..start]);
-        from = end;
-    }
-    clean.extend_from_slice(&bytes[from..]);
-    if walk(&clean, &mut Vec::new()) != Ok(info) {
+    let info = check(bytes)?;
+    let clean = crate::scrub::clean_jpeg(bytes);
+    if check(&clean) != Ok(info) || !extras(&clean).is_empty() {
         return Err(Refusal::BadSegment);
     }
     Ok((info, clean))
 }
 
-/// Whether a segment of this marker is an extra the picture does not need.
-fn is_extra(code: u8, body: &[u8]) -> bool {
+/// The markers of the segments of a file that the cleaner leaves nothing of: a comment and the
+/// application data, but for a JFIF header without a thumbnail, a colour profile and Adobe's
+/// 12 bytes. Empty for a file that does not pass [`check`].
+pub fn extras(bytes: &[u8]) -> Vec<u8> {
+    let mut marks = Vec::new();
+    if walk(bytes, &mut marks).is_err() {
+        return Vec::new();
+    }
+    marks
+        .into_iter()
+        .filter(|(code, start, end)| !is_kept(*code, &bytes[*start..*end]))
+        .map(|(code, _, _)| code)
+        .collect()
+}
+
+/// Whether a comment or application segment is one the cleaner keeps.
+fn is_kept(code: u8, body: &[u8]) -> bool {
     match code {
-        0xFE | 0xEF => true,
-        0xE2 => !body.starts_with(b"ICC_PROFILE\x00"),
-        0xE1..=0xED => true,
+        // The header with a thumbnail of 0 by 0 (the extension, which holds one, goes).
+        0xE0 => body.len() == 14 && body.starts_with(b"JFIF\0") && body[12] == 0 && body[13] == 0,
+        0xE2 => partridge_pdftext::canon::icc_chunk(body),
+        0xEE => body.len() == 12 && body.starts_with(b"Adobe"),
         _ => false,
     }
 }
 
-fn walk(bytes: &[u8], drops: &mut Vec<(usize, usize)>) -> Result<JpegInfo, Refusal> {
+/// Walks the file. `marks` gets the comment and application segments, as the marker and the place of
+/// the body in the file.
+fn walk(bytes: &[u8], marks: &mut Vec<(u8, usize, usize)>) -> Result<JpegInfo, Refusal> {
     if bytes.is_empty() {
         return Err(Refusal::Empty);
     }
@@ -162,7 +187,6 @@ fn walk(bytes: &[u8], drops: &mut Vec<(usize, usize)>) -> Result<JpegInfo, Refus
         while pos + 1 < bytes.len() && bytes[pos + 1] == 0xFF {
             pos += 1;
         }
-        let marker_at = pos;
         let Some(&code) = bytes.get(pos + 1) else {
             return Err(Refusal::Truncated);
         };
@@ -203,8 +227,8 @@ fn walk(bytes: &[u8], drops: &mut Vec<(usize, usize)>) -> Result<JpegInfo, Refus
             // Tables, a restart interval, a comment, and the application data.
             0xC4 | 0xDB | 0xFE | 0xE0..=0xEF => {
                 let body = segment(bytes, &mut pos)?;
-                if is_extra(code, body) {
-                    drops.push((marker_at, pos));
+                if code == 0xFE || code >= 0xE0 {
+                    marks.push((code, pos - body.len(), pos));
                 }
             }
             0xDD => {
@@ -221,6 +245,14 @@ fn walk(bytes: &[u8], drops: &mut Vec<(usize, usize)>) -> Result<JpegInfo, Refus
                 read_scan_header(header, frame)?;
                 pos = skip_scan_data(bytes, pos)?;
                 scans += 1;
+                let most = if frame.progressive {
+                    MAX_PROGRESSIVE_SCANS
+                } else {
+                    u32::from(frame.components)
+                };
+                if scans > most {
+                    return Err(Refusal::TooManyScans);
+                }
             }
             // The number of lines after the frame (it could change the height), the start of
             // image inside the file, restart markers and the temporary marker outside a scan, the
@@ -284,6 +316,7 @@ fn read_frame(body: &[u8], progressive: bool) -> Result<Frame, Refusal> {
         return Err(Refusal::BadSegment);
     }
     let mut ids = Vec::new();
+    let mut factors = Vec::new();
     for c in body[6..].as_chunks::<3>().0 {
         let (h, v) = (c[1] >> 4, c[1] & 15);
         if !(1..=4).contains(&h) || !(1..=4).contains(&v) {
@@ -296,6 +329,16 @@ fn read_frame(body: &[u8], progressive: bool) -> Result<Frame, Refusal> {
             return Err(Refusal::BadSegment);
         }
         ids.push(c[0]);
+        factors.push((h, v));
+    }
+    // libjpeg needs the largest factor to be a whole number of each component's.
+    let max_h = factors.iter().map(|f| f.0).max().unwrap_or(1);
+    let max_v = factors.iter().map(|f| f.1).max().unwrap_or(1);
+    if factors
+        .iter()
+        .any(|(h, v)| max_h % h != 0 || max_v % v != 0)
+    {
+        return Err(Refusal::Sampling);
     }
     Ok(Frame {
         width,
@@ -708,6 +751,16 @@ mod tests {
         assert_eq!(check(&big), Err(Refusal::TooLarge));
     }
 
+    /// A part of a colour profile that reads as one: its header (size, and `acsp` at byte 36).
+    fn icc_chunk() -> Vec<u8> {
+        let mut body = b"ICC_PROFILE\0\x01\x01".to_vec();
+        let mut profile = vec![0u8; 132];
+        profile[..4].copy_from_slice(&132u32.to_be_bytes());
+        profile[36..40].copy_from_slice(b"acsp");
+        body.extend(profile);
+        body
+    }
+
     fn app(code: u8, body: &[u8]) -> Vec<u8> {
         let mut out = vec![0xFF, code];
         out.extend((body.len() as u16 + 2).to_be_bytes());
@@ -723,8 +776,8 @@ mod tests {
         extras.extend(app(0xFE, b"a secret comment"));
         extras.extend(app(0xED, b"Photoshop 3.0\0 more of a secret"));
         extras.extend(app(0xE2, b"MPF\0 a second picture"));
-        extras.extend(app(0xE2, b"ICC_PROFILE\0 the profile"));
-        extras.extend(app(0xEE, b"Adobe\0d\0\0\0\0"));
+        extras.extend(app(0xE2, &icc_chunk()));
+        extras.extend(app(0xEE, b"Adobe\0d\0\0\0\0\x01"));
         extras.extend(app(0xEF, b"the last of them"));
         m.extra_after_sof = extras;
         let file = m.bytes();
@@ -795,6 +848,120 @@ mod tests {
             assert_eq!(clean, file);
             assert!(info.width >= 16 && info.height >= 32 / 2);
         }
+    }
+
+    #[test]
+    fn the_number_of_scans_is_held_to_what_an_ordinary_file_has() {
+        // A progressive file: up to the cap, and not one more.
+        let mut m = Make::colour(8, 8);
+        m.sof = 0xC2;
+        m.scans = vec![vec![1]; MAX_PROGRESSIVE_SCANS as usize];
+        assert_eq!(check(&m.bytes()).unwrap().scans, MAX_PROGRESSIVE_SCANS);
+        m.scans = vec![vec![1]; MAX_PROGRESSIVE_SCANS as usize + 1];
+        assert_eq!(check(&m.bytes()), Err(Refusal::TooManyScans));
+        // Thousands of empty scans, as the review made them: refused at once, not after reading all.
+        m.scans = vec![vec![]; 5_000];
+        assert_eq!(check(&m.bytes()), Err(Refusal::TooManyScans));
+        // A sequential file has one scan, or one for each component.
+        let mut m = Make::grey(8, 8);
+        m.scans = vec![vec![1], vec![2]];
+        assert_eq!(check(&m.bytes()), Err(Refusal::TooManyScans));
+        let mut m = Make::colour(8, 8);
+        m.scans = vec![vec![1], vec![2], vec![3]];
+        assert_eq!(check(&m.bytes()).unwrap().scans, 3);
+        m.scans = vec![vec![1], vec![2], vec![3], vec![4]];
+        assert_eq!(check(&m.bytes()), Err(Refusal::TooManyScans));
+    }
+
+    #[test]
+    fn sampling_factors_must_divide_evenly() {
+        let colour = |y: u8, cb: u8, cr: u8| {
+            let mut m = Make::colour(8, 8);
+            m.components = vec![(1, y, 0), (2, cb, 1), (3, cr, 1)];
+            check(&m.bytes())
+        };
+        for (y, c) in [
+            (0x11, 0x11),
+            (0x22, 0x11),
+            (0x21, 0x11),
+            (0x12, 0x11),
+            (0x42, 0x21),
+            (0x41, 0x11),
+        ] {
+            assert!(colour(y, c, c).is_ok(), "{y:#x} {c:#x}");
+        }
+        // 3 is not a whole number of 2 (or the other way round), in either direction.
+        for (y, c) in [
+            (0x32, 0x21),
+            (0x23, 0x12),
+            (0x31, 0x21),
+            (0x33, 0x22),
+            (0x22, 0x31),
+        ] {
+            assert_eq!(colour(y, c, c), Err(Refusal::Sampling), "{y:#x} {c:#x}");
+        }
+        // One chroma component alone that does not divide is enough.
+        assert_eq!(colour(0x22, 0x11, 0x32), Err(Refusal::Sampling));
+    }
+
+    #[test]
+    fn thumbnails_and_extension_data_go_like_in_the_scrub() {
+        let mut m = Make::colour(8, 8);
+        // A JFIF header with a thumbnail of 2 by 2 pixels (12 bytes of them), a JFXX extension, an
+        // Adobe segment that is too long, a segment that only starts like a profile, a bare colour
+        // profile that is a real part, and a good Adobe marker.
+        let mut jfif = b"JFIF\0\x01\x02\0\0\x48\0\x48\x02\x02".to_vec();
+        jfif.extend([7u8; 12]);
+        let mut extras = app(0xE0, &jfif);
+        extras.extend(app(0xE0, b"JFXX\0\x10 a thumbnail of the whole photo"));
+        extras.extend(app(0xEE, b"Adobe\0d\0\0\0\0\0 and more of a secret"));
+        extras.extend(app(0xE2, b"ICC_PROFILE\0"));
+        m.extra_after_sof = extras;
+        let file = m.bytes();
+        assert!(file.windows(8).any(|w| w == b"thumbnai"));
+        assert!(!extras_of(&file).is_empty());
+        let (info, clean) = check_and_clean(&file).unwrap();
+        assert_eq!(check(&clean), Ok(info));
+        assert_eq!(extras_of(&clean), Vec::<u8>::new());
+        for gone in [&b"thumbnai"[..], b"JFXX", b"a secret", b"ICC_PROFILE"] {
+            assert!(!clean.windows(gone.len()).any(|w| w == gone), "{gone:?}");
+        }
+        // The JFIF headers stay (the one of the test file and the one made above), each cut to its
+        // 14 bytes with a thumbnail of 0 by 0.
+        let heads: Vec<usize> = (0..clean.len() - 5)
+            .filter(|i| &clean[*i..*i + 5] == b"JFIF\0")
+            .collect();
+        assert_eq!(heads.len(), 2);
+        for at in heads {
+            assert_eq!(&clean[at - 4..at - 2], &[0xFF, 0xE0]);
+            assert_eq!(&clean[at - 2..at], &[0, 16]);
+            assert_eq!(&clean[at + 12..at + 14], &[0, 0]);
+        }
+        // Adobe stays, cut to 12 bytes.
+        let adobe = clean.windows(5).position(|w| w == b"Adobe").unwrap();
+        assert_eq!(&clean[adobe + 12..adobe + 14], &[0xFF, 0xC4]);
+    }
+
+    /// The markers of the extras of a file (for the tests).
+    fn extras_of(file: &[u8]) -> Vec<u8> {
+        extras(file)
+    }
+
+    #[test]
+    fn a_cleaned_file_has_no_extra_left_and_all_its_scans() {
+        let mut m = Make::colour(8, 8);
+        m.sof = 0xC2;
+        m.scans = vec![vec![1, 2], vec![3], vec![4, 5, 6]];
+        let mut bytes = m.bytes();
+        for code in [0xE1u8, 0xE3, 0xEB, 0xEF, 0xFE] {
+            let at = bytes.windows(2).rposition(|w| w == [0xFF, SOS]).unwrap();
+            bytes.splice(at..at, app(code, b"extra"));
+        }
+        assert_eq!(extras(&bytes), vec![0xE1, 0xE3, 0xEB, 0xEF, 0xFE]);
+        let (info, clean) = check_and_clean(&bytes).unwrap();
+        assert_eq!(info.scans, 3);
+        assert!(extras(&clean).is_empty());
+        assert_eq!(check(&clean), Ok(info));
     }
 
     #[test]
