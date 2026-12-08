@@ -152,6 +152,7 @@ impl Marks {
         self
     }
 
+    /// A region of [`Marks::redact_regions`] on page `page` (from 1).
     fn redact_region(mut self, page: u32, rect: [f64; 4]) -> Marks {
         self.redact_regions.push(Region {
             page,
@@ -1752,7 +1753,7 @@ fn font_differences_unused() -> Doc {
         names.join(" /")
     ));
     d.page(&three_lines(""), &format!("/F7 {font} 0 R"), "");
-    d.marks = Marks::default().text(NAME).redact_region(0, ANYWHERE);
+    d.marks = Marks::default().text(NAME).redact_region(1, ANYWHERE);
     d
 }
 
@@ -1794,7 +1795,7 @@ fn annot_appearance_glyph_codes() -> Doc {
         "",
         &format!(" /Annots [{stamp} 0 R]"),
     );
-    d.marks = Marks::default().text(NAME).redact_region(0, STAMP);
+    d.marks = Marks::default().text(NAME).redact_region(1, STAMP);
     d
 }
 
@@ -1834,7 +1835,7 @@ fn stamp_page(d: &mut Doc, ap_dict: &str, font: u32, shown: &str) {
         "",
         &format!(" /Annots [{stamp} 0 R]"),
     );
-    d.marks = Marks::default().text(NAME).redact_region(0, STAMP);
+    d.marks = Marks::default().text(NAME).redact_region(1, STAMP);
 }
 
 /// A stamp whose appearance stream says no `/Subtype /Form`: a viewer draws it all the same.
@@ -2006,7 +2007,7 @@ fn text_tj_reversed() -> Doc {
         &format!("/F7 {font} 0 R"),
         "",
     );
-    d.marks = Marks::default().text(NAME).redact_region(0, REVERSED);
+    d.marks = Marks::default().text(NAME).redact_region(1, REVERSED);
     d
 }
 
@@ -2042,7 +2043,7 @@ fn form_winansi_undrawn() -> Doc {
     );
     d.marks = Marks::default()
         .text("Ola O\u{2019}Brien")
-        .redact_region(0, ANYWHERE);
+        .redact_region(1, ANYWHERE);
     d
 }
 

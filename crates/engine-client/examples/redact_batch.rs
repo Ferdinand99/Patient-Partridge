@@ -48,8 +48,8 @@
 //!   verifier must give exit 0 with the needles and the regions. A file the engine refuses to
 //!   scrub or to make flat is `refused`.
 //! - `redact`: the regions of the case are redacted as whole objects (`Redact(Plan)` with every
-//!   region of the case in user space, the pages it refuses made flat and shared fields emptied,
-//!   then `Redact(Apply)`), the hidden data is removed as in `scrub` when the case marks document
+//!   region of the case in user space (and its `redact_regions`), the pages it refuses made flat,
+//!   shared fields emptied and redaction marks of other programs applied, then `Redact(Apply)`), the hidden data is removed as in `scrub` when the case marks document
 //!   data, and the file is saved with its self-check against every mark of the case
 //!   (`save_as_checked`). A plan that does not apply is `refused` with its refusals and its
 //!   verdict. The outputs are held to the column `redact` of the manifest. CI runs this mode next
@@ -205,7 +205,8 @@ fn redact(
                     fill: spec.regions.first().map_or([0, 0, 0], |r| r.fill),
                     flatten_refused: true,
                     clear_shared_fields: true,
-                    foreign: partridge_protocol::ForeignRedacts::Keep,
+                    // Redaction marks another program left are applied, as the window offers.
+                    foreign: partridge_protocol::ForeignRedacts::Apply,
                 };
                 let plan = pool
                     .redact_plan(handle, plan)
