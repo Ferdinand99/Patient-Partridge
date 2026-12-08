@@ -396,6 +396,16 @@ mod tests {
         push_run(&mut run, &mut needles);
         assert!(needles.len() >= 3);
         assert!(needles.iter().all(|n| n.is_valid()));
+        // Cut between characters, into pieces as long as the protocol carries less a little room.
+        let room = MAX_NEEDLE_LEN - 8;
+        assert_eq!(needles.len(), 1 + 3);
+        assert_eq!(needles[1].bytes.len(), room);
+        assert_eq!(needles[3].bytes.len(), MAX_NEEDLE_LEN * 2 - 2 * room);
+        let mut wide = Vec::new();
+        let mut run = "\u{f8}".repeat(MAX_NEEDLE_LEN);
+        push_run(&mut run, &mut wide);
+        assert_eq!(wide[0].bytes.len(), room);
+        assert!(wide.iter().all(|n| n.is_valid()));
     }
 
     #[test]
