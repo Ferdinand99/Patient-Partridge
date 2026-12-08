@@ -379,9 +379,17 @@ fn a_field_with_a_widget_elsewhere_is_refused_or_emptied_everywhere() {
         [400, 400],
         " /AcroForm << /Fields [20 0 R] /DA (/F1 10 Tf 0 g) >>",
         &[
-            (20, v("<< /FT /Tx /T (shared) /V (Lemon Harbour) /Kids [21 0 R 22 0 R] >>")),
+            (20, v("<< /FT /Tx /T (shared) /V (Lemon Harbour) /RV (<p>Lemon Harbour</p>) /Kids [21 0 R 22 0 R] >>")),
             (21, v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [40 200 240 220] /P 4 0 R >>")),
-            (22, v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [40 200 240 220] /P 6 0 R >>")),
+            // The other widget shows the value in its look.
+            (22, v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [40 200 240 220] /P 6 0 R /AP << /N 23 0 R >> >>")),
+            (
+                23,
+                s(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 3 0 R >> >>",
+                    b"/Tx BMC BT /F1 10 Tf 2 5 Td (Lemon Harbour) Tj ET EMC",
+                ),
+            ),
         ],
     );
     let mut guard = engine();
@@ -914,6 +922,8 @@ fn a_field_whose_widgets_are_all_marked_goes_without_a_question() {
         2
     );
     assert!(!kit::text_in_file(&out, "(shared)"));
+    // The form is left with no field, so it goes too.
+    assert!(!kit::text_in_file(&out, "/AcroForm"));
 }
 
 /// A page of `n` small grey images, each with other samples, in a grid of 4 pt cells.
@@ -1269,4 +1279,30 @@ fn a_character_met_only_by_its_loose_box_is_a_needle() {
     let p = plan(e, doc, spec(vec![user(0, [35.0, 313.0, 150.0, 314.0])])).unwrap();
     let texts: Vec<&str> = p.spec.needles.iter().filter_map(Needle::as_text).collect();
     assert!(texts.iter().any(|t| t.contains("aaaa")), "{texts:?}");
+}
+
+#[test]
+fn content_whose_use_of_resources_cannot_be_read_elsewhere_is_no_error_of_the_rewrite() {
+    // The second page has content that cannot be read; the rewrite keeps its resources whole and
+    // writes it, and the check of the result then refuses the plan (outside the profile) instead
+    // of the rewrite failing.
+    let raw = pdf(
+        &[
+            (&text_page(), ""),
+            ("BT /F1 12 Tf 72 300 Td (Odd) Tj ET 1+2 0 m", ""),
+        ],
+        [400, 400],
+        "",
+        &[],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let p = plan(e, doc, spec(vec![user(0, [30.0, 290.0, 300.0, 325.0])])).unwrap();
+    assert!(!p.applies());
+    assert_eq!(
+        p.refusals.first().map(|r| r.why),
+        Some(Refusal::Unchecked),
+        "{p:?}"
+    );
 }
