@@ -626,6 +626,12 @@ mod tests {
         );
         assert!(t.described.is_empty() && !t.any_described && !t.unsure);
         assert!(!t.holds(&["anything"], &[(3, vec![1, 2])], true, &[]));
+        // Marked content of a form (`/Stm`) under an element that says what it is: tied to no page.
+        let t = read(
+            "<< /Type /StructTreeRoot /K 11 0 R >>",
+            &["<< /S /Figure /Pg 3 0 R /Alt (x) /K << /Type /MCR /MCID 2 /Stm 20 0 R >> >>"],
+        );
+        assert!(t.any_described && t.described.is_empty() && !t.unsure);
     }
 
     #[test]
@@ -649,12 +655,17 @@ mod tests {
             assert!(t.unsure, "{root} {more:?}");
             assert!(t.holds(&[], &[], false, &[]));
         }
-        // Too deep: a chain of elements longer than is followed.
-        let chain: Vec<String> = (0..MAX_TREE_DEPTH as u32 + 2)
-            .map(|i| format!("<< /S /P /K {} 0 R >>", 12 + i))
-            .collect();
-        let chain: Vec<&str> = chain.iter().map(String::as_str).collect();
-        assert!(read("<< /Type /StructTreeRoot /K 11 0 R >>", &chain).unsure);
+        // A chain of elements as deep as is followed (its last kid names no object: nothing), and
+        // one deeper.
+        let chain = |n: u32| -> Tree {
+            let elements: Vec<String> = (0..n)
+                .map(|i| format!("<< /S /P /K {} 0 R >>", 12 + i))
+                .collect();
+            let elements: Vec<&str> = elements.iter().map(String::as_str).collect();
+            read("<< /Type /StructTreeRoot /K 11 0 R >>", &elements)
+        };
+        assert!(!chain(MAX_TREE_DEPTH as u32 - 1).unsure);
+        assert!(chain(MAX_TREE_DEPTH as u32).unsure);
         // A loop is read once, and the tree is whole.
         let t = read(
             "<< /Type /StructTreeRoot /K 11 0 R >>",

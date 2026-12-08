@@ -289,6 +289,18 @@ fn annotations_widgets_and_links_under_a_mark_go_with_their_field_and_popup() {
     for k in [ItemKind::Widget, ItemKind::Annotation, ItemKind::Link] {
         assert!(kinds.contains(&k), "{kinds:?}");
     }
+    // What the comment, the link and the field said are needles of the plan.
+    for (kind, t) in [
+        (NeedleKind::Annotation, "Periwinkle Anvil"),
+        (NeedleKind::Annotation, "https://example.org/Gooseberry"),
+        (NeedleKind::Field, "Marmalade Vortex"),
+    ] {
+        assert!(
+            p.spec.needles.contains(&Needle::text(kind, t)),
+            "{t}: {:?}",
+            p.spec.needles
+        );
+    }
     // The popup went with its note (it lies outside the mark), the other field stays.
     assert!(!out.windows(6).any(|w| w == b"/Popup"));
     assert!(kit::text_in_file(&out, "Stays here"));
@@ -710,7 +722,10 @@ fn marks_that_are_not_boxes_or_on_no_page_are_refused() {
 #[test]
 fn the_references_that_name_no_object_are_found() {
     let raw = pdf(
-        &[(&text_page(), " /Thumb 32 0 R")],
+        &[(
+            &text_page(),
+            " /Thumb 32 0 R /PieceInfo [33 0 R] /Annots [34 0 R null]",
+        )],
         [400, 400],
         "",
         &[(31, v("<< /A 40 0 R /B 31 0 R >>"))],
@@ -719,6 +734,13 @@ fn the_references_that_name_no_object_are_found() {
     // Object 31 is not reached from the catalog, so its reference to 40 is not read; 32 is named by
     // the page and does not exist.
     assert!(found.contains(&32), "{found:?}");
+    // In an array too.
+    assert!(found.contains(&33), "{found:?}");
+    // The facts of a redaction carry them; an annotation that is no object is no annotation.
+    let facts = partridge_engine::scrub::facts::facts(&raw, &[0], MAX_REDACT_ANNOTS).unwrap();
+    assert!(facts.dangling.contains(&32) && facts.dangling.contains(&34));
+    let (listed, annots) = &facts.annots[&0];
+    assert_eq!((*listed, annots.len()), (2, 0));
     assert!(!found.contains(&31));
     assert!(!found.contains(&4));
 }
@@ -1046,10 +1068,19 @@ fn a_field_with_another_widget_on_the_same_page_is_refused() {
 
 #[test]
 fn a_big_image_under_a_mark_is_a_needle_by_its_hash() {
-    // 600 by 600 grey samples: more data than a small limit would hash.
-    let samples: Vec<u8> = (0..600 * 600).map(|i| (i % 251) as u8).collect();
+    // 1100 by 1100 grey samples: more data than a small limit would hash.
+    // Samples that do not compress, so the data stays big when it is stored compressed.
+    let mut x: u64 = 88_172_645_463_325_252;
+    let samples: Vec<u8> = (0..1100 * 1100)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 32) as u8
+        })
+        .collect();
     let image = s(
-        "/Type /XObject /Subtype /Image /Width 600 /Height 600 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        "/Type /XObject /Subtype /Image /Width 1100 /Height 1100 /ColorSpace /DeviceGray /BitsPerComponent 8",
         &samples,
     );
     let raw = pdf(
@@ -1304,5 +1335,195 @@ fn content_whose_use_of_resources_cannot_be_read_elsewhere_is_no_error_of_the_re
         p.refusals.first().map(|r| r.why),
         Some(Refusal::Unchecked),
         "{p:?}"
+    );
+}
+
+#[test]
+fn a_widget_that_is_a_field_of_its_own_under_a_group_is_no_shared_field() {
+    // Two fields of their own (each widget has its name) under one group: marking one is no
+    // question of a shared value.
+    let raw = pdf(
+        &[("BT /F1 18 Tf 40 300 Td (One) Tj ET", " /Annots [21 0 R 22 0 R]")],
+        [400, 400],
+        " /AcroForm << /Fields [20 0 R] /DA (/F1 10 Tf 0 g) >>",
+        &[
+            (20, v("<< /T (group) /Kids [21 0 R 22 0 R] >>")),
+            (21, v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /V (Lemon Harbour) /Parent 20 0 R /Rect [40 200 240 220] /P 4 0 R >>")),
+            (22, v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /V (Stays here) /Parent 20 0 R /Rect [40 100 240 120] /P 4 0 R >>")),
+        ],
+    );
+    let (p, out) = redact(
+        &raw,
+        |_, _| vec![user(0, [30.0, 190.0, 250.0, 230.0])],
+        &["Lemon Harbour"],
+    );
+    assert!(p.refusals.is_empty());
+    assert!(kit::text_in_file(&out, "Stays here"));
+}
+
+#[test]
+fn the_values_of_a_choice_are_needles_and_the_state_of_a_check_box_is_not() {
+    let raw = pdf(
+        &[("BT /F1 18 Tf 40 300 Td (One) Tj ET", " /Annots [20 0 R 21 0 R]")],
+        [400, 400],
+        " /AcroForm << /Fields [20 0 R 21 0 R] /DA (/F1 10 Tf 0 g) >>",
+        &[
+            (20, v("<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 2097152 /T (pick) /Opt [(Quince Lantern) (Other)] /V [(Quince Lantern) (Other)] /Rect [40 200 240 220] /P 4 0 R >>")),
+            (21, v("<< /Type /Annot /Subtype /Widget /FT /Btn /T (tick) /V /Yes /AS /Yes /Rect [40 100 60 120] /P 4 0 R >>")),
+        ],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let p = plan(
+        e,
+        doc,
+        spec(vec![
+            user(0, [30.0, 190.0, 250.0, 230.0]),
+            user(0, [30.0, 90.0, 70.0, 130.0]),
+        ]),
+    )
+    .unwrap();
+    let fields: Vec<&str> = p
+        .spec
+        .needles
+        .iter()
+        .filter(|n| n.kind == NeedleKind::Field)
+        .filter_map(Needle::as_text)
+        .collect();
+    assert!(fields.contains(&"Quince Lantern"), "{fields:?}");
+    assert!(!fields.contains(&"Yes"), "{fields:?}");
+}
+
+#[test]
+fn a_form_whose_resources_name_itself_is_read_once() {
+    // A form that lists itself among its resources (a loop): read once, no pattern draws an image.
+    let form = s(
+        "/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Resources << /XObject << /Me 30 0 R >> >>",
+        b"0 g 0 0 10 10 re f",
+    );
+    let content = format!("q 1 0 0 1 300 20 cm /Fm1 Do Q {}", text_page());
+    let raw = pdf(&[(&content, "")], [400, 400], "", &[(30, form)]);
+    let (p, _) = redact(
+        &raw,
+        |_, _| vec![user(0, [30.0, 290.0, 300.0, 325.0])],
+        &[SECRET],
+    );
+    assert!(p.refusals.is_empty());
+}
+
+#[test]
+fn patterns_are_followed_where_they_are_drawn_and_only_images_in_them_refuse() {
+    let image = || {
+        s(
+            "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+            &[0],
+        )
+    };
+    let pattern = |content: &[u8], resources: &str| {
+        s(
+            &format!("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << {resources} >>"),
+            content,
+        )
+    };
+    let fill = "/Pattern cs /P1 scn 30 280 300 50 re f ";
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let mut check_one = |raw: Vec<u8>, refused: bool, what: &str| {
+        let doc = open(e, &raw, None).unwrap();
+        let p = plan(e, doc, spec(vec![user(0, [30.0, 290.0, 300.0, 325.0])])).unwrap();
+        let why = p.refusals.first().map(|r| r.why);
+        if refused {
+            assert_eq!(why, Some(Refusal::PatternImage), "{what}: {p:?}");
+        } else {
+            assert!(
+                !p.refusals.iter().any(|r| r.why == Refusal::PatternImage),
+                "{what}: {p:?}"
+            );
+        }
+        let _ = ask(e, RequestBody::Close { doc });
+    };
+    // A pattern that draws a path only: no refusal.
+    check_one(
+        pdf(
+            &[(
+                &format!("{fill}{}", text_page()),
+                " /Resources << /Font << /F1 3 0 R >> /Pattern << /P1 20 0 R >> >>",
+            )],
+            [400, 400],
+            "",
+            &[(20, pattern(b"0 g 0 0 5 5 re f", ""))],
+        ),
+        false,
+        "a path",
+    );
+    // A pattern that draws an inline image.
+    check_one(
+        pdf(
+            &[(
+                &format!("{fill}{}", text_page()),
+                " /Resources << /Font << /F1 3 0 R >> /Pattern << /P1 20 0 R >> >>",
+            )],
+            [400, 400],
+            "",
+            &[(
+                20,
+                pattern(
+                    b"q 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x80 EI Q",
+                    "",
+                ),
+            )],
+        ),
+        true,
+        "an inline image",
+    );
+    // A pattern with an image, among the resources of a form the page draws.
+    check_one(
+        pdf(
+            &[(
+                &format!("q 1 0 0 1 0 0 cm /Fm1 Do Q {}", text_page()),
+                " /Resources << /Font << /F1 3 0 R >> /XObject << /Fm1 30 0 R >> >>",
+            )],
+            [400, 400],
+            "",
+            &[
+                (
+                    30,
+                    s(
+                        "/Type /XObject /Subtype /Form /BBox [0 0 400 400] /Resources << /Pattern << /P1 20 0 R >> >>",
+                        fill.as_bytes(),
+                    ),
+                ),
+                (20, pattern(b"/Im Do", "/XObject << /Im 21 0 R >>")),
+                (21, image()),
+            ],
+        ),
+        true,
+        "a form",
+    );
+    // In the look of a state of a check box on the page.
+    check_one(
+        pdf(
+            &[(&text_page(), " /Annots [22 0 R]")],
+            [400, 400],
+            "",
+            &[
+                (
+                    22,
+                    v("<< /Type /Annot /Subtype /Widget /FT /Btn /T (tick) /AS /On /Rect [300 20 320 40] /AP << /N << /On 30 0 R >> >> >>"),
+                ),
+                (
+                    30,
+                    s(
+                        "/Type /XObject /Subtype /Form /BBox [0 0 20 20] /Resources << /Pattern << /P1 20 0 R >> >>",
+                        b"/Pattern cs /P1 scn 0 0 20 20 re f",
+                    ),
+                ),
+                (20, pattern(b"/Im Do", "/XObject << /Im 21 0 R >>")),
+                (21, image()),
+            ],
+        ),
+        true,
+        "a look",
     );
 }
