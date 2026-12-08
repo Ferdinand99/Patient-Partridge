@@ -179,6 +179,13 @@ pub fn dry_run(
             ForeignRedacts::Remove => {}
         }
     }
+    // A page that says it is something else: PDFium reads such a tree as it can, but writing a
+    // page of it again can stop PDFium (and the check could not vouch for the result either).
+    if f.odd_pages {
+        return Err(refused(
+            "a page of the document says it is something else than a page; nothing is redacted (make a flat copy instead)",
+        ));
+    }
     if marked.iter().any(|p| *p as usize >= f.pages) {
         return Err((
             ErrorCode::PageOutOfRange,

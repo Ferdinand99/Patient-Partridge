@@ -64,6 +64,9 @@ pub struct Facts {
     pub pages: usize,
     /// The object of each page, in order.
     pub page_objects: Vec<u32>,
+    /// A page of the page tree says it is something else than a page (its `/Type` is not
+    /// `/Page`): PDFium takes such a tree as it can, and cannot always write it again.
+    pub odd_pages: bool,
     /// Pages (from 0) that draw in a layer that is off when the document opens.
     pub hidden_pages: Vec<u32>,
     /// Pages (from 0) whose resources hold a tiling pattern that draws an image (or one whose
@@ -103,6 +106,12 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
         pages: pages.len(),
         page_objects: pages.clone(),
         hidden_pages: keys::hidden_layers(&g).1,
+        odd_pages: pages.iter().any(|n| {
+            g.objs[n]
+                .value
+                .get("Type")
+                .is_some_and(|t| t.name() != Some("Page"))
+        }),
         dangling: dangling_in(&g),
         ..Facts::default()
     };

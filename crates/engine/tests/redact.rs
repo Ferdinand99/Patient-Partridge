@@ -2420,3 +2420,32 @@ fn a_page_with_exactly_as_many_characters_as_allowed_is_redacted() {
         let _ = ask(e, RequestBody::Close { doc: d });
     }
 }
+
+#[test]
+fn a_page_that_says_it_is_something_else_refuses_the_plan() {
+    // The fuzz target found PDFium stopping while it wrote such a page again after a box was
+    // drawn on another page.
+    let raw = doc(
+        &[
+            (&text_page(), ""),
+            ("BT /F1 12 Tf 40 360 Td (Two) Tj ET", ""),
+        ],
+        "",
+        &[],
+        "",
+    );
+    let odd = String::from_utf8_lossy(&raw).replacen(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R",
+        "<< /Type /Pagex /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R",
+        1,
+    );
+    assert_ne!(odd.as_bytes(), raw.as_slice());
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, odd.as_bytes(), None).unwrap();
+    assert_eq!(
+        plan(e, d, spec(vec![user(0, [30.0, 290.0, 300.0, 325.0])])).err(),
+        Some(ErrorCode::RedactRefused)
+    );
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
