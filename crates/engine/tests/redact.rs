@@ -1987,6 +1987,16 @@ fn text_shown_elsewhere_counts_only_as_a_reader_sees_it_and_is_still_looked_for_
 /// A page whose text "Hidden Marzipan" is in marked content `/OC /MC0`, where `MC0` is object 21
 /// (`membership`), with the groups 20 (on) and 22 (off), and the secret outside it.
 fn layered(membership: &str) -> Vec<u8> {
+    layered_with(membership, "/ON [20 0 R] /OFF [22 0 R]")
+}
+
+/// [`layered`] with the default configuration `d`.
+fn layered_with(membership: &str, d: &str) -> Vec<u8> {
+    layered_full(membership, "20 0 R 22 0 R", d)
+}
+
+/// [`layered`] with the groups `ocgs` of `/OCProperties` and the default configuration `d`.
+fn layered_full(membership: &str, ocgs: &str, d: &str) -> Vec<u8> {
     let content = format!(
         "/OC /MC0 BDC BT /F1 18 Tf 40 200 Td (Hidden Marzipan) Tj ET EMC BT /F1 18 Tf 40 300 Td ({SECRET}) Tj ET"
     );
@@ -1995,11 +2005,18 @@ fn layered(membership: &str) -> Vec<u8> {
             &content,
             " /Resources << /Font << /F1 3 0 R >> /Properties << /MC0 21 0 R >> >>",
         )],
-        " /OCProperties << /OCGs [20 0 R 22 0 R] /D << /ON [20 0 R] /OFF [22 0 R] >> >>",
+        &format!(" /OCProperties << /OCGs [{ocgs}] /D << {d} >> >>"),
         &[
             (20, v("<< /Type /OCG /Name (On) >>")),
             (21, v(membership)),
             (22, v("<< /Type /OCG /Name (Off) >>")),
+            // The groups of a membership dictionary given by reference.
+            (23, v("[22 0 R]")),
+            // Parts of a visibility expression given by reference: an expression, a group that
+            // does not say its type (on: it is not in /OFF), and something that is neither.
+            (24, v("[/Not 22 0 R]")),
+            (25, v("<< /Name (Untyped) >>")),
+            (26, v("5")),
         ],
         "",
     )
@@ -2015,6 +2032,7 @@ fn content_hidden_through_a_membership_dictionary_is_refused_as_a_hidden_layer()
         ("<< /Type /OCMD /OCGs [20 0 R 22 0 R] /P /AnyOff >>", false),
         ("<< /Type /OCMD /OCGs [22 0 R] /P /AllOff >>", false),
         ("<< /Type /OCMD /OCGs [20 0 R 22 0 R] /P /AllOn >>", true),
+        ("<< /Type /OCMD /OCGs [20 0 R] /P /AllOn >>", false),
         ("<< /Type /OCMD /OCGs [20 0 R 22 0 R] /P /AnyOn >>", false),
         ("<< /Type /OCMD /OCGs [20 0 R 22 0 R] >>", false),
         ("<< /Type /OCMD /OCGs 22 0 R >>", true),
@@ -2030,6 +2048,7 @@ fn content_hidden_through_a_membership_dictionary_is_refused_as_a_hidden_layer()
         ("<< /Type /OCMD /OCGs [20 0 R] /P /Sometimes >>", true),
         ("<< /Type /OCMD /VE [/Xor 20 0 R 22 0 R] >>", true),
         ("<< /Type /OCMD /VE [/Not 20 0 R 22 0 R] >>", true),
+        ("<< /Type /OCMD /VE [/And] >>", true),
         ("<< /Type /OCMD /VE (20 0 R) >>", true),
         // A group the configuration does not list is on, as a reader takes it.
         ("<< /Type /OCG /Name (Unlisted) >>", false),
@@ -2041,6 +2060,104 @@ fn content_hidden_through_a_membership_dictionary_is_refused_as_a_hidden_layer()
         assert_eq!(refused, hidden, "{membership}: {p:?}");
         let _ = ask(e, RequestBody::Close { doc: d });
     }
+}
+
+#[test]
+fn the_default_configuration_of_the_layers_is_read_with_its_base_state_and_its_uses() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for (membership, d, hidden) in [
+        // Everything off but what /ON names.
+        (
+            "<< /Type /OCMD /OCGs [20 0 R] >>",
+            "/BaseState /OFF /ON [20 0 R]",
+            false,
+        ),
+        (
+            "<< /Type /OCMD /OCGs [22 0 R] >>",
+            "/BaseState /OFF /ON [20 0 R]",
+            true,
+        ),
+        // States set by use cannot be evaluated: hidden.
+        (
+            "<< /Type /OCMD /OCGs [20 0 R] >>",
+            "/ON [20 0 R] /AS [<< /Event /View /OCGs [20 0 R] /Category [/View] >>]",
+            true,
+        ),
+        (
+            "<< /Type /OCMD /OCGs [20 0 R] >>",
+            "/ON [20 0 R] /AS []",
+            false,
+        ),
+        // A membership dictionary of no groups has no say; one whose groups are given by
+        // reference to an array is read through it.
+        ("<< /Type /OCMD >>", "/ON [20 0 R] /OFF [22 0 R]", false),
+        (
+            "<< /Type /OCMD /OCGs 23 0 R >>",
+            "/ON [20 0 R] /OFF [22 0 R]",
+            true,
+        ),
+        // Parts of an expression by reference.
+        (
+            "<< /Type /OCMD /VE 24 0 R >>",
+            "/ON [20 0 R] /OFF [22 0 R]",
+            false,
+        ),
+        (
+            "<< /Type /OCMD /VE [/And 25 0 R 20 0 R] >>",
+            "/ON [20 0 R] /OFF [22 0 R]",
+            false,
+        ),
+        (
+            "<< /Type /OCMD /VE [/And 26 0 R 20 0 R] >>",
+            "/ON [20 0 R] /OFF [22 0 R]",
+            true,
+        ),
+        // A membership dictionary without its /Type, by its /OCGs.
+        ("<< /OCGs [22 0 R] >>", "/ON [20 0 R] /OFF [22 0 R]", true),
+        ("<< /OCGs [20 0 R] >>", "/ON [20 0 R] /OFF [22 0 R]", false),
+        // An expression deeper than is followed: hidden (32 times /Not of a group that is on).
+        (
+            "<< /Type /OCMD /VE DEEP >>",
+            "/ON [20 0 R] /OFF [22 0 R]",
+            true,
+        ),
+        // As deep as is followed: read (31 times /Not of a group that is off).
+        (
+            "<< /Type /OCMD /VE NEARLY >>",
+            "/ON [20 0 R] /OFF [22 0 R]",
+            false,
+        ),
+    ] {
+        let deep = format!("{}20 0 R{}", "[/Not ".repeat(32), "]".repeat(32));
+        let nearly = format!("{}22 0 R{}", "[/Not ".repeat(31), "]".repeat(31));
+        let membership = membership.replace("DEEP", &deep).replace("NEARLY", &nearly);
+        let raw = layered_with(&membership, d);
+        let doc_id = open(e, &raw, None).unwrap();
+        let p = plan(e, doc_id, spec(vec![user(0, [30.0, 290.0, 330.0, 325.0])])).unwrap();
+        let refused = p.refusals.iter().any(|r| r.why == Refusal::HiddenLayer);
+        assert_eq!(refused, hidden, "{membership} {d}: {p:?}");
+        let _ = ask(e, RequestBody::Close { doc: doc_id });
+    }
+}
+
+#[test]
+fn a_group_without_its_type_is_known_by_the_list_of_groups() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    // Object 21 is listed among the groups and is off: a group, though it does not say so.
+    let raw = layered_full(
+        "<< /Name (Untyped) >>",
+        "20 0 R 21 0 R 22 0 R",
+        "/ON [20 0 R] /OFF [21 0 R]",
+    );
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, [30.0, 290.0, 330.0, 325.0])])).unwrap();
+    assert!(
+        p.refusals.iter().any(|r| r.why == Refusal::HiddenLayer),
+        "{p:?}"
+    );
+    let _ = ask(e, RequestBody::Close { doc: d });
 }
 
 #[test]

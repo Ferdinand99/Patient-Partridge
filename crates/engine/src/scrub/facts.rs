@@ -664,6 +664,10 @@ mod tests {
 
     /// The boxes of a `/Redact` annotation with these keys, read as a redaction reads them.
     fn redact_boxes(keys: &str) -> Vec<[f32; 4]> {
+        redact_boxes_in(" /Rect [10 20 110 60]", keys)
+    }
+
+    fn redact_boxes_in(rect: &str, keys: &str) -> Vec<[f32; 4]> {
         let objs = vec![
             (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
             (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
@@ -673,9 +677,7 @@ mod tests {
             ),
             (
                 4,
-                v(&format!(
-                    "<< /Type /Annot /Subtype /Redact /Rect [10 20 110 60]{keys} >>"
-                )),
+                v(&format!("<< /Type /Annot /Subtype /Redact{rect}{keys} >>")),
             ),
         ];
         let f = facts(&file(&objs, "", false, &[]), &[], 10).unwrap();
@@ -700,8 +702,10 @@ mod tests {
             " /QuadPoints [30 80 90 80 30 70 90]",
             " /QuadPoints [30 80 90 80 30 70 90 70 1]",
             " /QuadPoints [30 80 90 80 30 70 90 /X]",
-            // A quadrilateral of no size is no box.
+            // A quadrilateral of no size, no width or no height is no box.
             " /QuadPoints [30 80 30 80 30 80 30 80]",
+            " /QuadPoints [30 80 90 80 30 80 90 80]",
+            " /QuadPoints [30 80 30 80 30 70 30 70]",
         ] {
             assert_eq!(
                 redact_boxes(keys),
@@ -709,6 +713,9 @@ mod tests {
                 "{keys}"
             );
         }
+        // A rectangle of no height either: no box at all.
+        assert!(redact_boxes_in(" /Rect [10 20 110 20]", "").is_empty());
+        assert!(redact_boxes_in(" /Rect [10 20 10 60]", "").is_empty());
     }
 
     #[test]
