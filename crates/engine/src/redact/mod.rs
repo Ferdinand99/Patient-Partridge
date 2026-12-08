@@ -637,6 +637,10 @@ fn objects_on(
         if found.chars > MAX_REDACT_CHARS {
             return Ok(Err((p, Refusal::TooManyGlyphs)));
         }
+        // Text a region takes from scattered pieces: other readers may join what stays otherwise.
+        if found.scattered {
+            return Ok(Err((p, Refusal::ScatteredText)));
+        }
         let scope = Scope::everything(Pages::These(vec![p]));
         let describe = |d: &PdfDocument<'_>| changecheck::snapshot(d, &scope).ok();
         // Drawn first: drawing a page may write appearances of its annotations (a widget without

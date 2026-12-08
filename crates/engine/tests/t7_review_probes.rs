@@ -1064,3 +1064,30 @@ fn p12b_alternate_text_in_a_property_list_another_page_shares_goes_and_that_page
         }
     }
 }
+
+// ---- 18. Text taken from pieces drawn over each other (K3 perf_structure_forms) ---------------
+
+#[test]
+fn p18_text_from_pieces_drawn_over_each_other_is_refused_then_made_flat() {
+    let content = "BT /F1 12 Tf 100 300 Td (Perf) Tj ET BT /F1 12 Tf 40 100 Td (A line elsewhere stays) Tj ET BT /F1 12 Tf 101 299 Td (P) Tj ET";
+    let raw = pdf(&[(content, "")], "", &[]);
+    let marks = vec![user(0, [98.0, 296.0, 130.0, 312.0])];
+    match run(&raw, spec(marks.clone())) {
+        Run::Refused(why) => eprintln!("PROBE p18: refused ({why})"),
+        Run::Saved(..) => panic!("PROBE p18: saved without making the page flat"),
+    }
+    match run(
+        &raw,
+        PlanSpec {
+            flatten_refused: true,
+            ..spec(marks)
+        },
+    ) {
+        Run::Refused(why) => panic!("PROBE p18: refused when made flat ({why})"),
+        Run::Saved(p, out) => {
+            assert_eq!(p.flattened, vec![0]);
+            keep("p18-scattered-flat", &out, &p.spec, &["Perf", "PerfP"]);
+            eprintln!("PROBE p18: made flat, kept for the verifier");
+        }
+    }
+}

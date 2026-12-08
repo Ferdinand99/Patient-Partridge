@@ -2506,6 +2506,62 @@ fn the_popup_of_a_reply_goes_with_it_and_a_note_that_only_names_it_stays() {
     assert!(kit::text_in_file(&out, "Stays here"));
 }
 
+/// A word, a line elsewhere on the page, and a letter of another text object drawn over the first
+/// letter of the word (as the fragments of perf_structure_forms in the pdf.js corpus lie): the mark
+/// takes text made of pieces that other readers may join in another order.
+const SCATTERED: &str = "BT /F1 12 Tf 100 300 Td (Perf) Tj ET BT /F1 12 Tf 40 100 Td (A line elsewhere stays) Tj ET BT /F1 12 Tf 101 299 Td (P) Tj ET";
+
+#[test]
+fn text_a_mark_takes_from_pieces_drawn_over_each_other_is_refused_or_made_flat() {
+    let raw = doc(&[(SCATTERED, "")], "", &[], "");
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let marks = vec![user(0, [98.0, 296.0, 130.0, 312.0])];
+    let p = plan(e, d, spec(marks.clone())).unwrap();
+    assert_eq!(
+        p.refusals
+            .iter()
+            .map(|r| (r.page, r.why))
+            .collect::<Vec<_>>(),
+        vec![(0, Refusal::ScatteredText)]
+    );
+    assert!(!p.applies());
+    let flat = plan(
+        e,
+        d,
+        PlanSpec {
+            flatten_refused: true,
+            ..spec(marks)
+        },
+    )
+    .unwrap();
+    assert_eq!(flat.flattened, vec![0]);
+    assert!(flat.applies(), "{flat:?}");
+    apply(e, d, flat.id).unwrap();
+    let out = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    assert!(!kit::text_in_file(&out, "Perf"));
+    assert_eq!(check(e, &out, &flat.spec), Verdict::Clean);
+}
+
+#[test]
+fn text_a_mark_takes_from_lines_read_in_order_is_not_refused() {
+    // Two lines of one paragraph in two text objects, and two words of one line in two more.
+    let content =
+        "BT /F1 12 Tf 100 300 Td (Quillfeather) Tj ET BT /F1 12 Tf 100 286 Td (Zebracorn) Tj ET \
+                   BT /F1 12 Tf 100 200 Td (Passport) Tj ET BT /F1 12 Tf 160 200 Td (number) Tj ET";
+    let raw = doc(&[(content, "")], "", &[], "");
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    for rect in [[95.0, 280.0, 200.0, 315.0], [95.0, 195.0, 220.0, 212.0]] {
+        let p = plan(e, d, spec(vec![user(0, rect)])).unwrap();
+        assert!(p.applies(), "{rect:?}: {p:?}");
+    }
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
+
 #[test]
 fn a_page_with_exactly_as_many_characters_as_allowed_is_redacted() {
     // One line of small letters, as many as PDFium counts on the page, and a mark where nothing is.

@@ -971,10 +971,14 @@ pub enum Refusal {
     /// The page has a redaction mark of another program that was never applied (a `/Redact`
     /// annotation); answered by [`PlanSpec::foreign`], not by making the page flat.
     ForeignRedact = 10,
+    /// The text a region takes is made of characters of several text objects that are not one
+    /// line read in order (drawn over each other, or out of order on the page): another reader may
+    /// read the text that stays there in another order, and the check cannot vouch for it.
+    ScatteredText = 11,
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 10] = [
+    pub const ALL: [Refusal; 11] = [
         Refusal::Unreadable,
         Refusal::TooManyAnnotations,
         Refusal::HiddenLayer,
@@ -985,6 +989,7 @@ impl Refusal {
         Refusal::InkUnderMark,
         Refusal::TooManyGlyphs,
         Refusal::ForeignRedact,
+        Refusal::ScatteredText,
     ];
 
     pub fn from_u8(v: u8) -> Result<Refusal, ProtocolError> {
@@ -1006,6 +1011,7 @@ impl Refusal {
             Refusal::InkUnderMark => "ink_under_mark",
             Refusal::TooManyGlyphs => "too_many_glyphs",
             Refusal::ForeignRedact => "foreign_redact",
+            Refusal::ScatteredText => "scattered_text",
         }
     }
 }

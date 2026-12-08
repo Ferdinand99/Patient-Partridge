@@ -57,6 +57,11 @@ pub(crate) struct Found {
     pub form_marks: bool,
     /// The characters of the page, as PDFium counts them.
     pub chars: usize,
+    /// A needle is made of characters of several text objects that are not one line read in
+    /// order (they are drawn over each other, or the text goes back up the page): another reader
+    /// may read the text that stays there in another order and find the needle in it, where the
+    /// check does not. The page is refused (see [`scattered`]).
+    pub scattered: bool,
     /// An object that goes is in marked content whose properties say what it is (`/Alt`,
     /// `/ActualText`, `/E`): those keys are taken out of the properties (see [`remove`]), which
     /// the objects that stay in the same marked content share, and the structure tree goes.
@@ -236,6 +241,49 @@ fn push_run(run: &mut String, needles: &mut Vec<Needle>) {
     run.clear();
 }
 
+/// A character of a needle: its text object, and its tight box when PDFium gives one.
+type Piece = (usize, Option<[f32; 4]>);
+
+/// How far two boxes must overlap (in points, both ways) to count as drawn over each other.
+const OVERLAP_SLACK: f32 = 0.5;
+
+/// Whether the characters of a needle come from several text objects that are not one line read
+/// in order: two of different objects are drawn over each other, or, from one object to the next,
+/// the text goes back up the page (above the top of the character before). The text of a page
+/// whose words lie over each other or in no order is read in other orders by other readers; the
+/// check reads PDFium's order and cannot vouch for theirs. A character without a box counts as
+/// out of order.
+fn scattered(pieces: &[Piece]) -> bool {
+    let objects: BTreeSet<usize> = pieces.iter().map(|p| p.0).collect();
+    if objects.len() < 2 {
+        return false;
+    }
+    if pieces.iter().any(|p| p.1.is_none()) {
+        return true;
+    }
+    let boxes: Vec<(usize, [f32; 4])> = pieces
+        .iter()
+        .filter_map(|p| p.1.map(|b| (p.0, b)))
+        .collect();
+    let over = |a: [f32; 4], b: [f32; 4]| {
+        a[0] + OVERLAP_SLACK < b[2]
+            && b[0] + OVERLAP_SLACK < a[2]
+            && a[1] + OVERLAP_SLACK < b[3]
+            && b[1] + OVERLAP_SLACK < a[3]
+    };
+    for (i, (oa, a)) in boxes.iter().enumerate() {
+        for (ob, b) in &boxes[i + 1..] {
+            if oa != ob && over(*a, *b) {
+                return true;
+            }
+        }
+    }
+    boxes.windows(2).any(|w| {
+        let ((oa, a), (ob, b)) = (w[0], w[1]);
+        oa != ob && (b[1] + b[3]) / 2.0 > a[3]
+    })
+}
+
 /// What the regions (each `[x0, y0, x1, y1]` in the page's default user space) of a page take.
 pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found {
     let mut found = Found::default();
@@ -286,10 +334,13 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
         }
         found.chars = n.max(0) as usize;
         let mut run = String::new();
+        // The text object and the box of each character of the run.
+        let mut run_pieces: Vec<Piece> = Vec::new();
         // Every character each region meets, in the order of the text, joined: the runs are cut
         // at every character the regions do not meet, so letters drawn between others (in the
         // order of the content) would give no run of their own.
         let mut joined: Vec<String> = vec![String::new(); zones.len()];
+        let mut joined_pieces: Vec<Vec<Piece>> = vec![Vec::new(); zones.len()];
         for i in 0..n.clamp(0, MAX_CHARS) {
             let (mut l, mut r, mut b, mut t) = (0 as c_double, 0 as c_double, 0 as c_double, 0.0);
             // SAFETY: the index is below the count; four doubles receive the answer.
@@ -326,23 +377,32 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
             let met = zones.iter().any(met_by);
             if !met {
                 if !run.is_empty() && !generated && !c.is_whitespace() {
+                    let before = found.needles.len();
                     push_run(&mut run, &mut found.needles);
+                    found.scattered |= found.needles.len() > before && scattered(&run_pieces);
+                    run_pieces.clear();
                 } else if !run.is_empty() {
                     run.push(' ');
                 }
                 continue;
             }
+            // SAFETY: the index is below the count.
+            let o = unsafe { raw.b.FPDFText_GetTextObject(text, i) };
             for (k, z) in zones.iter().enumerate() {
                 if met_by(z) {
                     joined[k].push(if generated || c.is_control() { ' ' } else { c });
+                    if !generated && !c.is_whitespace() {
+                        joined_pieces[k].push((o as usize, tight));
+                    }
                 }
             }
             if generated {
                 run.push(' ');
                 continue;
             }
-            // SAFETY: the index is below the count.
-            let o = unsafe { raw.b.FPDFText_GetTextObject(text, i) };
+            if !c.is_whitespace() {
+                run_pieces.push((o as usize, tight));
+            }
             match top_of.get(&(o as usize)) {
                 Some(top) => {
                     found.remove.insert(*top);
@@ -352,7 +412,9 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
             run.push(if c.is_control() { ' ' } else { c });
         }
         if !run.is_empty() {
+            let before = found.needles.len();
             push_run(&mut run, &mut found.needles);
+            found.scattered |= found.needles.len() > before && scattered(&run_pieces);
         }
         // A joined text that a run already holds (white space aside) adds nothing.
         let bare = |n: &Needle| -> String {
@@ -363,13 +425,14 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
                 .collect()
         };
         let runs: Vec<String> = found.needles.iter().map(bare).collect();
-        for mut j in joined {
+        for (mut j, pieces) in joined.into_iter().zip(joined_pieces) {
             let mut more = Vec::new();
             push_run(&mut j, &mut more);
             for n in more {
                 let b = bare(&n);
                 if !runs.iter().any(|r| r.contains(&b)) {
                     found.needles.push(n);
+                    found.scattered |= scattered(&pieces);
                 }
             }
         }
@@ -553,6 +616,44 @@ mod tests {
             at = found + 1;
         }
         assert_eq!(last_end, text.len());
+    }
+
+    #[test]
+    fn needles_of_several_objects_over_each_other_or_out_of_order_are_scattered() {
+        let p = |o: usize, b: [f32; 4]| (o, Some(b));
+        // One object, whatever its boxes do.
+        assert!(!scattered(&[
+            p(1, [0.0, 0.0, 5.0, 10.0]),
+            p(1, [1.0, 1.0, 6.0, 11.0])
+        ]));
+        // Two lines of a paragraph, read down the page; two words of one line.
+        assert!(!scattered(&[
+            p(1, [0.0, 100.0, 5.0, 110.0]),
+            p(1, [5.0, 100.0, 10.0, 110.0]),
+            p(2, [0.0, 86.0, 5.0, 96.0]),
+        ]));
+        assert!(!scattered(&[
+            p(1, [0.0, 100.0, 5.0, 110.0]),
+            p(2, [8.0, 100.0, 13.0, 110.0])
+        ]));
+        // Drawn over each other.
+        assert!(scattered(&[
+            p(1, [0.0, 100.0, 5.0, 110.0]),
+            p(2, [2.0, 102.0, 7.0, 112.0])
+        ]));
+        // Touching is not over.
+        assert!(!scattered(&[
+            p(1, [0.0, 100.0, 5.0, 110.0]),
+            p(2, [5.0, 100.0, 10.0, 110.0])
+        ]));
+        // Back up the page.
+        assert!(scattered(&[
+            p(1, [0.0, 86.0, 5.0, 96.0]),
+            p(2, [0.0, 100.0, 5.0, 110.0])
+        ]));
+        // A character of another object without a box.
+        assert!(scattered(&[p(1, [0.0, 0.0, 5.0, 10.0]), (2, None)]));
+        assert!(!scattered(&[(1, None), (1, None)]));
     }
 
     #[test]
