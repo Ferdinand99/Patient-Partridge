@@ -306,32 +306,29 @@ impl State {
                     }
                 }
                 3 => {
-                    // A picture tool in between makes the last plan stale.
+                    // A picture tool in between makes the last plan stale. The engine counts every
+                    // request that may change the document, also one that is refused, so a plan
+                    // made before any of them is stale.
                     let page = u.int_in_range(0..=pages.max(1) as u32).unwrap_or(0);
                     if let ResponseBody::Edit(EditResponse::Objects { items }) =
                         self.ask(RequestBody::Edit(EditRequest::ListObjects { doc, page }))
                     {
                         if let Some(item) = items.first() {
-                            let changed = self.ask(RequestBody::Edit(EditRequest::DeleteObject {
+                            let _ = self.ask(RequestBody::Edit(EditRequest::DeleteObject {
                                 doc,
                                 page,
                                 index: item.index,
                                 token: item.token,
                             }));
-                            if matches!(changed, ResponseBody::Edit(_)) {
-                                if let Some(p) = last.as_ref() {
-                                    let id = p.id;
-                                    let stale =
-                                        self.ask(RequestBody::Redact(RedactRequest::Apply {
-                                            doc,
-                                            plan: id,
-                                        }));
-                                    assert!(
-                                        matches!(stale, ResponseBody::Error { .. }),
-                                        "a plan made before a change was applied after it"
-                                    );
-                                    last = None;
-                                }
+                            if let Some(p) = last.take() {
+                                let stale = self.ask(RequestBody::Redact(RedactRequest::Apply {
+                                    doc,
+                                    plan: p.id,
+                                }));
+                                assert!(
+                                    matches!(stale, ResponseBody::Error { .. }),
+                                    "a plan made before a change was applied after it"
+                                );
                             }
                         }
                     }
