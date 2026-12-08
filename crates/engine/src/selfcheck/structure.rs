@@ -1140,6 +1140,28 @@ impl Reader<'_> {
                 return;
             }
         };
+        // The metadata and the attached files are places of the document, not of its pages (and so
+        // is everything inside an attached file).
+        let outer = self.report.document_stream;
+        self.report.document_stream = outer
+            || dict.is_name(b"Type", b"Metadata")
+            || dict.is_name(b"Type", b"EmbeddedFile")
+            || dict.is_name(b"Subtype", b"XML")
+            || matches!(&decoded, Decoded::Data(d) if looks_like_xml(d));
+        self.object_data(dict, stored, decoded, image, s, depth);
+        self.report.document_stream = outer;
+    }
+
+    /// The decoded data of a stream object (see [`Reader::object`]).
+    fn object_data(
+        &mut self,
+        dict: &Dict,
+        stored: &[u8],
+        decoded: Decoded,
+        image: bool,
+        s: usize,
+        depth: usize,
+    ) {
         match decoded {
             Decoded::Picture(before) => {
                 // The bytes of the picture (a JPEG behind the filters ahead of it) hold its comment,
@@ -1363,15 +1385,19 @@ impl Reader<'_> {
         self.search_bytes(bytes, place);
         for text in text_forms(bytes) {
             self.search_text(&text, place);
-            // An address: its escapes undone (`+` as a space), and again for escapes of escapes.
+            // An address: its escapes undone (`+` as a space), and again for escapes of escapes;
+            // the bytes of each round read in every way a reader may take them (UTF-8, Latin-1,
+            // Windows-1252, PDFDocEncoding), a superset of the verifier's readings.
             if text.contains(['%', '+']) {
-                let mut undone = text.clone();
+                let mut undone = text.as_bytes().to_vec();
                 for _ in 0..MAX_PERCENT_ROUNDS {
                     let next = percent_decode(&undone);
                     if next == undone {
                         break;
                     }
-                    self.search_text(&next, place);
+                    for reading in byte_readings(&next) {
+                        self.search_text(&reading, place);
+                    }
                     undone = next;
                 }
             }
@@ -1762,15 +1788,57 @@ pub(crate) fn text_forms(bytes: &[u8]) -> Vec<String> {
         out.push(t.to_owned());
     }
     // Latin-1, as some readers take a string without a byte order mark: its C1 controls are
-    // invisible characters (folded out), where PDFDocEncoding draws them as marks.
-    if bytes.iter().any(|b| (0x80..0xA0).contains(b)) {
-        out.push(bytes.iter().map(|b| char::from(*b)).collect());
+    // invisible characters (folded out), where PDFDocEncoding draws them as marks, and 0xA0 is a
+    // no-break space, where PDFDocEncoding draws a euro sign. Windows-1252 too, which gives the C1
+    // bytes the quotes and dashes of a word processor.
+    if bytes.iter().any(|b| *b >= 0x80) {
+        out.push(latin1_decode(bytes));
+        if bytes.iter().any(|b| (0x80..0xA0).contains(b)) {
+            out.push(cp1252_decode(bytes));
+        }
     }
     out
 }
 
-/// How many times the escapes of an address are undone (an escape of an escape of an escape).
-const MAX_PERCENT_ROUNDS: usize = 4;
+/// Bytes as text in every reading a reader may take: UTF-8 (bytes that are not replaced), and, when
+/// any byte is not ASCII, Latin-1, Windows-1252 and PDFDocEncoding.
+fn byte_readings(bytes: &[u8]) -> Vec<String> {
+    let mut out = vec![String::from_utf8_lossy(bytes).into_owned()];
+    if bytes.iter().any(|b| *b >= 0x80) {
+        out.push(latin1_decode(bytes));
+        out.push(cp1252_decode(bytes));
+        out.push(pdfdoc_decode(bytes));
+        out.dedup();
+    }
+    out
+}
+
+fn latin1_decode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| char::from(*b)).collect()
+}
+
+/// The characters Windows-1252 gives the bytes 0x80 to 0x9F (the five it leaves undefined are read
+/// as Latin-1).
+const CP1252_80: [char; 32] = [
+    '\u{20AC}', '\u{81}', '\u{201A}', '\u{192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2C6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8D}', '\u{17D}', '\u{8F}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{2DC}', '\u{2122}', '\u{161}', '\u{203A}', '\u{153}', '\u{9D}', '\u{17E}', '\u{178}',
+];
+
+fn cp1252_decode(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| match b {
+            0x80..=0x9F => CP1252_80[usize::from(b - 0x80)],
+            _ => char::from(*b),
+        })
+        .collect()
+}
+
+/// How many times the escapes of an address are undone (an escape of an escape of an escape, and
+/// more: the verifier undoes them six times).
+const MAX_PERCENT_ROUNDS: usize = 8;
 
 fn without_language(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -1787,9 +1855,9 @@ fn without_language(text: &str) -> String {
     out
 }
 
-/// `%xx` escapes undone, read as UTF-8 (bytes that are not are replaced), with `+` as a space.
-fn percent_decode(text: &str) -> String {
-    let b = text.as_bytes();
+/// `%xx` escapes undone, with `+` as a space (the bytes, to be read in every way, see
+/// [`byte_readings`]).
+fn percent_decode(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -1806,7 +1874,7 @@ fn percent_decode(text: &str) -> String {
         out.push(if b[i] == b'+' { b' ' } else { b[i] });
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 #[cfg(test)]
@@ -1826,8 +1894,16 @@ mod tests {
         .to_vec();
         assert!(text_forms(&tagged).contains(&"Ol".to_string()));
         assert!(text_forms(b"\x80 x").contains(&"\u{2022} x".to_string()));
-        assert_eq!(percent_decode("Ola%20Nord+mann%zz"), "Ola Nord mann%zz");
+        assert_eq!(percent_decode(b"Ola%20Nord+mann%zz"), b"Ola Nord mann%zz");
         assert!(text_forms(b"Nord\x81mann").contains(&"Nord\u{81}mann".to_string()));
+        // Latin-1 for every byte past ASCII (a no-break space), Windows-1252 for the C1 bytes.
+        assert!(text_forms(b"Ola\xA0Nordmann").contains(&"Ola\u{A0}Nordmann".to_string()));
+        assert!(text_forms(b"O\x92Brien").contains(&"O\u{2019}Brien".to_string()));
+        let readings = byte_readings(b"K\xE5re O\x92Brien");
+        for want in ["K\u{e5}re O\u{92}Brien", "K\u{e5}re O\u{2019}Brien"] {
+            assert!(readings.contains(&want.to_string()), "{want}");
+        }
+        assert_eq!(byte_readings(b"plain"), vec!["plain".to_string()]);
         assert_eq!(text_forms(b"plain").len(), 2);
         assert_eq!(strip_markup("O&#108;a &amp; &#x4E;ord", ""), "Ola & Nord");
         // A character of several bytes after an `&` (found by the corpus: PDFium's XMP without its

@@ -235,8 +235,9 @@ pub(crate) fn check(
         }
         annotations(b, page, needles, &regions, report);
         if !regions.is_empty() {
-            objects(b, page, &regions, facts, report);
+            let met = objects(b, page, &regions, facts, report);
             render(b, page, &regions, report);
+            xray(b, page, &regions, &met, report);
         }
         // SAFETY: the handles are open; they are closed once and forgotten.
         unsafe {
@@ -774,25 +775,31 @@ struct Tally<'a> {
     /// Thin rules across each region.
     rules: Vec<u32>,
     facts: &'a Facts,
+    /// The objects (not forms) whose bounds meet a region: each was judged above by what it is
+    /// (the box, a background, a rule, an image of the fill colour, or something found), so the
+    /// x-ray draws the page without them (see [`xray`]).
+    met: Vec<FPDF_PAGEOBJECT>,
 }
 
-/// The page objects that meet a region, followed into forms.
+/// The page objects that meet a region, followed into forms. Gives those that were judged (see
+/// [`Tally::met`]).
 fn objects(
     b: &dyn PdfiumLibraryBindings,
     page: FPDF_PAGE,
     regions: &[&CheckRegion],
     facts: &Facts,
     report: &mut Report,
-) {
+) -> Vec<FPDF_PAGEOBJECT> {
     let mut tally = Tally {
         rules: vec![0; regions.len()],
         facts,
+        met: Vec::new(),
     };
     // SAFETY: the page is open.
     let count = unsafe { b.FPDFPage_CountObjects(page) };
     if count < 0 {
         report.stop(Unchecked::Pdfium);
-        return;
+        return Vec::new();
     }
     for i in 0..count {
         // SAFETY: the index is below the count.
@@ -808,6 +815,7 @@ fn objects(
             0,
         );
     }
+    tally.met
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -849,6 +857,9 @@ fn one_object(
         .collect();
     if hit.is_empty() {
         return;
+    }
+    if kind != OBJ_FORM {
+        tally.met.push(object);
     }
     match kind {
         // Characters are checked one by one with the text of the page.
@@ -1120,12 +1131,60 @@ fn render(
     regions: &[&CheckRegion],
     report: &mut Report,
 ) {
+    let fills: Vec<[u8; 3]> = regions.iter().map(|r| r.fill).collect();
+    for _ in 0..draw_shows(b, page, regions, &fills, report) {
+        report.found(Place::RegionNotCovered, None);
+    }
+}
+
+/// The x-ray: the page drawn without the objects whose bounds meet a region (each was judged by
+/// what it is, see [`Tally::met`]) must show the page (white) inside each region. Whatever still
+/// shows there is drawn by an object whose bounds do not hold what it draws (a Type 3 glyph that
+/// paints outside the box it declares, say): a box only covers it, and no test by bounds sees it.
+/// The objects are set aside in memory only; nothing is written.
+fn xray(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    regions: &[&CheckRegion],
+    met: &[FPDF_PAGEOBJECT],
+    report: &mut Report,
+) {
+    let mut off = Vec::with_capacity(met.len());
+    for &o in met {
+        // SAFETY: the object belongs to the open page.
+        if b.is_true(unsafe { b.FPDFPageObj_SetIsActive(o, 0) }) {
+            off.push(o);
+        } else {
+            report.stop(Unchecked::Region);
+        }
+    }
+    if off.len() == met.len() {
+        let white = vec![[255u8; 3]; regions.len()];
+        for _ in 0..draw_shows(b, page, regions, &white, report) {
+            report.found(Place::RegionDrawing, None);
+        }
+    }
+    for o in off {
+        // SAFETY: as above; the object is set back as it was.
+        unsafe { b.FPDFPageObj_SetIsActive(o, 1) };
+    }
+}
+
+/// Draws the page (without its annotations) and counts the regions that show anything but their
+/// colour of `want` (one for each region), less [`RENDER_EDGE`] pixels at each side.
+fn draw_shows(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    regions: &[&CheckRegion],
+    want: &[[u8; 3]],
+    report: &mut Report,
+) -> usize {
     // SAFETY (every call below): the page is open; the bitmap is destroyed at the end.
     let width = unsafe { b.FPDF_GetPageWidthF(page) };
     let height = unsafe { b.FPDF_GetPageHeightF(page) };
     if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
         report.stop(Unchecked::Region);
-        return;
+        return 0;
     }
     let scale = (RENDER_PIXELS / (width * height)).sqrt().min(2.0);
     let sx = ((width * scale).ceil() as c_int).max(1);
@@ -1133,7 +1192,7 @@ fn render(
     let bitmap = unsafe { b.FPDFBitmap_Create(sx, sy, 0) };
     if bitmap.is_null() {
         report.stop(Unchecked::Region);
-        return;
+        return 0;
     }
     unsafe {
         b.FPDFBitmap_FillRect(bitmap, 0, 0, sx, sy, 0xFFFF_FFFF);
@@ -1144,11 +1203,12 @@ fn render(
     if buffer.is_null() || stride < sx * 4 {
         unsafe { b.FPDFBitmap_Destroy(bitmap) };
         report.stop(Unchecked::Region);
-        return;
+        return 0;
     }
     // SAFETY: the bitmap holds `stride * sy` bytes until it is destroyed below.
     let data = unsafe { std::slice::from_raw_parts(buffer, stride as usize * sy as usize) };
-    for region in regions {
+    let mut showing = 0;
+    for (region, fill) in regions.iter().zip(want) {
         let r = region.rect;
         let mut xs = Vec::new();
         let mut ys = Vec::new();
@@ -1181,7 +1241,6 @@ fn render(
         let x1 = (*xs.iter().max().unwrap_or(&0) - RENDER_EDGE).min(sx);
         let y0 = (*ys.iter().min().unwrap_or(&0) + RENDER_EDGE).max(0);
         let y1 = (*ys.iter().max().unwrap_or(&0) - RENDER_EDGE).min(sy);
-        let fill = region.fill;
         let mut differs = false;
         'rows: for y in y0..y1 {
             for x in x0..x1 {
@@ -1197,8 +1256,9 @@ fn render(
             }
         }
         if differs {
-            report.found(Place::RegionNotCovered, None);
+            showing += 1;
         }
     }
     unsafe { b.FPDFBitmap_Destroy(bitmap) };
+    showing
 }

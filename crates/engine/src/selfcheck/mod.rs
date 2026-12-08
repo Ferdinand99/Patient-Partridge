@@ -57,12 +57,30 @@ use pdfium_render::prelude::Pdfium;
 pub(crate) struct Report {
     pub(crate) found: BTreeMap<(Place, Option<NeedleKind>), u32>,
     pub(crate) stop: Option<Unchecked>,
+    /// The stream being searched is the document's metadata or an attached file: a place of the
+    /// document outside the content of its pages (see [`NeedleKind::Elsewhere`]).
+    pub(crate) document_stream: bool,
 }
 
 impl Report {
+    /// Something of the needle kind `needle` (or of none) was found at `place`. A needle of
+    /// [`NeedleKind::Elsewhere`] counts only in the places of the document outside the content of
+    /// its pages: the strings and names of its objects, its metadata and attached files, and the
+    /// annotations and fields as PDFium reads them (the copies a page still shows stay).
     pub fn found(&mut self, place: Place, needle: Option<NeedleKind>) {
+        if needle == Some(NeedleKind::Elsewhere) && !self.outside_the_pages(place) {
+            return;
+        }
         let count = self.found.entry((place, needle)).or_insert(0);
         *count = count.saturating_add(1);
+    }
+
+    fn outside_the_pages(&self, place: Place) -> bool {
+        match place {
+            Place::String | Place::Name | Place::Annotation | Place::FormField => true,
+            Place::Stream => self.document_stream,
+            _ => false,
+        }
     }
 
     pub fn stop(&mut self, why: Unchecked) {
