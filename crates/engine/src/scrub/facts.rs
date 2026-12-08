@@ -653,6 +653,55 @@ mod tests {
         tree(&doc(Some(root), more)).unwrap().unwrap()
     }
 
+    /// The boxes of a `/Redact` annotation with these keys, read as a redaction reads them.
+    fn redact_boxes(keys: &str) -> Vec<[f32; 4]> {
+        let objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Annots [4 0 R] >>"),
+            ),
+            (
+                4,
+                v(&format!(
+                    "<< /Type /Annot /Subtype /Redact /Rect [10 20 110 60]{keys} >>"
+                )),
+            ),
+        ];
+        let f = facts(&file(&objs, "", false, &[]), &[], 10).unwrap();
+        let all: Vec<&(u32, AnnotFacts)> = f.foreign_redacts().collect();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, 0);
+        all[0].1.quads.clone()
+    }
+
+    #[test]
+    fn the_boxes_of_a_redaction_mark_are_its_quadrilaterals_or_else_its_rect() {
+        // Two quadrilaterals, in any corner order.
+        assert_eq!(
+            redact_boxes(" /QuadPoints [30 80 90 80 30 70 90 70 200 300 260 300 200 280 260 280]"),
+            vec![[30.0, 70.0, 90.0, 80.0], [200.0, 280.0, 260.0, 300.0]]
+        );
+        // None, an empty list, a list that is not of eight numbers each, or one with something
+        // that is no number: the rectangle.
+        for keys in [
+            "",
+            " /QuadPoints []",
+            " /QuadPoints [30 80 90 80 30 70 90]",
+            " /QuadPoints [30 80 90 80 30 70 90 70 1]",
+            " /QuadPoints [30 80 90 80 30 70 90 /X]",
+            // A quadrilateral of no size is no box.
+            " /QuadPoints [30 80 30 80 30 80 30 80]",
+        ] {
+            assert_eq!(
+                redact_boxes(keys),
+                vec![[10.0, 20.0, 110.0, 60.0]],
+                "{keys}"
+            );
+        }
+    }
+
     #[test]
     fn a_document_without_a_tree_has_none() {
         assert!(tree(&doc(None, &[])).unwrap().is_none());
