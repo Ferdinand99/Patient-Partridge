@@ -401,6 +401,9 @@ fn gone_met(a: &facts::AnnotFacts, zones: &[[f32; 4]]) -> bool {
         .is_some_and(|r| zones.iter().any(|z| marks::meets(r, *z)))
 }
 
+/// The pages worked on, or the page to refuse and why (see [`objects_on`]).
+type PageWork = Result<BTreeMap<u32, Worked>, (u32, Refusal)>;
+
 /// What one page gave up.
 #[derive(Debug, Default)]
 struct Worked {
@@ -419,7 +422,7 @@ fn objects_on(
     fill: [u8; 3],
     regions: &mut BTreeMap<u32, Vec<[f32; 4]>>,
     progress: &mut dyn FnMut(u32),
-) -> Result<Result<BTreeMap<u32, Worked>, (u32, Refusal)>, Failure> {
+) -> Result<PageWork, Failure> {
     let mut out = BTreeMap::new();
     regions.clear();
     for (done, (&p, ms)) in by_page.iter().enumerate() {

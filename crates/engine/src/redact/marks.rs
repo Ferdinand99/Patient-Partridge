@@ -105,6 +105,27 @@ mod tests {
     }
 
     #[test]
+    fn a_region_grows_on_every_side_and_a_box_with_no_size_is_no_mark() {
+        assert_eq!(
+            grown([10.0, 20.0, 30.0, 40.0], 1.0),
+            [9.0, 19.0, 31.0, 41.0]
+        );
+        assert_eq!(
+            grown([10.0, 20.0, 30.0, 40.0], 2.5),
+            [7.5, 17.5, 32.5, 42.5]
+        );
+        let frame = Frame::identity_for_tests();
+        let mark = |rect| Mark {
+            page: 0,
+            rect,
+            kind: MarkKind::Objects,
+            drawn: false,
+        };
+        assert_eq!(user_rect(&frame, &mark([1.0, 2.0, 1.0, 4.0])), None);
+        assert_eq!(user_rect(&frame, &mark([1.0, 2.0, 3.0, 2.0])), None);
+    }
+
+    #[test]
     fn overlapping_regions_become_the_box_that_holds_them() {
         let rs = vec![
             [0.0, 0.0, 10.0, 10.0],
