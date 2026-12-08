@@ -1002,3 +1002,65 @@ fn p17_a_plan_refused_for_a_found_needle_names_no_value() {
     let _ = ask(e, RequestBody::Close { doc });
     let _ = Refusal::Unchecked;
 }
+
+// ---- 12b. A named property list shared with another page (follow-up of I7) ----------------------
+
+#[test]
+fn p12b_alternate_text_in_a_property_list_another_page_shares_goes_and_that_page_looks_the_same() {
+    // `/MC0` is one object in the resources of both pages; the mark takes the image of page 1.
+    let content0 = "/Figure /MC0 BDC q 60 0 0 60 250 180 cm /Im1 Do Q 0 0 1 rg 20 20 40 40 re f EMC BT /F1 12 Tf 40 360 Td (Kept line of text) Tj ET";
+    let content1 = "/Figure /MC0 BDC 0 0.6 0 rg 100 100 80 80 re f EMC BT /F1 12 Tf 40 360 Td (Page two stays) Tj ET";
+    let resources =
+        " /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 20 0 R >> /Properties << /MC0 21 0 R >> >>";
+    let raw = pdf(
+        &[(content0, resources), (content1, resources)],
+        "",
+        &[
+            (
+                20,
+                s(
+                    "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                    &[255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30],
+                ),
+            ),
+            (
+                21,
+                v("<< /Alt (Passport photo of Zebracorn Quillfeather) /ActualText (Zebracorn Quillfeather) /E (Zebracorn Q.) >>"),
+            ),
+        ],
+    );
+    let before = {
+        let mut guard = engine();
+        let e = &mut guard.0;
+        let doc = open(e, &raw, None).unwrap();
+        let shot = Shot::take(e, doc, 1, 400, 400);
+        let _ = ask(e, RequestBody::Close { doc });
+        shot
+    };
+    match run(&raw, spec(vec![user(0, [240.0, 170.0, 320.0, 250.0])])) {
+        Run::Refused(why) => panic!("PROBE p12b: refused ({why})"),
+        Run::Saved(p, out) => {
+            keep("p12b-alt-shared", &out, &p.spec, &[SECRET]);
+            let left = kit::text_in_file(&out, "Zebracorn");
+            let mut guard = engine();
+            let e = &mut guard.0;
+            let doc = open(e, &out, None).unwrap();
+            let after = Shot::take(e, doc, 1, 400, 400);
+            let text = page_text(e, doc, 1).0;
+            let _ = ask(e, RequestBody::Close { doc });
+            let differing = (0..400)
+                .flat_map(|y| (0..400).map(move |x| (x, y)))
+                .filter(|&(x, y)| before.pixel(x, y) != after.pixel(x, y))
+                .count();
+            println!(
+                "PROBE p12b: applied; the description is still in the file: {left}; pixels of page 2 that changed: {differing}"
+            );
+            assert!(
+                !left,
+                "the /Alt, /ActualText or /E of the shared property list stays"
+            );
+            assert_eq!(differing, 0, "page 2 looks different");
+            assert!(text.contains("Page two stays"), "{text}");
+        }
+    }
+}
