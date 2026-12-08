@@ -787,3 +787,149 @@ fn a_flatten_out_of_shape_is_refused_by_the_decoder() {
         Err(ProtocolError::InvalidLength)
     ));
 }
+
+fn plan_spec(n: usize) -> PlanSpec {
+    PlanSpec {
+        marks: (0..n)
+            .map(|i| Mark {
+                page: i as u32 % 3,
+                rect: [10.0, 20.0, 30.0 + i as f32, 40.0],
+                kind: MarkKind::Objects,
+                drawn: i % 2 == 0,
+            })
+            .collect(),
+        fill: [1, 2, 3],
+        flatten_refused: true,
+        clear_shared_fields: false,
+    }
+}
+
+fn planned() -> RedactPlan {
+    RedactPlan {
+        id: 0xDEAD_BEEF_0000_0007,
+        items: vec![PlanItem {
+            page: 1,
+            kind: ItemKind::Widget,
+            rect: [1.0, 2.0, 3.0, 4.0],
+        }],
+        flattened: vec![4],
+        refusals: vec![PageRefusal {
+            page: 2,
+            why: Refusal::SharedField,
+        }],
+        also_on: vec![5, 6],
+        verdict: Verdict::Clean,
+        spec: spec(),
+    }
+}
+
+#[test]
+fn a_plan_and_an_apply_round_trip_with_one_encoding() {
+    for body in [
+        RequestBody::Redact(RedactRequest::Plan {
+            doc: 3,
+            spec: plan_spec(4),
+        }),
+        RequestBody::Redact(RedactRequest::Plan {
+            doc: 3,
+            spec: plan_spec(MAX_MARKS),
+        }),
+        RequestBody::Redact(RedactRequest::Apply {
+            doc: 3,
+            plan: u64::MAX - 5,
+        }),
+    ] {
+        let request = Request { id: 9, body };
+        let bytes = request.encode();
+        let back = Request::decode(&bytes).unwrap();
+        assert_eq!(back, request);
+        assert_eq!(back.encode(), bytes);
+        assert!(!request.carries_secrets());
+    }
+    for body in [
+        ResponseBody::Redact(RedactResponse::Planned(Box::new(planned()))),
+        ResponseBody::Redact(RedactResponse::Applied(Applied {
+            objects: 3,
+            annotations: 2,
+            flattened: 1,
+        })),
+    ] {
+        let response = Response { id: 10, body };
+        let bytes = response.encode();
+        let back = Response::decode(bytes.clone()).unwrap();
+        assert_eq!(back, response);
+        assert_eq!(back.encode(), bytes);
+    }
+}
+
+#[test]
+fn a_plan_carries_its_needles_as_a_secret_and_its_frame_is_wiped_when_read() {
+    let response = Response {
+        id: 10,
+        body: ResponseBody::Redact(RedactResponse::Planned(Box::new(planned()))),
+    };
+    let ResponseBody::Redact(r) = &response.body else {
+        unreachable!()
+    };
+    assert!(r.carries_secrets());
+    assert!(is_secret_tag(response.encode().first().copied()));
+    let mut out = Vec::new();
+    crate::write_response(&mut out, &response).unwrap();
+    // The frame on the wire is the encoding (the copy made to write it is overwritten after).
+    assert_eq!(&out[4..], response.encode().as_slice());
+    // A broken plan frame is refused as well (and its bytes overwritten by the decoder).
+    let mut cut = response.encode();
+    cut.truncate(cut.len() - 3);
+    assert!(Response::decode(cut).is_err());
+}
+
+#[test]
+fn marks_past_the_cap_or_not_boxes_and_unknown_kinds_are_refused() {
+    let request = |spec: PlanSpec| {
+        Request {
+            id: 1,
+            body: RequestBody::Redact(RedactRequest::Plan { doc: 1, spec }),
+        }
+        .encode()
+    };
+    // One mark past the cap: the encoder leaves it out, so the count is the cap; a frame that says
+    // more is refused.
+    let over = request(plan_spec(MAX_MARKS + 1));
+    let RequestBody::Redact(RedactRequest::Plan { spec, .. }) =
+        Request::decode(&over).unwrap().body
+    else {
+        unreachable!()
+    };
+    assert_eq!(spec.marks.len(), MAX_MARKS);
+    // No mark at all is not a plan.
+    assert!(Request::decode(&request(plan_spec(0))).is_err());
+    // A kind of mark, a space or a flag that is not known.
+    let good = request(plan_spec(1));
+    let kind_at = 1 + 4 + 4 + 4 + 4 + 16;
+    for (at, value) in [(kind_at, 9u8), (kind_at + 1, 2), (good.len() - 1, 4)] {
+        let mut bad = good.clone();
+        bad[at] = value;
+        assert!(
+            matches!(Request::decode(&bad), Err(ProtocolError::UnknownValue(_))),
+            "{at}"
+        );
+    }
+    assert!(!plan_spec(1).marks[0].is_valid() || plan_spec(1).is_valid());
+    let mut not_a_box = plan_spec(1);
+    not_a_box.marks[0].rect = [5.0, 5.0, 1.0, 9.0];
+    assert!(!not_a_box.is_valid());
+    assert!(matches!(
+        ItemKind::from_u8(0),
+        Err(ProtocolError::UnknownValue(0))
+    ));
+    assert!(matches!(
+        Refusal::from_u8(8),
+        Err(ProtocolError::UnknownValue(8))
+    ));
+    for k in ItemKind::ALL {
+        assert!(matches!(ItemKind::from_u8(k as u8), Ok(x) if x == k));
+    }
+    for r in Refusal::ALL {
+        assert!(matches!(Refusal::from_u8(r as u8), Ok(x) if x == r));
+    }
+}

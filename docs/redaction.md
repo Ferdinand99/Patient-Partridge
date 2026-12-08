@@ -229,3 +229,46 @@ check refused with nothing changed, the flat copy of an encrypted document), and
 the redaction corpus in the mode `flatten`: every page of every case is made flat with the regions
 of the case burned in, after the scrub, and the verifier must give exit 0 with every needle and
 region of the case.
+
+## Redacting regions (whole objects)
+
+**Redact** in the toolbar turns on the marking of regions: drag over what is to go. Everything a
+region touches is removed whole: a run of text (the whole line or block PDFium keeps as one object,
+not only the words under the mark), an image (a scanned page is one image, so it goes whole with the
+words on it), a drawing, a shading, a group of content (a form object, with everything it draws), and
+every comment, link, attachment and form field whose box meets the region, with its popup and every
+state of its look (also hidden ones, and those without a look, which a reader would draw from their
+text). A filled black box covers each region. **Redact all** in the search bar marks every hit.
+
+**Preview** shows, before anything changes, what goes beyond the marks (outlined on the pages), and
+what cannot be done:
+
+- A page that draws in a hidden layer, fills shapes with a pattern that draws an image, has more
+  than 500 annotations, holds something whose place cannot be read, or that would look different
+  outside the marks once the objects are taken out (PDFium cannot write some content back as it
+  was) is refused. Ticking **Turn pages that cannot be redacted into images** makes those pages
+  flat instead, with the regions burned into the image.
+- A marked form field that is also shown elsewhere (another widget of the same field) is refused.
+  Ticking **Empty shared form fields everywhere** empties its value and the looks of its other
+  widgets.
+- When the same content is still shown elsewhere (a logo or a form object drawn on other pages, the
+  same text elsewhere), the preview names those pages: only the marked places go, so mark it there
+  too if it must go everywhere.
+
+**Redact** applies exactly what the preview showed, after a yes. It cannot be undone: the history
+of the document is emptied (a step back would bring the content back). The document is then saved
+to a new file only ("name (redacted).pdf" is offered); the original is never written over.
+
+How it is done: the engine works the whole redaction out on a copy of the document. It takes the
+objects off each marked page with PDFium, checks that exactly those went (and that the page looks
+the same outside the regions and what went), draws the boxes, and writes the copy out. The scrub's
+writer then rewrites it in one revision: the annotations and fields go, the resources of every page
+are cut to what its content still uses (so an image or a font only a removed object drew goes from
+the file), and the places every scrub takes out go too. A reference that named no object in the
+document must still name none: if a new object would take its number, nothing is redacted. The
+result is checked by the self-check with what was under the regions (the text, the hashes of the
+images, what the comments said, the values of the fields), the regions and the scrub, and only a
+clean result can be applied. Every later save of the document is checked the same way.
+
+Encrypted documents cannot be redacted; make a flat copy instead (see "Making pages flat").
+

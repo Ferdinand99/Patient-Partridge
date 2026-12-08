@@ -200,6 +200,24 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
 - *`/UserUnit`.* The resolution is counted in points of the page; on a page with a `/UserUnit` the image has the same number of pixels as on a page of the same size in points.
 - *Refused documents.* What only the flat pages held may be of any kind (an image in JPEG 2000, an unapplied redaction annotation): it goes with them. What the scrub that comes with a flatten cannot make checkable outside the pages (document data of an older kind, for one) refuses the flatten, and the message says to remove hidden data first, then make the pages flat.
 
+## Redacting regions
+
+- Whole objects only: a run of text, an image or a drawing that a region touches goes entirely, also
+  the parts outside the region. Removing only the characters or the pixels under a region comes later.
+- A scanned page is one image: marking a word on it removes the whole scan (the preview shows it).
+- Text under a region of fewer than three letters is not looked for by the check of later saves
+  (it would be found in almost every file); what lies in the region itself is still checked.
+- Only the marked places go. The same content drawn elsewhere (a shared form object, an image used
+  twice, the same words) stays and is named in the preview.
+- A hiding place that no region reaches (an unused font, the look of a comment elsewhere, glyphs that
+  PDFium reads in another order) is not removed by marking; the check of the save then refuses to
+  write the file. Remove hidden data, or make the page flat.
+- Pages that draw in a hidden layer, fill with a pattern that draws an image, have more than 500
+  annotations, or that PDFium cannot write back as they were, cannot be redacted object by object;
+  they can be made flat instead.
+- A redaction cannot be undone, and the document is saved to a new file only.
+- Encrypted documents cannot be redacted (make a flat copy).
+
 ## Quitting with unsaved changes
 
 Closing the window and Alt+F4 ask first on all three systems. On macOS the standard menu's Quit (Cmd+Q) is replaced by an entry of the app's own that asks too; Windows and Linux have no menu bar, so they have no Quit entry. **Quitting from the Dock's menu, a log out, a restart and a shut down cannot be held back on macOS**: macOS ends the program through the system there, and Tauri does not let the app refuse. Unsaved changes are lost in those cases without a question. **On Windows and Linux** the app asks only when the window is closed, with the close button or Alt+F4. Nothing in the app handles the end of a session (a log out, a restart or a shut down), and it has not been tried on either system, so assume that unsaved changes are lost without a question there too. Save before you log out, restart or shut down. If a save that Save and quit started takes more than a moment, a box shows that it is going on and offers Cancel (the program stays open and the save carries on) and Quit without saving; a second press of the close button or Cmd+Q brings the box up at once, so neither is ever dead. Quitting without saving while a file is being written leaves the old file as it was, and may leave a stray `.name.pdf.partridge-*.tmp` next to it.
