@@ -12,6 +12,8 @@
 //! `engine_selftest [...] rawecho ADDRESS` (Windows) sends five ICMP echo requests from a raw socket (for the packet
 //! capture job; `control rawecho ADDRESS` does the same in a program that is not locked in)
 //! `engine_selftest [...] document`
+//! `engine_selftest [...] redact FILE DIR EXE PID PORT TITLE [NAME=VALUE ...]` plans and applies a redaction of
+//! the whole first page of the document it was given, then makes the attempts of `probe`
 //! `engine_selftest [...] descriptors`
 //! `engine_selftest control FILE DIR EXE PID PORT TITLE [NAME=VALUE ...]` runs the probes of `probe` in a program
 //! that is not locked in, to show that each attempt is one that works without the sandbox.
@@ -120,6 +122,11 @@ fn main() {
             &mut say,
         ),
         "document" => document(&mut engine, &mut say),
+        // A redaction planned and applied in the locked-in engine, then the attempts of `probe`.
+        "redact" => {
+            redact(&mut engine, &mut say);
+            probe(&mode[1..], &mut say);
+        }
         "descriptors" => {
             // How many descriptors (handles on Windows) are open: the ones the engine was given
             // and what the system and the libraries hold, which is the same for every run.
@@ -1168,5 +1175,64 @@ fn document(engine: &mut partridge_engine::Engine, say: &mut dyn FnMut(String)) 
             }
         }
         other => say(format!("open: FAILED {other:?}")),
+    }
+}
+
+/// Opens the document it was given and redacts the whole first page as whole objects
+/// (`Redact(Plan)`, then `Redact(Apply)`), inside the sandbox, and says what each step gave and
+/// what a search for the word of every page finds after it.
+fn redact(engine: &mut partridge_engine::Engine, say: &mut dyn FnMut(String)) {
+    use partridge_protocol::{
+        Mark, MarkKind, PlanSpec, RedactRequest, RedactResponse, Request, RequestBody, ResponseBody,
+    };
+    let mut id = 20;
+    let mut ask = |body: RequestBody| {
+        id += 1;
+        engine.handle(Request { id, body }).body
+    };
+    let doc = match ask(RequestBody::Open { password: None }) {
+        ResponseBody::Opened { doc, .. } => doc,
+        other => return say(format!("redact open: FAILED {other:?}")),
+    };
+    let spec = PlanSpec {
+        marks: vec![Mark {
+            page: 0,
+            rect: [0.0, 0.0, 612.0, 792.0],
+            kind: MarkKind::Objects,
+            drawn: false,
+        }],
+        fill: [0, 0, 0],
+        flatten_refused: false,
+        clear_shared_fields: false,
+    };
+    let plan = match ask(RequestBody::Redact(RedactRequest::Plan { doc, spec })) {
+        ResponseBody::Redact(RedactResponse::Planned(p)) => p,
+        other => return say(format!("redact plan: FAILED {other:?}")),
+    };
+    say(format!(
+        "redact plan: {}, {} items",
+        if plan.applies() { "applies" } else { "REFUSED" },
+        plan.items.len()
+    ));
+    match ask(RequestBody::Redact(RedactRequest::Apply {
+        doc,
+        plan: plan.id,
+    })) {
+        ResponseBody::Redact(RedactResponse::Applied(a)) => {
+            say(format!("redact apply: ok, {} objects", a.objects))
+        }
+        other => return say(format!("redact apply: FAILED {other:?}")),
+    }
+    for page in 0..2 {
+        match ask(RequestBody::Search {
+            doc,
+            page,
+            query: "fox".into(),
+        }) {
+            ResponseBody::Matches { matches } => {
+                say(format!("redact search {page}: {} matches", matches.len()))
+            }
+            other => say(format!("redact search {page}: FAILED {other:?}")),
+        }
     }
 }

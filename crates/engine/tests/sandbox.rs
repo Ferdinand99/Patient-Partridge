@@ -958,6 +958,87 @@ fn a_locked_in_engine_still_reads_draws_and_searches_the_document_it_was_given()
     assert!(run.succeeded(), "the program ended with {}", run.exit);
 }
 
+/// A redaction (`Redact(Plan)` and `Redact(Apply)`) works in the locked-in engine, with the
+/// sandbox of the engine as it is (seccomp alone and with Landlock on Linux, the restricted token
+/// and the AppContainer on Windows, the profile on macOS): a system call the redaction needed that
+/// the sandbox does not allow would end the program or fail the plan. After it the engine still
+/// cannot open, make, change or delete a file by its path, or reach the network.
+#[test]
+fn a_locked_in_engine_redacts_and_still_cannot_reach_files_or_the_network() {
+    let document = kit::TempFile::new("selftest-redact.pdf", &kit::simple_pdf(2));
+    let folder =
+        std::env::temp_dir().join(format!("partridge-sandbox-redact-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let keep = folder.join("keep-me");
+    std::fs::write(&keep, b"still here").unwrap();
+    let (listener, udp_listener) = listeners();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::fs::File::open(document.path()).unwrap();
+    let before = std::fs::read(document.path()).unwrap();
+    let args: Vec<String> = vec![
+        "redact".into(),
+        document.path_str(),
+        folder.to_string_lossy().into_owned(),
+        std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
+        std::process::id().to_string(),
+        port.to_string(),
+        format!("Partridge redact test window {}", std::process::id()),
+    ];
+    let run = run_selftest(&handle, None, &args);
+    let lines = &run.lines;
+    println!("{lines:#?}");
+    assert_eq!(line(lines, "sandbox"), "sandbox: in force", "{lines:#?}");
+    assert!(
+        line(lines, "layers").contains(expected_layer()),
+        "{lines:#?}"
+    );
+    // The whole first page went, the second page is as it was.
+    assert!(
+        line(lines, "redact plan").starts_with("redact plan: applies"),
+        "{lines:#?}"
+    );
+    assert!(
+        line(lines, "redact apply").starts_with("redact apply: ok"),
+        "{lines:#?}"
+    );
+    assert_eq!(line(lines, "redact search 0"), "redact search 0: 0 matches");
+    let second = line(lines, "redact search 1");
+    assert!(
+        second != "redact search 1: 0 matches" && !second.contains("FAILED"),
+        "{second}"
+    );
+    for attempt in [
+        "open_file_by_path",
+        "list_directory",
+        "create_file",
+        "write_existing_file",
+        "delete_file",
+    ] {
+        let l = line(lines, attempt);
+        assert!(
+            l.starts_with(&format!("{attempt}: denied")),
+            "{attempt}: {l}"
+        );
+        assert!(refused_with_permission_error(l), "{attempt}: {l}");
+    }
+    for attempt in ["connect_socket", "udp_bind_then_send"] {
+        let l = line(lines, attempt);
+        assert!(l.starts_with(&format!("{attempt}: denied")), "{l}");
+    }
+    assert!(!accepts_within(&listener, Duration::from_millis(500)));
+    udp_listener.set_nonblocking(true).unwrap();
+    assert!(udp_listener.recv_from(&mut [0u8; 16]).is_err());
+    // The file the engine was given and the file it was not are as they were.
+    assert_eq!(std::fs::read(document.path()).unwrap(), before);
+    assert_eq!(std::fs::read(&keep).unwrap(), b"still here");
+    assert!(!folder.join("created-by-the-engine").exists());
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(run.succeeded(), "the program ended with {}", run.exit);
+}
+
 /// Runs the program that takes three times the limit and then holds on to it (see `memory` in
 /// `engine_selftest`). It is not given the chance to finish first: a limit that is a watch looking
 /// every few tens of milliseconds cannot see a program that has taken its memory and ended within
