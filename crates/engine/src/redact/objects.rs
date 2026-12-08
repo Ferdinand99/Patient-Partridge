@@ -307,23 +307,6 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
             kind: kind_of(t),
             rect: raw.frame.drawn_rect(b),
         });
-        // The images inside a form that goes, under a region.
-        if t == OBJ_FORM {
-            for (inner, top, depth) in &objects {
-                if *top == i
-                    && *depth > 0
-                    && kind(raw, *inner) == OBJ_IMAGE
-                    && bounds(raw, *inner).is_some_and(hit)
-                {
-                    if let Some(h) = image_hash(raw, *inner) {
-                        found.needles.push(Needle {
-                            kind: NeedleKind::ImageSha256,
-                            bytes: h.to_vec(),
-                        });
-                    }
-                }
-            }
-        }
     }
     found
 }

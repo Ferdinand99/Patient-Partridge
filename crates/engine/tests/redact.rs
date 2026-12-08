@@ -1150,3 +1150,94 @@ fn a_page_that_would_look_different_outside_the_marks_is_refused_or_made_flat() 
     .unwrap();
     assert_eq!(flat.flattened, vec![0], "{flat:?}");
 }
+
+#[test]
+fn the_needles_are_the_runs_of_characters_under_the_marks() {
+    // Two words marked, one between them and one after not: a needle for each marked word, and
+    // nothing of the others (the whole run of text goes all the same).
+    let raw = pdf(
+        &[(
+            "BT /F1 18 Tf 20 300 Td (Alpha    Bravo    Charlie    Delta    Echo) Tj ET",
+            "",
+        )],
+        [600, 400],
+        "",
+        &[],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let marks: Vec<Mark> = ["Bravo", "Delta"]
+        .iter()
+        .map(|w| {
+            let (start, len) = find(e, doc, 0, w);
+            drawn(0, text_box(e, doc, 0, start, len))
+        })
+        .collect();
+    let p = plan(e, doc, spec(marks)).unwrap();
+    let mut texts: Vec<&str> = p.spec.needles.iter().filter_map(Needle::as_text).collect();
+    texts.sort();
+    assert_eq!(texts, vec!["Bravo", "Delta"]);
+    assert!(p.applies(), "{p:?}");
+}
+
+#[test]
+fn objects_of_no_size_on_the_page_do_not_refuse_it() {
+    // An empty run of text and an empty form object, drawn on the page with the secret.
+    let content = format!("BT /F1 12 Tf 10 10 Td () Tj ET q 1 0 0 1 50 50 cm /Fm1 Do Q {}", text_page());
+    let raw = pdf(&[(&content, "")], [400, 400], "", &[]);
+    let (p, _) = redact(
+        &raw,
+        |_, _| vec![user(0, [30.0, 290.0, 300.0, 325.0])],
+        &[SECRET],
+    );
+    assert_eq!(p.items.len(), 1, "{:?}", p.items);
+}
+
+#[test]
+fn an_image_drawn_on_two_pages_is_named_where_it_stays() {
+    let image = s(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &[10, 200, 30, 90],
+    );
+    let page = "q 40 0 0 40 50 50 cm /Im1 Do Q BT /F1 12 Tf 40 300 Td (Kept line of text) Tj ET";
+    let res = " /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 20 0 R >> >>";
+    let raw = pdf(&[(page, res), (page, res)], [400, 400], "", &[(20, image)]);
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let p = plan(e, doc, spec(vec![user(0, [55.0, 55.0, 85.0, 85.0])])).unwrap();
+    // The image stays on the second page: named there, and its hash is no needle of the file.
+    assert_eq!(p.also_on, vec![1]);
+    assert!(!p.spec.needles.iter().any(|n| n.kind == NeedleKind::ImageSha256));
+    assert!(p.applies(), "{p:?}");
+    // Marked on both pages, nothing of it stays.
+    let both = plan(
+        e,
+        doc,
+        spec(vec![
+            user(0, [55.0, 55.0, 85.0, 85.0]),
+            user(1, [55.0, 55.0, 85.0, 85.0]),
+        ]),
+    )
+    .unwrap();
+    assert!(both.also_on.is_empty());
+    assert!(both.spec.needles.iter().any(|n| n.kind == NeedleKind::ImageSha256));
+}
+
+#[test]
+fn a_character_met_only_by_its_loose_box_is_a_needle() {
+    // A mark just above the ink of lower-case letters, within the height of the font.
+    let raw = pdf(
+        &[("BT /F1 18 Tf 40 300 Td (aaaa xxxx) Tj ET", "")],
+        [400, 400],
+        "",
+        &[],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let p = plan(e, doc, spec(vec![user(0, [35.0, 313.0, 150.0, 314.0])])).unwrap();
+    let texts: Vec<&str> = p.spec.needles.iter().filter_map(Needle::as_text).collect();
+    assert!(texts.iter().any(|t| t.contains("aaaa")), "{texts:?}");
+}
