@@ -77,6 +77,12 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
+/// Pixels to the point of the drawings that an accepted change is compared by.
+const SHOT_SCALE: f32 = 3.0;
+/// Points around the boxes of the picture that are left out of that comparison (the edge of a picture that is
+/// drawn with a blend of it and what is behind).
+const MARGIN: f32 = 3.0;
+
 fn fixtures() -> Vec<Vec<u8>> {
     let mut all = vec![
         kit::pictures_pdf(),
@@ -106,7 +112,10 @@ fn differing_outside(
     let inside = |x: usize, y: usize| {
         boxes.iter().any(|r| {
             let (x, y) = (x as f32, y as f32);
-            x >= r[0] * sx - 6.0 && x <= r[2] * sx + 6.0 && y >= r[1] * sy - 6.0 && y <= r[3] * sy + 6.0
+            x >= (r[0] - MARGIN) * sx
+                && x <= (r[2] + MARGIN) * sx
+                && y >= (r[1] - MARGIN) * sy
+                && y <= (r[3] + MARGIN) * sy
         })
     };
     let mut n = 0;
@@ -276,10 +285,14 @@ impl State {
         }
     }
 
-    /// The page drawn at half a pixel to the point, with its size in pixels.
+    /// The page drawn at `SHOT_SCALE` pixels to the point (finer than the drawing of the check in the engine,
+    /// which has about 1.3 pixels to the point on a letter page), with its size in pixels.
     fn shot(&mut self, doc: u32, page: u32) -> Option<(Vec<u8>, (usize, usize))> {
         let [w, h] = *self.sizes.get(page as usize)?;
-        let (width, height) = ((w * 0.5).round().max(1.0) as u32, (h * 0.5).round().max(1.0) as u32);
+        let (width, height) = (
+            (w * SHOT_SCALE).round().max(1.0) as u32,
+            (h * SHOT_SCALE).round().max(1.0) as u32,
+        );
         match self.ask(RequestBody::Render {
             doc,
             page,
