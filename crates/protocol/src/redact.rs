@@ -1,8 +1,10 @@
 //! The messages of redaction: `Check`, the self-check of a file before it is put in place, the
 //! scrub of hidden data (`Survey` counts what a document holds of each kind, `Scrub` takes the kinds
 //! it is given out of the document), and `Flatten`, which makes pages flat (each an image of the
-//! page as it is shown, and nothing else). The plan and the apply of a redaction come with the
-//! redaction engine and take the next tags of the range.
+//! page as it is shown, and nothing else), and the redaction of whole objects: `Plan` works out on a
+//! copy of the document what marked regions take out (every page object, annotation and widget that
+//! meets a region, a filled box over each region) and checks the result, and `Apply` puts that very
+//! result in place of the document.
 //!
 //! A check is told what must be gone from a file (the needles: the texts, field values, contents of
 //! annotations and hashes of images that were redacted), which regions of which pages were
@@ -55,20 +57,34 @@ pub const FLATTEN_DEFAULT_DPI: u16 = 150;
 /// a page that is too big even at this one is not made flat.
 pub const FLATTEN_MIN_DPI: u16 = 72;
 
+/// Most marks in one plan of a redaction (as many as the regions of one check).
+pub const MAX_MARKS: usize = MAX_CHECK_REGIONS;
+
+/// Most items (objects and annotations that go) one plan lists; a plan that would take out more is
+/// refused (make fewer marks at once, or make the pages flat).
+pub const MAX_PLAN_ITEMS: usize = 20_000;
+
+/// Most annotations a marked page may have: a page with more is refused (it can be made flat).
+pub const MAX_REDACT_ANNOTS: usize = 500;
+
 pub(crate) const FIRST_REQUEST_TAG: u8 = 120;
-pub(crate) const LAST_REQUEST_TAG: u8 = 123;
+pub(crate) const LAST_REQUEST_TAG: u8 = 125;
 pub(crate) const FIRST_RESPONSE_TAG: u8 = 230;
-pub(crate) const LAST_RESPONSE_TAG: u8 = 234;
+pub(crate) const LAST_RESPONSE_TAG: u8 = 236;
 
 const TAG_CHECK: u8 = 120;
 const TAG_SURVEY: u8 = 121;
 const TAG_SCRUB: u8 = 122;
 const TAG_FLATTEN: u8 = 123;
+const TAG_PLAN: u8 = 124;
+const TAG_APPLY: u8 = 125;
 const TAG_CHECKED: u8 = 230;
 const TAG_SURVEYED: u8 = 231;
 const TAG_SCRUBBED: u8 = 232;
 const TAG_FLATTENED: u8 = 233;
 const TAG_FLATTEN_SHARED: u8 = 234;
+const TAG_PLANNED: u8 = 235;
+const TAG_APPLIED: u8 = 236;
 
 const VERDICT_CLEAN: u8 = 0;
 const VERDICT_FOUND: u8 = 1;
@@ -99,6 +115,11 @@ const _: () = assert!(
     LAST_RESPONSE_TAG < crate::sign::FIRST_RESPONSE_TAG
         || FIRST_RESPONSE_TAG > crate::sign::LAST_RESPONSE_TAG
 );
+
+/// Whether a response frame that starts with this tag may carry needles (a plan).
+pub(crate) fn is_secret_tag(tag: Option<u8>) -> bool {
+    tag == Some(TAG_PLANNED)
+}
 
 /// Overwrites bytes with zeros in a way the compiler does not remove.
 pub fn wipe_bytes(bytes: &mut [u8]) {
@@ -757,6 +778,234 @@ pub struct FlattenReport {
     pub scrub: ScrubReport,
 }
 
+/// What a mark takes out. Whole objects for now: every page object (a run of text, an image, a
+/// path, a shading, a form object with all it draws), annotation and widget whose bounds meet the
+/// region is taken out whole. The partial kinds (only the characters or the pixels under the
+/// region) come later and take the next values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MarkKind {
+    Objects = 1,
+}
+
+impl MarkKind {
+    pub fn from_u8(v: u8) -> Result<MarkKind, ProtocolError> {
+        match v {
+            1 => Ok(MarkKind::Objects),
+            other => Err(ProtocolError::UnknownValue(other)),
+        }
+    }
+}
+
+/// A region to redact on page `page` (from 0). With `drawn` the box is on the page as it is shown,
+/// `[left, top, right, bottom]` in points from its top left (the boxes the window draws in, as for
+/// the picture tools), and the engine turns it into the page's default user space through the
+/// rotation of the page and its crop box. Without, it is in the page's default user space already,
+/// `[x0, y0, x1, y1]` as a [`CheckRegion`] (the corpus, the tests). `/UserUnit` changes neither:
+/// PDFium draws and places in default units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mark {
+    pub page: u32,
+    pub rect: [f32; 4],
+    pub kind: MarkKind,
+    pub drawn: bool,
+}
+
+impl Mark {
+    /// A box with a size, every number finite and within the limit of a coordinate.
+    pub fn is_valid(&self) -> bool {
+        self.rect
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= crate::annots::MAX_COORDINATE)
+            && self.rect[0] < self.rect[2]
+            && self.rect[1] < self.rect[3]
+    }
+}
+
+/// What a plan is asked for: the marks, the colour of the boxes, and the two answers the person may
+/// give to what a first plan refused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanSpec {
+    /// At most [`MAX_MARKS`].
+    pub marks: Vec<Mark>,
+    /// Red, green and blue of the boxes (black unless the person chose another).
+    pub fill: [u8; 3],
+    /// Make every marked page that cannot be redacted object by object flat instead (an image of
+    /// the page with the boxes burned in, see [`FlattenSpec`]).
+    pub flatten_refused: bool,
+    /// A marked widget whose field has other widgets: empty the value of the field everywhere (and
+    /// the look of its other widgets) instead of refusing.
+    pub clear_shared_fields: bool,
+}
+
+impl PlanSpec {
+    pub fn is_valid(&self) -> bool {
+        !self.marks.is_empty()
+            && self.marks.len() <= MAX_MARKS
+            && self.marks.iter().all(Mark::is_valid)
+    }
+}
+
+/// What kind of thing a plan takes out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum ItemKind {
+    Text = 1,
+    Image = 2,
+    Path = 3,
+    Shading = 4,
+    /// A form object, with everything it draws.
+    Form = 5,
+    /// A comment or another annotation (with its states and its popup).
+    Annotation = 6,
+    Link = 7,
+    /// A widget of a form field (with the field when it has no other widget).
+    Widget = 8,
+}
+
+impl ItemKind {
+    pub const ALL: [ItemKind; 8] = [
+        ItemKind::Text,
+        ItemKind::Image,
+        ItemKind::Path,
+        ItemKind::Shading,
+        ItemKind::Form,
+        ItemKind::Annotation,
+        ItemKind::Link,
+        ItemKind::Widget,
+    ];
+
+    pub fn from_u8(v: u8) -> Result<ItemKind, ProtocolError> {
+        ItemKind::ALL
+            .into_iter()
+            .find(|k| *k as u8 == v)
+            .ok_or(ProtocolError::UnknownValue(v))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ItemKind::Text => "text",
+            ItemKind::Image => "image",
+            ItemKind::Path => "path",
+            ItemKind::Shading => "shading",
+            ItemKind::Form => "form",
+            ItemKind::Annotation => "annotation",
+            ItemKind::Link => "link",
+            ItemKind::Widget => "widget",
+        }
+    }
+}
+
+/// One thing a plan takes out: its page, its kind and its box on the page as it is drawn (`[left,
+/// top, right, bottom]`, as a [`Mark`]), so that the window shows what goes beyond the marks (the
+/// whole run of text, the whole image).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlanItem {
+    pub page: u32,
+    pub kind: ItemKind,
+    pub rect: [f32; 4],
+}
+
+/// Why a marked page cannot be redacted object by object. Every reason but `SharedField` is
+/// answered by making the page flat ([`PlanSpec::flatten_refused`]); `SharedField` by emptying the
+/// field everywhere ([`PlanSpec::clear_shared_fields`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum Refusal {
+    /// The bounds of an object or of an annotation could not be read.
+    Unreadable = 1,
+    /// The page has more than [`MAX_REDACT_ANNOTS`] annotations.
+    TooManyAnnotations = 2,
+    /// The page draws in a layer that is off when the document opens (taking it out object by
+    /// object would leave hidden content the person cannot see).
+    HiddenLayer = 3,
+    /// The page fills with a tiling pattern that draws an image.
+    PatternImage = 4,
+    /// A marked widget belongs to a field that has other widgets.
+    SharedField = 5,
+    /// PDFium did not write the page back as it was outside the regions (or took out more than the
+    /// plan): something the page draws would be lost or changed.
+    Collateral = 6,
+    /// The check of the result could not conclude.
+    Unchecked = 7,
+}
+
+impl Refusal {
+    pub const ALL: [Refusal; 7] = [
+        Refusal::Unreadable,
+        Refusal::TooManyAnnotations,
+        Refusal::HiddenLayer,
+        Refusal::PatternImage,
+        Refusal::SharedField,
+        Refusal::Collateral,
+        Refusal::Unchecked,
+    ];
+
+    pub fn from_u8(v: u8) -> Result<Refusal, ProtocolError> {
+        Refusal::ALL
+            .into_iter()
+            .find(|k| *k as u8 == v)
+            .ok_or(ProtocolError::UnknownValue(v))
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Refusal::Unreadable => "unreadable",
+            Refusal::TooManyAnnotations => "too_many_annotations",
+            Refusal::HiddenLayer => "hidden_layer",
+            Refusal::PatternImage => "pattern_image",
+            Refusal::SharedField => "shared_field",
+            Refusal::Collateral => "collateral",
+            Refusal::Unchecked => "unchecked",
+        }
+    }
+}
+
+/// A page (from 0) a plan refuses, and why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageRefusal {
+    pub page: u32,
+    pub why: Refusal,
+}
+
+/// What a plan found: what goes (`items`), the pages made flat instead, what it refuses, and the
+/// check of its result. `Apply` with its `id` puts exactly that result in place, when the verdict
+/// is `Clean` and nothing is refused, and as long as the document did not change since.
+///
+/// `spec` is what every later save of the document must be checked against (the needles: the text
+/// under the regions, the hashes of the images that go, the contents of the annotations and the
+/// values of the fields that go; the regions and the scrub). It is a secret: the app holds it, the
+/// window never sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RedactPlan {
+    pub id: u64,
+    pub items: Vec<PlanItem>,
+    /// Pages (from 0) that the result makes flat (they were refused, and flattening was asked for).
+    pub flattened: Vec<u32>,
+    pub refusals: Vec<PageRefusal>,
+    /// Pages (from 0) of the result that still draw or hold something the plan takes out elsewhere
+    /// (a form object or an image used on several pages, the same text): marking it there too
+    /// lets the plan go.
+    pub also_on: Vec<u32>,
+    pub verdict: Verdict,
+    pub spec: CheckSpec,
+}
+
+impl RedactPlan {
+    /// Whether `Apply` takes the plan: its result is clean and nothing is refused.
+    pub fn applies(&self) -> bool {
+        self.verdict.is_clean() && self.refusals.is_empty()
+    }
+}
+
+/// What `Apply` did: how many objects and annotations went, and how many pages were made flat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Applied {
+    pub objects: u32,
+    pub annotations: u32,
+    pub flattened: u32,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum RedactRequest {
     /// Check the file the document was opened from (the bytes the engine read, not the document
@@ -774,9 +1023,15 @@ pub enum RedactRequest {
     /// Make pages flat (see [`FlattenSpec`]). Nothing changes when a page cannot be made flat or
     /// the result does not pass its check.
     Flatten { doc: u32, spec: FlattenSpec },
+    /// Work out a redaction of whole objects (see [`PlanSpec`] and [`RedactPlan`]) on a copy of the
+    /// document, and check its result. Changes nothing.
+    Plan { doc: u32, spec: PlanSpec },
+    /// Put the result of the plan `plan` in place of the document. Refused when the document
+    /// changed since the plan, when the plan is not the last one made, or when it does not apply.
+    Apply { doc: u32, plan: u64 },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RedactResponse {
     /// The answer to `Check`.
     Checked(Verdict),
@@ -788,6 +1043,10 @@ pub enum RedactResponse {
     Flattened(FlattenReport),
     /// The answer to `Flatten` when pages that stay share what the pages drew: nothing changed.
     FlattenShared(FlattenShared),
+    /// The answer to `Plan`. Carries the needles: its frame is a secret.
+    Planned(Box<RedactPlan>),
+    /// The answer to `Apply`.
+    Applied(Applied),
 }
 
 /// The fewest bytes one needle takes on the wire: its kind and its length.
@@ -1136,6 +1395,187 @@ fn get_verdict(r: &mut Reader<'_>) -> Result<Verdict, ProtocolError> {
     })
 }
 
+/// The bytes of one mark on the wire: the page, four numbers, the kind and its space.
+const MARK_LEN: usize = 4 + 16 + 1 + 1;
+/// The bytes of one item of a plan on the wire.
+const ITEM_LEN: usize = 4 + 1 + 16;
+
+fn put_plan_spec(out: &mut Vec<u8>, spec: &PlanSpec) {
+    let marks: Vec<&Mark> = spec
+        .marks
+        .iter()
+        .filter(|m| m.is_valid())
+        .take(MAX_MARKS)
+        .collect();
+    put_u32(out, marks.len() as u32);
+    for m in marks {
+        put_u32(out, m.page);
+        for v in m.rect {
+            put_f32(out, v);
+        }
+        out.push(m.kind as u8);
+        out.push(u8::from(m.drawn));
+    }
+    out.extend_from_slice(&spec.fill);
+    out.push(u8::from(spec.flatten_refused) | u8::from(spec.clear_shared_fields) << 1);
+}
+
+fn get_plan_spec(r: &mut Reader<'_>) -> Result<PlanSpec, ProtocolError> {
+    let count = r.u32()? as usize;
+    if count > MAX_MARKS || count > r.remaining() / MARK_LEN {
+        return Err(ProtocolError::InvalidLength);
+    }
+    let mut marks = Vec::with_capacity(count);
+    for _ in 0..count {
+        let page = r.u32()?;
+        let rect = [
+            r.coordinate()?,
+            r.coordinate()?,
+            r.coordinate()?,
+            r.coordinate()?,
+        ];
+        let kind = MarkKind::from_u8(r.u8()?)?;
+        let drawn = match r.u8()? {
+            0 => false,
+            1 => true,
+            v => return Err(ProtocolError::UnknownValue(v)),
+        };
+        marks.push(Mark {
+            page,
+            rect,
+            kind,
+            drawn,
+        });
+    }
+    let fill = r.color3()?;
+    let flags = r.u8()?;
+    if flags > 3 {
+        return Err(ProtocolError::UnknownValue(flags));
+    }
+    let spec = PlanSpec {
+        marks,
+        fill,
+        flatten_refused: flags & 1 != 0,
+        clear_shared_fields: flags & 2 != 0,
+    };
+    if !spec.is_valid() {
+        return Err(ProtocolError::InvalidLength);
+    }
+    Ok(spec)
+}
+
+fn put_pages(out: &mut Vec<u8>, pages: &[u32]) {
+    let pages = &pages[..pages.len().min(MAX_REPORT_PAGES)];
+    put_u32(out, pages.len() as u32);
+    for p in pages {
+        put_u32(out, *p);
+    }
+}
+
+fn get_pages(r: &mut Reader<'_>) -> Result<Vec<u32>, ProtocolError> {
+    let count = r.u32()? as usize;
+    if count > MAX_REPORT_PAGES || count > r.remaining() / 4 {
+        return Err(ProtocolError::InvalidLength);
+    }
+    let mut pages = Vec::with_capacity(count);
+    for _ in 0..count {
+        pages.push(r.u32()?);
+    }
+    Ok(pages)
+}
+
+fn put_plan(out: &mut Vec<u8>, plan: &RedactPlan) {
+    put_u32(out, plan.id as u32);
+    put_u32(out, (plan.id >> 32) as u32);
+    let items: Vec<&PlanItem> = plan
+        .items
+        .iter()
+        .filter(|i| {
+            i.rect
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= crate::annots::MAX_COORDINATE)
+        })
+        .take(MAX_PLAN_ITEMS)
+        .collect();
+    put_u32(out, items.len() as u32);
+    for i in items {
+        put_u32(out, i.page);
+        out.push(i.kind as u8);
+        for v in i.rect {
+            put_f32(out, v);
+        }
+    }
+    put_pages(out, &plan.flattened);
+    let refusals = &plan.refusals[..plan.refusals.len().min(MAX_REPORT_PAGES)];
+    put_u32(out, refusals.len() as u32);
+    for f in refusals {
+        put_u32(out, f.page);
+        out.push(f.why as u8);
+    }
+    put_pages(out, &plan.also_on);
+    put_verdict(out, &plan.verdict);
+    put_spec(out, &plan.spec);
+}
+
+fn get_plan(r: &mut Reader<'_>) -> Result<RedactPlan, ProtocolError> {
+    let low = r.u32()?;
+    let high = r.u32()?;
+    let id = u64::from(high) << 32 | u64::from(low);
+    let count = r.u32()? as usize;
+    if count > MAX_PLAN_ITEMS || count > r.remaining() / ITEM_LEN {
+        return Err(ProtocolError::InvalidLength);
+    }
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let page = r.u32()?;
+        let kind = ItemKind::from_u8(r.u8()?)?;
+        let rect = [
+            r.coordinate()?,
+            r.coordinate()?,
+            r.coordinate()?,
+            r.coordinate()?,
+        ];
+        items.push(PlanItem { page, kind, rect });
+    }
+    let flattened = get_pages(r)?;
+    let count = r.u32()? as usize;
+    if count > MAX_REPORT_PAGES || count > r.remaining() / 5 {
+        return Err(ProtocolError::InvalidLength);
+    }
+    let mut refusals = Vec::with_capacity(count);
+    for _ in 0..count {
+        let page = r.u32()?;
+        let why = Refusal::from_u8(r.u8()?)?;
+        refusals.push(PageRefusal { page, why });
+    }
+    let also_on = get_pages(r)?;
+    let verdict = get_verdict(r)?;
+    let spec = get_spec(r)?;
+    Ok(RedactPlan {
+        id,
+        items,
+        flattened,
+        refusals,
+        also_on,
+        verdict,
+        spec,
+    })
+}
+
+fn put_applied(out: &mut Vec<u8>, a: &Applied) {
+    put_u32(out, a.objects);
+    put_u32(out, a.annotations);
+    put_u32(out, a.flattened);
+}
+
+fn get_applied(r: &mut Reader<'_>) -> Result<Applied, ProtocolError> {
+    Ok(Applied {
+        objects: r.u32()?,
+        annotations: r.u32()?,
+        flattened: r.u32()?,
+    })
+}
+
 impl RedactRequest {
     pub(crate) fn encode(&self, id: u32, out: &mut Vec<u8>) {
         match self {
@@ -1162,6 +1602,19 @@ impl RedactRequest {
                 put_u32(out, *doc);
                 put_flatten(out, spec);
             }
+            RedactRequest::Plan { doc, spec } => {
+                out.push(TAG_PLAN);
+                put_u32(out, id);
+                put_u32(out, *doc);
+                put_plan_spec(out, spec);
+            }
+            RedactRequest::Apply { doc, plan } => {
+                out.push(TAG_APPLY);
+                put_u32(out, id);
+                put_u32(out, *doc);
+                put_u32(out, *plan as u32);
+                put_u32(out, (*plan >> 32) as u32);
+            }
         }
     }
 
@@ -1181,6 +1634,19 @@ impl RedactRequest {
                 doc: r.u32()?,
                 spec: get_flatten(r)?,
             },
+            TAG_PLAN => RedactRequest::Plan {
+                doc: r.u32()?,
+                spec: get_plan_spec(r)?,
+            },
+            TAG_APPLY => {
+                let doc = r.u32()?;
+                let low = r.u32()?;
+                let high = r.u32()?;
+                RedactRequest::Apply {
+                    doc,
+                    plan: u64::from(high) << 32 | u64::from(low),
+                }
+            }
             other => return Err(ProtocolError::UnknownTag(other)),
         })
     }
@@ -1202,6 +1668,8 @@ impl RedactRequest {
             RedactRequest::Flatten { spec, .. } => {
                 1 + 4 + 4 + 4 + spec.pages.len() * 4 + 2 + 1 + 4 + spec.burn.len() * REGION_LEN
             }
+            RedactRequest::Plan { spec, .. } => 1 + 4 + 4 + 4 + spec.marks.len() * MARK_LEN + 3 + 1,
+            RedactRequest::Apply { .. } => 1 + 4 + 4 + 8,
         }
     }
 
@@ -1211,7 +1679,9 @@ impl RedactRequest {
             RedactRequest::Check { spec, .. } => !spec.needles.is_empty(),
             RedactRequest::Survey { .. }
             | RedactRequest::Scrub { .. }
-            | RedactRequest::Flatten { .. } => false,
+            | RedactRequest::Flatten { .. }
+            | RedactRequest::Plan { .. }
+            | RedactRequest::Apply { .. } => false,
         }
     }
 }
@@ -1250,6 +1720,16 @@ impl RedactResponse {
                 put_u32(out, id);
                 put_flattened(out, report);
             }
+            RedactResponse::Planned(plan) => {
+                out.push(TAG_PLANNED);
+                put_u32(out, id);
+                put_plan(out, plan);
+            }
+            RedactResponse::Applied(applied) => {
+                out.push(TAG_APPLIED);
+                put_u32(out, id);
+                put_applied(out, applied);
+            }
         }
     }
 
@@ -1260,8 +1740,15 @@ impl RedactResponse {
             TAG_SCRUBBED => RedactResponse::Scrubbed(get_report(r)?),
             TAG_FLATTENED => RedactResponse::Flattened(get_flattened(r)?),
             TAG_FLATTEN_SHARED => RedactResponse::FlattenShared(get_shared(r)?),
+            TAG_PLANNED => RedactResponse::Planned(Box::new(get_plan(r)?)),
+            TAG_APPLIED => RedactResponse::Applied(get_applied(r)?),
             other => return Err(ProtocolError::UnknownTag(other)),
         })
+    }
+
+    /// True when the response carries needles (a plan), so that its encoded frame is a secret.
+    pub fn carries_secrets(&self) -> bool {
+        matches!(self, RedactResponse::Planned(plan) if !plan.spec.needles.is_empty())
     }
 }
 

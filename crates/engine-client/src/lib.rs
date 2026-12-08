@@ -59,9 +59,10 @@ pub use partridge_protocol::{
 };
 mod redact;
 pub use partridge_protocol::{
-    CheckRegion, CheckSpec, Finding, FlattenReport, FlattenShared, FlattenSpec, Needle, NeedleKind,
-    Place, ScrubReport, ScrubSet, Unchecked, Verdict, FLATTEN_DEFAULT_DPI, FLATTEN_DPIS,
-    FLATTEN_MIN_DPI,
+    Applied, CheckRegion, CheckSpec, Finding, FlattenReport, FlattenShared, FlattenSpec, ItemKind,
+    Mark, MarkKind, Needle, NeedleKind, PageRefusal, Place, PlanItem, PlanSpec, RedactPlan,
+    Refusal, ScrubReport, ScrubSet, Unchecked, Verdict, FLATTEN_DEFAULT_DPI, FLATTEN_DPIS,
+    FLATTEN_MIN_DPI, MAX_MARKS,
 };
 pub use redact::{
     describe as describe_findings, describe_unchecked, spec_ok as check_spec_ok, Flattened,

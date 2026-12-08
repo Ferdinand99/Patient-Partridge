@@ -3,10 +3,11 @@
 
 use arbitrary::{Result, Unstructured};
 use partridge_protocol::{
-    CheckRegion, CheckSpec, Finding, FlattenReport, FlattenShared, FlattenSpec, Needle, NeedleKind,
-    Place, RedactRequest, RedactResponse, ScrubReport, ScrubSet, Unchecked, Verdict, FLATTEN_DPIS,
-    IMAGE_HASH_LEN, MAX_BURN, MAX_CHECK_REGIONS, MAX_FINDINGS, MAX_FLATTEN_PAGES, MAX_NEEDLES,
-    MAX_NEEDLE_LEN, MAX_REPORT_PAGES,
+    Applied, CheckRegion, CheckSpec, Finding, FlattenReport, FlattenShared, FlattenSpec, ItemKind,
+    Mark, MarkKind, Needle, NeedleKind, PageRefusal, Place, PlanItem, PlanSpec, RedactPlan,
+    RedactRequest, RedactResponse, Refusal, ScrubReport, ScrubSet, Unchecked, Verdict,
+    FLATTEN_DPIS, IMAGE_HASH_LEN, MAX_BURN, MAX_CHECK_REGIONS, MAX_FINDINGS, MAX_FLATTEN_PAGES,
+    MAX_MARKS, MAX_NEEDLES, MAX_NEEDLE_LEN, MAX_PLAN_ITEMS, MAX_REPORT_PAGES,
 };
 
 use crate::chance;
@@ -128,8 +129,44 @@ pub fn arb_flatten_spec(u: &mut Unstructured) -> Result<FlattenSpec> {
     })
 }
 
+/// A plan in the shape the protocol carries: marks that are boxes, now and then the most.
+pub fn arb_plan_spec(u: &mut Unstructured) -> Result<PlanSpec> {
+    let n = if chance(u, 30)? {
+        MAX_MARKS
+    } else {
+        u.int_in_range(1..=4usize)?
+    };
+    let mut marks = Vec::with_capacity(n);
+    for _ in 0..n {
+        let x: f32 = f32::from(u.int_in_range(-1000i16..=1000)?);
+        let y: f32 = f32::from(u.int_in_range(-1000i16..=1000)?);
+        let w: f32 = f32::from(u.int_in_range(1u16..=500)?);
+        let h: f32 = f32::from(u.int_in_range(1u16..=500)?);
+        marks.push(Mark {
+            page: u.int_in_range(0..=3)?,
+            rect: [x, y, x + w, y + h],
+            kind: MarkKind::Objects,
+            drawn: u.arbitrary()?,
+        });
+    }
+    Ok(PlanSpec {
+        marks,
+        fill: [u.arbitrary()?, u.arbitrary()?, u.arbitrary()?],
+        flatten_refused: u.arbitrary()?,
+        clear_shared_fields: u.arbitrary()?,
+    })
+}
+
 pub fn arb_redact_request(u: &mut Unstructured) -> Result<RedactRequest> {
-    Ok(match u.int_in_range(0..=3u8)? {
+    Ok(match u.int_in_range(0..=5u8)? {
+        4 => RedactRequest::Plan {
+            doc: u.arbitrary()?,
+            spec: arb_plan_spec(u)?,
+        },
+        5 => RedactRequest::Apply {
+            doc: u.arbitrary()?,
+            plan: u.arbitrary()?,
+        },
         0 => RedactRequest::Check {
             doc: u.arbitrary()?,
             spec: arb_check_spec(u)?,
@@ -196,8 +233,49 @@ pub fn arb_verdict(u: &mut Unstructured) -> Result<Verdict> {
 }
 
 pub fn arb_redact_response(u: &mut Unstructured) -> Result<RedactResponse> {
-    Ok(match u.int_in_range(0..=4u8)? {
+    Ok(match u.int_in_range(0..=6u8)? {
         0 => RedactResponse::Checked(arb_verdict(u)?),
+        5 => {
+            let list = |u: &mut Unstructured| -> Result<Vec<u32>> {
+                let n = u.int_in_range(0..=4usize)?;
+                (0..n).map(|_| u.arbitrary()).collect()
+            };
+            let n = u.int_in_range(0..=6usize)?;
+            let mut items = Vec::with_capacity(n);
+            for _ in 0..n {
+                items.push(PlanItem {
+                    page: u.arbitrary()?,
+                    kind: *u.choose(&ItemKind::ALL)?,
+                    rect: [0.0, 0.0, f32::from(u.arbitrary::<u8>()?), 10.0],
+                });
+            }
+            let refusals = (0..u.int_in_range(0..=3usize)?)
+                .map(|_| {
+                    Ok(PageRefusal {
+                        page: u.arbitrary()?,
+                        why: *u.choose(&Refusal::ALL)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut spec = arb_check_spec(u)?;
+            if spec.is_empty() {
+                spec.scrub = ScrubSet::REQUIRED;
+            }
+            RedactResponse::Planned(Box::new(RedactPlan {
+                id: u.arbitrary()?,
+                items,
+                flattened: list(u)?,
+                refusals,
+                also_on: list(u)?,
+                verdict: arb_verdict(u)?,
+                spec,
+            }))
+        }
+        6 => RedactResponse::Applied(Applied {
+            objects: u.arbitrary()?,
+            annotations: u.arbitrary()?,
+            flattened: u.arbitrary()?,
+        }),
         4 => {
             let list = |u: &mut Unstructured| -> Result<Vec<u32>> {
                 let n = u.int_in_range(0..=8usize)?;
@@ -303,6 +381,11 @@ pub fn check_redact_request_caps(request: &RedactRequest) {
             );
             assert!(spec.burn.len() <= MAX_BURN, "{} boxes", spec.burn.len());
         }
+        RedactRequest::Plan { spec, .. } => {
+            assert!(spec.is_valid(), "a plan that cannot be used: {spec:?}");
+            assert!(spec.marks.len() <= MAX_MARKS, "{} marks", spec.marks.len());
+        }
+        RedactRequest::Apply { .. } => {}
     }
 }
 
@@ -337,6 +420,25 @@ pub fn check_redact_response_caps(response: &RedactResponse) {
                 && shared.annotation_pages.len() <= MAX_FLATTEN_PAGES,
             "too many pages"
         ),
+        RedactResponse::Planned(plan) => {
+            assert!(plan.items.len() <= MAX_PLAN_ITEMS, "{} items", plan.items.len());
+            assert!(
+                plan.flattened.len() <= MAX_REPORT_PAGES
+                    && plan.refusals.len() <= MAX_REPORT_PAGES
+                    && plan.also_on.len() <= MAX_REPORT_PAGES,
+                "too many pages"
+            );
+            assert!(!plan.spec.is_empty(), "a plan that checks nothing");
+            assert!(
+                plan.spec.needles.len() <= MAX_NEEDLES,
+                "{} needles",
+                plan.spec.needles.len()
+            );
+            if let Verdict::Found(findings) = &plan.verdict {
+                assert!(!findings.is_empty() && findings.len() <= MAX_FINDINGS);
+            }
+        }
+        RedactResponse::Applied(_) => {}
     }
 }
 

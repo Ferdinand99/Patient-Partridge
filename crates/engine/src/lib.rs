@@ -34,6 +34,7 @@ pub mod forms;
 pub mod metadata;
 pub mod pages;
 pub mod pagetree;
+pub mod redact;
 pub mod save;
 pub mod scrub;
 pub mod selfcheck;
@@ -193,6 +194,7 @@ fn changes_the_document(body: &RequestBody) -> bool {
             | RequestBody::Redact(
                 partridge_protocol::RedactRequest::Check { .. }
                     | partridge_protocol::RedactRequest::Survey { .. }
+                    | partridge_protocol::RedactRequest::Plan { .. }
             )
     )
 }
@@ -232,6 +234,7 @@ fn keeps_fill_snapshots(body: &RequestBody) -> bool {
             | RequestBody::Redact(
                 partridge_protocol::RedactRequest::Check { .. }
                     | partridge_protocol::RedactRequest::Survey { .. }
+                    | partridge_protocol::RedactRequest::Plan { .. }
             )
     )
 }
@@ -264,7 +267,8 @@ fn pins_the_file(body: &RequestBody) -> bool {
         )
         | RequestBody::Redact(
             partridge_protocol::RedactRequest::Scrub { .. }
-            | partridge_protocol::RedactRequest::Flatten { .. },
+            | partridge_protocol::RedactRequest::Flatten { .. }
+            | partridge_protocol::RedactRequest::Apply { .. },
         ) => true,
         RequestBody::Pages(request) => matches!(
             request,
@@ -334,6 +338,11 @@ pub struct Engine {
     scrubs: HashMap<u32, partridge_protocol::ScrubSet>,
     /// The JPEG of a picture tool that is on its way for each document (see the `edit` module).
     edit_uploads: edit::Uploads,
+    /// The last plan of a redaction of each document, until anything changes the document (see the
+    /// `redact` module).
+    redact_plans: HashMap<u32, redact::Stored>,
+    /// How many plans were made: part of the id of each.
+    redact_ids: u32,
     /// Test builds only: the next rollback of a fill puts back a copy that lost an annotation.
     #[cfg(debug_assertions)]
     spoil_rollback: bool,
@@ -403,6 +412,8 @@ impl Engine {
             fill_snapshots: HashMap::new(),
             scrubs: HashMap::new(),
             edit_uploads: HashMap::new(),
+            redact_plans: HashMap::new(),
+            redact_ids: 0,
             #[cfg(debug_assertions)]
             spoil_rollback: false,
             #[cfg(debug_assertions)]
@@ -556,6 +567,14 @@ impl Engine {
         );
         if changes_the_document(&request.body) {
             self.author_bytes.clear();
+            // A plan of a redaction is of the document as it was: any change makes it stale (the
+            // apply of a plan takes its own plan out).
+            if !matches!(
+                request.body,
+                RequestBody::Redact(partridge_protocol::RedactRequest::Apply { .. })
+            ) {
+                self.redact_plans.clear();
+            }
         }
         if !keeps_fill_snapshots(&request.body) {
             self.fill_snapshots.clear();
@@ -638,6 +657,7 @@ impl Engine {
                 self.fill_snapshots.remove(&doc);
                 self.scrubs.remove(&doc);
                 self.edit_uploads.remove(&doc);
+                self.redact_plans.remove(&doc);
                 Ok(ResponseBody::Closed)
             }
             RequestBody::Pages(request) => pages::handle(self, pdfium, request, progress),
@@ -700,6 +720,12 @@ impl Engine {
             }
             RequestBody::Redact(partridge_protocol::RedactRequest::Flatten { doc, spec }) => {
                 flatten::run(self, pdfium, doc, spec, progress)
+            }
+            RequestBody::Redact(partridge_protocol::RedactRequest::Plan { doc, spec }) => {
+                redact::plan(self, pdfium, doc, spec, progress)
+            }
+            RequestBody::Redact(partridge_protocol::RedactRequest::Apply { doc, plan }) => {
+                redact::apply(self, pdfium, doc, plan, progress)
             }
             RequestBody::Outline { doc } => {
                 let document = self.document(doc)?;

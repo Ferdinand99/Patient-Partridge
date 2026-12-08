@@ -35,9 +35,10 @@
 //! The needles are secrets: they are never written to a log or an error, the answer names only
 //! kinds and counts, and every copy the check makes of them is overwritten when it is let go of.
 
-mod bytes;
+pub(crate) mod bytes;
 mod objects;
 mod structure;
+pub(crate) use structure::text_forms;
 
 /// The biggest stream the check inflates, and the most pixels it draws a page in (for the memory a
 /// flatten counts, see `crate::flatten::memory`).

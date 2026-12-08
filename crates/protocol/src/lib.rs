@@ -46,7 +46,7 @@ pub use signatures::*;
 mod signatures_tests;
 
 /// Version of this protocol. Both sides check it in the `Hello` exchange.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Largest frame (payload) either side accepts: 128 MiB, enough for the biggest allowed bitmap.
 pub const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
@@ -333,6 +333,12 @@ pub enum ErrorCode {
     /// a node of the form, the catalog) holds what the pages to make flat drew: it could be neither
     /// made flat nor taken out with them, so nothing was made flat.
     FlattenSharedDocument = 107,
+    /// The plan of a redaction is not the last one made for the document, or the document changed
+    /// since it was made (by any other change). Nothing was changed: plan again.
+    RedactStale = 108,
+    /// The plan of a redaction does not apply: a page of it was refused, or its result did not pass
+    /// the check. Nothing was changed.
+    RedactRefused = 109,
     /// The picture is not at the place the window listed it at, or is not the one it listed (the page
     /// changed since: another tool moved, replaced or deleted something). Nothing was changed.
     EditStale = 120,
@@ -392,6 +398,8 @@ impl ErrorCode {
             105 => ErrorCode::FlattenNeedsScrub,
             106 => ErrorCode::FlattenUserUnit,
             107 => ErrorCode::FlattenSharedDocument,
+            108 => ErrorCode::RedactStale,
+            109 => ErrorCode::RedactRefused,
             120 => ErrorCode::EditStale,
             121 => ErrorCode::EditRefused,
             _ => return None,
@@ -448,6 +456,8 @@ impl ErrorCode {
             ErrorCode::FlattenNeedsScrub => "flatten_needs_scrub",
             ErrorCode::FlattenUserUnit => "flatten_user_unit",
             ErrorCode::FlattenSharedDocument => "flatten_shared_document",
+            ErrorCode::RedactStale => "redact_stale",
+            ErrorCode::RedactRefused => "redact_refused",
             ErrorCode::EditStale => "edit_stale",
             ErrorCode::EditRefused => "edit_refused",
         }
@@ -1576,8 +1586,32 @@ impl Response {
     }
 
     /// Decodes a response. Takes the frame by value so the bitmap can reuse its buffer: the 17 header
-    /// bytes are cut off the front (one move inside the buffer, no new allocation).
+    /// bytes are cut off the front (one move inside the buffer, no new allocation). A frame that may
+    /// carry the needles of a redaction (a plan) is overwritten once it is read, whether it could be
+    /// read or not.
     pub fn decode(mut payload: Vec<u8>) -> Result<Response, ProtocolError> {
+        if redact::is_secret_tag(payload.first().copied()) {
+            let decoded = Response::decode_slice(&payload);
+            wipe_bytes(&mut payload);
+            return decoded;
+        }
+        Response::decode_owned(payload)
+    }
+
+    /// Decodes a response that holds no bitmap from a borrowed frame.
+    fn decode_slice(payload: &[u8]) -> Result<Response, ProtocolError> {
+        let mut r = Reader::new(payload);
+        let tag = r.u8()?;
+        let id = r.u32()?;
+        if !(redact::FIRST_RESPONSE_TAG..=redact::LAST_RESPONSE_TAG).contains(&tag) {
+            return Err(ProtocolError::UnknownTag(tag));
+        }
+        let body = ResponseBody::Redact(RedactResponse::decode(tag, &mut r)?);
+        r.finish()?;
+        Ok(Response { id, body })
+    }
+
+    fn decode_owned(mut payload: Vec<u8>) -> Result<Response, ProtocolError> {
         let mut r = Reader::new(&payload);
         let tag = r.u8()?;
         let id = r.u32()?;
@@ -1971,6 +2005,13 @@ pub fn write_response<W: Write>(w: &mut W, response: &Response) -> Result<(), Pr
             w.write_all(rgba)?;
             w.flush()?;
             Ok(())
+        }
+        ResponseBody::Redact(redact) if redact.carries_secrets() => {
+            // A plan carries the needles: its frame is overwritten once it is out.
+            let mut frame = response.encode();
+            let result = write_frame(w, &frame);
+            wipe_bytes(&mut frame);
+            result
         }
         _ => write_frame(w, &response.encode()),
     }
@@ -3561,15 +3602,15 @@ mod tags {
             (sign::FIRST_RESPONSE_TAG, sign::LAST_RESPONSE_TAG),
             (220, 221)
         );
-        // The redaction ranges are new in protocol 14 and grew in 15 (the scrub) and 16 (pages made
-        // flat): no tag of them was in use before.
+        // The redaction ranges are new in protocol 14 and grew in 15 (the scrub), 16 (pages made
+        // flat) and 18 (the plan and the apply of a redaction): no tag of them was in use before.
         assert_eq!(
             (redact::FIRST_REQUEST_TAG, redact::LAST_REQUEST_TAG),
-            (120, 123)
+            (120, 125)
         );
         assert_eq!(
             (redact::FIRST_RESPONSE_TAG, redact::LAST_RESPONSE_TAG),
-            (230, 234)
+            (230, 236)
         );
         // Every error code reads back as itself and has a name of its own.
         let mut names = std::collections::HashSet::new();
@@ -3593,6 +3634,6 @@ mod tags {
                 "error code {raw} is missing"
             );
         }
-        assert_eq!(PROTOCOL_VERSION, 17);
+        assert_eq!(PROTOCOL_VERSION, 18);
     }
 }

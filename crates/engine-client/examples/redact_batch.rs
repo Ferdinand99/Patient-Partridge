@@ -47,9 +47,13 @@
 //!   (`Marks::flatten_marks`). The outputs are held to the column `flatten` of the manifest: the
 //!   verifier must give exit 0 with the needles and the regions. A file the engine refuses to
 //!   scrub or to make flat is `refused`.
-//! - `redact`: [`redact`] sends the marks to the engine before the save, and the outputs are held
-//!   to the column `redact` of the manifest. The redaction request is built by later steps; until
-//!   then this mode stops at once. CI adds a run in this mode next to the passthrough run.
+//! - `redact`: the regions of the case are redacted as whole objects (`Redact(Plan)` with every
+//!   region of the case in user space, the pages it refuses made flat and shared fields emptied,
+//!   then `Redact(Apply)`), the hidden data is removed as in `scrub` when the case marks document
+//!   data, and the file is saved with its self-check against every mark of the case
+//!   (`save_as_checked`). A plan that does not apply is `refused` with its refusals and its
+//!   verdict. The outputs are held to the column `redact` of the manifest. CI runs this mode next
+//!   to the passthrough run.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -58,7 +62,8 @@ use std::process::ExitCode;
 
 use partridge_engine_client::{
     describe_findings, describe_unchecked, sandbox_in_force, ClientError, EngineConfig, EnginePool,
-    FlattenSpec, SandboxPolicy, SaveOptions, ScrubSet, Verdict, FLATTEN_DEFAULT_DPI,
+    FlattenSpec, Mark, MarkKind, PlanSpec, SandboxPolicy, SaveOptions, ScrubSet, Verdict,
+    FLATTEN_DEFAULT_DPI,
 };
 use partridge_testkit::redact::{redaction_cases, Case, Marks};
 
@@ -176,7 +181,111 @@ fn redact(
                 .map(|_| ())
                 .map_err(|e| refused("scrub", e))
         }
-        Mode::Redact => unreachable!("main refuses the mode redact until the engine can redact"),
+        Mode::Redact => {
+            let spec = marks.check_spec();
+            // The regions of the case, and every hit of a search for its texts on every page (as
+            // "Redact all hits" marks them in the window).
+            let mut all: Vec<Mark> = spec
+                .regions
+                .iter()
+                .map(|r| Mark {
+                    page: r.page,
+                    rect: r.rect,
+                    kind: MarkKind::Objects,
+                    drawn: false,
+                })
+                .collect();
+            for page in 0..pages as u32 {
+                all.extend(hits(pool, handle, page, &marks.text));
+            }
+            if !all.is_empty() {
+                let plan = PlanSpec {
+                    marks: all,
+                    fill: spec.regions.first().map_or([0, 0, 0], |r| r.fill),
+                    flatten_refused: true,
+                    clear_shared_fields: true,
+                };
+                let plan = pool
+                    .redact_plan(handle, plan)
+                    .map_err(|e| refused("plan", e))?;
+                if !plan.applies() {
+                    let refusals: Vec<String> = plan
+                        .refusals
+                        .iter()
+                        .map(|r| format!("page {} {}", r.page + 1, r.why.name()))
+                        .collect();
+                    let verdict = match &plan.verdict {
+                        Verdict::Clean => "clean".to_string(),
+                        Verdict::Found(f) => format!("found {}", describe_findings(f)),
+                        Verdict::CouldNotCheck(why) => {
+                            format!("unchecked {}", describe_unchecked(*why))
+                        }
+                    };
+                    return Err(Outcome::Refused(format!(
+                        "redact_refused: {} ({verdict})",
+                        refusals.join(", ")
+                    )));
+                }
+                pool.redact_apply(handle, plan.id)
+                    .map_err(|e| refused("apply", e))?;
+            }
+            // The hidden data goes too, as in the modes scrub and flatten.
+            pool.scrub(handle, scrub_set())
+                .map(|_| ())
+                .map_err(|e| refused("scrub", e))
+        }
+    }
+}
+
+/// The boxes (on the page as it is drawn) of every hit of a search for `texts` on `page`: one box
+/// a line of each hit.
+fn hits(pool: &EnginePool, handle: u64, page: u32, texts: &[String]) -> Vec<Mark> {
+    let mut out = Vec::new();
+    let Ok(text) = pool.page_text(handle, page) else {
+        return out;
+    };
+    for t in texts {
+        let Ok(found) = pool.search_page(handle, page, t) else {
+            continue;
+        };
+        for m in found {
+            let mut line: Option<[f32; 4]> = None;
+            for i in m.start..m.start + m.len {
+                let Some(r) = text.rects.get(i as usize).copied() else {
+                    continue;
+                };
+                if r == [0.0; 4] {
+                    continue;
+                }
+                line = match line {
+                    Some(l) if r[1] < l[3] && l[1] < r[3] => Some([
+                        l[0].min(r[0]),
+                        l[1].min(r[1]),
+                        l[2].max(r[2]),
+                        l[3].max(r[3]),
+                    ]),
+                    Some(l) => {
+                        out.push(drawn_mark(page, l));
+                        Some(r)
+                    }
+                    None => Some(r),
+                };
+            }
+            if let Some(l) = line {
+                out.push(drawn_mark(page, l));
+            }
+        }
+    }
+    out.retain(|m| m.is_valid());
+    out
+}
+
+fn drawn_mark(page: u32, rect: [f32; 4]) -> Mark {
+    Mark {
+        page,
+        rect,
+        kind: MarkKind::Objects,
+        drawn: true,
     }
 }
 
@@ -257,14 +366,22 @@ fn run_case(
         // After a scrub the app saves with the self-check of the scrub; passthrough saves as it
         // is (the self-check would rightly refuse what the hiding places still hold).
         let saved = match mode {
-            Mode::Scrub | Mode::Flatten => {
+            Mode::Scrub | Mode::Flatten | Mode::Redact => {
                 pool.save_as_checked(handle, output, options, &marks.check_spec())
             }
-            Mode::Passthrough | Mode::Redact => pool.save_as(handle, output, options),
+            Mode::Passthrough => pool.save_as(handle, output, options),
         };
-        saved
-            .map(|_| ())
-            .map_err(|e| Outcome::Failed(format!("save: {}", error_text(&e))))
+        saved.map(|_| ()).map_err(|e| match e {
+            // The self-check of the save found what must be gone: the chain declines the file
+            // (nothing is written), which is what it must do for a hiding place no mark reaches.
+            partridge_engine_client::ClientError::Save(
+                partridge_engine_client::SaveError::RedactionLeft(found),
+            ) if mode == Mode::Redact => Outcome::Refused(format!(
+                "redaction_left: the self-check of the save found {}",
+                describe_findings(&found)
+            )),
+            e => Outcome::Failed(format!("save: {}", error_text(&e))),
+        })
     });
     pool.close(handle);
     (result, sandbox)
@@ -281,12 +398,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if args.mode == Mode::Redact {
-        eprintln!(
-            "redact_batch: the engine has no redaction request yet; the mode redact comes with it"
-        );
-        return ExitCode::from(2);
-    }
     let inputs = args.out.join("inputs");
     if let Err(e) = fs::create_dir_all(&inputs) {
         eprintln!("redact_batch: {}: {e}", inputs.display());

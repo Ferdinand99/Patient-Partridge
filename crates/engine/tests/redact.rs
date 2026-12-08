@@ -1,0 +1,698 @@
+//! The redaction of whole objects through the engine (`Redact(Plan)` and `Redact(Apply)`), as the
+//! app has it: what a mark meets goes whole and nothing else does, the plan lists exactly what goes,
+//! the saved file passes the self-check with the needles and the regions of the plan, and what the
+//! engine cannot redact object by object is refused (or made flat when asked).
+//!
+//! The proofs of the plan (Task 7) that need PDFium in front of the engine are here; the hiding
+//! places of the corpus are judged by the verifier in CI (`redact_batch --mode redact`).
+
+mod common;
+
+use common::{ask, engine, error_code, find, open, page_text, save_all, text_box};
+use partridge_engine::selfcheck::scan;
+use partridge_protocol::{
+    Applied, CheckSpec, ErrorCode, ItemKind, Mark, MarkKind, Needle, NeedleKind, PagesRequest,
+    PlanSpec, RedactPlan, RedactRequest, RedactResponse, Refusal, RequestBody, ResponseBody,
+    Verdict, MAX_REDACT_ANNOTS,
+};
+use partridge_testkit as kit;
+use partridge_testkit::scrub::{file, s, v, O};
+
+const SECRET: &str = "Zebracorn Quillfeather";
+const KEPT: &str = "Kept line of text";
+
+/// A document of pages of `size` points, each with its content and extra keys, a Helvetica font as
+/// `/F1`, `extra` objects from number 20 on, and `catalog` added to the catalog.
+fn pdf(pages: &[(&str, &str)], size: [u32; 2], catalog: &str, extra: &[(u32, O)]) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages.len())
+        .map(|i| format!("{} 0 R", 4 + 2 * i))
+        .collect();
+    let mut objs = vec![
+        (1, v(&format!("<< /Type /Catalog /Pages 2 0 R{catalog} >>"))),
+        (
+            2,
+            v(&format!(
+                "<< /Type /Pages /Kids [{}] /Count {} >>",
+                kids.join(" "),
+                pages.len()
+            )),
+        ),
+        (
+            3,
+            v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        ),
+    ];
+    for (i, (content, page)) in pages.iter().enumerate() {
+        let n = 4 + 2 * i as u32;
+        // A page that brings its own resources has only those.
+        let resources = if page.contains("/Resources") {
+            ""
+        } else {
+            " /Resources << /Font << /F1 3 0 R >> /XObject << /Fm1 30 0 R >> >>"
+        };
+        objs.push((
+            n,
+            v(&format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}]{resources} /Contents {} 0 R{page} >>",
+                size[0],
+                size[1],
+                n + 1
+            )),
+        ));
+        objs.push((n + 1, s("", content.as_bytes())));
+    }
+    if !extra.iter().any(|(n, _)| *n == 30) {
+        objs.push((
+            30,
+            s("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b""),
+        ));
+    }
+    objs.extend(extra.iter().cloned());
+    file(&objs, "", false, &[])
+}
+
+/// A page with the secret on one line and another line that must stay, and a blue box.
+fn text_page() -> String {
+    format!(
+        "0 0 1 rg 300 20 60 40 re f BT /F1 18 Tf 40 300 Td ({SECRET}) Tj ET BT /F1 18 Tf 40 100 Td ({KEPT}) Tj ET"
+    )
+}
+
+fn user(page: u32, rect: [f32; 4]) -> Mark {
+    Mark {
+        page,
+        rect,
+        kind: MarkKind::Objects,
+        drawn: false,
+    }
+}
+
+fn drawn(page: u32, rect: [f32; 4]) -> Mark {
+    Mark {
+        page,
+        rect,
+        kind: MarkKind::Objects,
+        drawn: true,
+    }
+}
+
+fn spec(marks: Vec<Mark>) -> PlanSpec {
+    PlanSpec {
+        marks,
+        fill: [0, 0, 0],
+        flatten_refused: false,
+        clear_shared_fields: false,
+    }
+}
+
+fn plan(
+    e: &mut partridge_engine::Engine,
+    doc: u32,
+    spec: PlanSpec,
+) -> Result<RedactPlan, ErrorCode> {
+    match ask(e, RequestBody::Redact(RedactRequest::Plan { doc, spec })) {
+        ResponseBody::Redact(RedactResponse::Planned(p)) => Ok(*p),
+        other => Err(error_code(other)),
+    }
+}
+
+fn apply(e: &mut partridge_engine::Engine, doc: u32, id: u64) -> Result<Applied, ErrorCode> {
+    match ask(
+        e,
+        RequestBody::Redact(RedactRequest::Apply { doc, plan: id }),
+    ) {
+        ResponseBody::Redact(RedactResponse::Applied(a)) => Ok(a),
+        other => Err(error_code(other)),
+    }
+}
+
+/// The self-check of a saved file (read by PDFium, regions and all), in the engine.
+fn check(e: &mut partridge_engine::Engine, bytes: &[u8], spec: &CheckSpec) -> Verdict {
+    let doc = open(e, bytes, None).unwrap();
+    let verdict = match ask(
+        e,
+        RequestBody::Redact(RedactRequest::Check {
+            doc,
+            spec: spec.clone(),
+        }),
+    ) {
+        ResponseBody::Redact(RedactResponse::Checked(v)) => v,
+        other => panic!("{other:?}"),
+    };
+    let _ = ask(e, RequestBody::Close { doc });
+    verdict
+}
+
+fn text_needle(t: &str) -> CheckSpec {
+    CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Text, t)],
+        ..CheckSpec::default()
+    }
+}
+
+/// Plans `marks` on `raw`, applies the plan, saves, and checks the file with the plan's spec and
+/// with `secrets` as needles. Returns the plan and the saved file.
+fn redact(
+    raw: &[u8],
+    marks: impl Fn(&mut partridge_engine::Engine, u32) -> Vec<Mark>,
+    secrets: &[&str],
+) -> (RedactPlan, Vec<u8>) {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, raw, None).unwrap();
+    let marks = marks(e, doc);
+    let p = plan(e, doc, spec(marks)).unwrap();
+    assert_eq!(p.verdict, Verdict::Clean, "{p:?}");
+    assert!(p.applies(), "{:?}", p.refusals);
+    apply(e, doc, p.id).unwrap();
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    assert_eq!(check(e, &out, &p.spec), Verdict::Clean);
+    for s in secrets {
+        assert!(!kit::text_in_file(&out, s), "{s} is still in the file");
+        let spec = CheckSpec {
+            regions: p.spec.regions.clone(),
+            ..text_needle(s)
+        };
+        assert_eq!(check(e, &out, &spec), Verdict::Clean, "{s}");
+    }
+    (p, out)
+}
+
+#[test]
+fn the_run_of_text_a_mark_meets_goes_and_the_rest_of_the_page_stays() {
+    let raw = pdf(&[(&text_page(), "")], [400, 400], "", &[]);
+    let (p, out) = redact(
+        &raw,
+        |e, doc| {
+            let (start, len) = find(e, doc, 0, "Quillfeather");
+            vec![drawn(0, text_box(e, doc, 0, start, len))]
+        },
+        &[SECRET],
+    );
+    // The plan lists exactly the run of text, and its needle is the text under the mark.
+    assert_eq!(p.items.len(), 1, "{:?}", p.items);
+    assert_eq!(p.items[0].kind, ItemKind::Text);
+    assert!(p
+        .spec
+        .needles
+        .iter()
+        .any(|n| n.as_text().is_some_and(|t| t.contains("Quillfeather"))));
+    assert_eq!(p.spec.regions.len(), 1);
+    // What was not marked stays: the other line and the blue box.
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &out, None).unwrap();
+    let (text, _) = page_text(e, doc, 0);
+    assert!(text.contains(KEPT), "{text}");
+    assert!(!text.contains("Zebracorn"), "{text}");
+    let _ = ask(e, RequestBody::Close { doc });
+    // One revision.
+    assert_eq!(out.windows(5).filter(|w| w == b"%%EOF").count(), 1);
+}
+
+#[test]
+fn a_mark_on_a_turned_cropped_or_scaled_page_takes_what_is_drawn_under_it() {
+    for extra in [
+        " /Rotate 90",
+        " /Rotate 180",
+        " /Rotate 270",
+        " /CropBox [20 50 380 390]",
+        " /CropBox [20 50 380 390] /Rotate 90",
+        " /UserUnit 2.5",
+    ] {
+        let raw = pdf(&[(&text_page(), extra)], [400, 400], "", &[]);
+        let (p, out) = redact(
+            &raw,
+            |e, doc| {
+                let (start, len) = find(e, doc, 0, "Zebracorn");
+                vec![drawn(0, text_box(e, doc, 0, start, len))]
+            },
+            &[SECRET],
+        );
+        assert_eq!(p.items.len(), 1, "{extra}: {:?}", p.items);
+        // The region is where the text was, in user space: x from 40, y around 300.
+        let r = p.spec.regions[0].rect;
+        assert!(
+            r[0] > 30.0 && r[0] < 60.0 && r[1] > 280.0 && r[3] < 330.0,
+            "{extra}: {r:?}"
+        );
+        assert!(kit::text_in_file(&out, "Kept"), "{extra}");
+    }
+}
+
+#[test]
+fn annotations_widgets_and_links_under_a_mark_go_with_their_field_and_popup() {
+    let look = s(
+        "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 3 0 R >> >>",
+        b"/Tx BMC BT /F1 10 Tf 2 5 Td (Marmalade Vortex) Tj ET EMC",
+    );
+    let raw = pdf(
+        &[(
+            "BT /F1 18 Tf 40 300 Td (Title) Tj ET",
+            " /Annots [20 0 R 22 0 R 23 0 R 24 0 R 26 0 R]",
+        )],
+        [400, 400],
+        " /AcroForm << /Fields [20 0 R 26 0 R] /DA (/F1 10 Tf 0 g) >>",
+        &[
+            (
+                20,
+                v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /V (Marmalade Vortex) /Rect [40 200 240 220] /P 4 0 R /AP << /N 21 0 R >> >>"),
+            ),
+            (21, look),
+            (
+                22,
+                v("<< /Type /Annot /Subtype /Text /Rect [40 150 60 170] /Contents (Periwinkle Anvil) /Popup 24 0 R >>"),
+            ),
+            (
+                23,
+                v("<< /Type /Annot /Subtype /Link /Rect [40 100 240 120] /A << /S /URI /URI (https://example.org/Gooseberry) >> >>"),
+            ),
+            (
+                24,
+                v("<< /Type /Annot /Subtype /Popup /Rect [200 20 380 80] /Parent 22 0 R >>"),
+            ),
+            (
+                26,
+                v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (other) /V (Stays here) /Rect [40 340 240 360] /P 4 0 R >>"),
+            ),
+        ],
+    );
+    let (p, out) = redact(
+        &raw,
+        |_, _| vec![user(0, [30.0, 95.0, 250.0, 225.0])],
+        &["Marmalade Vortex", "Periwinkle Anvil", "Gooseberry"],
+    );
+    let kinds: Vec<ItemKind> = p.items.iter().map(|i| i.kind).collect();
+    for k in [ItemKind::Widget, ItemKind::Annotation, ItemKind::Link] {
+        assert!(kinds.contains(&k), "{kinds:?}");
+    }
+    // The popup went with its note (it lies outside the mark), the other field stays.
+    assert!(!out.windows(6).any(|w| w == b"/Popup"));
+    assert!(kit::text_in_file(&out, "Stays here"));
+    assert!(kit::text_in_file(&out, "/AcroForm"));
+    // The field that went is not in the list of fields any more.
+    assert!(!kit::text_in_file(&out, "(name)"));
+}
+
+/// A named document of one page: its name, what its catalog adds, and its objects from 20 on.
+type Fixture = (&'static str, &'static str, Vec<(u32, O)>);
+
+/// fta2 and wdg1 of the verifier's rulings: an annotation whose `/AS` names a state its normal
+/// appearance does not have (a viewer draws it from its entries), and ap2 and ap3: a check box with
+/// a state that is not shown now. Under a mark, every one goes whole.
+#[test]
+fn annotations_without_a_shown_appearance_and_with_hidden_states_go_whole() {
+    let empty = || s("/Type /XObject /Subtype /Form /BBox [0 0 50 50]", b"");
+    let secret_look = || {
+        s(
+            "/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Resources << /Font << /F1 3 0 R >> >>",
+            b"BT /F1 8 Tf 2 20 Td (Quokka Sunset) Tj ET",
+        )
+    };
+    let cases: [Fixture; 4] = [
+        (
+            "fta2",
+            "",
+            vec![
+                (20, v("<< /Type /Annot /Subtype /FreeText /Rect [72 200 122 250] /F 4 /Contents (Quokka Sunset) /DA (/Helv 9 Tf 0 g) /AP << /N << /Off 21 0 R >> >> /AS /On >>")),
+                (21, empty()),
+            ],
+        ),
+        (
+            "wdg1",
+            " /AcroForm << /Fields [20 0 R] /DA (/Helv 9 Tf 0 g) >>",
+            vec![
+                (20, v("<< /Type /Annot /Subtype /Widget /FT /Tx /T (n) /V (Quokka Sunset) /Rect [72 200 122 250] /F 4 /DA (/Helv 9 Tf 0 g) /AP << /N << /Off 21 0 R >> >> /AS /On >>")),
+                (21, empty()),
+            ],
+        ),
+        (
+            "ap2",
+            " /AcroForm << /Fields [20 0 R] >>",
+            vec![
+                (20, v("<< /Type /Annot /Subtype /Widget /FT /Btn /T (c) /Rect [72 200 122 250] /F 4 /AS /Off /AP << /N << /On 22 0 R /Off 21 0 R >> >> >>")),
+                (21, empty()),
+                (22, secret_look()),
+            ],
+        ),
+        (
+            "ap3",
+            " /AcroForm << /Fields [20 0 R] >>",
+            vec![
+                (20, v("<< /Type /Annot /Subtype /Widget /FT /Btn /T (c) /Rect [72 200 122 250] /F 4 /AS /Off /AP << /N 21 0 R /D << /On 22 0 R /Off 21 0 R >> >> >>")),
+                (21, empty()),
+                (22, secret_look()),
+            ],
+        ),
+    ];
+    for (name, catalog, extra) in cases {
+        let raw = pdf(
+            &[("BT /F1 18 Tf 40 300 Td (Title) Tj ET", " /Annots [20 0 R]")],
+            [400, 400],
+            catalog,
+            &extra,
+        );
+        assert!(kit::text_in_file(&raw, "Quokka Sunset"), "{name}");
+        let (p, out) = redact(
+            &raw,
+            |_, _| vec![user(0, [70.0, 190.0, 130.0, 260.0])],
+            &["Quokka Sunset"],
+        );
+        assert_eq!(p.items.len(), 1, "{name}: {:?}", p.items);
+        assert!(
+            !kit::text_in_file(&out, "/Annots [") || !kit::text_in_file(&out, "Quokka"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_field_with_a_widget_elsewhere_is_refused_or_emptied_everywhere() {
+    let raw = pdf(
+        &[
+            ("BT /F1 18 Tf 40 300 Td (One) Tj ET", " /Annots [21 0 R]"),
+            ("BT /F1 18 Tf 40 300 Td (Two) Tj ET", " /Annots [22 0 R]"),
+        ],
+        [400, 400],
+        " /AcroForm << /Fields [20 0 R] /DA (/F1 10 Tf 0 g) >>",
+        &[
+            (20, v("<< /FT /Tx /T (shared) /V (Lemon Harbour) /Kids [21 0 R 22 0 R] >>")),
+            (21, v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [40 200 240 220] /P 4 0 R >>")),
+            (22, v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [40 200 240 220] /P 6 0 R >>")),
+        ],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let marks = vec![user(0, [30.0, 190.0, 250.0, 230.0])];
+    let refused = plan(e, doc, spec(marks.clone())).unwrap();
+    assert!(!refused.applies());
+    assert_eq!(refused.refusals[0].why, Refusal::SharedField);
+    assert_eq!(apply(e, doc, refused.id), Err(ErrorCode::RedactStale));
+    // Making the page flat is no answer to a shared field.
+    let flat = plan(
+        e,
+        doc,
+        PlanSpec {
+            flatten_refused: true,
+            ..spec(marks.clone())
+        },
+    )
+    .unwrap();
+    assert_eq!(flat.refusals[0].why, Refusal::SharedField);
+    let cleared = plan(
+        e,
+        doc,
+        PlanSpec {
+            clear_shared_fields: true,
+            ..spec(marks)
+        },
+    )
+    .unwrap();
+    assert!(cleared.applies(), "{cleared:?}");
+    apply(e, doc, cleared.id).unwrap();
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    assert!(!kit::text_in_file(&out, "Lemon Harbour"));
+    assert_eq!(check(e, &out, &cleared.spec), Verdict::Clean);
+    // The other widget stays, without the value.
+    assert!(kit::text_in_file(&out, "(shared)"));
+}
+
+#[test]
+fn an_old_revision_that_held_the_text_is_not_in_the_file() {
+    let first = s(
+        "",
+        format!("BT /F1 18 Tf 40 300 Td ({SECRET}) Tj ET").as_bytes(),
+    );
+    let objs = vec![
+        (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+        (2, v("<< /Type /Pages /Kids [4 0 R] /Count 1 >>")),
+        (3, v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")),
+        (4, v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>")),
+        (5, first),
+    ];
+    let update = vec![(
+        5,
+        s(
+            "",
+            format!(
+                "BT /F1 18 Tf 40 300 Td ({SECRET}) Tj ET BT /F1 18 Tf 40 100 Td ({KEPT}) Tj ET"
+            )
+            .as_bytes(),
+        ),
+    )];
+    let raw = file(&objs, "", false, &update);
+    assert_eq!(raw.windows(5).filter(|w| w == b"%%EOF").count(), 2);
+    let (_, out) = redact(
+        &raw,
+        |_, _| vec![user(0, [30.0, 290.0, 300.0, 325.0])],
+        &[SECRET],
+    );
+    assert_eq!(out.windows(5).filter(|w| w == b"%%EOF").count(), 1);
+    assert!(kit::text_in_file(&out, "Kept"));
+}
+
+#[test]
+fn white_text_and_invisible_text_over_a_scan_go_with_the_scan() {
+    // A grey "scan" over the whole page, a word in invisible text (mode 3) over it, a white word.
+    let image = s(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &[200, 200, 200, 200],
+    );
+    let content = format!(
+        "q 400 0 0 400 0 0 cm /Im1 Do Q BT 3 Tr /F1 18 Tf 40 300 Td ({SECRET}) Tj ET BT 1 1 1 rg /F1 18 Tf 40 200 Td (Whitewash Pelican) Tj ET"
+    );
+    let objs = vec![
+        (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+        (2, v("<< /Type /Pages /Kids [4 0 R] /Count 1 >>")),
+        (3, v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")),
+        (4, v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 5 0 R >>")),
+        (5, s("", content.as_bytes())),
+        (6, image),
+    ];
+    let raw = file(&objs, "", false, &[]);
+    let (p, _) = redact(
+        &raw,
+        |_, _| vec![user(0, [30.0, 190.0, 320.0, 325.0])],
+        &[SECRET, "Whitewash Pelican"],
+    );
+    // The scan goes whole with the words (the plan shows it), and its hash is a needle.
+    let kinds: Vec<ItemKind> = p.items.iter().map(|i| i.kind).collect();
+    assert!(kinds.contains(&ItemKind::Image), "{kinds:?}");
+    assert_eq!(kinds.iter().filter(|k| **k == ItemKind::Text).count(), 2);
+    assert!(p
+        .spec
+        .needles
+        .iter()
+        .any(|n| n.kind == NeedleKind::ImageSha256));
+}
+
+#[test]
+fn a_form_drawn_on_three_pages_is_named_and_goes_where_it_is_marked() {
+    let form = s(
+        "/Type /XObject /Subtype /Form /BBox [0 0 300 30] /Resources << /Font << /F1 3 0 R >> >>",
+        format!("BT /F1 12 Tf 0 10 Td ({SECRET}) Tj ET").as_bytes(),
+    );
+    let page = "q 1 0 0 1 40 300 cm /Fm1 Do Q BT /F1 12 Tf 40 100 Td (Kept line of text) Tj ET";
+    let raw = pdf(
+        &[(page, ""), (page, ""), (page, "")],
+        [400, 400],
+        "",
+        &[(30, form)],
+    );
+    let region = [35.0, 295.0, 300.0, 330.0];
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    // Marked on the first page only: the placement there goes, the plan names the other pages.
+    let one = plan(e, doc, spec(vec![user(0, region)])).unwrap();
+    assert_eq!(one.items.len(), 1);
+    assert_eq!(one.items[0].kind, ItemKind::Form);
+    assert_eq!(one.also_on, vec![1, 2]);
+    assert!(one.applies());
+    // Marked on all three: nothing of it is left, and no page is named.
+    let all = plan(
+        e,
+        doc,
+        spec(vec![user(0, region), user(1, region), user(2, region)]),
+    )
+    .unwrap();
+    assert!(all.also_on.is_empty(), "{:?}", all.also_on);
+    assert!(all.applies());
+    apply(e, doc, all.id).unwrap();
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    assert!(!kit::text_in_file(&out, SECRET));
+    assert_eq!(check(e, &out, &all.spec), Verdict::Clean);
+    assert_eq!(scan(&out, &text_needle(SECRET)), Verdict::Clean);
+}
+
+#[test]
+fn a_plan_is_applied_once_and_never_after_a_change() {
+    let raw = pdf(
+        &[(&text_page(), ""), (&text_page(), "")],
+        [400, 400],
+        "",
+        &[],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let marks = vec![user(0, [30.0, 290.0, 300.0, 325.0])];
+    let first = plan(e, doc, spec(marks.clone())).unwrap();
+    let second = plan(e, doc, spec(marks.clone())).unwrap();
+    // Only the last plan applies.
+    assert_eq!(apply(e, doc, first.id), Err(ErrorCode::RedactStale));
+    let third = plan(e, doc, spec(marks.clone())).unwrap();
+    assert_ne!(second.id, third.id);
+    // A change in between (a page turned) makes it stale.
+    if let ResponseBody::Error { code, message } = ask(
+        e,
+        RequestBody::Pages(PagesRequest::Rotate {
+            doc,
+            pages: vec![1],
+            turns: 1,
+        }),
+    ) {
+        panic!("{code:?} {message}");
+    }
+    assert_eq!(apply(e, doc, third.id), Err(ErrorCode::RedactStale));
+    let fourth = plan(e, doc, spec(marks)).unwrap();
+    apply(e, doc, fourth.id).unwrap();
+    assert_eq!(apply(e, doc, fourth.id), Err(ErrorCode::RedactStale));
+    assert!(!page_text(e, doc, 0).0.contains("Zebracorn"));
+    let _ = ask(e, RequestBody::Close { doc });
+}
+
+#[test]
+fn a_page_that_draws_in_a_hidden_layer_is_refused_or_made_flat() {
+    let content = format!(
+        "/OC /L1 BDC BT /F1 18 Tf 40 200 Td (Hidden Marzipan) Tj ET EMC BT /F1 18 Tf 40 300 Td ({SECRET}) Tj ET"
+    );
+    let raw = pdf(
+        &[(
+            &content,
+            " /Resources << /Font << /F1 3 0 R >> /Properties << /L1 20 0 R >> >>",
+        )],
+        [400, 400],
+        " /OCProperties << /OCGs [20 0 R] /D << /OFF [20 0 R] >> >>",
+        &[(20, v("<< /Type /OCG /Name (Layer) >>"))],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let marks = vec![user(0, [30.0, 290.0, 300.0, 325.0])];
+    let refused = plan(e, doc, spec(marks.clone())).unwrap();
+    assert_eq!(refused.refusals[0].why, Refusal::HiddenLayer);
+    assert!(!refused.applies());
+    let flat = plan(
+        e,
+        doc,
+        PlanSpec {
+            flatten_refused: true,
+            ..spec(marks)
+        },
+    )
+    .unwrap();
+    assert_eq!(flat.flattened, vec![0]);
+    assert!(flat.applies(), "{flat:?}");
+    let applied = apply(e, doc, flat.id).unwrap();
+    assert_eq!(applied.flattened, 1);
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    for t in [SECRET, "Hidden Marzipan"] {
+        assert!(!kit::text_in_file(&out, t), "{t}");
+    }
+    assert_eq!(check(e, &out, &flat.spec), Verdict::Clean);
+}
+
+#[test]
+fn a_page_with_too_many_annotations_or_a_pattern_that_draws_an_image_is_refused() {
+    let annots: Vec<(u32, O)> = (0..=MAX_REDACT_ANNOTS as u32)
+        .map(|i| {
+            (
+                100 + i,
+                v("<< /Type /Annot /Subtype /Square /Rect [10 10 20 20] >>"),
+            )
+        })
+        .collect();
+    let list: Vec<String> = annots.iter().map(|(n, _)| format!("{n} 0 R")).collect();
+    let many = pdf(
+        &[(&text_page(), &format!(" /Annots [{}]", list.join(" ")))],
+        [400, 400],
+        "",
+        &annots,
+    );
+    let image = s(
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &[0],
+    );
+    let pattern = s(
+        "/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << /XObject << /Im 21 0 R >> >>",
+        b"q 10 0 0 10 0 0 cm /Im Do Q",
+    );
+    let tiled = pdf(
+        &[(
+            &format!("/Pattern cs /P1 scn 30 280 300 50 re f {}", text_page()),
+            " /Resources << /Font << /F1 3 0 R >> /Pattern << /P1 20 0 R >> >>",
+        )],
+        [400, 400],
+        "",
+        &[(20, pattern), (21, image)],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for (raw, why) in [
+        (many, Refusal::TooManyAnnotations),
+        (tiled, Refusal::PatternImage),
+    ] {
+        let doc = open(e, &raw, None).unwrap();
+        let p = plan(e, doc, spec(vec![user(0, [30.0, 290.0, 300.0, 325.0])])).unwrap();
+        assert_eq!(p.refusals.first().map(|r| r.why), Some(why));
+        assert!(!p.applies());
+        let _ = ask(e, RequestBody::Close { doc });
+    }
+}
+
+#[test]
+fn a_reference_to_no_object_that_a_new_object_would_take_fails_closed() {
+    // Objects 1 to 31; the page names 32, which does not exist: the new content PDFium writes for
+    // the page would be object 32.
+    let raw = pdf(
+        &[(&text_page(), " /Thumb 32 0 R")],
+        [400, 400],
+        "",
+        &[(31, v("<< >>"))],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let got = plan(e, doc, spec(vec![user(0, [30.0, 290.0, 300.0, 325.0])]));
+    // Either the new object took the number and the plan refuses, or it did not and the plan is
+    // clean: never a plan whose result gives the reference a meaning.
+    match got {
+        Err(code) => assert_eq!(code, ErrorCode::RedactRefused),
+        Ok(p) => assert_eq!(p.verdict, Verdict::Clean),
+    }
+    let _ = ask(e, RequestBody::Close { doc });
+}
+
+#[test]
+fn marks_that_are_not_boxes_or_on_no_page_are_refused() {
+    let raw = pdf(&[(&text_page(), "")], [400, 400], "", &[]);
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    assert_eq!(
+        plan(e, doc, spec(vec![user(3, [0.0, 0.0, 10.0, 10.0])])),
+        Err(ErrorCode::PageOutOfRange)
+    );
+    assert_eq!(
+        plan(e, doc, spec(vec![user(0, [10.0, 0.0, 0.0, 10.0])])),
+        Err(ErrorCode::InvalidRequest)
+    );
+    assert_eq!(apply(e, doc, 12345), Err(ErrorCode::RedactStale));
+    let _ = ask(e, RequestBody::Close { doc });
+}

@@ -497,8 +497,14 @@ pub struct Scrubber<'g> {
     /// and of the annotations that stay name; the default resources of the form (`/DR`) keep only
     /// those.
     form_use: super::usage::Use,
-    /// Annotations of pages that stay that go with the flat pages (they draw what those drew).
+    /// Annotations of pages that stay that go with the flat pages (they draw what those drew), or,
+    /// without flat pages, the annotations a redaction takes out (see [`Scrubber::also_drop`]).
     also: Vec<u32>,
+    /// A redaction: every owner of resources keeps only what its own content uses of them, also
+    /// without flat pages (the objects a redaction took off a page leave their resources behind).
+    pub prune: bool,
+    /// A redaction: the fields (and their widgets) whose value is emptied everywhere, by object.
+    clear: HashSet<u32>,
     /// What went with the flat pages: links, other annotations, and widgets.
     pub flat_links: u32,
     pub flat_annots: u32,
@@ -541,6 +547,8 @@ impl<'g> Scrubber<'g> {
             glyph_use: HashMap::new(),
             form_use: super::usage::Use::default(),
             also: Vec::new(),
+            prune: false,
+            clear: HashSet::new(),
             flat_links: 0,
             flat_annots: 0,
             flat_widgets: 0,
@@ -556,9 +564,26 @@ impl<'g> Scrubber<'g> {
     }
 
     /// Annotations (objects) of pages that stay that go with the flat pages: they draw what the
-    /// flat pages drew. Set before [`Scrubber::run`].
+    /// flat pages drew. Without flat pages: the annotations a redaction takes out (each with the
+    /// nodes of the form above it that are left with no widget). Set before [`Scrubber::run`].
     pub fn also_drop(&mut self, annotations: &[u32]) {
         self.also = annotations.to_vec();
+    }
+
+    /// The fields (and widgets) whose value a redaction empties everywhere: their `/V`, `/DV`,
+    /// `/RV` and `/I`, and the appearances of their widgets, go. Set before [`Scrubber::run`].
+    pub fn clear_values(&mut self, objects: &[u32]) {
+        self.clear = objects.iter().copied().collect();
+    }
+
+    /// Whether resources are cut to what content uses: with pages made flat, or for a redaction.
+    fn cuts(&self) -> bool {
+        !self.flats.is_empty() || self.prune
+    }
+
+    /// Whether the value of this field or widget is emptied by a redaction.
+    fn clears(&self, owner: Option<u32>) -> bool {
+        owner.is_some_and(|n| self.clear.contains(&n))
     }
 
     /// Whether the scrub takes out `place`; the dictionary being written counts once for it.
@@ -662,6 +687,14 @@ impl<'g> Scrubber<'g> {
         }
         if !self.flats.is_empty() {
             self.flat_drops(&pages)?;
+        } else if !self.also.is_empty() {
+            let gone: BTreeSet<u32> = self
+                .also
+                .iter()
+                .copied()
+                .filter(|n| g.objs.contains_key(n))
+                .collect();
+            self.drop_annotations(gone);
         }
         // What goes as a whole, first, so that the lists that name it can leave it out.
         let mut gone_as: HashMap<u32, ScrubSet> = HashMap::new();
@@ -782,6 +815,14 @@ impl<'g> Scrubber<'g> {
         // And the annotations of pages that stay that draw what the flat pages drew, when they
         // are to go with them (see `super::apply_flat_with`).
         gone.extend(self.also.iter().copied().filter(|n| g.objs.contains_key(n)));
+        self.drop_annotations(gone);
+        Ok(())
+    }
+
+    /// Takes the annotations `gone` out (counted by kind), and every node of the form above them
+    /// that has widgets below it and is left with none.
+    fn drop_annotations(&mut self, gone: BTreeSet<u32>) {
+        let g = self.g;
         for &n in &gone {
             let d = &g.objs[&n].value;
             match classify::annotation_subtype(d) {
@@ -820,7 +861,6 @@ impl<'g> Scrubber<'g> {
                 self.dropped.insert(n);
             }
         }
-        Ok(())
     }
 
     fn tx(&mut self, v: &Obj, owner: Option<u32>, depth: usize) -> Result<Obj, ScrubError> {
@@ -1186,9 +1226,15 @@ impl<'g> Scrubber<'g> {
                 }
                 "RC" => self.takes(ScrubSet::RICH_TEXT),
                 "RV" if field => {
-                    self.takes(ScrubSet::RICH_TEXT) | self.takes(ScrubSet::FIELD_VALUES)
+                    self.takes(ScrubSet::RICH_TEXT)
+                        | self.takes(ScrubSet::FIELD_VALUES)
+                        | self.clears(owner)
                 }
-                "V" | "DV" | "I" if field => self.takes(ScrubSet::FIELD_VALUES),
+                "V" | "DV" | "I" if field => {
+                    self.takes(ScrubSet::FIELD_VALUES) | self.clears(owner)
+                }
+                // A widget of a field whose value a redaction empties: its look showed the value.
+                "AP" if widget && self.clears(owner) => true,
                 // The information of an article thread (its title, author, dates, producer): the
                 // document's properties for that thread.
                 "I" if thread && g.resolve(v).is_dict() => self.takes(ScrubSet::INFO),
@@ -1293,7 +1339,7 @@ impl<'g> Scrubber<'g> {
                 "Contents" if page => self.page_contents(v)?,
                 // With pages made flat, every owner of resources keeps only what its own content
                 // uses of them (see `cut_resources`).
-                "Resources" if !self.flats.is_empty() => {
+                "Resources" if self.cuts() => {
                     let cut = self.cut_resources(owner, whole, v)?;
                     self.tx(&cut, None, depth + 1)?
                 }

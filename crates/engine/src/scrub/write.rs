@@ -141,7 +141,7 @@ pub fn write(
     // An owner of resources whose content could not be read for sure (pages were made flat, and
     // what it uses of its resources is not known): its resources may hold what only a flat page
     // drew, so the file is not written.
-    if s.unknown_use.iter().any(|n| w.map.contains_key(n)) {
+    if !s.flats.is_empty() && s.unknown_use.iter().any(|n| w.map.contains_key(n)) {
         return Err(ScrubError::Unreadable(
             "content whose use of its resources cannot be read",
         ));

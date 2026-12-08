@@ -28,6 +28,7 @@
 //! `BDC` (but those of optional content), `EMC`, `MP` or `DP` with their properties.
 
 mod content;
+pub mod facts;
 mod gate;
 mod keys;
 mod read;
@@ -252,7 +253,7 @@ pub fn apply_flat(
     pages: Option<usize>,
     progress: &mut dyn FnMut(u32),
 ) -> Result<(Vec<u8>, ScrubReport, FlatDrops), ScrubError> {
-    flat_inner(bytes, set, flats, pages, false, progress, None)
+    flat_inner(bytes, set, flats, pages, false, progress, None, None)
 }
 
 /// [`apply_flat`]. Anything the flat pages drew (but fonts that are not Type 3) that is still to be
@@ -268,7 +269,41 @@ pub fn apply_flat_with(
     drop_shared: bool,
     progress: &mut dyn FnMut(u32),
 ) -> Result<(Vec<u8>, ScrubReport, FlatDrops), ScrubError> {
-    flat_inner(bytes, set, flats, pages, drop_shared, progress, None)
+    flat_inner(bytes, set, flats, pages, drop_shared, progress, None, None)
+}
+
+/// What a redaction of whole objects asks of the scrub's rewrite besides the places of its set:
+/// the annotations it takes out (with the nodes of the form left with no widget), and the fields
+/// and widgets whose value it empties everywhere (by object, in the bytes given). Every owner of
+/// resources keeps only what its content uses of them, so that what a removed object drew (an
+/// image, a form, a font) goes from the file with it.
+#[derive(Debug, Default, Clone)]
+pub struct Redaction {
+    pub drop: Vec<u32>,
+    pub clear: Vec<u32>,
+}
+
+/// [`apply_flat_with`] for a redaction (see [`Redaction`]): the pages of `flats` are written as
+/// images, the annotations of `redaction` go, the values it names are emptied, and resources are
+/// cut to their use on every page.
+pub fn apply_redaction(
+    bytes: &[u8],
+    set: ScrubSet,
+    flats: &[FlatPage],
+    pages: Option<usize>,
+    redaction: &Redaction,
+    progress: &mut dyn FnMut(u32),
+) -> Result<(Vec<u8>, ScrubReport, FlatDrops), ScrubError> {
+    flat_inner(
+        bytes,
+        set,
+        flats,
+        pages,
+        false,
+        progress,
+        None,
+        Some(redaction),
+    )
 }
 
 /// What the last check of [`apply_flat`] finds, without refusing: the objects of the input that
@@ -290,10 +325,12 @@ pub fn flat_leftovers(
         false,
         &mut |_| {},
         Some(&mut found),
+        None,
     )?;
     Ok(found)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flat_inner(
     bytes: &[u8],
     set: ScrubSet,
@@ -302,6 +339,7 @@ fn flat_inner(
     drop_shared: bool,
     progress: &mut dyn FnMut(u32),
     leftovers_found: Option<&mut Vec<u32>>,
+    redaction: Option<&Redaction>,
 ) -> Result<(Vec<u8>, ScrubReport, FlatDrops), ScrubError> {
     let set = set.union(ScrubSet::REQUIRED);
     let src = read::read(bytes)?;
@@ -325,8 +363,20 @@ fn flat_inner(
         }
         progress(i as u32 + 1);
     }
+    let redact = |s: &mut keys::Scrubber<'_>, more: &[u32]| {
+        if let Some(r) = redaction {
+            s.prune = true;
+            let mut drop = r.drop.clone();
+            drop.extend_from_slice(more);
+            s.also_drop(&drop);
+            s.clear_values(&r.clear);
+        } else if !more.is_empty() {
+            s.also_drop(more);
+        }
+    };
     let mut s = keys::Scrubber::with_flats(&g, set, flats);
-    if !flats.is_empty() {
+    redact(&mut s, &[]);
+    if !flats.is_empty() || redaction.is_some() {
         s.read_usage(&src);
     }
     s.run()?;
@@ -337,7 +387,7 @@ fn flat_inner(
         if drop_shared && !shared.document && !shared.annotations.is_empty() {
             // The annotations that hold it go with the flat pages: the scrub again, without them.
             s = keys::Scrubber::with_flats(&g, set, flats);
-            s.also_drop(&shared.annotations);
+            redact(&mut s, &shared.annotations);
             s.read_usage(&src);
             s.run()?;
             shared = gate::shared(&src, &g, &s, write::info_object(&g, &s, set));
