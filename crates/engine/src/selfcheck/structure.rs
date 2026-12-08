@@ -1363,9 +1363,17 @@ impl Reader<'_> {
         self.search_bytes(bytes, place);
         for text in text_forms(bytes) {
             self.search_text(&text, place);
-            if text.contains('%') {
-                let undone = percent_decode(&text);
-                self.search_text(&undone, place);
+            // An address: its escapes undone (`+` as a space), and again for escapes of escapes.
+            if text.contains(['%', '+']) {
+                let mut undone = text.clone();
+                for _ in 0..MAX_PERCENT_ROUNDS {
+                    let next = percent_decode(&undone);
+                    if next == undone {
+                        break;
+                    }
+                    self.search_text(&next, place);
+                    undone = next;
+                }
             }
         }
     }
@@ -1753,8 +1761,16 @@ pub(crate) fn text_forms(bytes: &[u8]) -> Vec<String> {
     if let Ok(t) = std::str::from_utf8(bytes) {
         out.push(t.to_owned());
     }
+    // Latin-1, as some readers take a string without a byte order mark: its C1 controls are
+    // invisible characters (folded out), where PDFDocEncoding draws them as marks.
+    if bytes.iter().any(|b| (0x80..0xA0).contains(b)) {
+        out.push(bytes.iter().map(|b| char::from(*b)).collect());
+    }
     out
 }
+
+/// How many times the escapes of an address are undone (an escape of an escape of an escape).
+const MAX_PERCENT_ROUNDS: usize = 4;
 
 fn without_language(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -1811,6 +1827,8 @@ mod tests {
         assert!(text_forms(&tagged).contains(&"Ol".to_string()));
         assert!(text_forms(b"\x80 x").contains(&"\u{2022} x".to_string()));
         assert_eq!(percent_decode("Ola%20Nord+mann%zz"), "Ola Nord mann%zz");
+        assert!(text_forms(b"Nord\x81mann").contains(&"Nord\u{81}mann".to_string()));
+        assert_eq!(text_forms(b"plain").len(), 2);
         assert_eq!(strip_markup("O&#108;a &amp; &#x4E;ord", ""), "Ola & Nord");
         // A character of several bytes after an `&` (found by the corpus: PDFium's XMP without its
         // filter, read as text) is no place to cut the text.

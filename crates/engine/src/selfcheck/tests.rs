@@ -328,6 +328,27 @@ fn addresses_are_searched_with_their_escapes_undone() {
         "",
     );
     only(scan(&file, &text_spec()), Place::String);
+    // A `+` for the space with no escape beside it, and an escape of an escape of an escape (both
+    // found by the verifier's review files as engine input, K2).
+    for uri in ["?q=Ola+Nordmann", "?n=Ola%252520Nordmann"] {
+        let file = page_with(
+            plain_page(),
+            &[format!("<< /S /URI /URI (https://example.invalid/{uri}) >>").into_bytes()],
+            "",
+        );
+        only(scan(&file, &text_spec()), Place::String);
+    }
+}
+
+#[test]
+fn strings_are_searched_as_latin_1_too() {
+    // Byte 0x81 is a mark in PDFDocEncoding and an invisible control in Latin-1 (K2).
+    let file = page_with(
+        plain_page(),
+        &[b"<< /Title (Ola Nord\x81mann) >>".to_vec()],
+        "",
+    );
+    only(scan(&file, &text_spec()), Place::String);
 }
 
 #[test]
