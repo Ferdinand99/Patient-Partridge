@@ -243,17 +243,33 @@ text). A filled black box covers each region. **Redact all** in the search bar m
 **Preview** shows, before anything changes, what goes beyond the marks (outlined on the pages), and
 what cannot be done:
 
-- A page that draws in a hidden layer, fills shapes with a pattern that draws an image, has more
-  than 500 annotations, holds something whose place cannot be read, or that would look different
-  outside the marks once the objects are taken out (PDFium cannot write some content back as it
-  was) is refused. Ticking **Turn pages that cannot be redacted into images** makes those pages
-  flat instead, with the regions burned into the image.
+- A page that draws in a hidden layer (a layer that is off when the document opens, also through
+  a membership dictionary with a policy or a visibility expression; one that cannot be evaluated
+  counts as hidden), fills shapes with a pattern that draws an image, has more than 500
+  annotations or more than 40,000 characters, holds something whose place cannot be read, would
+  look different outside the marks once the objects are taken out (PDFium cannot write some
+  content back as it was), or still shows something inside a mark once everything the mark meets
+  is gone (an object whose bounds do not hold what it draws, such as a Type 3 glyph that paints
+  outside the box it declares: a box would only cover it) is refused. Ticking **Turn pages that
+  cannot be redacted into images** makes those pages flat instead, with the regions burned into
+  the image.
 - A marked form field that is also shown elsewhere (another widget of the same field) is refused.
   Ticking **Empty shared form fields everywhere** empties its value and the looks of its other
   widgets.
 - When the same content is still shown elsewhere (a logo or a form object drawn on other pages, the
-  same text elsewhere), the preview names those pages: only the marked places go, so mark it there
-  too if it must go everywhere.
+  same text elsewhere), the preview names those pages: only the marked places go. **Mark the same
+  on page N** marks those places in one click. Only what a reader sees counts: the same words as a
+  whole (not inside a longer word), drawn, visible (not invisible text, white on white, clipped
+  away, in a layer that is off or off the page). A copy nobody can see is no reason to stop looking
+  for the text, so the check then finds it and the plan does not apply. Text that is still shown
+  elsewhere is still looked for everywhere outside the content of the pages (the document's data
+  and metadata, bookmarks, comments, form fields, names, tags and attached files).
+- A comment's replies and review states go with it.
+- A document that holds redaction marks of another program that were never applied (`/Redact`
+  annotations, which only mark what is to go: what lies under them is still in the file) is
+  refused until a choice is made: **Apply them as marks** (each marked box is redacted with the
+  plan, and the marks go) or **Remove them** (the marks go, what lay under them stays). They are
+  never applied without that choice.
 - When the tags of the document (its structure tree, which screen readers use) hold what goes (a
   text of the tree names it, or the element of something that goes has an alternative, actual or
   expansion text that says what it is), the whole tree goes with it, with `/MarkInfo` and the marks
@@ -272,7 +288,9 @@ are cut to what its content still uses (so an image or a font only a removed obj
 the file), and the places every scrub takes out go too. A reference that named no object in the
 document must still name none: if a new object would take its number, nothing is redacted. The
 result is checked by the self-check with what was under the regions (the text, the hashes of the
-images, what the comments said, the values of the fields), the regions and the scrub, and only a
+images, what the comments said, the values of the fields; a long text is looked for in overlapping
+pieces), the regions (also drawn without the box, so that something the box only covers is
+found) and the scrub, and only a
 clean result can be applied. Every later save of the document is checked the same way.
 
 Encrypted documents cannot be redacted; make a flat copy instead (see "Making pages flat").
