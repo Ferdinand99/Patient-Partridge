@@ -1140,14 +1140,10 @@ impl Reader<'_> {
                 return;
             }
         };
-        // The metadata and the attached files are places of the document, not of its pages (and so
-        // is everything inside an attached file).
+        // An attached file is a place of the document, not of its pages (and so is everything
+        // inside it); the metadata is, by its text (see `xml`).
         let outer = self.report.document_stream;
-        self.report.document_stream = outer
-            || dict.is_name(b"Type", b"Metadata")
-            || dict.is_name(b"Type", b"EmbeddedFile")
-            || dict.is_name(b"Subtype", b"XML")
-            || matches!(&decoded, Decoded::Data(d) if looks_like_xml(d));
+        self.report.document_stream = outer || dict.is_name(b"Type", b"EmbeddedFile");
         self.object_data(dict, stored, decoded, image, s, depth);
         self.report.document_stream = outer;
     }
@@ -1529,7 +1525,12 @@ impl Reader<'_> {
             _ => String::from_utf8_lossy(data).into_owned(),
         };
         self.search_text(&text, Place::Stream);
+        // The text of the markup (its values) is a place of the document outside its pages; its
+        // tags are syntax.
+        let outer = self.report.document_stream;
+        self.report.document_stream = true;
         self.search_text(&strip_markup(&text, ""), Place::Stream);
+        self.report.document_stream = outer;
     }
 
     /// A content stream (or any other data that is not an image or XML): the strings it shows,

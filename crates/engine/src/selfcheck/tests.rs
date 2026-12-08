@@ -1400,4 +1400,31 @@ fn text_shown_elsewhere_is_found_only_outside_the_content_of_the_pages() {
     for (i, file) in cases.iter().enumerate() {
         assert!(matches!(scan(file, &spec), Verdict::Found(_)), "case {i}");
     }
+    // The syntax of PDF and of XML is no text: a word that is a key or a name (`/Type /Page`) or
+    // the name of an XML element.
+    let page = CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Elsewhere, "Page")],
+        ..CheckSpec::default()
+    };
+    let xmp = "<?xpacket begin=''?><x:xmpmeta xmlns:x='adobe:ns:meta/'><xmpMM:DocumentID>uuid:1</xmpMM:DocumentID></x:xmpmeta><?xpacket end='w'?>";
+    let syntax = page_with(
+        stream("", b"BT ET"),
+        &[
+            stream("/Type /Metadata /Subtype /XML", xmp.as_bytes()),
+            b"<< /Page /Page /PageMode /UseNone >>".to_vec(),
+        ],
+        " /Info 6 0 R",
+    );
+    assert_eq!(scan(&syntax, &page), Verdict::Clean);
+    let document = CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Elsewhere, "Document")],
+        ..CheckSpec::default()
+    };
+    assert_eq!(scan(&syntax, &document), Verdict::Clean);
+    // The same needles as text of the page's content would be found as usual.
+    let text_needle = CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Text, "Page")],
+        ..CheckSpec::default()
+    };
+    assert!(matches!(scan(&syntax, &text_needle), Verdict::Found(_)));
 }
