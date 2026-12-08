@@ -191,7 +191,7 @@ impl State {
         };
         let mut out = Vec::new();
         while (out.len() as u32) < size {
-            let len = MAX_SAVE_CHUNK.min(size - out.len() as u32);
+            let len = (MAX_SAVE_CHUNK as u32).min(size - out.len() as u32);
             match self.ask(RequestBody::SaveChunk {
                 doc,
                 offset: out.len() as u32,

@@ -27,6 +27,7 @@ import { FormLayer, type FormEdit, type FormsApi } from "./forms";
 import { AnnotationLayer, type AnnotLayerEvents } from "./annotlayer";
 import type { DesignLayer, DesignTool } from "./designlayer";
 import type { EditLayer } from "./editlayer";
+import type { RedactLayer } from "./redactlayer";
 import { PageOverlays, type CopyResult, type OverlayApi, type OverlayLimits, type PageLinkInfo } from "./overlays";
 import { RenderScheduler, type RenderJob } from "./scheduler";
 import type { SearchMatch } from "./search";
@@ -145,8 +146,31 @@ export class DocumentView {
   private designMaker: ((pages: PageSizePt[]) => DesignLayer) | null = null;
   /** What the designer has not sent yet, and how to send it (see `setDesign`). */
   private designHooks: DesignHooks | null = null;
+  /**
+   * Turns the marking of regions to redact on or off. `make` builds its layer for a list of pages,
+   * and is called again when the pages change (the new layer takes over the marks of the old one).
+   */
+  setRedacting(make: ((pages: PageSizePt[]) => RedactLayer) | null): void {
+    if (this.destroyed) return;
+    this.redact?.destroy();
+    this.redactMaker = make;
+    this.redact = make ? make(this.info.pages) : null;
+    this.element.classList.toggle("viewer-redacting", make !== null);
+    if (this.redact) {
+      this.redact.setHeld(this.editsHeld);
+      for (const [index, m] of this.mounted) this.redact.mount(index, m.el);
+    }
+  }
+
+  /** The layer of redaction, while it is on. */
+  get redactLayer(): RedactLayer | null {
+    return this.redact;
+  }
+
   /** The layer of the picture tools, while they are on. */
   private edit: EditLayer | null = null;
+  private redact: RedactLayer | null = null;
+  private redactMaker: ((pages: PageSizePt[]) => RedactLayer) | null = null;
   /** Makes the layer of the picture tools for a list of pages; asked again when the pages change. */
   private editMaker: ((pages: PageSizePt[]) => EditLayer) | null = null;
   /** How many times the picture of a page was asked to be drawn afresh (see `invalidatePage`). */
@@ -257,6 +281,7 @@ export class DocumentView {
     this.annots.setHeld(held);
     this.design?.setHeld(held);
     this.edit?.setHeld(held);
+    this.redact?.setHeld(held);
   }
 
   /**
@@ -383,6 +408,11 @@ export class DocumentView {
     this.edit = this.editMaker ? this.editMaker(pages) : null;
     if (replacedEdit && this.edit) this.edit.inherit(replacedEdit);
     this.edit?.setHeld(this.editsHeld);
+    const replacedRedact = this.redact;
+    replacedRedact?.destroy();
+    this.redact = this.redactMaker ? this.redactMaker(pages) : null;
+    if (replacedRedact && this.redact) this.redact.inherit(replacedRedact);
+    this.redact?.setHeld(this.editsHeld);
     this.design?.setHeld(this.editsHeld);
     this.overlays.setSuspended(this.suspendsText());
     this.lastPage = -1;
@@ -496,6 +526,7 @@ export class DocumentView {
     this.resizeObserver?.disconnect();
     window.removeEventListener("resize", this.onWindowResize);
     this.edit?.destroy();
+    this.redact?.destroy();
     this.design?.destroy();
     this.forms?.destroy();
     for (const index of [...this.mounted.keys()]) this.unmount(index);
@@ -872,6 +903,7 @@ export class DocumentView {
     this.annots.mount(index, el);
     this.design?.mount(index, el);
     this.edit?.mount(index, el);
+    this.redact?.mount(index, el);
     return m;
   }
 
@@ -886,6 +918,7 @@ export class DocumentView {
     this.annots.unmount(index);
     this.design?.unmount(index);
     this.edit?.unmount(index);
+    this.redact?.unmount(index);
     m.el.remove();
     this.mounted.delete(index);
   }

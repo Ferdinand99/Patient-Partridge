@@ -151,8 +151,12 @@ pub fn dry_run(
             progress,
         )? {
             Ok(worked) => break (copy, worked),
-            Err(page) => {
-                refusals.insert(page, Refusal::Collateral);
+            // Each round refuses one more page, so the rounds come to an end; a page that is refused
+            // already is never named again.
+            Err((page, why)) => {
+                if refusals.insert(page, why).is_some() {
+                    return Err(refused("a refused page was worked on again"));
+                }
             }
         }
     };
@@ -283,7 +287,7 @@ pub fn dry_run(
     let flat_pages: Vec<u32> = if spec.flatten_refused {
         refusals
             .iter()
-            .filter(|(_, why)| **why != Refusal::SharedField)
+            .filter(|(p, why)| **why != Refusal::SharedField && regions.contains_key(*p))
             .map(|(p, _)| *p)
             .collect()
     } else {
@@ -405,9 +409,9 @@ struct Worked {
 }
 
 /// Takes the objects the regions meet off every marked page that is not refused, and draws the
-/// boxes (see the module). `Ok(Err(page))` names a page PDFium did not write back as it was: the
-/// copy is spoiled, and the work starts again without that page. A page whose objects cannot be
-/// read is refused and left as it is.
+/// boxes (see the module). `Ok(Err((page, why)))` names a page that is to be refused: PDFium did
+/// not write it back as it was (the copy is spoiled), or what is on it could not be read or placed.
+/// The work starts again on a fresh copy without that page.
 fn objects_on(
     copy: &PdfDocument<'_>,
     by_page: &BTreeMap<u32, Vec<&partridge_protocol::Mark>>,
@@ -415,22 +419,35 @@ fn objects_on(
     fill: [u8; 3],
     regions: &mut BTreeMap<u32, Vec<[f32; 4]>>,
     progress: &mut dyn FnMut(u32),
-) -> Result<Result<BTreeMap<u32, Worked>, u32>, Failure> {
+) -> Result<Result<BTreeMap<u32, Worked>, (u32, Refusal)>, Failure> {
     let mut out = BTreeMap::new();
     regions.clear();
     for (done, (&p, ms)) in by_page.iter().enumerate() {
         progress(done as u32 + 1);
+        // A page that cannot be placed has no regions: it is refused, and cannot be made flat
+        // either (there would be nothing to burn in).
+        let unplaced = if refusals.contains_key(&p) {
+            None
+        } else {
+            Some(Err((p, Refusal::Unreadable)))
+        };
         let raw = match RawPage::load(copy, p) {
             Ok(raw) => raw,
-            Err(_) => return Ok(Err(p)),
+            Err(_) => match unplaced {
+                Some(e) => return Ok(e),
+                None => continue,
+            },
         };
-        let mut rs = Vec::with_capacity(ms.len());
-        for m in ms {
-            match marks::user_rect(&raw.frame, m) {
-                Some(r) => rs.push(r),
-                None => return Ok(Err(p)),
+        let Some(rs) = ms
+            .iter()
+            .map(|m| marks::user_rect(&raw.frame, m))
+            .collect::<Option<Vec<[f32; 4]>>>()
+        else {
+            match unplaced {
+                Some(e) => return Ok(e),
+                None => continue,
             }
-        }
+        };
         // Regions that overlap become one: the box of one would otherwise lie across the other.
         let rs = marks::merged(rs);
         regions.insert(p, rs.clone());
@@ -440,27 +457,27 @@ fn objects_on(
         let found = objects::find(&raw, p, &rs);
         drop(raw);
         if found.unreadable {
-            return Ok(Err(p));
+            return Ok(Err((p, Refusal::Unreadable)));
         }
         let scope = Scope::everything(Pages::These(vec![p]));
         let describe = |d: &PdfDocument<'_>| changecheck::snapshot(d, &scope).ok();
         // Drawn first: drawing a page may write appearances of its annotations (a widget without
         // one), which the description must already see.
         let Ok(look) = guard::look(copy, p) else {
-            return Ok(Err(p));
+            return Ok(Err((p, Refusal::Collateral)));
         };
         let Some(before) = describe(copy) else {
-            return Ok(Err(p));
+            return Ok(Err((p, Refusal::Collateral)));
         };
         // The objects go.
         if !found.remove.is_empty() {
             let raw = RawPage::load(copy, p)?;
             if objects::remove(&raw, &found.remove).is_err() {
-                return Ok(Err(p));
+                return Ok(Err((p, Refusal::Collateral)));
             }
         }
         let Some(after) = describe(copy) else {
-            return Ok(Err(p));
+            return Ok(Err((p, Refusal::Collateral)));
         };
         let gone: BTreeSet<Item> = found
             .remove
@@ -468,17 +485,17 @@ fn objects_on(
             .map(|&index| Item::Object { page: p, index })
             .collect();
         if !changecheck::diff(&before, &after, &Expect::Removed(gone)).is_empty() {
-            return Ok(Err(p));
+            return Ok(Err((p, Refusal::Collateral)));
         }
         // The boxes come.
         {
             let raw = RawPage::load(copy, p)?;
             if objects::boxes(&raw, &rs, fill).is_err() {
-                return Ok(Err(p));
+                return Ok(Err((p, Refusal::Collateral)));
             }
         }
         let Some(boxed) = describe(copy) else {
-            return Ok(Err(p));
+            return Ok(Err((p, Refusal::Collateral)));
         };
         let added = Expect::Added {
             page: p,
@@ -486,7 +503,7 @@ fn objects_on(
             annots: 0,
         };
         if !changecheck::diff(&after, &boxed, &added).is_empty() {
-            return Ok(Err(p));
+            return Ok(Err((p, Refusal::Collateral)));
         }
         // Nothing looks different outside the regions and what went.
         let frame = RawPage::load(copy, p)?.frame;
@@ -494,7 +511,7 @@ fn objects_on(
         skips.extend(found.items.iter().map(|i| i.rect));
         match guard::look(copy, p) {
             Ok(now) if guard::differing_outside(&look, &now, &skips) == 0 => {}
-            _ => return Ok(Err(p)),
+            _ => return Ok(Err((p, Refusal::Collateral))),
         }
         out.insert(
             p,

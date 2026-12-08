@@ -13,11 +13,13 @@ import "./styles/certsign.css";
 import "./styles/forms.css";
 import "./styles/design.css";
 import "./styles/edit.css";
+import "./styles/redact.css";
 import { App } from "./app/app";
 import { Updater } from "./app/updater";
 import { api } from "./lib/api";
 import { pagesApi } from "./lib/pagesapi";
 import { editApi } from "./lib/editapi";
+import { redactApi } from "./lib/redactapi";
 import { blockReload } from "./lib/reload";
 
 function storage(): Storage | null {
@@ -53,6 +55,7 @@ const app = new App(document, {
   },
   pages: pagesApi,
   edit: editApi,
+  redact: redactApi,
   setWindowTitle(title) {
     void getCurrentWindow().setTitle(title);
   },

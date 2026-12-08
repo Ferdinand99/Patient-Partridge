@@ -1,0 +1,86 @@
+// The bar of redaction: the button that turns the marking on and off, the two answers to what a
+// preview refused (make those pages flat, empty a shared field everywhere), and Preview, Redact and
+// Clear marks. A line says what the last preview or redaction did.
+
+export interface RedactBarHandlers {
+  toggle(open: boolean): void;
+  preview(): void;
+  apply(): void;
+  clear(): void;
+  setFlatten(on: boolean): void;
+  setClearFields(on: boolean): void;
+}
+
+export interface RedactBarState {
+  /** The app process can redact, so the button shows. */
+  available: boolean;
+  open: boolean;
+  /** There is a document in front. */
+  enabled: boolean;
+  marks: number;
+  canPreview: boolean;
+  canApply: boolean;
+  offersFlatten: boolean;
+  offersClear: boolean;
+  flatten: boolean;
+  clearFields: boolean;
+  note: string | null;
+}
+
+function byId<T extends HTMLElement>(root: Document, id: string): T {
+  const el = root.getElementById(id);
+  if (!el) throw new Error(`missing element #${id}`);
+  return el as T;
+}
+
+export class RedactBar {
+  private readonly bar: HTMLElement;
+  private readonly toggle: HTMLButtonElement;
+  private readonly noteLine: HTMLElement;
+  private readonly count: HTMLElement;
+  private readonly previewButton: HTMLButtonElement;
+  private readonly applyButton: HTMLButtonElement;
+  private readonly clearButton: HTMLButtonElement;
+  private readonly flatten: HTMLInputElement;
+  private readonly clearFields: HTMLInputElement;
+  private openNow = false;
+
+  constructor(root: Document, handlers: RedactBarHandlers) {
+    this.bar = byId(root, "redactbar");
+    this.toggle = byId(root, "redact-button");
+    this.noteLine = byId(root, "redact-note");
+    this.count = byId(root, "redact-count");
+    this.previewButton = byId(root, "redact-preview");
+    this.applyButton = byId(root, "redact-apply");
+    this.clearButton = byId(root, "redact-clear");
+    this.flatten = byId(root, "redact-flatten");
+    this.clearFields = byId(root, "redact-clear-fields");
+    this.toggle.addEventListener("click", () => handlers.toggle(!this.openNow));
+    this.previewButton.addEventListener("click", () => handlers.preview());
+    this.applyButton.addEventListener("click", () => handlers.apply());
+    this.clearButton.addEventListener("click", () => handlers.clear());
+    this.flatten.addEventListener("change", () => handlers.setFlatten(this.flatten.checked));
+    this.clearFields.addEventListener("change", () => handlers.setClearFields(this.clearFields.checked));
+  }
+
+  render(s: RedactBarState): void {
+    this.openNow = s.open;
+    this.toggle.hidden = !s.available;
+    this.toggle.disabled = !s.enabled;
+    this.toggle.setAttribute("aria-pressed", String(s.open));
+    this.bar.hidden = !s.open;
+    this.count.textContent = s.marks === 1 ? "1 region marked" : `${s.marks} regions marked`;
+    this.previewButton.disabled = !s.canPreview;
+    this.applyButton.disabled = !s.canApply;
+    this.clearButton.disabled = s.marks === 0;
+    this.flatten.checked = s.flatten;
+    this.flatten.closest("label")?.toggleAttribute("hidden", !(s.offersFlatten || s.flatten));
+    this.clearFields.checked = s.clearFields;
+    this.clearFields.closest("label")?.toggleAttribute("hidden", !(s.offersClear || s.clearFields));
+    this.noteLine.textContent = s.note ?? "Drag over what to remove. Everything a region touches is removed whole.";
+  }
+
+  focusBar(): void {
+    this.previewButton.focus();
+  }
+}

@@ -9,7 +9,7 @@
 #           (counted and listed with its reason); exit 0, or exit 1 without those findings, fails
 #   gone    the full rewrite of the save takes the secret out by itself: exit 0, or exit 2
 #           (counted); exit 1 fails the run
-#   refuse  the chain must decline the file (status refused). In the mode redact this is also the
+#   refuse  the chain must decline the file (status refused). In the mode redact this is also the
 #           answer for a hiding place that no region and no hit of a search for its text reaches
 #           (an appearance, an unused font, glyphs PDFium reads in another order): the self-check
 #           of the save finds the secret and nothing is written

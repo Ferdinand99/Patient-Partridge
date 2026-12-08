@@ -192,6 +192,7 @@
           <button class="btn btn-icon btn-plain" id="design-button" type="button" title="Edit form: make fillable fields" aria-label="Edit form" aria-pressed="false" aria-controls="designbar" disabled hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-form"></use></svg>
           </button>
+          <button class="btn btn-plain" id="redact-button" type="button" title="Redact: mark regions, and remove everything they touch from the file" aria-label="Redact" aria-pressed="false" aria-controls="redactbar" disabled hidden>Redact</button>
           <button class="btn btn-icon btn-plain" id="pictures-button" type="button" title="Edit pictures: move, resize, replace and delete" aria-label="Edit pictures" aria-pressed="false" aria-controls="picturebar" disabled hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-picture"></use></svg>
           </button>
@@ -285,6 +286,17 @@
             <svg class="icon" aria-hidden="true"><use href="#i-redo"></use></svg>
           </button>
         </div>
+        <div class="annotbar redactbar" id="redactbar" role="toolbar" aria-label="Redact" aria-orientation="horizontal" hidden>
+          <span class="redactbar-label"><span>Redact</span></span>
+          <span class="muted" id="redact-count">0 regions marked</span>
+          <span class="annotbar-note muted" id="redact-note"></span>
+          <span class="grow"></span>
+          <label class="redact-choice" hidden><input type="checkbox" id="redact-flatten"> Turn pages that cannot be redacted into images</label>
+          <label class="redact-choice" hidden><input type="checkbox" id="redact-clear-fields"> Empty shared form fields everywhere</label>
+          <button class="btn btn-plain" id="redact-clear" type="button" disabled>Clear marks</button>
+          <button class="btn" id="redact-preview" type="button" title="Show what the marks remove" disabled>Preview</button>
+          <button class="btn btn-primary" id="redact-apply" type="button" title="Remove what the preview shows. This cannot be undone." disabled>Redact</button>
+        </div>
         <div class="annotbar picturebar" id="picturebar" role="toolbar" aria-label="Edit pictures" aria-orientation="horizontal" hidden>
           <span class="picturebar-label"><svg class="icon" aria-hidden="true"><use href="#i-picture"></use></svg><span>Pictures</span></span>
           <span class="annotbar-note muted" id="picture-note"></span>
@@ -316,6 +328,7 @@
           <button class="btn btn-icon btn-plain" id="find-next" type="button" title="Next match (Enter)" aria-label="Next match">
             <svg class="icon" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
           </button>
+          <button class="btn btn-plain" id="find-redact" type="button" title="Mark every match for redaction" hidden>Redact all</button>
           <button class="btn btn-icon btn-plain" id="find-close" type="button" title="Close (Esc)" aria-label="Close search">
             <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
           </button>
