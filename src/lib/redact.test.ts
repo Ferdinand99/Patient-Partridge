@@ -9,6 +9,8 @@ import {
   hitBoxes,
   itemsSummary,
   planLines,
+  planNote,
+  TAGS_LINE,
   type PlanView,
   type Rect,
 } from "./redact";
@@ -21,6 +23,7 @@ function plan(over: Partial<PlanView> = {}): PlanView {
     flattened: [],
     refusals: [],
     alsoOn: [],
+    structure: false,
     check: { clean: true, findings: [], unchecked: null },
     ...over,
   };
@@ -90,6 +93,14 @@ describe("plans in words", () => {
     expect(flattenHelps(plan({ refusals: [{ page: 1, why: "shared_field" }] }))).toBe(false);
   });
 
+  it("says in the list and in the bar when the tags of the document go too", () => {
+    const p = plan({ items: [{ page: 1, kind: "text", rect: [0, 0, 1, 1] }], structure: true });
+    expect(planLines(p)).toContain(TAGS_LINE);
+    expect(planNote(p)).toBe(`Removes 1 run of text, whole. ${TAGS_LINE}`);
+    expect(planNote(plan({ items: [{ page: 1, kind: "text", rect: [0, 0, 1, 1] }] }))).toBe("Removes 1 run of text, whole.");
+    expect(planLines(plan())).not.toContain(TAGS_LINE);
+  });
+
   it("says when the check did not pass", () => {
     const found = plan({ applies: false, check: { clean: false, findings: [{ place: "bytes", kind: "text", count: 1 }], unchecked: null } });
     expect(planLines(found).pop()).toBe("The check of the result still found what is to be removed.");
@@ -98,10 +109,13 @@ describe("plans in words", () => {
   });
 
   it("says what an apply did and that the original stays", () => {
-    expect(appliedLine({ objects: 2, annotations: 1, flattened: 0 })).toBe(
+    expect(appliedLine({ objects: 2, annotations: 1, flattened: 0, structure: false })).toBe(
       "Removed 2 objects and 1 annotation. Save it as a new file: the original is not changed.",
     );
-    expect(appliedLine({ objects: 0, annotations: 0, flattened: 1 })).toContain("1 page was turned into images");
+    expect(appliedLine({ objects: 0, annotations: 0, flattened: 1, structure: false })).toContain("1 page was turned into images");
+    expect(appliedLine({ objects: 1, annotations: 0, flattened: 0, structure: true })).toBe(
+      "Removed 1 object, with the tags of the document (the structure tree). Save it as a new file: the original is not changed.",
+    );
   });
 
   it("has words for the errors of a redaction", () => {

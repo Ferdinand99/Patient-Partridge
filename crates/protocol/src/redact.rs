@@ -987,6 +987,10 @@ pub struct RedactPlan {
     /// (a form object or an image used on several pages, the same text): marking it there too
     /// lets the plan go.
     pub also_on: Vec<u32>,
+    /// The structure tree held what goes (a text of it, or an element that says what marked content
+    /// that goes is), or a page is made flat: the whole tree goes, with `/MarkInfo` and the marks of
+    /// the content, as with a flatten (`spec.scrub` then holds [`ScrubSet::STRUCTURE`]).
+    pub structure: bool,
     pub verdict: Verdict,
     pub spec: CheckSpec,
 }
@@ -1004,6 +1008,8 @@ pub struct Applied {
     pub objects: u32,
     pub annotations: u32,
     pub flattened: u32,
+    /// The structure tree went too (see [`RedactPlan::structure`]).
+    pub structure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1513,6 +1519,7 @@ fn put_plan(out: &mut Vec<u8>, plan: &RedactPlan) {
         out.push(f.why as u8);
     }
     put_pages(out, &plan.also_on);
+    out.push(u8::from(plan.structure));
     put_verdict(out, &plan.verdict);
     put_spec(out, &plan.spec);
 }
@@ -1549,6 +1556,7 @@ fn get_plan(r: &mut Reader<'_>) -> Result<RedactPlan, ProtocolError> {
         refusals.push(PageRefusal { page, why });
     }
     let also_on = get_pages(r)?;
+    let structure = get_bool(r)?;
     let verdict = get_verdict(r)?;
     let spec = get_spec(r)?;
     Ok(RedactPlan {
@@ -1557,6 +1565,7 @@ fn get_plan(r: &mut Reader<'_>) -> Result<RedactPlan, ProtocolError> {
         flattened,
         refusals,
         also_on,
+        structure,
         verdict,
         spec,
     })
@@ -1566,6 +1575,7 @@ fn put_applied(out: &mut Vec<u8>, a: &Applied) {
     put_u32(out, a.objects);
     put_u32(out, a.annotations);
     put_u32(out, a.flattened);
+    out.push(u8::from(a.structure));
 }
 
 fn get_applied(r: &mut Reader<'_>) -> Result<Applied, ProtocolError> {
@@ -1573,7 +1583,16 @@ fn get_applied(r: &mut Reader<'_>) -> Result<Applied, ProtocolError> {
         objects: r.u32()?,
         annotations: r.u32()?,
         flattened: r.u32()?,
+        structure: get_bool(r)?,
     })
+}
+
+fn get_bool(r: &mut Reader<'_>) -> Result<bool, ProtocolError> {
+    match r.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        v => Err(ProtocolError::UnknownValue(v)),
+    }
 }
 
 impl RedactRequest {

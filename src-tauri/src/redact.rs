@@ -574,6 +574,9 @@ pub struct PlanView {
     flattened: Vec<u32>,
     refusals: Vec<RefusalView>,
     also_on: Vec<u32>,
+    /// The tags of the document (its structure tree) go too: they held what goes, or a page is
+    /// made flat.
+    structure: bool,
     check: CheckView,
 }
 
@@ -601,6 +604,7 @@ pub fn plan_view(plan: &RedactPlan) -> PlanView {
             })
             .collect(),
         also_on: plan.also_on.iter().map(|p| p + 1).collect(),
+        structure: plan.structure,
         check: view(&plan.verdict),
     }
 }
@@ -666,6 +670,7 @@ pub struct AppliedView {
     objects: u32,
     annotations: u32,
     flattened: u32,
+    structure: bool,
 }
 
 /// Applies the plan `id` of `doc`. Its spec is held for every later save of the document before the
@@ -701,6 +706,7 @@ pub async fn redact_apply(
                 objects: a.objects,
                 annotations: a.annotations,
                 flattened: a.flattened,
+                structure: a.structure,
             })
         }
         Err(e) => {
@@ -733,6 +739,7 @@ mod tests {
                 why: Refusal::HiddenLayer,
             }],
             also_on: vec![3],
+            structure: true,
             verdict: Verdict::Clean,
             spec: spec(),
         };
@@ -745,6 +752,7 @@ mod tests {
         assert_eq!(v.refusals[0].why, "hidden_layer");
         assert_eq!(v.refusals[0].page, 2);
         assert_eq!(v.also_on, vec![4]);
+        assert!(v.structure);
         let json = serde_json::to_string(&v).unwrap();
         assert!(!json.contains(SECRET), "{json}");
     }

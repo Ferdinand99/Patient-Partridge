@@ -818,6 +818,7 @@ fn planned() -> RedactPlan {
             why: Refusal::SharedField,
         }],
         also_on: vec![5, 6],
+        structure: true,
         verdict: Verdict::Clean,
         spec: spec(),
     }
@@ -852,6 +853,7 @@ fn a_plan_and_an_apply_round_trip_with_one_encoding() {
             objects: 3,
             annotations: 2,
             flattened: 1,
+            structure: true,
         })),
     ] {
         let response = Response { id: 10, body };

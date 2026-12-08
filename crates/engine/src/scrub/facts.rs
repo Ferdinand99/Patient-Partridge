@@ -57,6 +57,8 @@ pub struct AnnotFacts {
 pub struct Facts {
     /// How many pages the page tree holds.
     pub pages: usize,
+    /// The object of each page, in order.
+    pub page_objects: Vec<u32>,
     /// Pages (from 0) that draw in a layer that is off when the document opens.
     pub hidden_pages: Vec<u32>,
     /// Pages (from 0) whose resources hold a tiling pattern that draws an image (or one whose
@@ -77,6 +79,7 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
     let pages = g.pages();
     let mut out = Facts {
         pages: pages.len(),
+        page_objects: pages.clone(),
         hidden_pages: keys::hidden_layers(&g).1,
         dangling: dangling_in(&g),
         ..Facts::default()
@@ -120,6 +123,158 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
         out.annots.insert(p, (listed.len(), annots));
     }
     Ok(out)
+}
+
+/// The most nodes of a structure tree that are read; a tree with more is taken as one that holds
+/// what goes (it goes whole).
+const MAX_TREE_NODES: usize = 1_000_000;
+/// How deep a structure tree is followed (the same: deeper means it goes whole).
+const MAX_TREE_DEPTH: usize = 256;
+
+/// What the structure tree of a document says, as a redaction needs it (see [`tree`]).
+#[derive(Debug, Clone, Default)]
+pub struct Tree {
+    /// The texts of its elements (`/Alt`, `/ActualText`, `/E`, `/T`), as a reader takes them.
+    pub texts: Vec<String>,
+    /// Marked content of a page (its object, and the MCID) that an element stands for and that
+    /// has, or sits under one that has, an alternative, actual or expansion text: text that says
+    /// what the content is. `None` for the page when no page can be told for it (any page).
+    pub described: HashSet<(Option<u32>, i64)>,
+    /// Objects (annotations) that such an element stands for by an object reference.
+    pub described_objects: HashSet<u32>,
+    /// Whether any element has such a text at all (marked content inside a form object is numbered
+    /// for the form, so where it went only this is known).
+    pub any_described: bool,
+    /// The tree could not be read in full (too big, too deep, a part that is no element): it is
+    /// taken as one that holds what goes.
+    pub unsure: bool,
+}
+
+impl Tree {
+    /// Whether the tree holds what a redaction takes out: one of the texts `needles` (folded as the
+    /// check folds them) in a text of an element, or an element with a text of what it is that
+    /// stands for marked content `mcids` of page `page` (its object), for marked content in a form
+    /// object that went (`form_marks`), or for an annotation of `objects`.
+    pub fn holds(
+        &self,
+        needles: &[&str],
+        page_marks: &[(u32, Vec<i64>)],
+        form_marks: bool,
+        objects: &[u32],
+    ) -> bool {
+        if self.unsure || (form_marks && self.any_described) {
+            return true;
+        }
+        let tied = page_marks.iter().any(|(page, mcids)| {
+            mcids.iter().any(|m| {
+                self.described.contains(&(Some(*page), *m)) || self.described.contains(&(None, *m))
+            })
+        });
+        if tied || objects.iter().any(|n| self.described_objects.contains(n)) {
+            return true;
+        }
+        let texts: Vec<String> = self
+            .texts
+            .iter()
+            .map(|t| partridge_pdftext::fold::strip_norm(t))
+            .collect();
+        needles.iter().any(|n| {
+            let folded = partridge_pdftext::fold::strip_norm_secret(n);
+            let found = !folded.is_empty() && texts.iter().any(|t| t.contains(folded.as_str()));
+            partridge_pdftext::fold::wipe_string(folded);
+            found
+        })
+    }
+}
+
+/// The structure tree of the document in `bytes` (see [`Tree`]); `None` when it has none.
+pub fn tree(bytes: &[u8]) -> Result<Option<Tree>, ScrubError> {
+    let src = read::read(bytes)?;
+    let g = Graph::load(&src)?;
+    let root = g.get(&g.objs[&g.root].value, "StructTreeRoot");
+    if !root.is_dict() {
+        return Ok(None);
+    }
+    let mut out = Tree::default();
+    let mut seen: HashSet<u32> = HashSet::new();
+    // A node, the page it is on (inherited), whether it or one above it says what it is, depth.
+    let start = g.objs[&g.root].value.get("StructTreeRoot").cloned();
+    let mut todo: Vec<(Obj, Option<u32>, bool, usize)> =
+        start.into_iter().map(|r| (r, None, false, 0)).collect();
+    let mut work = 0usize;
+    while let Some((v, page, described, depth)) = todo.pop() {
+        work += 1;
+        if work > MAX_TREE_NODES || depth > MAX_TREE_DEPTH {
+            out.unsure = true;
+            break;
+        }
+        if let Obj::Ref(n) = v {
+            if !seen.insert(n) {
+                continue;
+            }
+        }
+        match g.resolve(&v) {
+            Obj::Int(mcid) => {
+                if described {
+                    out.described.insert((page, *mcid));
+                }
+            }
+            Obj::Array(items) => {
+                todo.extend(
+                    items
+                        .iter()
+                        .map(|x| (x.clone(), page, described, depth + 1)),
+                );
+            }
+            d @ Obj::Dict(_) => {
+                let page = ref_of(d, "Pg").or(page);
+                match g.get(d, "Type").name() {
+                    Some("MCR") => match g.get(d, "MCID").int() {
+                        // Marked content in a form object (`/Stm`) is numbered for the form.
+                        Some(m) if d.get("Stm").is_none() => {
+                            if described {
+                                out.described.insert((page, m));
+                            }
+                        }
+                        Some(_) => {}
+                        None => out.unsure = true,
+                    },
+                    Some("OBJR") => match ref_of(d, "Obj") {
+                        Some(n) => {
+                            if described {
+                                out.described_objects.insert(n);
+                            }
+                        }
+                        None => out.unsure = true,
+                    },
+                    _ => {
+                        let mut says = false;
+                        for key in ["Alt", "ActualText", "E", "T"] {
+                            match g.get(d, key) {
+                                Obj::Str(s) => {
+                                    let t = text_of(s);
+                                    if key != "T" && !t.trim().is_empty() {
+                                        says = true;
+                                    }
+                                    out.texts.push(t);
+                                }
+                                Obj::Null => {}
+                                _ => out.unsure = true,
+                            }
+                        }
+                        out.any_described |= says;
+                        if let Some(k) = d.get("K") {
+                            todo.push((k.clone(), page, described || says, depth + 1));
+                        }
+                    }
+                }
+            }
+            Obj::Null => {}
+            _ => out.unsure = true,
+        }
+    }
+    out.texts.retain(|t| !t.trim().is_empty());
+    Ok(Some(out))
 }
 
 /// The numbers that references of the document name and no object of it has.
@@ -384,4 +539,127 @@ fn inline_image(data: &[u8]) -> bool {
         }
     });
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use partridge_testkit::scrub::{file, v};
+
+    /// A document with one page (object 3) and the structure tree root `root` (object 10) and
+    /// `more` objects from 11 on; no tree without a root.
+    fn doc(root: Option<&str>, more: &[&str]) -> Vec<u8> {
+        let catalog = match root {
+            Some(_) => "<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 10 0 R >>",
+            None => "<< /Type /Catalog /Pages 2 0 R >>",
+        };
+        let mut objs = vec![
+            (1, v(catalog)),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>"),
+            ),
+        ];
+        if let Some(r) = root {
+            objs.push((10, v(r)));
+        }
+        for (i, m) in more.iter().enumerate() {
+            objs.push((11 + i as u32, v(m)));
+        }
+        file(&objs, "", false, &[])
+    }
+
+    fn read(root: &str, more: &[&str]) -> Tree {
+        tree(&doc(Some(root), more)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_document_without_a_tree_has_none() {
+        assert!(tree(&doc(None, &[])).unwrap().is_none());
+    }
+
+    #[test]
+    fn marked_content_is_tied_to_the_elements_that_say_what_it_is() {
+        let t = read(
+            "<< /Type /StructTreeRoot /K [11 0 R 12 0 R 13 0 R] >>",
+            &[
+                // A figure with an alternative text: its MCID 4 on page 3, and the MCR below it.
+                "<< /Type /StructElem /S /Figure /Pg 3 0 R /Alt (A face) /K [4 14 0 R] >>",
+                // A title says nothing of what the content is.
+                "<< /Type /StructElem /S /P /Pg 3 0 R /T (Chapter) /K 5 >>",
+                // Expansion text, no page: any page; an object reference.
+                "<< /Type /StructElem /S /Span /E (et cetera) /K [6 << /Type /OBJR /Obj 30 0 R >>] >>",
+                "<< /Type /MCR /MCID 7 >>",
+            ],
+        );
+        assert!(t.described.contains(&(Some(3), 4)));
+        assert!(t.described.contains(&(Some(3), 7)));
+        assert!(!t.described.iter().any(|(_, m)| *m == 5));
+        assert!(t.described.contains(&(None, 6)));
+        assert!(t.described_objects.contains(&30));
+        assert!(t.any_described && !t.unsure);
+        let mut texts = t.texts.clone();
+        texts.sort();
+        assert_eq!(texts, vec!["A face", "Chapter", "et cetera"]);
+        // Tied: by page and MCID, by an MCID of no page, by an object; not by an MCID that says
+        // nothing, nor one of another page.
+        assert!(t.holds(&[], &[(3, vec![4])], false, &[]));
+        assert!(t.holds(&[], &[(9, vec![6])], false, &[]));
+        assert!(t.holds(&[], &[], false, &[30]));
+        assert!(!t.holds(&[], &[(3, vec![5])], false, &[]));
+        assert!(!t.holds(&[], &[(9, vec![4])], false, &[]));
+        assert!(!t.holds(&[], &[], false, &[31]));
+        // Marked content in a form: only that some element says what it is.
+        assert!(t.holds(&[], &[], true, &[]));
+        // A needle in a text of the tree, folded as the check folds it.
+        assert!(t.holds(&["CHAP TER"], &[], false, &[]));
+        assert!(!t.holds(&["Appendix"], &[], false, &[]));
+        assert!(!t.holds(&[""], &[], false, &[]));
+    }
+
+    #[test]
+    fn marked_content_of_a_form_and_elements_without_text_tie_nothing() {
+        let t = read(
+            "<< /Type /StructTreeRoot /K 11 0 R >>",
+            &["<< /Type /StructElem /S /P /Pg 3 0 R /K [1 << /Type /MCR /MCID 2 /Stm 20 0 R >>] >>"],
+        );
+        assert!(t.described.is_empty() && !t.any_described && !t.unsure);
+        assert!(!t.holds(&["anything"], &[(3, vec![1, 2])], true, &[]));
+    }
+
+    #[test]
+    fn a_tree_that_cannot_be_read_in_full_holds_everything() {
+        for (root, more) in [
+            ("<< /Type /StructTreeRoot /K (x) >>", vec![]),
+            (
+                "<< /Type /StructTreeRoot /K 11 0 R >>",
+                vec!["<< /S /P /Alt 5 >>"],
+            ),
+            (
+                "<< /Type /StructTreeRoot /K 11 0 R >>",
+                vec!["<< /Type /MCR /Pg 3 0 R >>"],
+            ),
+            (
+                "<< /Type /StructTreeRoot /K 11 0 R >>",
+                vec!["<< /Type /OBJR >>"],
+            ),
+        ] {
+            let t = read(root, &more);
+            assert!(t.unsure, "{root} {more:?}");
+            assert!(t.holds(&[], &[], false, &[]));
+        }
+        // Too deep: a chain of elements longer than is followed.
+        let chain: Vec<String> = (0..MAX_TREE_DEPTH as u32 + 2)
+            .map(|i| format!("<< /S /P /K {} 0 R >>", 12 + i))
+            .collect();
+        let chain: Vec<&str> = chain.iter().map(String::as_str).collect();
+        assert!(read("<< /Type /StructTreeRoot /K 11 0 R >>", &chain).unsure);
+        // A loop is read once, and the tree is whole.
+        let t = read(
+            "<< /Type /StructTreeRoot /K 11 0 R >>",
+            &["<< /S /P /K [11 0 R 1] /Alt (x) >>"],
+        );
+        assert!(!t.unsure && t.described.contains(&(None, 1)));
+    }
 }

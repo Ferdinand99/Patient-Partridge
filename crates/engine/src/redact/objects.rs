@@ -49,6 +49,12 @@ pub(crate) struct Found {
     pub needles: Vec<Needle>,
     /// Bounds of an object, or the object of a character, could not be read.
     pub unreadable: bool,
+    /// The MCIDs of the marked content (of the page) that the objects that go are in: what ties
+    /// them to elements of the structure tree.
+    pub mcids: Vec<i64>,
+    /// An object inside a form object that goes is marked content with an MCID (numbered for the
+    /// form, not the page).
+    pub form_marks: bool,
 }
 
 fn kind_of(t: c_int) -> ItemKind {
@@ -73,6 +79,13 @@ fn bounds(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Option<[f32; 4]> {
         return None;
     }
     ordered([l, b, r, t])
+}
+
+/// The MCID of the marked content the object is in, if it is in any.
+fn mcid(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Option<i64> {
+    // SAFETY: the object belongs to the loaded page.
+    let m = unsafe { raw.b.FPDFPageObj_GetMarkedContentID(o) };
+    (m >= 0).then_some(i64::from(m))
 }
 
 fn kind(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> c_int {
@@ -259,6 +272,18 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
         }
         // SAFETY: loaded above, closed once.
         unsafe { raw.b.FPDFText_ClosePage(text) };
+    }
+    // What ties the objects that go to the structure tree.
+    for (o, top, depth) in &objects {
+        if found.remove.contains(top) {
+            if let Some(m) = mcid(raw, *o) {
+                if *depth == 0 {
+                    found.mcids.push(m);
+                } else {
+                    found.form_marks = true;
+                }
+            }
+        }
     }
     for &i in &found.remove {
         let Some(o) = raw.object(i) else {

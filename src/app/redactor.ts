@@ -17,6 +17,7 @@ import {
   describeRedactError,
   flattenHelps,
   planLines,
+  planNote,
   type PlanView,
   type RedactApi,
   type RedactMark,
@@ -173,7 +174,7 @@ export class Redactor {
         }),
       );
       this.plans.set(t.doc, plan);
-      this.note = planLines(plan)[0] ?? null;
+      this.note = planNote(plan);
       this.paint();
       this.host.announce(planLines(plan).join(" "));
       return plan;

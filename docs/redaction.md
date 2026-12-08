@@ -254,6 +254,11 @@ what cannot be done:
 - When the same content is still shown elsewhere (a logo or a form object drawn on other pages, the
   same text elsewhere), the preview names those pages: only the marked places go, so mark it there
   too if it must go everywhere.
+- When the tags of the document (its structure tree, which screen readers use) hold what goes (a
+  text of the tree names it, or the element of something that goes has an alternative, actual or
+  expansion text that says what it is), the whole tree goes with it, with `/MarkInfo` and the marks
+  in the content, as when pages are made flat. Removing only a part of the tree would leave the rest
+  to describe what was there. The preview and the bar say so, and so does the line after Redact.
 
 **Redact** applies exactly what the preview showed, after a yes. It cannot be undone: the history
 of the document is emptied (a step back would bring the content back). The document is then saved

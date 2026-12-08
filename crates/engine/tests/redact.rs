@@ -712,3 +712,130 @@ fn the_references_that_name_no_object_are_found() {
     assert!(!found.contains(&31));
     assert!(!found.contains(&4));
 }
+
+/// A tagged page: the secret in a paragraph (MCID 0), the line that stays in another (MCID 1), a
+/// grey figure (MCID 2), and the tree `elements` (objects 41 to 43 for the three, under the
+/// document element 40 with `/T` `title`).
+fn tagged(title: &str, elements: [&str; 3]) -> Vec<u8> {
+    let element = |s: &str, mcid: u32, extra: &str| {
+        format!("<< /Type /StructElem /S /{s} /P 40 0 R /Pg 4 0 R /K {mcid}{extra} >>")
+    };
+    tagged_with(
+        title,
+        [
+            element("P", 0, elements[0]),
+            element("P", 1, elements[1]),
+            element("Figure", 2, elements[2]),
+        ],
+    )
+}
+
+/// [`tagged`] with the three elements written out.
+fn tagged_with(title: &str, elements: [String; 3]) -> Vec<u8> {
+    let content = format!(
+        "/P <</MCID 0>> BDC BT /F1 18 Tf 40 300 Td ({SECRET}) Tj ET EMC \
+/P <</MCID 1>> BDC BT /F1 18 Tf 40 100 Td ({KEPT}) Tj ET EMC \
+/Figure <</MCID 2>> BDC 0.5 g 250 180 60 60 re f EMC"
+    );
+    pdf(
+        &[(&content, " /StructParents 0")],
+        [400, 400],
+        " /StructTreeRoot 39 0 R /MarkInfo << /Marked true >>",
+        &[
+            (
+                39,
+                v("<< /Type /StructTreeRoot /K 40 0 R /ParentTree << /Nums [0 [41 0 R 42 0 R 43 0 R]] >> /ParentTreeNextKey 1 >>"),
+            ),
+            (
+                40,
+                v(&format!(
+                    "<< /Type /StructElem /S /Document /P 39 0 R /T ({title}) /K [41 0 R 42 0 R 43 0 R] >>"
+                )),
+            ),
+            (41, v(&elements[0])),
+            (42, v(&elements[1])),
+            (43, v(&elements[2])),
+        ],
+    )
+}
+
+/// Plans a mark over the secret's line (and the figure, with `figure`) on `raw`, applies it and
+/// saves. Returns the plan, what the apply said and the saved file.
+fn redact_tagged(raw: &[u8], figure: bool) -> (RedactPlan, Applied, Vec<u8>) {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, raw, None).unwrap();
+    let mut marks = vec![user(0, [30.0, 290.0, 300.0, 325.0])];
+    if figure {
+        marks.push(user(0, [245.0, 175.0, 315.0, 245.0]));
+    }
+    let p = plan(e, doc, spec(marks)).unwrap();
+    assert!(p.applies(), "{p:?}");
+    let a = apply(e, doc, p.id).unwrap();
+    let out = save_all(e, doc);
+    let _ = ask(e, RequestBody::Close { doc });
+    assert_eq!(check(e, &out, &p.spec), Verdict::Clean);
+    assert!(!kit::text_in_file(&out, SECRET));
+    (p, a, out)
+}
+
+fn has(file: &[u8], what: &str) -> bool {
+    file.windows(what.len()).any(|w| w == what.as_bytes())
+}
+
+#[test]
+fn tags_that_hold_what_goes_go_whole_and_the_plan_says_so() {
+    use partridge_protocol::ScrubSet;
+    // The actual text of the paragraph that goes says the secret: without the tree the plan would
+    // not pass its check, so the tree goes whole with /MarkInfo, and the plan and the apply say so.
+    let actual = format!(" /ActualText ({SECRET})");
+    for raw in [
+        tagged("Report", [actual.as_str(), "", ""]),
+        // The secret in the title of an element that stands for nothing that goes.
+        tagged(SECRET, ["", "", ""]),
+        // The figure that goes has an alternative text: it says what went, though not in its words.
+        tagged("Report", ["", "", " /Alt (Portrait of the witness)"]),
+    ] {
+        let figure = has(&raw, "Portrait");
+        let (p, a, out) = redact_tagged(&raw, figure);
+        assert!(p.structure && a.structure, "{p:?}");
+        assert!(p.spec.scrub.contains(ScrubSet::STRUCTURE));
+        for gone in [
+            "StructTreeRoot",
+            "MarkInfo",
+            "StructParents",
+            "MCID",
+            "Portrait",
+        ] {
+            assert!(!has(&out, gone), "{gone} is still in the file");
+        }
+        // What stays on the page stays.
+        let mut guard = engine();
+        let e = &mut guard.0;
+        let doc = open(e, &out, None).unwrap();
+        assert!(page_text(e, doc, 0).0.contains(KEPT));
+        let _ = ask(e, RequestBody::Close { doc });
+    }
+}
+
+#[test]
+fn tags_that_say_nothing_of_what_goes_stay() {
+    // The paragraph that goes has no text of its own in the tree, the figure that has one stays,
+    // and the secret is in no text of the tree: the tree stays as it is.
+    let raw = tagged("Report", ["", " /Lang (en)", " /Alt (A grey square)"]);
+    let (p, a, out) = redact_tagged(&raw, false);
+    assert!(!p.structure && !a.structure, "{p:?}");
+    for kept in ["StructTreeRoot", "MarkInfo", "A grey square"] {
+        assert!(has(&out, kept), "{kept} went");
+    }
+}
+
+#[test]
+fn a_tree_that_cannot_be_read_goes_whole() {
+    // An element whose kids are a string: not a tree the reader knows, so it goes.
+    let p_elem = |k: &str| format!("<< /Type /StructElem /S /P /P 40 0 R /Pg 4 0 R /K {k} >>");
+    let raw = tagged_with("Report", [p_elem("0"), p_elem("(x)"), p_elem("2")]);
+    let (p, _, out) = redact_tagged(&raw, false);
+    assert!(p.structure);
+    assert!(!has(&out, "StructTreeRoot"));
+}

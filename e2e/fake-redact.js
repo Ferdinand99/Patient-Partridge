@@ -43,6 +43,7 @@
         flattened,
         refusals,
         alsoOn: [],
+        structure: false,
         check: applies
           ? { clean: true, findings: [], unchecked: null }
           : { clean: false, findings: [], unchecked: "a redacted region could not be checked" },
@@ -50,6 +51,6 @@
     }
     if (args.id !== rd.last) throw { code: "redact_stale", message: "stale" };
     rd.last = null;
-    return { objects: 1, annotations: 0, flattened: 0 };
+    return { objects: 1, annotations: 0, flattened: 0, structure: false };
   };
 })();

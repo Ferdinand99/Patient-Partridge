@@ -215,6 +215,8 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
 - Pages that draw in a hidden layer, fill with a pattern that draws an image, have more than 500
   annotations, or that PDFium cannot write back as they were, cannot be redacted object by object;
   they can be made flat instead.
+- When the tags of the document (its structure tree) describe what goes, they go whole: the document
+  is then no longer tagged for screen readers.
 - A redaction cannot be undone, and the document is saved to a new file only.
 - Encrypted documents cannot be redacted (make a flat copy).
 

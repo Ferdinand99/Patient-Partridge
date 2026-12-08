@@ -267,6 +267,7 @@ pub fn arb_redact_response(u: &mut Unstructured) -> Result<RedactResponse> {
                 flattened: list(u)?,
                 refusals,
                 also_on: list(u)?,
+                structure: u.arbitrary()?,
                 verdict: arb_verdict(u)?,
                 spec,
             }))
@@ -275,6 +276,7 @@ pub fn arb_redact_response(u: &mut Unstructured) -> Result<RedactResponse> {
             objects: u.arbitrary()?,
             annotations: u.arbitrary()?,
             flattened: u.arbitrary()?,
+            structure: u.arbitrary()?,
         }),
         4 => {
             let list = |u: &mut Unstructured| -> Result<Vec<u32>> {

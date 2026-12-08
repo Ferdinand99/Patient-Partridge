@@ -30,6 +30,8 @@ export interface PlanView {
   refusals: { page: number; why: string }[];
   /** Pages (from 1) that still show some of what goes: a form or image drawn there too, the same text. */
   alsoOn: number[];
+  /** The tags of the document (its structure tree) go too: they held what goes, or a page is made flat. */
+  structure: boolean;
   check: {
     clean: boolean;
     findings: { place: string; kind: string | null; count: number }[];
@@ -41,6 +43,8 @@ export interface AppliedView {
   objects: number;
   annotations: number;
   flattened: number;
+  /** The tags of the document (its structure tree) went too. */
+  structure: boolean;
 }
 
 export interface PlanOptions {
@@ -141,6 +145,16 @@ export function itemsSummary(plan: PlanView): string {
   return `Removes ${parts.join(", ")}, whole`;
 }
 
+/** What a plan that takes the tags says. */
+export const TAGS_LINE =
+  "The tags of the document (its structure tree, which screen readers use) are removed too, because they describe what is removed.";
+
+/** The line the bar shows for a plan: what goes, and that the tags go when they do. */
+export function planNote(plan: PlanView): string {
+  const first = itemsSummary(plan) + ".";
+  return plan.structure ? `${first} ${TAGS_LINE}` : first;
+}
+
 /** Everything the person needs to know of a plan before applying it, one line a point. */
 export function planLines(plan: PlanView): string[] {
   const lines = [itemsSummary(plan) + "."];
@@ -148,6 +162,7 @@ export function planLines(plan: PlanView): string[] {
   for (const r of plan.refusals) {
     lines.push(`Page ${r.page} cannot be redacted object by object: ${REFUSAL_WORDS[r.why] ?? r.why}.`);
   }
+  if (plan.structure) lines.push(TAGS_LINE);
   if (plan.alsoOn.length > 0) {
     lines.push(`Some of what goes is also shown on ${pagesWord(plan.alsoOn)}, which stays unless you mark it there too.`);
   }
@@ -178,7 +193,8 @@ export function appliedLine(a: AppliedView): string {
   if (a.annotations > 0) parts.push(`${a.annotations} ${a.annotations === 1 ? "annotation" : "annotations"}`);
   const removed = parts.length > 0 ? `Removed ${parts.join(" and ")}` : "Covered the marks";
   const flat = a.flattened > 0 ? `; ${a.flattened} ${a.flattened === 1 ? "page was" : "pages were"} turned into images` : "";
-  return `${removed}${flat}. Save it as a new file: the original is not changed.`;
+  const tags = a.structure ? ", with the tags of the document (the structure tree)" : "";
+  return `${removed}${flat}${tags}. Save it as a new file: the original is not changed.`;
 }
 
 /** The words of the errors of a redaction. */

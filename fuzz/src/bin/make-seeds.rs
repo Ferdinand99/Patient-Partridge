@@ -917,6 +917,7 @@ fn responses() -> Vec<(&'static str, Response)> {
                         why: Refusal::HiddenLayer,
                     }],
                     also_on: vec![2],
+                    structure: false,
                     verdict: Verdict::Clean,
                     spec: CheckSpec {
                         scrub: ScrubSet::REQUIRED,
@@ -938,6 +939,7 @@ fn responses() -> Vec<(&'static str, Response)> {
                     objects: 3,
                     annotations: 1,
                     flattened: 0,
+                    structure: false,
                 })),
             ),
         ),

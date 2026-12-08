@@ -22,7 +22,12 @@
 //!    emptied everywhere with the looks of its widgets. The refused pages are made flat when that
 //!    was asked for, with the regions burned into their images. All of it is one full rewrite by
 //!    the scrub's writer ([`crate::scrub::apply_redaction`]), with every resource of every page cut
-//!    to what its content uses and the places of the scrub the document is held to.
+//!    to what its content uses and the places of the scrub the document is held to. The structure
+//!    tree goes whole in that rewrite (with `/MarkInfo` and the marks of the content, as with a
+//!    flatten) when it holds what goes: a needle in a text of an element (`/Alt`, `/ActualText`,
+//!    `/E`, `/T`), an element with an alternative, actual or expansion text that stands for marked
+//!    content (an MCID) or an annotation that goes, or a tree that cannot be read in full. The plan
+//!    and the apply say so (`structure`).
 //! 6. A needle that a page of the result still shows (a form object or an image drawn elsewhere
 //!    too, the same text elsewhere: placements the regions did not meet, which stay) is no needle
 //!    of the whole file: the plan names those pages instead, so that the person can mark them too
@@ -273,6 +278,32 @@ pub fn dry_run(
             "the regions take out more objects than one redaction lists; redact fewer regions at once, or make the pages flat",
         ));
     }
+    // The structure tree: when it holds what goes (a text of an element names it, or an element
+    // that says what marked content is stands for content that goes), the whole tree goes, with
+    // `/MarkInfo` and the marks of the content, as with a flatten. Taking out a part of it would
+    // leave the rest to say what it was.
+    let structure = !set.contains(ScrubSet::STRUCTURE)
+        && match facts::tree(&written).map_err(unreadable)? {
+            None => false,
+            Some(tree) => {
+                let texts: Vec<&str> = needles.iter().filter_map(Needle::as_text).collect();
+                let page_marks: Vec<(u32, Vec<i64>)> = worked
+                    .iter()
+                    .filter_map(|(p, w)| {
+                        g.page_objects
+                            .get(*p as usize)
+                            .map(|n| (*n, w.mcids.clone()))
+                    })
+                    .collect();
+                let form_marks = worked.values().any(|w| w.form_marks);
+                tree.holds(&texts, &page_marks, form_marks, &redaction.drop)
+            }
+        };
+    let set = if structure {
+        set.union(ScrubSet::STRUCTURE)
+    } else {
+        set
+    };
     let check_regions: Vec<CheckRegion> = regions
         .iter()
         .flat_map(|(p, rs)| {
@@ -303,6 +334,7 @@ pub fn dry_run(
             .map(|(&page, &why)| PageRefusal { page, why })
             .collect(),
         also_on: Vec::new(),
+        structure,
         verdict: Verdict::CouldNotCheck(Unchecked::Region),
         spec: CheckSpec {
             scrub: set,
@@ -350,7 +382,9 @@ pub fn dry_run(
     drop(written);
     if drops.structure {
         plan.spec.scrub = plan.spec.scrub.union(ScrubSet::STRUCTURE);
+        plan.structure = true;
     }
+    applied.structure = plan.structure;
     if !flats.is_empty() {
         for fl in &mut flats {
             fl.data = Vec::new();
@@ -409,6 +443,9 @@ type PageWork = Result<BTreeMap<u32, Worked>, (u32, Refusal)>;
 struct Worked {
     items: Vec<PlanItem>,
     needles: Vec<Needle>,
+    /// What ties what went to the structure tree (see [`objects::Found`]).
+    mcids: Vec<i64>,
+    form_marks: bool,
 }
 
 /// Takes the objects the regions meet off every marked page that is not refused, and draws the
@@ -521,6 +558,8 @@ fn objects_on(
             Worked {
                 items: found.items,
                 needles: found.needles,
+                mcids: found.mcids,
+                form_marks: found.form_marks,
             },
         );
     }
