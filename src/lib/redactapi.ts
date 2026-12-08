@@ -12,6 +12,7 @@ export const redactApi: RedactApi = {
       fill: options.fill,
       flattenRefused: options.flattenRefused,
       clearSharedFields: options.clearSharedFields,
+      foreign: options.foreign,
     });
   },
   apply(doc, id) {

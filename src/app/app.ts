@@ -520,6 +520,14 @@ export class App {
         if (this.redactor) this.redactor.clearSharedFields = on;
         this.syncRedactBar();
       },
+      setForeign: (answer) => {
+        if (this.redactor) this.redactor.foreign = answer;
+        this.syncRedactBar();
+      },
+      markAlso: () => {
+        this.redactor?.markAlso();
+        this.syncRedactBar();
+      },
     });
     this.copyStatus = byId(root, "copy-status");
     this.printRoot = byId(root, "print-root");
@@ -1848,6 +1856,9 @@ export class App {
       offersClear: r?.offersClear ?? false,
       flatten: r?.flattenRefused ?? false,
       clearFields: r?.clearSharedFields ?? false,
+      offersForeign: r?.offersForeign ?? false,
+      foreign: r?.foreign ?? "keep",
+      alsoOffer: r?.alsoOffer ?? null,
       note: r?.note ?? null,
     });
   }

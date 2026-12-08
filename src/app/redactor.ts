@@ -12,12 +12,16 @@ import { toAppError, type AppErrorLike } from "../lib/errors";
 import {
   BLACK,
   MAX_MARKS,
+  alsoLabel,
+  alsoMarks,
   appliedLine,
   clearHelps,
   describeRedactError,
   flattenHelps,
+  foreignHelps,
   planLines,
   planNote,
+  type ForeignAnswer,
   type PlanView,
   type RedactApi,
   type RedactMark,
@@ -63,6 +67,8 @@ export class Redactor {
   /** Make refused pages flat; empty shared fields everywhere. */
   flattenRefused = false;
   clearSharedFields = false;
+  /** The answer to the redaction marks of another program in the document. */
+  foreign: ForeignAnswer = "keep";
   /** A line for the bar, or null. */
   note: string | null = null;
 
@@ -104,6 +110,27 @@ export class Redactor {
   get offersClear(): boolean {
     const p = this.currentPlan;
     return p !== null && clearHelps(p);
+  }
+
+  /** Whether the last preview was refused for redaction marks of another program. */
+  get offersForeign(): boolean {
+    const p = this.currentPlan;
+    return p !== null && foreignHelps(p);
+  }
+
+  /** The words of the offer to mark what the last preview found on other pages too, or null. */
+  get alsoOffer(): string | null {
+    const p = this.currentPlan;
+    return p ? alsoLabel(p) : null;
+  }
+
+  /** Marks the places the last preview found on other pages too ("Mark the same on page 2"). */
+  markAlso(): number {
+    const p = this.currentPlan;
+    if (!p || this.busy) return 0;
+    const n = this.addMarks(alsoMarks(p));
+    this.host.announce(n === 1 ? "1 more region marked" : `${n} more regions marked`);
+    return n;
   }
 
   openMode(): void {
@@ -171,6 +198,7 @@ export class Redactor {
           fill: BLACK,
           flattenRefused: this.flattenRefused,
           clearSharedFields: this.clearSharedFields,
+          foreign: this.foreign,
         }),
       );
       this.plans.set(t.doc, plan);

@@ -172,6 +172,7 @@ fn requests() -> Vec<(&'static str, Request)> {
                         fill: [0, 0, 0],
                         flatten_refused: true,
                         clear_shared_fields: false,
+                        foreign: partridge_protocol::ForeignRedacts::Keep,
                     },
                 }),
             ),
@@ -917,6 +918,11 @@ fn responses() -> Vec<(&'static str, Response)> {
                         why: Refusal::HiddenLayer,
                     }],
                     also_on: vec![2],
+                    also_marks: vec![PlanItem {
+                        page: 2,
+                        kind: ItemKind::Text,
+                        rect: [72.0, 340.0, 300.0, 352.0],
+                    }],
                     structure: false,
                     verdict: Verdict::Clean,
                     spec: CheckSpec {

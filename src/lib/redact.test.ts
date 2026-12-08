@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  alsoLabel,
+  alsoMarks,
   appliedLine,
   charRects,
   clearHelps,
   describeRedactError,
   dragRect,
+  FIELD_LINE,
   flattenHelps,
+  FOREIGN_LINE,
+  foreignHelps,
   hitBoxes,
   itemsSummary,
   planLines,
@@ -23,6 +28,7 @@ function plan(over: Partial<PlanView> = {}): PlanView {
     flattened: [],
     refusals: [],
     alsoOn: [],
+    alsoMarks: [],
     structure: false,
     check: { clean: true, findings: [], unchecked: null },
     ...over,
@@ -106,6 +112,46 @@ describe("plans in words", () => {
     expect(planLines(found).pop()).toBe("The check of the result still found what is to be removed.");
     const unchecked = plan({ applies: false, check: { clean: false, findings: [], unchecked: "the file is too large to check" } });
     expect(planLines(unchecked).pop()).toContain("could not be checked");
+    // A field value still in the file (a choice that lists it among its options) says what to do.
+    const field = plan({ applies: false, check: { clean: false, findings: [{ place: "string", kind: "field", count: 2 }], unchecked: null } });
+    expect(planLines(field).pop()).toBe(FIELD_LINE);
+  });
+
+  it("offers to mark the same on the pages that still show it, with their boxes", () => {
+    const p = plan({
+      alsoOn: [3, 2],
+      alsoMarks: [
+        { page: 3, kind: "text", rect: [1, 2, 3, 4] },
+        { page: 2, kind: "text", rect: [5, 6, 7, 8] },
+        { page: 3, kind: "image", rect: [9, 9, 20, 20] },
+      ],
+    });
+    expect(alsoLabel(p)).toBe("Mark the same on pages 2, 3");
+    expect(alsoLabel(plan({ alsoMarks: [{ page: 4, kind: "text", rect: [0, 0, 1, 1] }] }))).toBe("Mark the same on page 4");
+    expect(alsoLabel(plan())).toBeNull();
+    expect(alsoMarks(p)).toEqual([
+      { page: 2, rect: [1, 2, 3, 4] },
+      { page: 1, rect: [5, 6, 7, 8] },
+      { page: 2, rect: [9, 9, 20, 20] },
+    ]);
+  });
+
+  it("asks what to do with redaction marks of another program, and flattening does not answer it", () => {
+    const p = plan({ applies: false, refusals: [{ page: 1, why: "foreign_redact" }] });
+    expect(foreignHelps(p)).toBe(true);
+    expect(flattenHelps(p)).toBe(false);
+    expect(clearHelps(p)).toBe(false);
+    expect(planLines(p)).toContain(FOREIGN_LINE);
+    expect(planLines(p)).toContain(
+      "Page 1 cannot be redacted object by object: another program marked text on it for redaction and never applied the marks.",
+    );
+    expect(foreignHelps(plan())).toBe(false);
+    // The new refusals of the engine have words, and making the page flat answers them.
+    for (const why of ["ink_under_mark", "too_many_glyphs"]) {
+      const q = plan({ applies: false, refusals: [{ page: 2, why }] });
+      expect(planLines(q).some((l) => l.startsWith("Page 2 cannot be redacted object by object: ") && !l.endsWith(`${why}.`))).toBe(true);
+      expect(flattenHelps(q)).toBe(true);
+    }
   });
 
   it("says what an apply did and that the original stays", () => {

@@ -22,6 +22,17 @@
       const refusals = [];
       const flattened = [];
       const refused = (m) => m.rect[0] > 306;
+      // A mark low on a page stands for a document with redaction marks of another program: the
+      // plan is refused on that page until the window says to apply or remove them.
+      for (const m of args.marks) {
+        if (m.rect[1] > 600 && args.foreign === "keep" && !refusals.some((r) => r.page === m.page + 1)) {
+          refusals.push({ page: m.page + 1, why: "foreign_redact" });
+        }
+      }
+      // A mark near the top of a page takes text that the page also shows lower down.
+      const alsoMarks = args.marks
+        .filter((m) => m.rect[1] < 80 && !args.marks.some((o) => o.rect[1] >= 300 && o.page === m.page))
+        .map((m) => ({ page: m.page + 1, kind: "text", rect: [m.rect[0], 400, m.rect[2], 420] }));
       for (const m of args.marks) {
         if (!refused(m)) continue;
         if (args.flattenRefused) {
@@ -42,7 +53,8 @@
         items,
         flattened,
         refusals,
-        alsoOn: [],
+        alsoOn: [...new Set(alsoMarks.map((m) => m.page))],
+        alsoMarks,
         structure: false,
         check: applies
           ? { clean: true, findings: [], unchecked: null }

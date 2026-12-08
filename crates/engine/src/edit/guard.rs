@@ -61,6 +61,74 @@ pub(crate) fn look(document: &PdfDocument<'_>, page: u32) -> Result<Look, String
     })
 }
 
+/// The most pixels of a drawing of the content alone ([`bare`]).
+const BARE_PIXELS: f32 = 16_000_000.0;
+
+/// Draws the content of a page alone (no annotations, no form fields) on white, at twice its size
+/// in points or less (at most [`BARE_PIXELS`] pixels): what is left inside a region once the
+/// objects it meets are gone must be the page and nothing else (see [`inked_inside`]).
+pub(crate) fn bare(document: &PdfDocument<'_>, page: u32) -> Result<Look, String> {
+    let pages = document.pages();
+    let page = pages
+        .get(i32::try_from(page).map_err(|_| "no such page".to_string())?)
+        .map_err(|_| "the page could not be read".to_string())?;
+    let (w, h) = (page.width().value, page.height().value);
+    if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0) {
+        return Err("the page has no usable size".to_string());
+    }
+    let scale = (BARE_PIXELS / (w * h)).sqrt().min(2.0);
+    let size = |v: f32| ((v * scale).round() as i32).max(1);
+    let (width, height) = (size(w), size(h));
+    let config = PdfRenderConfig::new()
+        .set_target_size(width, height)
+        .render_annotations(false)
+        .render_form_data(false)
+        .set_clear_color(PdfColor::WHITE);
+    let bitmap = page
+        .render_with_config(&config)
+        .map_err(|_| "the page could not be drawn".to_string())?;
+    if bitmap.width() != width || bitmap.height() != height {
+        return Err("the page was drawn at a wrong size".to_string());
+    }
+    Ok(Look {
+        width: width as usize,
+        height: height as usize,
+        page: [w, h],
+        rgba: bitmap.as_rgba_bytes(),
+    })
+}
+
+/// How many pixels inside a box `[left, top, right, bottom]` on the drawn page (in points), less one
+/// pixel at each side for the blend of an edge next to it, are not white: something is drawn there.
+/// A box with no inside has no pixels.
+pub(crate) fn inked_inside(look: &Look, rect: [f32; 4]) -> usize {
+    if look.rgba.len() != look.width * look.height * 4 {
+        return usize::MAX;
+    }
+    let sx = look.width as f32 / look.page[0];
+    let sy = look.height as f32 / look.page[1];
+    let low = |v: f32, max: usize| ((v.max(0.0).ceil() as usize) + 1).min(max);
+    let high = |v: f32, max: usize| (v.max(0.0).floor() as usize).saturating_sub(1).min(max);
+    let (x0, y0) = (
+        low(rect[0] * sx, look.width),
+        low(rect[1] * sy, look.height),
+    );
+    let (x1, y1) = (
+        high(rect[2] * sx, look.width),
+        high(rect[3] * sy, look.height),
+    );
+    let mut count = 0usize;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let at = (y * look.width + x) * 4;
+            if look.rgba[at..at + 3].iter().any(|v| 255 - *v > TOLERANCE) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 /// The part of a drawing that is left out of the comparison for a box `[left, top, right, bottom]` on
 /// the drawn page (in points): `[x0, y0, x1, y1]` in pixels, with the padding, kept in the drawing.
 fn pixels_of(look: &Look, rect: [f32; 4]) -> [usize; 4] {
@@ -189,6 +257,32 @@ mod tests {
         }
         paint(&mut b, 3, 15, 10);
         assert_eq!(differing_outside(&a, &b, &[]), 31);
+    }
+
+    #[test]
+    fn ink_inside_a_box_is_counted_and_its_edge_pixels_are_not() {
+        let mut look = blank(100, 100);
+        assert_eq!(inked_inside(&look, [10.0, 10.0, 30.0, 30.0]), 0);
+        // The edge pixel on each side is left out; the next one counts.
+        paint(&mut look, 10, 20, 0);
+        assert_eq!(inked_inside(&look, [10.0, 10.0, 30.0, 30.0]), 0);
+        paint(&mut look, 11, 20, 0);
+        assert_eq!(inked_inside(&look, [10.0, 10.0, 30.0, 30.0]), 1);
+        paint(&mut look, 28, 20, 0);
+        assert_eq!(inked_inside(&look, [10.0, 10.0, 30.0, 30.0]), 2);
+        paint(&mut look, 29, 20, 0);
+        assert_eq!(inked_inside(&look, [10.0, 10.0, 30.0, 30.0]), 2);
+        // A hair of grey is no ink; a visible grey is.
+        paint(&mut look, 20, 15, 255 - TOLERANCE);
+        assert_eq!(inked_inside(&look, [10.0, 10.0, 30.0, 30.0]), 2);
+        paint(&mut look, 20, 16, 254 - TOLERANCE);
+        assert_eq!(inked_inside(&look, [10.0, 10.0, 30.0, 30.0]), 3);
+        // A box with no inside, and one off the drawing.
+        assert_eq!(inked_inside(&look, [20.0, 20.0, 21.0, 21.0]), 0);
+        assert_eq!(inked_inside(&look, [200.0, 200.0, 300.0, 300.0]), 0);
+        let mut broken = blank(10, 10);
+        broken.rgba.pop();
+        assert_eq!(inked_inside(&broken, [0.0, 0.0, 10.0, 10.0]), usize::MAX);
     }
 
     #[test]

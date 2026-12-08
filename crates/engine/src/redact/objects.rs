@@ -55,6 +55,38 @@ pub(crate) struct Found {
     /// An object inside a form object that goes is marked content with an MCID (numbered for the
     /// form, not the page).
     pub form_marks: bool,
+    /// The characters of the page, as PDFium counts them.
+    pub chars: usize,
+    /// An object that goes is in marked content whose properties say what it is (`/Alt`,
+    /// `/ActualText`, `/E`): those keys are taken out of the properties (see [`remove`]), which
+    /// the objects that stay in the same marked content share, and the structure tree goes.
+    pub described: bool,
+}
+
+/// The keys of the properties of marked content that say what the content is.
+const DESCRIBING: [&str; 3] = ["Alt", "ActualText", "E"];
+
+/// Whether a mark of the object `o` has properties that say what it is; with `strip`, those keys
+/// are taken out of them (the marks are shared by every object of the same marked content).
+fn describing_marks(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT, strip: bool) -> bool {
+    let mut any = false;
+    // SAFETY (every call below): the object belongs to the loaded page; the marks are its own.
+    let n = unsafe { raw.b.FPDFPageObj_CountMarks(o) };
+    for i in 0..n.max(0) {
+        let mark = unsafe { raw.b.FPDFPageObj_GetMark(o, i as c_ulong) };
+        if mark.is_null() {
+            continue;
+        }
+        for key in DESCRIBING {
+            if unsafe { raw.b.FPDFPageObjMark_GetParamValueType(mark, key) } != 0 {
+                any = true;
+                if strip {
+                    unsafe { raw.b.FPDFPageObjMark_RemoveParam(o, mark, key) };
+                }
+            }
+        }
+    }
+    any
 }
 
 fn kind_of(t: c_int) -> ItemKind {
@@ -150,22 +182,55 @@ fn all_objects(raw: &RawPage<'_>) -> Option<Vec<(FPDF_PAGEOBJECT, u32, usize)>> 
     Some(out)
 }
 
-/// Splits a run of text into needles that the protocol carries (at most [`MAX_NEEDLE_LEN`] bytes
-/// each, cut between characters), and keeps those that are long enough to be looked for.
+/// The longest piece of a long text that is one needle: the protocol's limit, less a little room.
+pub(crate) const PIECE: usize = MAX_NEEDLE_LEN - 8;
+/// How many bytes two pieces of one text share at least, so that every part of the text is looked
+/// for whole in one piece or the next however the layers read the text around a cut.
+pub(crate) const OVERLAP: usize = 64;
+
+/// The needles of a text of `kind` (trimmed): the text itself when the protocol carries it, or else
+/// pieces of at most [`PIECE`] bytes, cut between characters, each sharing at least [`OVERLAP`]
+/// bytes with the next. A text is never left out for its length. White space alone is no needle.
+pub(crate) fn text_needles(kind: NeedleKind, text: &str) -> Vec<Needle> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    if text.len() <= MAX_NEEDLE_LEN {
+        return vec![Needle::text(kind, text)];
+    }
+    let below = |at: usize| {
+        (0..=at)
+            .rev()
+            .find(|i| text.is_char_boundary(*i))
+            .unwrap_or(0)
+    };
+    let mut out = Vec::new();
+    let mut start = 0;
+    loop {
+        let end = below((start + PIECE).min(text.len()));
+        let piece = text[start..end].trim();
+        if !piece.is_empty() {
+            out.push(Needle::text(kind, piece));
+        }
+        if end >= text.len() {
+            break;
+        }
+        // The next piece starts at least OVERLAP bytes before this one ends, and after its start.
+        start = below(end - OVERLAP).max(start + 1);
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+    }
+    out
+}
+
+/// The needles of a run of text when it is long enough to be looked for (see [`text_needles`]); the
+/// run is overwritten and emptied.
 fn push_run(run: &mut String, needles: &mut Vec<Needle>) {
     let text = run.trim();
     if text.chars().filter(|c| !c.is_whitespace()).count() >= MIN_NEEDLE_CHARS {
-        let mut piece = String::new();
-        for c in text.chars() {
-            if piece.len() + c.len_utf8() > MAX_NEEDLE_LEN - 8 {
-                needles.push(Needle::text(NeedleKind::Text, piece.trim()));
-                piece.clear();
-            }
-            piece.push(c);
-        }
-        if !piece.trim().is_empty() {
-            needles.push(Needle::text(NeedleKind::Text, piece.trim()));
-        }
+        needles.extend(text_needles(NeedleKind::Text, text));
     }
     partridge_protocol::wipe_bytes(unsafe { run.as_bytes_mut() });
     run.clear();
@@ -219,7 +284,12 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
         if !(0..=MAX_CHARS).contains(&n) {
             found.unreadable = true;
         }
+        found.chars = n.max(0) as usize;
         let mut run = String::new();
+        // Every character each region meets, in the order of the text, joined: the runs are cut
+        // at every character the regions do not meet, so letters drawn between others (in the
+        // order of the content) would give no run of their own.
+        let mut joined: Vec<String> = vec![String::new(); zones.len()];
         for i in 0..n.clamp(0, MAX_CHARS) {
             let (mut l, mut r, mut b, mut t) = (0 as c_double, 0 as c_double, 0 as c_double, 0.0);
             // SAFETY: the index is below the count; four doubles receive the answer.
@@ -250,7 +320,10 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
             let c = char::from_u32(code).unwrap_or('\u{FFFD}');
             // SAFETY: the index is below the count.
             let generated = unsafe { raw.b.FPDFText_IsGenerated(text, i) } == 1;
-            let met = tight.is_some_and(hit) || loose.is_some_and(hit);
+            let met_by = |z: &[f32; 4]| {
+                tight.is_some_and(|b| meets(b, *z)) || loose.is_some_and(|b| meets(b, *z))
+            };
+            let met = zones.iter().any(met_by);
             if !met {
                 if !run.is_empty() && !generated && !c.is_whitespace() {
                     push_run(&mut run, &mut found.needles);
@@ -258,6 +331,11 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
                     run.push(' ');
                 }
                 continue;
+            }
+            for (k, z) in zones.iter().enumerate() {
+                if met_by(z) {
+                    joined[k].push(if generated || c.is_control() { ' ' } else { c });
+                }
             }
             if generated {
                 run.push(' ');
@@ -276,12 +354,32 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
         if !run.is_empty() {
             push_run(&mut run, &mut found.needles);
         }
+        // A joined text that a run already holds (white space aside) adds nothing.
+        let bare = |n: &Needle| -> String {
+            n.as_text()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        };
+        let runs: Vec<String> = found.needles.iter().map(bare).collect();
+        for mut j in joined {
+            let mut more = Vec::new();
+            push_run(&mut j, &mut more);
+            for n in more {
+                let b = bare(&n);
+                if !runs.iter().any(|r| r.contains(&b)) {
+                    found.needles.push(n);
+                }
+            }
+        }
         // SAFETY: loaded above, closed once.
         unsafe { raw.b.FPDFText_ClosePage(text) };
     }
     // What ties the objects that go to the structure tree.
     for (o, top, depth) in &objects {
         if found.remove.contains(top) {
+            found.described |= describing_marks(raw, *o, false);
             if let Some(m) = mcid(raw, *o) {
                 if *depth == 0 {
                     found.mcids.push(m);
@@ -311,19 +409,34 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
     found
 }
 
-/// The hashes of the stored data of every image of a page, at every depth of its forms.
-pub(crate) fn image_hashes(raw: &RawPage<'_>) -> Vec<[u8; 32]> {
+/// The hash of the stored data of every image of a page, at every depth of its forms, with the
+/// bounds (in user space) of the object of the page that places it (the image, or the form object
+/// it is drawn in).
+pub(crate) fn image_placements(raw: &RawPage<'_>) -> Vec<([u8; 32], [f32; 4])> {
     all_objects(raw)
         .unwrap_or_default()
         .into_iter()
         .filter(|(o, _, _)| kind(raw, *o) == OBJ_IMAGE)
-        .filter_map(|(o, _, _)| image_hash(raw, o))
+        .filter_map(|(o, top, _)| {
+            let hash = image_hash(raw, o)?;
+            let placed = bounds(raw, raw.object(top)?)?;
+            Some((hash, placed))
+        })
         .collect()
 }
 
 /// Takes the objects at `remove` (places in the list of the page's objects) off the page and writes
 /// it again.
 pub(crate) fn remove(raw: &RawPage<'_>, remove: &BTreeSet<u32>) -> Result<(), Failure> {
+    // What marked content said of what goes is taken out of the properties the objects that stay
+    // share (see `Found::described`).
+    if let Some(objects) = all_objects(raw) {
+        for (o, top, _) in objects {
+            if remove.contains(&top) {
+                describing_marks(raw, o, true);
+            }
+        }
+    }
     for &i in remove.iter().rev() {
         let Some(o) = raw.object(i) else {
             return Err(super::refused("an object to take out is not on the page"));
@@ -394,18 +507,52 @@ mod tests {
         // A long run is cut into needles the protocol carries.
         let mut run = "x".repeat(MAX_NEEDLE_LEN * 2);
         push_run(&mut run, &mut needles);
-        assert!(needles.len() >= 3);
         assert!(needles.iter().all(|n| n.is_valid()));
-        // Cut between characters, into pieces as long as the protocol carries less a little room.
-        let room = MAX_NEEDLE_LEN - 8;
+        // Cut between characters, into pieces as long as the protocol carries less a little room,
+        // each sharing OVERLAP bytes with the next: starts at 0, 952 and 1904.
         assert_eq!(needles.len(), 1 + 3);
-        assert_eq!(needles[1].bytes.len(), room);
-        assert_eq!(needles[3].bytes.len(), MAX_NEEDLE_LEN * 2 - 2 * room);
+        assert_eq!(needles[1].bytes.len(), PIECE);
+        assert_eq!(needles[2].bytes.len(), PIECE);
+        assert_eq!(
+            needles[3].bytes.len(),
+            MAX_NEEDLE_LEN * 2 - 2 * (PIECE - OVERLAP)
+        );
         let mut wide = Vec::new();
         let mut run = "\u{f8}".repeat(MAX_NEEDLE_LEN);
         push_run(&mut run, &mut wide);
-        assert_eq!(wide[0].bytes.len(), room);
+        assert_eq!(wide[0].bytes.len(), PIECE);
         assert!(wide.iter().all(|n| n.is_valid()));
+    }
+
+    #[test]
+    fn a_long_text_of_any_kind_is_cut_into_overlapping_pieces_and_never_left_out() {
+        // At the limit: one needle, as it is.
+        let at = "a".repeat(MAX_NEEDLE_LEN);
+        assert_eq!(text_needles(NeedleKind::Annotation, &at).len(), 1);
+        assert!(text_needles(NeedleKind::Field, "   ").is_empty());
+        // Over it: pieces that the protocol carries, each overlapping the next by OVERLAP bytes or
+        // more, which together hold every byte of the text in order.
+        // No piece of it is found anywhere else in it (every number once).
+        let text: String = (0..900).map(|i| format!("{i:05}\u{e5}")).collect();
+        let pieces = text_needles(NeedleKind::Annotation, &text);
+        assert!(pieces.len() >= 6);
+        assert!(pieces
+            .iter()
+            .all(|n| n.is_valid() && n.kind == NeedleKind::Annotation));
+        assert!(pieces.iter().all(|n| n.bytes.len() <= PIECE));
+        let mut at = 0usize;
+        let mut last_end = 0usize;
+        for (k, p) in pieces.iter().enumerate() {
+            let t = p.as_text().unwrap();
+            let found = text[at..].find(t).map(|i| i + at).unwrap();
+            if k > 0 {
+                assert!(last_end >= found + OVERLAP, "piece {k} overlaps too little");
+            }
+            assert_eq!(k == 0, found == 0);
+            last_end = found + t.len();
+            at = found + 1;
+        }
+        assert_eq!(last_end, text.len());
     }
 
     #[test]

@@ -1178,9 +1178,12 @@ fn document(engine: &mut partridge_engine::Engine, say: &mut dyn FnMut(String)) 
     }
 }
 
-/// Opens the document it was given and redacts the whole first page as whole objects
-/// (`Redact(Plan)`, then `Redact(Apply)`), inside the sandbox, and says what each step gave and
-/// what a search for the word of every page finds after it.
+/// Opens the document it was given and redacts its first two pages whole as whole objects
+/// (`Redact(Plan)`, then `Redact(Apply)`), inside the sandbox, with the pages that cannot be
+/// redacted object by object made flat (drawn and encoded) and shared fields emptied everywhere,
+/// so that the annotations, the fields, the structure tree and the scrub's writer of the result
+/// all run there; and says what each step gave and what a search for the word of every page finds
+/// after it.
 fn redact(engine: &mut partridge_engine::Engine, say: &mut dyn FnMut(String)) {
     use partridge_protocol::{
         Mark, MarkKind, PlanSpec, RedactRequest, RedactResponse, Request, RequestBody, ResponseBody,
@@ -1195,35 +1198,42 @@ fn redact(engine: &mut partridge_engine::Engine, say: &mut dyn FnMut(String)) {
         other => return say(format!("redact open: FAILED {other:?}")),
     };
     let spec = PlanSpec {
-        marks: vec![Mark {
-            page: 0,
-            rect: [0.0, 0.0, 612.0, 792.0],
-            kind: MarkKind::Objects,
-            drawn: false,
-        }],
+        marks: (0..2)
+            .map(|page| Mark {
+                page,
+                rect: [0.0, 0.0, 612.0, 792.0],
+                kind: MarkKind::Objects,
+                drawn: false,
+            })
+            .collect(),
         fill: [0, 0, 0],
-        flatten_refused: false,
-        clear_shared_fields: false,
+        flatten_refused: true,
+        clear_shared_fields: true,
+        foreign: partridge_protocol::ForeignRedacts::Keep,
     };
     let plan = match ask(RequestBody::Redact(RedactRequest::Plan { doc, spec })) {
         ResponseBody::Redact(RedactResponse::Planned(p)) => p,
         other => return say(format!("redact plan: FAILED {other:?}")),
     };
     say(format!(
-        "redact plan: {}, {} items",
+        "redact plan: {}, {} items, flat {:?}, structure {}, {:?}",
         if plan.applies() { "applies" } else { "REFUSED" },
-        plan.items.len()
+        plan.items.len(),
+        plan.flattened,
+        plan.structure,
+        plan.verdict
     ));
     match ask(RequestBody::Redact(RedactRequest::Apply {
         doc,
         plan: plan.id,
     })) {
-        ResponseBody::Redact(RedactResponse::Applied(a)) => {
-            say(format!("redact apply: ok, {} objects", a.objects))
-        }
+        ResponseBody::Redact(RedactResponse::Applied(a)) => say(format!(
+            "redact apply: ok, {} objects, {} annotations, {} flat",
+            a.objects, a.annotations, a.flattened
+        )),
         other => return say(format!("redact apply: FAILED {other:?}")),
     }
-    for page in 0..2 {
+    for page in 0..3 {
         match ask(RequestBody::Search {
             doc,
             page,

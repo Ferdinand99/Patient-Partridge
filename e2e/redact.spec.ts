@@ -96,3 +96,34 @@ test("a refused page offers to be turned into an image", async ({ page }) => {
   const plans = await calls(page, "redact_plan");
   expect(plans.at(-1)?.args.flattenRefused).toBe(true);
 });
+
+test("the same text elsewhere is offered as marks in one click", async ({ page }) => {
+  await openRedaction(page);
+  await drag(page, 0, [0.2, 0.02], [0.5, 0.08]);
+  await page.locator("#redact-preview").click();
+  const offer = page.locator("#redact-also");
+  await expect(offer).toBeVisible();
+  await expect(offer).toHaveText("Mark the same on page 1");
+  await offer.click();
+  await expect(page.locator(".redact-mark")).toHaveCount(2);
+  await expect(page.locator("#redact-count")).toHaveText("2 regions marked");
+  await expect(offer).toBeHidden();
+  const plans = await calls(page, "redact_plan");
+  expect(plans).toHaveLength(1);
+});
+
+test("redaction marks of another program are applied or removed only when chosen", async ({ page }) => {
+  await openRedaction(page);
+  await drag(page, 0, [0.2, 0.8], [0.5, 0.9]);
+  await page.locator("#redact-preview").click();
+  await expect(page.locator("#redact-apply")).toBeDisabled();
+  await expect(page.locator("#redact-flatten")).toBeHidden();
+  const choice = page.locator("#redact-foreign");
+  await expect(choice).toBeVisible();
+  await choice.selectOption("apply");
+  await page.locator("#redact-preview").click();
+  await expect(page.locator("#redact-apply")).toBeEnabled();
+  const plans = await calls(page, "redact_plan");
+  expect(plans[0].args.foreign).toBe("keep");
+  expect(plans.at(-1)?.args.foreign).toBe("apply");
+});

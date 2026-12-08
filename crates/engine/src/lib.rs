@@ -199,6 +199,17 @@ fn changes_the_document(body: &RequestBody) -> bool {
     )
 }
 
+/// True for a request that can change an open document: [`changes_the_document`], and the changes
+/// of the form designer, which look after the designer's own cache but change the document all the
+/// same. A plan of a redaction made before such a request is stale.
+fn changes_a_document(body: &RequestBody) -> bool {
+    changes_the_document(body)
+        || matches!(
+            body,
+            RequestBody::Author(partridge_protocol::AuthorRequest::Apply { .. })
+        )
+}
+
 /// The answer of one fill (see `Engine::fill_once`).
 enum Filled {
     Done(ResponseBody),
@@ -343,6 +354,11 @@ pub struct Engine {
     redact_plans: HashMap<u32, redact::Stored>,
     /// How many plans were made: part of the id of each.
     redact_ids: u32,
+    /// The change counter: every request that changes a document (any document, the form designer's
+    /// changes too) adds one before it runs, and an apply of a redaction adds one after it. A plan
+    /// keeps the count it was made at, and `Apply` refuses it when the count moved since (see
+    /// [`changes_a_document`]).
+    changes: u64,
     /// Test builds only: the next rollback of a fill puts back a copy that lost an annotation.
     #[cfg(debug_assertions)]
     spoil_rollback: bool,
@@ -414,6 +430,7 @@ impl Engine {
             edit_uploads: HashMap::new(),
             redact_plans: HashMap::new(),
             redact_ids: 0,
+            changes: 0,
             #[cfg(debug_assertions)]
             spoil_rollback: false,
             #[cfg(debug_assertions)]
@@ -567,14 +584,17 @@ impl Engine {
         );
         if changes_the_document(&request.body) {
             self.author_bytes.clear();
-            // A plan of a redaction is of the document as it was: any change makes it stale (the
-            // apply of a plan takes its own plan out).
-            if !matches!(
+        }
+        // A plan of a redaction is of the document as it was: any change makes it stale (the
+        // apply of a plan takes its own plan out, and counts itself once it is done).
+        if changes_a_document(&request.body)
+            && !matches!(
                 request.body,
                 RequestBody::Redact(partridge_protocol::RedactRequest::Apply { .. })
-            ) {
-                self.redact_plans.clear();
-            }
+            )
+        {
+            self.changes = self.changes.wrapping_add(1);
+            self.redact_plans.clear();
         }
         if !keeps_fill_snapshots(&request.body) {
             self.fill_snapshots.clear();
@@ -1899,6 +1919,7 @@ mod tests {
                     fill: [0; 3],
                     flatten_refused: false,
                     clear_shared_fields: false,
+                    foreign: partridge_protocol::ForeignRedacts::Keep,
                 },
             }),
             RequestBody::Close { doc },

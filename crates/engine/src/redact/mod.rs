@@ -44,9 +44,10 @@ pub mod reused;
 use std::collections::{BTreeMap, BTreeSet};
 
 use partridge_protocol::{
-    Applied, CheckRegion, CheckSpec, ErrorCode, FlattenSpec, ItemKind, Needle, NeedleKind,
-    PageRefusal, PlanItem, PlanSpec, RedactPlan, RedactResponse, Refusal, ResponseBody, ScrubSet,
-    Unchecked, Verdict, FLATTEN_DEFAULT_DPI, MAX_NEEDLES, MAX_PLAN_ITEMS, MAX_REDACT_ANNOTS,
+    Applied, CheckRegion, CheckSpec, ErrorCode, FlattenSpec, ForeignRedacts, ItemKind, Mark,
+    MarkKind, Needle, NeedleKind, PageRefusal, PlanItem, PlanSpec, RedactPlan, RedactResponse,
+    Refusal, ResponseBody, ScrubSet, Unchecked, Verdict, FLATTEN_DEFAULT_DPI, MAX_MARKS,
+    MAX_NEEDLES, MAX_PLAN_ITEMS, MAX_REDACT_ANNOTS, MAX_REDACT_CHARS,
 };
 use pdfium_render::prelude::*;
 
@@ -64,6 +65,8 @@ pub(crate) fn refused(message: &str) -> Failure {
 /// A plan kept for `Apply`: its id, its result and what it did.
 pub(crate) struct Stored {
     id: u64,
+    /// The change counter of the engine when the plan was made.
+    changes: u64,
     result: Vec<u8>,
     scrub: ScrubSet,
     applied: Applied,
@@ -96,11 +99,11 @@ pub fn dry_run(
         ));
     }
     let set = set.union(ScrubSet::REQUIRED);
-    let mut by_page: BTreeMap<u32, Vec<&partridge_protocol::Mark>> = BTreeMap::new();
+    let mut by_page: BTreeMap<u32, Vec<Mark>> = BTreeMap::new();
     for m in &spec.marks {
-        by_page.entry(m.page).or_default().push(m);
+        by_page.entry(m.page).or_default().push(*m);
     }
-    let marked: Vec<u32> = by_page.keys().copied().collect();
+    let mut marked: Vec<u32> = by_page.keys().copied().collect();
     let unreadable = |e: ScrubError| -> Failure {
         match e {
             ScrubError::Unreadable(_) => (
@@ -110,7 +113,72 @@ pub fn dry_run(
             e => e.into_failure(),
         }
     };
-    let f: Facts = facts::facts(bytes, &marked, MAX_REDACT_ANNOTS).map_err(unreadable)?;
+    let mut f: Facts = facts::facts(bytes, &marked, MAX_REDACT_ANNOTS).map_err(unreadable)?;
+    // The redaction marks another program left and never applied: what lies under them is still
+    // there. They are never applied without the person's choice: kept, the plan is refused on each
+    // page that has one; applied, each of their boxes is a mark of this plan; removed, they go.
+    let foreign: Vec<(u32, Vec<[f32; 4]>)> = f
+        .foreign_redacts()
+        .map(|(p, a)| (*p, a.quads.clone()))
+        .collect();
+    if !foreign.is_empty() {
+        match spec.foreign {
+            ForeignRedacts::Keep => {
+                let pages: BTreeSet<u32> = foreign.iter().map(|(p, _)| *p).collect();
+                return Ok(Outcome {
+                    plan: RedactPlan {
+                        id: 0,
+                        items: Vec::new(),
+                        flattened: Vec::new(),
+                        refusals: pages
+                            .into_iter()
+                            .map(|page| PageRefusal {
+                                page,
+                                why: Refusal::ForeignRedact,
+                            })
+                            .collect(),
+                        also_on: Vec::new(),
+                        also_marks: Vec::new(),
+                        structure: false,
+                        verdict: Verdict::CouldNotCheck(Unchecked::Profile),
+                        spec: CheckSpec {
+                            scrub: set,
+                            needles: Vec::new(),
+                            regions: Vec::new(),
+                        },
+                    },
+                    result: None,
+                    scrub: set,
+                    applied: Applied::default(),
+                });
+            }
+            ForeignRedacts::Apply => {
+                let mut count = spec.marks.len();
+                for (page, quads) in &foreign {
+                    for q in quads {
+                        count += 1;
+                        if count > MAX_MARKS {
+                            return Err(refused(
+                                "the redaction marks of the document and the new marks are more than one redaction takes; apply fewer at once",
+                            ));
+                        }
+                        by_page.entry(*page).or_default().push(Mark {
+                            page: *page,
+                            rect: *q,
+                            kind: MarkKind::Objects,
+                            drawn: false,
+                        });
+                    }
+                }
+                let now: Vec<u32> = by_page.keys().copied().collect();
+                if now != marked {
+                    marked = now;
+                    f = facts::facts(bytes, &marked, MAX_REDACT_ANNOTS).map_err(unreadable)?;
+                }
+            }
+            ForeignRedacts::Remove => {}
+        }
+    }
     if marked.iter().any(|p| *p as usize >= f.pages) {
         return Err((
             ErrorCode::PageOutOfRange,
@@ -218,17 +286,13 @@ pub fn dry_run(
                 kind,
                 rect: frame.drawn_rect(rect),
             });
-            page_needles.extend(
-                a.texts
-                    .iter()
-                    .map(|t| Needle::text(NeedleKind::Annotation, t.trim())),
-            );
+            for t in &a.texts {
+                page_needles.extend(objects::text_needles(NeedleKind::Annotation, t));
+            }
             if let Some(w) = &a.widget {
-                page_needles.extend(
-                    w.values
-                        .iter()
-                        .map(|t| Needle::text(NeedleKind::Field, t.trim())),
-                );
+                for t in &w.values {
+                    page_needles.extend(objects::text_needles(NeedleKind::Field, t));
+                }
                 let others = w.widgets.iter().any(|x| {
                     *x != a.number && !annots.iter().any(|b| b.number == *x && gone_met(b, &zones))
                 });
@@ -245,8 +309,8 @@ pub fn dry_run(
         for a in annots {
             if a.parent.is_some_and(|q| gone.contains(&q)) {
                 gone.insert(a.number);
-                if let Some(page_needle) = a.texts.first() {
-                    page_needles.push(Needle::text(NeedleKind::Annotation, page_needle.trim()));
+                for t in &a.texts {
+                    page_needles.extend(objects::text_needles(NeedleKind::Annotation, t));
                 }
             }
         }
@@ -260,7 +324,48 @@ pub fn dry_run(
         redaction.drop.extend(gone);
         redaction.clear.extend(clear);
     }
-    needles.retain(|n| n.is_valid());
+    // The redaction marks of other programs go when they were applied or are to be removed.
+    if spec.foreign != ForeignRedacts::Keep {
+        for (_, a) in g.foreign_redacts() {
+            redaction.drop.push(a.number);
+            redaction.drop.extend(a.popup);
+        }
+    }
+    // The replies to what goes and its states (`/IRT`, on any page) go with it, with their popups,
+    // and what they say is looked for: a reply is part of the comment it answers.
+    {
+        let mut taken: BTreeSet<u32> = redaction.drop.iter().copied().collect();
+        loop {
+            let mut more = false;
+            for (_, a) in &g.all {
+                if taken.contains(&a.number) {
+                    continue;
+                }
+                let follows = a.irt.is_some_and(|t| taken.contains(&t))
+                    || (a.subtype.as_deref() == Some("Popup")
+                        && a.parent.is_some_and(|t| taken.contains(&t)));
+                if follows {
+                    taken.insert(a.number);
+                    taken.extend(a.popup);
+                    for t in &a.texts {
+                        needles.extend(objects::text_needles(NeedleKind::Annotation, t));
+                    }
+                    more = true;
+                }
+            }
+            if !more {
+                break;
+            }
+        }
+        redaction.drop = taken.into_iter().collect();
+    }
+    // Every needle is one the protocol carries (long texts are cut into pieces above): one that is
+    // not would be left out of the check, so the plan stops instead.
+    if needles.iter().any(|n| !n.is_valid()) {
+        return Err(refused(
+            "a text under the marks cannot be looked for in the result; nothing is redacted",
+        ));
+    }
     let mut unique: Vec<Needle> = Vec::with_capacity(needles.len());
     for n in needles {
         if !unique.contains(&n) {
@@ -296,7 +401,10 @@ pub fn dry_run(
                     })
                     .collect();
                 let form_marks = worked.values().any(|w| w.form_marks);
-                tree.holds(&texts, &page_marks, form_marks, &redaction.drop)
+                // Marked content that said what goes (its `/Alt`, `/ActualText` or `/E`, taken out
+                // of the properties of the page) had an element of the tree to say it too.
+                worked.values().any(|w| w.described)
+                    || tree.holds(&texts, &page_marks, form_marks, &redaction.drop)
             }
         };
     let set = if structure {
@@ -334,6 +442,7 @@ pub fn dry_run(
             .map(|(&page, &why)| PageRefusal { page, why })
             .collect(),
         also_on: Vec::new(),
+        also_marks: Vec::new(),
         structure,
         verdict: Verdict::CouldNotCheck(Unchecked::Region),
         spec: CheckSpec {
@@ -389,20 +498,35 @@ pub fn dry_run(
         for fl in &mut flats {
             fl.data = Vec::new();
         }
+        #[cfg(debug_assertions)]
+        if SPOIL_FLAT.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            flats[0].width += 1;
+        }
         flatten::check_flat(pdfium, &out, &flats)?;
     }
-    // What placements the regions did not meet still show (a form or an image drawn elsewhere
-    // too, the same text): named, and no needle of the whole file.
+    // What placements the regions did not meet still show as a reader sees them (a form or an
+    // image drawn elsewhere too, the same text): named with their boxes, so that they can be marked
+    // too. Such a text is still looked for everywhere outside the content of the pages (the data
+    // of the document, its bookmarks, annotations, fields, names, attached files); an image is no
+    // needle of the result.
     {
         let doc = pdfium
             .load_pdf_from_byte_slice(&out, None)
             .map_err(|_| refused("the result could not be read back"))?;
-        let (shown, pages) = reused::shown(&doc, &plan.spec.needles);
-        plan.also_on = pages;
+        let shown = reused::shown(&doc, &plan.spec.needles);
+        plan.also_on = shown.pages;
+        plan.also_marks = shown.places;
         let mut k = 0;
-        plan.spec.needles.retain(|_| {
+        plan.spec.needles.retain_mut(|n| {
             k += 1;
-            !shown[k - 1]
+            if !shown.needles[k - 1] {
+                return true;
+            }
+            if n.kind.is_text() {
+                n.kind = NeedleKind::Elsewhere;
+                return true;
+            }
+            false
         });
     }
     plan.verdict = selfcheck::check(pdfium, &out, &plan.spec, progress);
@@ -446,6 +570,8 @@ struct Worked {
     /// What ties what went to the structure tree (see [`objects::Found`]).
     mcids: Vec<i64>,
     form_marks: bool,
+    /// See [`objects::Found::described`].
+    described: bool,
 }
 
 /// Takes the objects the regions meet off every marked page that is not refused, and draws the
@@ -454,7 +580,7 @@ struct Worked {
 /// The work starts again on a fresh copy without that page.
 fn objects_on(
     copy: &PdfDocument<'_>,
-    by_page: &BTreeMap<u32, Vec<&partridge_protocol::Mark>>,
+    by_page: &BTreeMap<u32, Vec<Mark>>,
     refusals: &BTreeMap<u32, Refusal>,
     fill: [u8; 3],
     regions: &mut BTreeMap<u32, Vec<[f32; 4]>>,
@@ -499,6 +625,10 @@ fn objects_on(
         if found.unreadable {
             return Ok(Err((p, Refusal::Unreadable)));
         }
+        // More characters than the verifier places on a page: a check could not vouch for it.
+        if found.chars > MAX_REDACT_CHARS {
+            return Ok(Err((p, Refusal::TooManyGlyphs)));
+        }
         let scope = Scope::everything(Pages::These(vec![p]));
         let describe = |d: &PdfDocument<'_>| changecheck::snapshot(d, &scope).ok();
         // Drawn first: drawing a page may write appearances of its annotations (a widget without
@@ -526,6 +656,13 @@ fn objects_on(
             .collect();
         if !changecheck::diff(&before, &after, &Expect::Removed(gone)).is_empty() {
             return Ok(Err((p, Refusal::Collateral)));
+        }
+        // The x-ray: with the objects that meet the regions gone and before the boxes come, the
+        // page must show nothing inside a region. What it still draws there belongs to an object
+        // whose bounds do not hold what it draws (a Type 3 glyph that paints outside the box it
+        // declares, say), which no test by bounds finds; a box would only cover it.
+        if !nothing_drawn_inside(copy, p, &rs)? {
+            return Ok(Err((p, Refusal::InkUnderMark)));
         }
         // The boxes come.
         {
@@ -560,10 +697,46 @@ fn objects_on(
                 needles: found.needles,
                 mcids: found.mcids,
                 form_marks: found.form_marks,
+                described: found.described,
             },
         );
     }
     Ok(Ok(out))
+}
+
+/// Test builds only: the next plan that makes a page flat expects an image of another size there,
+/// as if the rewrite had spoiled it (see [`spoil_next_flat_for_tests`]).
+#[cfg(debug_assertions)]
+static SPOIL_FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test builds only: the check of the pages a plan makes flat (`flatten::check_flat`) is to find
+/// the next one spoiled.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn spoil_next_flat_for_tests() {
+    SPOIL_FLAT.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// How far inside a region the x-ray looks (the verifier leaves out half a point too).
+pub(crate) const XRAY_EDGE: f32 = 0.5;
+
+/// Whether the page `p` of `copy`, drawn without its annotations, shows only white inside each
+/// region less [`XRAY_EDGE`] (see [`objects_on`]). A page that cannot be drawn shows something.
+fn nothing_drawn_inside(
+    copy: &PdfDocument<'_>,
+    p: u32,
+    regions: &[[f32; 4]],
+) -> Result<bool, Failure> {
+    let frame = RawPage::load(copy, p)?.frame;
+    let Ok(bare) = guard::bare(copy, p) else {
+        return Ok(false);
+    };
+    Ok(regions.iter().all(|r| {
+        let inner = marks::grown(*r, -XRAY_EDGE);
+        inner[0] >= inner[2]
+            || inner[1] >= inner[3]
+            || guard::inked_inside(&bare, frame.drawn_rect(inner)) == 0
+    }))
 }
 
 /// The images of the pages to make flat, with the regions burned in.
@@ -648,6 +821,7 @@ pub(crate) fn plan(
             doc,
             Stored {
                 id,
+                changes: engine.changes,
                 result,
                 scrub: outcome.scrub,
                 applied: outcome.applied,
@@ -678,10 +852,11 @@ pub(crate) fn apply(
     let Some(stored) = engine.redact_plans.remove(&doc) else {
         return Err(stale());
     };
-    if stored.id != id {
+    if stored.id != id || stored.changes != engine.changes {
         return Err(stale());
     }
     engine.check_source(progress)?;
+    engine.changes = engine.changes.wrapping_add(1);
     pages::replace_document(engine, pdfium, doc, None, stored.result)?;
     engine.tools.entry(doc).or_default().forget_snapshots();
     engine.annots.remove(&doc);

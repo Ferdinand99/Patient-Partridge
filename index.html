@@ -298,6 +298,8 @@
           <span class="grow"></span>
           <label class="redact-choice" hidden><input type="checkbox" id="redact-flatten"> Turn pages that cannot be redacted into images</label>
           <label class="redact-choice" hidden><input type="checkbox" id="redact-clear-fields"> Empty shared form fields everywhere</label>
+          <label class="redact-choice" hidden>Redaction marks of another program <select id="redact-foreign"><option value="keep">Keep (nothing is redacted)</option><option value="apply">Apply them as marks</option><option value="remove">Remove them</option></select></label>
+          <button class="btn btn-plain" id="redact-also" type="button" title="Mark the places other pages still show what the marks remove" hidden></button>
           <button class="btn btn-plain" id="redact-clear" type="button" disabled>Clear marks</button>
           <button class="btn" id="redact-preview" type="button" title="Show what the marks remove" disabled>Preview</button>
           <button class="btn btn-primary" id="redact-apply" type="button" title="Remove what the preview shows. This cannot be undone." disabled>Redact</button>

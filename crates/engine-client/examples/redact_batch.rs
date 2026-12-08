@@ -109,7 +109,8 @@ impl Mode {
         match self {
             Mode::Scrub => case.marks.scrub_marks(),
             Mode::Flatten => case.marks.flatten_marks(),
-            Mode::Passthrough | Mode::Redact => case.marks.clone(),
+            Mode::Passthrough => case.marks.clone(),
+            Mode::Redact => case.marks.redact_marks(),
         }
     }
 }
@@ -204,6 +205,7 @@ fn redact(
                     fill: spec.regions.first().map_or([0, 0, 0], |r| r.fill),
                     flatten_refused: true,
                     clear_shared_fields: true,
+                    foreign: partridge_protocol::ForeignRedacts::Keep,
                 };
                 let plan = pool
                     .redact_plan(handle, plan)

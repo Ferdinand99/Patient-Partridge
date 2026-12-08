@@ -30,6 +30,8 @@ export interface PlanView {
   refusals: { page: number; why: string }[];
   /** Pages (from 1) that still show some of what goes: a form or image drawn there too, the same text. */
   alsoOn: number[];
+  /** Where those pages show it (as a reader sees it), to mark it there too. Pages from 1. */
+  alsoMarks: PlanItemView[];
   /** The tags of the document (its structure tree) go too: they held what goes, or a page is made flat. */
   structure: boolean;
   check: {
@@ -54,7 +56,13 @@ export interface PlanOptions {
   flattenRefused: boolean;
   /** Empty a marked field everywhere when it has widgets elsewhere. */
   clearSharedFields: boolean;
+  /** The redaction marks another program left in the document and never applied: keep them (the
+   * plan is refused while there are any), apply them as marks, or remove them. */
+  foreign: ForeignAnswer;
 }
+
+/** What to do with the redaction marks another program left unapplied. */
+export type ForeignAnswer = "keep" | "apply" | "remove";
 
 export interface RedactApi {
   plan(doc: number, marks: RedactMark[], options: PlanOptions): Promise<PlanView>;
@@ -116,6 +124,9 @@ export const REFUSAL_WORDS: Record<string, string> = {
   shared_field: "a marked form field is also shown elsewhere",
   collateral: "removing objects would change what is drawn outside the marks",
   unchecked: "the result could not be checked",
+  ink_under_mark: "something is drawn under a mark that cannot be taken out object by object, so a box would only cover it",
+  too_many_glyphs: "it has more characters than a check can place",
+  foreign_redact: "another program marked text on it for redaction and never applied the marks",
 };
 
 const KIND_WORDS: Record<string, [string, string]> = {
@@ -166,19 +177,47 @@ export function planLines(plan: PlanView): string[] {
   if (plan.alsoOn.length > 0) {
     lines.push(`Some of what goes is also shown on ${pagesWord(plan.alsoOn)}, which stays unless you mark it there too.`);
   }
+  if (foreignHelps(plan)) lines.push(FOREIGN_LINE);
   if (!plan.check.clean && plan.refusals.length === 0) {
-    lines.push(
-      plan.check.unchecked
-        ? `The result could not be checked (${plan.check.unchecked}).`
-        : "The check of the result still found what is to be removed.",
-    );
+    if (plan.check.unchecked) {
+      lines.push(`The result could not be checked (${plan.check.unchecked}).`);
+    } else if (plan.check.findings.some((f) => f.kind === "field")) {
+      lines.push(FIELD_LINE);
+    } else {
+      lines.push("The check of the result still found what is to be removed.");
+    }
   }
   return lines;
 }
 
+/** What a plan says when the value of a field that goes is still in the document. */
+export const FIELD_LINE =
+  "A value of a form field that is removed or emptied is still in the document (a list of choices may hold it as one of its options, for example). Turn the pages with that field into images instead (Pages, Turn into images).";
+
+/** What a plan says when the document holds redaction marks of another program. */
+export const FOREIGN_LINE =
+  "This document holds redaction marks of another program that were never applied: what lies under them is still in the file. Choose to apply them as marks or to remove them.";
+
 /** Whether making the refused pages flat would answer the refusals of a plan. */
 export function flattenHelps(plan: PlanView): boolean {
-  return plan.refusals.some((r) => r.why !== "shared_field");
+  return plan.refusals.some((r) => r.why !== "shared_field" && r.why !== "foreign_redact");
+}
+
+/** Whether the plan was refused for the redaction marks of another program. */
+export function foreignHelps(plan: PlanView): boolean {
+  return plan.refusals.some((r) => r.why === "foreign_redact");
+}
+
+/** The words of the offer to mark what a plan found on other pages too, or null when it found none. */
+export function alsoLabel(plan: PlanView): string | null {
+  const pages = [...new Set(plan.alsoMarks.map((m) => m.page))].sort((a, b) => a - b);
+  if (pages.length === 0) return null;
+  return `Mark the same on ${pagesWord(pages)}`;
+}
+
+/** The marks (pages from 0, boxes as drawn) of the places a plan found on other pages too. */
+export function alsoMarks(plan: PlanView): RedactMark[] {
+  return plan.alsoMarks.map((m) => ({ page: m.page - 1, rect: [...m.rect] as Rect }));
 }
 
 /** Whether emptying shared fields would answer a refusal of a plan. */

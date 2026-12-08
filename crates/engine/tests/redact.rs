@@ -11,9 +11,9 @@ mod common;
 use common::{ask, engine, error_code, find, open, page_text, save_all, text_box};
 use partridge_engine::selfcheck::scan;
 use partridge_protocol::{
-    Applied, CheckSpec, ErrorCode, ItemKind, Mark, MarkKind, Needle, NeedleKind, PagesRequest,
-    PlanSpec, RedactPlan, RedactRequest, RedactResponse, Refusal, RequestBody, ResponseBody,
-    Verdict, MAX_REDACT_ANNOTS,
+    Applied, CheckSpec, ErrorCode, ForeignRedacts, ItemKind, Mark, MarkKind, Needle, NeedleKind,
+    PagesRequest, PlanSpec, RedactPlan, RedactRequest, RedactResponse, Refusal, RequestBody,
+    ResponseBody, Verdict, MAX_REDACT_ANNOTS,
 };
 use partridge_testkit as kit;
 use partridge_testkit::scrub::{file, s, v, O};
@@ -102,6 +102,7 @@ fn spec(marks: Vec<Mark>) -> PlanSpec {
         fill: [0, 0, 0],
         flatten_refused: false,
         clear_shared_fields: false,
+        foreign: ForeignRedacts::Keep,
     }
 }
 
@@ -428,6 +429,7 @@ fn a_field_with_a_widget_elsewhere_is_refused_or_emptied_everywhere() {
         doc,
         PlanSpec {
             clear_shared_fields: true,
+            foreign: ForeignRedacts::Keep,
             ..spec(marks)
         },
     )
@@ -1541,4 +1543,737 @@ fn patterns_are_followed_where_they_are_drawn_and_only_images_in_them_refuse() {
         true,
         "a look",
     );
+}
+
+// ---- Fix round 1 of the review -------------------------------------------------------------------
+
+/// Pages of 400 x 400 with their content and extra page keys; Helvetica as `/F1` (object 3),
+/// `extra` objects from 20 on, `catalog` added to the catalog, `trailer` to the trailer.
+fn doc(pages: &[(&str, &str)], catalog: &str, extra: &[(u32, O)], trailer: &str) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages.len())
+        .map(|i| format!("{} 0 R", 4 + 2 * i))
+        .collect();
+    let mut objs = vec![
+        (1, v(&format!("<< /Type /Catalog /Pages 2 0 R{catalog} >>"))),
+        (
+            2,
+            v(&format!(
+                "<< /Type /Pages /Kids [{}] /Count {} >>",
+                kids.join(" "),
+                pages.len()
+            )),
+        ),
+        (
+            3,
+            v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        ),
+    ];
+    for (i, (content, page)) in pages.iter().enumerate() {
+        let n = 4 + 2 * i as u32;
+        let resources = if page.contains("/Resources") {
+            ""
+        } else {
+            " /Resources << /Font << /F1 3 0 R >> >>"
+        };
+        objs.push((
+            n,
+            v(&format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400]{resources} /Contents {} 0 R{page} >>",
+                n + 1
+            )),
+        ));
+        objs.push((n + 1, s("", content.as_bytes())));
+    }
+    objs.extend(extra.iter().cloned());
+    file(&objs, trailer, false, &[])
+}
+
+/// A Type 3 font (object 20) whose glyph `a` declares the box `d1` but paints the square `ink`
+/// (glyph units; the font matrix is 0.01, so at 10 pt a unit is a tenth of a point).
+fn type3(d1: &str, ink: &str) -> Vec<(u32, O)> {
+    vec![
+        (
+            20,
+            v("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.01 0 0 0.01 0 0] /CharProcs << /a 21 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [100] /Resources << >> >>"),
+        ),
+        (21, s("", format!("{d1} {ink} re f").as_bytes())),
+    ]
+}
+
+const T3_RESOURCES: &str = " /Resources << /Font << /F1 3 0 R /T3 20 0 R >> >>";
+
+#[test]
+fn a_glyph_that_draws_outside_the_box_it_declares_is_refused_and_can_be_made_flat() {
+    // The text object sits at (40, 40) and its bounds follow the declared box (40..50); its ink
+    // lies at (140..190): the mark over the ink meets no object by bounds, and the x-ray sees it.
+    let content = format!("BT /T3 10 Tf 40 40 Td (a) Tj ET BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET");
+    let raw = doc(
+        &[(&content, T3_RESOURCES)],
+        "",
+        &type3("100 0 0 0 100 100 d1", "1000 1000 500 500"),
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let marks = vec![user(0, [130.0, 130.0, 200.0, 200.0])];
+    let refused = plan(e, d, spec(marks.clone())).unwrap();
+    assert_eq!(
+        refused.refusals,
+        vec![partridge_protocol::PageRefusal {
+            page: 0,
+            why: Refusal::InkUnderMark
+        }]
+    );
+    assert!(!refused.applies());
+    let flat = plan(
+        e,
+        d,
+        PlanSpec {
+            flatten_refused: true,
+            ..spec(marks)
+        },
+    )
+    .unwrap();
+    assert!(flat.applies(), "{flat:?}");
+    assert_eq!(flat.flattened, vec![0]);
+    apply(e, d, flat.id).unwrap();
+    let out = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    assert!(!kit::text_in_file(&out, "1000 1000 500 500 re"));
+    assert_eq!(check(e, &out, &flat.spec), Verdict::Clean);
+    // The same glyph described with `d0` is measured by what it draws, and goes as a text object.
+    let content = "BT /T3 10 Tf 40 40 Td (a) Tj ET";
+    let raw = doc(
+        &[(content, T3_RESOURCES)],
+        "",
+        &type3("100 0 d0", "1000 1000 500 500"),
+        "",
+    );
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, [130.0, 130.0, 200.0, 200.0])])).unwrap();
+    assert!(p.applies(), "{p:?}");
+    assert_eq!(p.items.len(), 1);
+    assert_eq!(p.items[0].kind, ItemKind::Text);
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
+
+#[test]
+fn a_glyph_whose_declared_box_is_under_the_mark_and_whose_ink_is_elsewhere_is_refused() {
+    // The declared box (40..50) meets the mark, so the object goes; its ink (140..190) lies
+    // outside the mark and outside the box of what goes: the page would look different there.
+    let content = format!("BT /T3 10 Tf 40 40 Td (a) Tj ET BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET");
+    let raw = doc(
+        &[(&content, T3_RESOURCES)],
+        "",
+        &type3("100 0 0 0 100 100 d1", "1000 1000 500 500"),
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, [35.0, 35.0, 55.0, 55.0])])).unwrap();
+    assert_eq!(
+        p.refusals
+            .iter()
+            .map(|r| (r.page, r.why))
+            .collect::<Vec<_>>(),
+        vec![(0, Refusal::Collateral)]
+    );
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
+
+#[test]
+fn the_check_draws_the_page_without_the_box_and_finds_what_it_only_covers() {
+    let region = [130.0, 130.0, 200.0, 200.0];
+    let spec = CheckSpec {
+        regions: vec![partridge_protocol::CheckRegion {
+            page: 0,
+            rect: region,
+            fill: [0, 0, 0],
+        }],
+        ..CheckSpec::default()
+    };
+    let mut guard = engine();
+    let e = &mut guard.0;
+    // The check judges files as the engine writes them.
+    let written = |e: &mut partridge_engine::Engine, raw: &[u8]| {
+        let d = open(e, raw, None).unwrap();
+        let out = save_all(e, d);
+        let _ = ask(e, RequestBody::Close { doc: d });
+        out
+    };
+    // A box over nothing: clean, also when the box is drawn inside a form object.
+    let boxed = "0 g 130 130 70 70 re f";
+    let clean = written(e, &doc(&[(boxed, "")], "", &[], ""));
+    assert_eq!(check(e, &clean, &spec), Verdict::Clean);
+    let in_form = doc(
+        &[("/Fm1 Do", " /Resources << /XObject << /Fm1 20 0 R >> >>")],
+        "",
+        &[(
+            20,
+            s(
+                "/Type /XObject /Subtype /Form /BBox [0 0 400 400]",
+                boxed.as_bytes(),
+            ),
+        )],
+        "",
+    );
+    let in_form = written(e, &in_form);
+    assert_eq!(check(e, &in_form, &spec), Verdict::Clean);
+    // The glyph that draws outside its declared box, under the box: the box only covers it.
+    let content = format!("BT /T3 10 Tf 40 40 Td (a) Tj ET {boxed}");
+    let covered = doc(
+        &[(&content, T3_RESOURCES)],
+        "",
+        &type3("100 0 0 0 100 100 d1", "1000 1000 500 500"),
+        "",
+    );
+    let covered = written(e, &covered);
+    match check(e, &covered, &spec) {
+        Verdict::Found(f) => assert!(
+            f.iter()
+                .any(|f| f.place == partridge_protocol::Place::RegionDrawing),
+            "{f:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_page_made_flat_by_a_plan_is_held_to_the_check_of_flat_pages() {
+    let content = format!(
+        "/OC /L1 BDC BT /F1 18 Tf 40 200 Td (Hidden Marzipan) Tj ET EMC BT /F1 18 Tf 40 300 Td ({SECRET}) Tj ET"
+    );
+    let raw = doc(
+        &[(
+            &content,
+            " /Resources << /Font << /F1 3 0 R >> /Properties << /L1 20 0 R >> >>",
+        )],
+        " /OCProperties << /OCGs [20 0 R] /D << /OFF [20 0 R] >> >>",
+        &[(20, v("<< /Type /OCG /Name (Layer) >>"))],
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let flat = PlanSpec {
+        flatten_refused: true,
+        ..spec(vec![user(0, [30.0, 290.0, 330.0, 325.0])])
+    };
+    partridge_engine::redact::spoil_next_flat_for_tests();
+    assert!(plan(e, d, flat.clone()).is_err());
+    // Without the spoiling, the same plan applies.
+    assert!(plan(e, d, flat).unwrap().applies());
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
+
+#[test]
+fn a_plan_is_stale_after_a_change_of_the_form_designer() {
+    use common::designer;
+    use partridge_protocol::{AuthorOp, DesignField, DesignKind, DesignProps};
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let (d, _file) = designer::open(e, &kit::simple_pdf(2));
+    let field = DesignField {
+        name: "PRIVATEFIELD".into(),
+        kind: DesignKind::Text,
+        props: DesignProps {
+            default_value: "Private Default Value".into(),
+            ..DesignProps::default()
+        },
+        widgets: vec![designer::widget(1, [72.0, 120.0, 272.0, 142.0])],
+    };
+    designer::apply_ok(e, d, vec![AuthorOp::Add(field)]);
+    let p = plan(e, d, spec(vec![user(0, [50.0, 50.0, 100.0, 100.0])])).unwrap();
+    assert!(p.applies(), "{p:?}");
+    designer::apply_ok(
+        e,
+        d,
+        vec![AuthorOp::Remove {
+            name: "PRIVATEFIELD".into(),
+        }],
+    );
+    assert_eq!(apply(e, d, p.id), Err(ErrorCode::RedactStale));
+    // A plan made after the change applies, and the field stays removed.
+    let p = plan(e, d, spec(vec![user(0, [50.0, 50.0, 100.0, 100.0])])).unwrap();
+    apply(e, d, p.id).unwrap();
+    let out = save_all(e, d);
+    assert!(!kit::text_in_file(&out, "PRIVATEFIELD"));
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
+
+#[test]
+fn a_long_comment_under_a_mark_is_cut_into_needles_and_found_elsewhere() {
+    let long: String = format!("{SECRET} ") + &"lorem ipsum dolor ".repeat(70);
+    assert!(long.len() > 1024);
+    let raw = doc(
+        &[
+            (
+                "BT /F1 12 Tf 40 360 Td (Title line) Tj ET",
+                " /Annots [20 0 R]",
+            ),
+            (
+                "BT /F1 12 Tf 40 360 Td (Page two) Tj ET",
+                " /Annots [21 0 R]",
+            ),
+        ],
+        "",
+        &[
+            (
+                20,
+                v(&format!(
+                    "<< /Type /Annot /Subtype /Text /Rect [40 150 60 170] /Contents ({long}) >>"
+                )),
+            ),
+            (
+                21,
+                v(&format!(
+                    "<< /Type /Annot /Subtype /Text /Rect [300 300 320 320] /Contents ({long}) >>"
+                )),
+            ),
+        ],
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, [30.0, 140.0, 80.0, 180.0])])).unwrap();
+    let pieces = p
+        .spec
+        .needles
+        .iter()
+        .filter(|n| n.kind == NeedleKind::Annotation)
+        .count();
+    assert!(pieces >= 2, "{:?}", p.spec.needles);
+    assert!(p.spec.needles.iter().all(|n| n.is_valid()));
+    assert!(matches!(p.verdict, Verdict::Found(_)), "{p:?}");
+    assert!(!p.applies());
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
+
+#[test]
+fn a_check_box_emptied_everywhere_keeps_no_state_in_its_other_widget() {
+    let on = || {
+        s(
+            "/Type /XObject /Subtype /Form /BBox [0 0 20 20]",
+            b"0 g 2 2 16 16 re f",
+        )
+    };
+    let off = || s("/Type /XObject /Subtype /Form /BBox [0 0 20 20]", b"");
+    let raw = doc(
+        &[
+            ("BT /F1 12 Tf 40 360 Td (One) Tj ET", " /Annots [21 0 R]"),
+            ("BT /F1 12 Tf 40 360 Td (Two) Tj ET", " /Annots [22 0 R]"),
+        ],
+        " /AcroForm << /Fields [20 0 R] /DA (/F1 10 Tf 0 g) >>",
+        &[
+            (20, v("<< /FT /Btn /T (Checked) /V /Yes /Kids [21 0 R 22 0 R] >>")),
+            (21, v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [40 200 60 220] /P 4 0 R /AS /Yes /AP << /N << /Yes 23 0 R /Off 24 0 R >> >> >>")),
+            (22, v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [40 200 60 220] /P 6 0 R /AS /Yes /AP << /N << /Yes 25 0 R /Off 26 0 R >> >> >>")),
+            (23, on()),
+            (24, off()),
+            (25, on()),
+            (26, off()),
+        ],
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(
+        e,
+        d,
+        PlanSpec {
+            clear_shared_fields: true,
+            ..spec(vec![user(0, [30.0, 190.0, 70.0, 230.0])])
+        },
+    )
+    .unwrap();
+    assert!(p.applies(), "{p:?}");
+    apply(e, d, p.id).unwrap();
+    let out = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    for state in ["/AS /Yes", "/AS/Yes", "/V /Yes", "/V/Yes", "/AS"] {
+        assert!(!kit::text_in_file(&out, state), "{state}");
+    }
+    // The other widget stays, and draws nothing that says the box was checked.
+    assert!(kit::text_in_file(&out, "(Checked)"));
+}
+
+/// Page 0 shows the secret (marked); page 1 shows `page1`; the title of the document is `title`.
+fn copies(page1: &str, title: &str) -> Vec<u8> {
+    doc(
+        &[
+            (&text_page(), ""),
+            (page1, " /Resources << /Font << /F1 3 0 R >> >>"),
+        ],
+        "",
+        &[(50, v(&format!("<< /Title ({title}) >>")))],
+        " /Info 50 0 R",
+    )
+}
+
+#[test]
+fn text_shown_elsewhere_counts_only_as_a_reader_sees_it_and_is_still_looked_for_outside_the_pages()
+{
+    let marks = || spec(vec![user(0, [30.0, 290.0, 330.0, 325.0])]);
+    let shown = format!("BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET");
+    let mut guard = engine();
+    let e = &mut guard.0;
+    // Shown on page 2 and nowhere else: the plan applies, names page 2 with the box of the copy,
+    // and keeps the text as a needle of the places outside the pages.
+    let raw = copies(&shown, "Nothing here");
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, marks()).unwrap();
+    assert!(p.applies(), "{p:?}");
+    assert_eq!(p.also_on, vec![1]);
+    assert!(!p.also_marks.is_empty());
+    assert!(p
+        .also_marks
+        .iter()
+        .all(|m| m.page == 1 && m.kind == ItemKind::Text));
+    // The box of the copy is where page 2 draws it (y 200 is 200 from the top on a page of 400).
+    let b = p.also_marks[0].rect;
+    assert!(
+        b[0] < 45.0 && b[2] > 200.0 && b[1] < 200.0 && b[3] > 185.0,
+        "{b:?}"
+    );
+    assert!(p
+        .spec
+        .needles
+        .iter()
+        .any(|n| n.kind == NeedleKind::Elsewhere && n.as_text() == Some(SECRET)));
+    let _ = ask(e, RequestBody::Close { doc: d });
+    // Also in the title: the copy on page 2 does not stop the search of the title.
+    let raw = copies(&shown, SECRET);
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, marks()).unwrap();
+    assert!(!p.applies());
+    match &p.verdict {
+        Verdict::Found(f) => assert!(
+            f.iter().any(|f| f.needle == Some(NeedleKind::Elsewhere)),
+            "{f:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    let _ = ask(e, RequestBody::Close { doc: d });
+    // Copies nobody sees, and a longer word, are no reason: the needle stays a needle of the whole
+    // file, and the plan is refused (the copy is found).
+    for page1 in [
+        format!("BT 3 Tr /F1 18 Tf 40 200 Td ({SECRET}) Tj ET"),
+        format!("1 g BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET"),
+        format!("q 0 0 10 10 re W n BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET Q"),
+        format!("BT /F1 18 Tf 40 600 Td ({SECRET}) Tj ET"),
+        format!("BT /F1 12 Tf 40 200 Td ({SECRET}ia Holdings) Tj ET"),
+    ] {
+        let raw = copies(&page1, "Nothing here");
+        let d = open(e, &raw, None).unwrap();
+        let p = plan(e, d, marks()).unwrap();
+        assert!(p.also_on.is_empty(), "{page1}: {:?}", p.also_on);
+        assert!(p.also_marks.is_empty(), "{page1}");
+        assert!(!p.applies(), "{page1}: {p:?}");
+        assert!(
+            p.spec
+                .needles
+                .iter()
+                .all(|n| n.kind != NeedleKind::Elsewhere),
+            "{page1}"
+        );
+        let _ = ask(e, RequestBody::Close { doc: d });
+    }
+}
+
+/// A page whose text "Hidden Marzipan" is in marked content `/OC /MC0`, where `MC0` is object 21
+/// (`membership`), with the groups 20 (on) and 22 (off), and the secret outside it.
+fn layered(membership: &str) -> Vec<u8> {
+    let content = format!(
+        "/OC /MC0 BDC BT /F1 18 Tf 40 200 Td (Hidden Marzipan) Tj ET EMC BT /F1 18 Tf 40 300 Td ({SECRET}) Tj ET"
+    );
+    doc(
+        &[(
+            &content,
+            " /Resources << /Font << /F1 3 0 R >> /Properties << /MC0 21 0 R >> >>",
+        )],
+        " /OCProperties << /OCGs [20 0 R 22 0 R] /D << /ON [20 0 R] /OFF [22 0 R] >> >>",
+        &[
+            (20, v("<< /Type /OCG /Name (On) >>")),
+            (21, v(membership)),
+            (22, v("<< /Type /OCG /Name (Off) >>")),
+        ],
+        "",
+    )
+}
+
+#[test]
+fn content_hidden_through_a_membership_dictionary_is_refused_as_a_hidden_layer() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for (membership, hidden) in [
+        ("<< /Type /OCMD /OCGs [20 0 R] /P /AllOff >>", true),
+        ("<< /Type /OCMD /OCGs [20 0 R] /P /AnyOff >>", true),
+        ("<< /Type /OCMD /OCGs [20 0 R 22 0 R] /P /AnyOff >>", false),
+        ("<< /Type /OCMD /OCGs [22 0 R] /P /AllOff >>", false),
+        ("<< /Type /OCMD /OCGs [20 0 R 22 0 R] /P /AllOn >>", true),
+        ("<< /Type /OCMD /OCGs [20 0 R 22 0 R] /P /AnyOn >>", false),
+        ("<< /Type /OCMD /OCGs [20 0 R 22 0 R] >>", false),
+        ("<< /Type /OCMD /OCGs 22 0 R >>", true),
+        ("<< /Type /OCMD /OCGs 20 0 R >>", false),
+        ("<< /Type /OCMD /VE [/Not 20 0 R] >>", true),
+        ("<< /Type /OCMD /VE [/Not 22 0 R] >>", false),
+        (
+            "<< /Type /OCMD /VE [/And 20 0 R [/Or 22 0 R 20 0 R]] >>",
+            false,
+        ),
+        ("<< /Type /OCMD /VE [/And 20 0 R 22 0 R] >>", true),
+        // What cannot be evaluated counts as hidden.
+        ("<< /Type /OCMD /OCGs [20 0 R] /P /Sometimes >>", true),
+        ("<< /Type /OCMD /VE [/Xor 20 0 R 22 0 R] >>", true),
+        ("<< /Type /OCMD /VE [/Not 20 0 R 22 0 R] >>", true),
+        ("<< /Type /OCMD /VE (20 0 R) >>", true),
+        // A group the configuration does not list is on, as a reader takes it.
+        ("<< /Type /OCG /Name (Unlisted) >>", false),
+    ] {
+        let raw = layered(membership);
+        let d = open(e, &raw, None).unwrap();
+        let p = plan(e, d, spec(vec![user(0, [30.0, 290.0, 330.0, 325.0])])).unwrap();
+        let refused = p.refusals.iter().any(|r| r.why == Refusal::HiddenLayer);
+        assert_eq!(refused, hidden, "{membership}: {p:?}");
+        let _ = ask(e, RequestBody::Close { doc: d });
+    }
+}
+
+#[test]
+fn what_marked_content_says_of_what_goes_is_taken_out_of_what_stays() {
+    // The description of the image is in the properties of marked content that a kept path shares.
+    let content = "/Figure <</Alt (Passport photo of Zebracorn Quillfeather)>> BDC q 60 0 0 60 250 180 cm /Im1 Do Q 0 0 1 rg 20 20 40 40 re f EMC /Span <</ActualText (Zebracorn Quillfeather again)>> BDC q 60 0 0 60 250 100 cm /Im1 Do Q 0 0 1 rg 20 80 40 10 re f EMC BT /F1 12 Tf 40 360 Td (Kept line of text) Tj ET";
+    let raw = doc(
+        &[(
+            content,
+            " /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 20 0 R >> >>",
+        )],
+        "",
+        &[(
+            20,
+            s(
+                "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                &[255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30],
+            ),
+        )],
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, [240.0, 90.0, 320.0, 250.0])])).unwrap();
+    assert!(p.applies(), "{p:?}");
+    apply(e, d, p.id).unwrap();
+    let out = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    assert!(!kit::text_in_file(&out, "Zebracorn"));
+    assert!(!kit::text_in_file(&out, "Passport"));
+    // The paths that shared the marked content stay.
+    assert_eq!(check(e, &out, &p.spec), Verdict::Clean);
+}
+
+#[test]
+fn a_page_with_more_characters_than_a_check_places_is_refused_or_made_flat() {
+    let line = "x".repeat(200);
+    let mut content = String::from("BT /F1 1 Tf 10 390 Td ");
+    for _ in 0..201 {
+        content.push_str(&format!("({line}) Tj 0 -1.5 Td "));
+    }
+    content.push_str(&format!("ET BT /F1 18 Tf 40 30 Td ({SECRET}) Tj ET"));
+    let raw = doc(&[(&content, "")], "", &[], "");
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let marks = vec![user(0, [30.0, 20.0, 330.0, 55.0])];
+    let p = plan(e, d, spec(marks.clone())).unwrap();
+    assert_eq!(
+        p.refusals
+            .iter()
+            .map(|r| (r.page, r.why))
+            .collect::<Vec<_>>(),
+        vec![(0, Refusal::TooManyGlyphs)]
+    );
+    let flat = plan(
+        e,
+        d,
+        PlanSpec {
+            flatten_refused: true,
+            ..spec(marks)
+        },
+    )
+    .unwrap();
+    assert_eq!(flat.flattened, vec![0]);
+    assert!(flat.applies(), "{flat:?}");
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
+
+/// A page with the secret under a redaction mark another program never applied (object 20), and
+/// a line that stays.
+fn foreign_redact(page2: bool) -> Vec<u8> {
+    let annot = v("<< /Type /Annot /Subtype /Redact /Rect [30 290 330 325] /QuadPoints [30 325 330 325 30 290 330 290] /IC [0 0 0] >>");
+    let mut pages = vec![(text_page(), " /Annots [20 0 R]".to_string())];
+    if page2 {
+        pages.insert(
+            0,
+            (
+                "BT /F1 12 Tf 40 200 Td (Cover page) Tj ET".to_string(),
+                String::new(),
+            ),
+        );
+    }
+    let refs: Vec<(&str, &str)> = pages
+        .iter()
+        .map(|(c, k)| (c.as_str(), k.as_str()))
+        .collect();
+    doc(&refs, "", &[(20, annot)], "")
+}
+
+#[test]
+fn redaction_marks_of_another_program_are_applied_or_removed_only_when_chosen() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    // Kept: the plan is refused on the page that has one, even when only another page is marked.
+    let raw = foreign_redact(true);
+    let d = open(e, &raw, None).unwrap();
+    let kept = plan(e, d, spec(vec![user(0, [30.0, 190.0, 200.0, 215.0])])).unwrap();
+    assert_eq!(
+        kept.refusals
+            .iter()
+            .map(|r| (r.page, r.why))
+            .collect::<Vec<_>>(),
+        vec![(1, Refusal::ForeignRedact)]
+    );
+    assert!(!kept.applies());
+    // Making pages flat is no answer to them.
+    let flat = plan(
+        e,
+        d,
+        PlanSpec {
+            flatten_refused: true,
+            ..spec(vec![user(0, [30.0, 190.0, 200.0, 215.0])])
+        },
+    )
+    .unwrap();
+    assert_eq!(flat.refusals[0].why, Refusal::ForeignRedact);
+    assert!(flat.flattened.is_empty());
+    // Applied as marks: what lies under them goes, and so do they.
+    let applied = plan(
+        e,
+        d,
+        PlanSpec {
+            foreign: ForeignRedacts::Apply,
+            ..spec(vec![user(0, [30.0, 190.0, 200.0, 215.0])])
+        },
+    )
+    .unwrap();
+    assert!(applied.applies(), "{applied:?}");
+    assert!(applied
+        .items
+        .iter()
+        .any(|i| i.page == 1 && i.kind == ItemKind::Text));
+    apply(e, d, applied.id).unwrap();
+    let out = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    assert!(!kit::text_in_file(&out, SECRET));
+    assert!(!kit::text_in_file(&out, "/Redact"));
+    assert!(kit::text_in_file(&out, KEPT));
+    assert_eq!(check(e, &out, &applied.spec), Verdict::Clean);
+    // Removed: they go, and what lay under them stays (the person chose not to apply them).
+    let d = open(e, &raw, None).unwrap();
+    let removed = plan(
+        e,
+        d,
+        PlanSpec {
+            foreign: ForeignRedacts::Remove,
+            ..spec(vec![user(0, [30.0, 190.0, 200.0, 215.0])])
+        },
+    )
+    .unwrap();
+    assert!(removed.applies(), "{removed:?}");
+    apply(e, d, removed.id).unwrap();
+    let out = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    assert!(!kit::text_in_file(&out, "/Redact"));
+    assert!(kit::text_in_file(&out, SECRET));
+}
+
+#[test]
+fn replies_and_states_of_a_comment_that_goes_go_with_it() {
+    let raw = doc(
+        &[
+            (
+                "BT /F1 12 Tf 40 360 Td (Title line) Tj ET",
+                " /Annots [20 0 R 21 0 R 22 0 R]",
+            ),
+            ("BT /F1 12 Tf 40 360 Td (Page two) Tj ET", " /Annots [23 0 R]"),
+        ],
+        "",
+        &[
+            (
+                20,
+                v("<< /Type /Annot /Subtype /Text /Rect [40 150 60 170] /Contents (Periwinkle Anvil) /NM (c1) >>"),
+            ),
+            // A reply placed elsewhere on the page, with its popup.
+            (
+                21,
+                v("<< /Type /Annot /Subtype /Text /Rect [300 300 320 320] /IRT 20 0 R /RT /R /Contents (Agreed, the account is 1234 5678) /Popup 22 0 R >>"),
+            ),
+            (
+                22,
+                v("<< /Type /Annot /Subtype /Popup /Rect [300 200 380 260] /Parent 21 0 R >>"),
+            ),
+            // A review state of the comment, listed on another page, and a reply to the reply.
+            (
+                23,
+                v("<< /Type /Annot /Subtype /Text /Rect [10 10 20 20] /IRT 21 0 R /StateModel /Review /State /Accepted /Contents (Accepted by Kari Holm) >>"),
+            ),
+        ],
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, [30.0, 140.0, 80.0, 180.0])])).unwrap();
+    assert!(p.applies(), "{p:?}");
+    apply(e, d, p.id).unwrap();
+    let out = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    for t in ["Periwinkle Anvil", "1234 5678", "Kari Holm", "/Popup"] {
+        assert!(!kit::text_in_file(&out, t), "{t}");
+    }
+    assert_eq!(check(e, &out, &p.spec), Verdict::Clean);
+}
+
+#[test]
+fn letters_drawn_between_others_are_joined_into_one_needle_for_each_region() {
+    // One run of text (one TJ): after each letter of the word, a letter far to the right of the
+    // mark, then back. No run under the mark is longer than one letter; the object goes whole.
+    let mut content = String::from("BT /F1 18 Tf 40 300 Td [");
+    for c in "Zebracorn".chars() {
+        content.push_str(&format!("({c}) -16000 (q) 16556 "));
+    }
+    content.push_str("] TJ ET");
+    let raw = doc(
+        &[(&content, "")],
+        "",
+        &[(50, v("<< /Title (Zebracorn) >>"))],
+        " /Info 50 0 R",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, [30.0, 290.0, 180.0, 325.0])])).unwrap();
+    assert!(
+        p.spec.needles.iter().any(|n| n.kind == NeedleKind::Text
+            && n.as_text()
+                .is_some_and(|t| t.replace(' ', "") == "Zebracorn")),
+        "{p:?}"
+    );
+    // The title still names the word: the plan is refused.
+    assert!(matches!(p.verdict, Verdict::Found(_)), "{p:?}");
+    let _ = ask(e, RequestBody::Close { doc: d });
 }

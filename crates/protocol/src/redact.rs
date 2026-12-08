@@ -67,6 +67,11 @@ pub const MAX_PLAN_ITEMS: usize = 20_000;
 /// Most annotations a marked page may have: a page with more is refused (it can be made flat).
 pub const MAX_REDACT_ANNOTS: usize = 500;
 
+/// The most characters (as PDFium counts them) of a page that is redacted object by object: the
+/// verifier places at most 50,000 glyphs of a page, so a page with more is refused (it can be made
+/// flat instead).
+pub const MAX_REDACT_CHARS: usize = 40_000;
+
 pub(crate) const FIRST_REQUEST_TAG: u8 = 120;
 pub(crate) const LAST_REQUEST_TAG: u8 = 125;
 pub(crate) const FIRST_RESPONSE_TAG: u8 = 230;
@@ -148,10 +153,17 @@ pub enum NeedleKind {
     Attachment = 6,
     /// The SHA-256 of an image: of its data as stored, or of its samples.
     ImageSha256 = 7,
+    /// Text that went where it was marked and that a page still shows where it was not marked (see
+    /// [`RedactPlan::also_on`]): the copies on those pages stay, so it is looked for only in the
+    /// places of the document outside the content of its pages (the strings and names of its
+    /// objects, which hold its data, bookmarks, annotations, fields, names and tags; its metadata
+    /// and attached files; the annotations and fields as PDFium reads them). Never in the bytes of
+    /// the file as they are, the content of a page or a form, a font, or the text of a page.
+    Elsewhere = 8,
 }
 
 impl NeedleKind {
-    pub const ALL: [NeedleKind; 7] = [
+    pub const ALL: [NeedleKind; 8] = [
         NeedleKind::Text,
         NeedleKind::Metadata,
         NeedleKind::Field,
@@ -159,6 +171,7 @@ impl NeedleKind {
         NeedleKind::Bookmark,
         NeedleKind::Attachment,
         NeedleKind::ImageSha256,
+        NeedleKind::Elsewhere,
     ];
 
     pub fn from_u8(v: u8) -> Result<NeedleKind, ProtocolError> {
@@ -177,6 +190,7 @@ impl NeedleKind {
             NeedleKind::Bookmark => "bookmark",
             NeedleKind::Attachment => "attachment",
             NeedleKind::ImageSha256 => "image",
+            NeedleKind::Elsewhere => "elsewhere",
         }
     }
 
@@ -836,6 +850,24 @@ pub struct PlanSpec {
     /// A marked widget whose field has other widgets: empty the value of the field everywhere (and
     /// the look of its other widgets) instead of refusing.
     pub clear_shared_fields: bool,
+    /// What to do with the redaction marks another program left in the document and never applied
+    /// (`/Redact` annotations): a plan of a document that keeps them is refused
+    /// ([`Refusal::ForeignRedact`] on each page that has one), as what lies under them is still
+    /// there. They are never applied without this choice.
+    pub foreign: ForeignRedacts,
+}
+
+/// The answer to the redaction marks of another program (see [`PlanSpec::foreign`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ForeignRedacts {
+    /// Keep them: the plan is refused while the document has any.
+    #[default]
+    Keep,
+    /// Apply them as marks of this plan (each box of their `/QuadPoints`, or their `/Rect` when
+    /// they have none), and take them out.
+    Apply,
+    /// Take them out without applying them.
+    Remove,
 }
 
 impl PlanSpec {
@@ -906,9 +938,10 @@ pub struct PlanItem {
     pub rect: [f32; 4],
 }
 
-/// Why a marked page cannot be redacted object by object. Every reason but `SharedField` is
-/// answered by making the page flat ([`PlanSpec::flatten_refused`]); `SharedField` by emptying the
-/// field everywhere ([`PlanSpec::clear_shared_fields`]).
+/// Why a marked page cannot be redacted object by object. Every reason but `SharedField` and
+/// `ForeignRedact` is answered by making the page flat ([`PlanSpec::flatten_refused`]);
+/// `SharedField` by emptying the field everywhere ([`PlanSpec::clear_shared_fields`]),
+/// `ForeignRedact` by [`PlanSpec::foreign`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Refusal {
@@ -928,10 +961,20 @@ pub enum Refusal {
     Collateral = 6,
     /// The check of the result could not conclude.
     Unchecked = 7,
+    /// Once the objects that meet a region are gone, something is still drawn inside it (an object
+    /// whose bounds do not hold what it draws, such as a Type 3 glyph that draws outside its box):
+    /// the box would only cover it.
+    InkUnderMark = 8,
+    /// The page has more than [`MAX_REDACT_CHARS`] characters: a check of the result could not
+    /// place all of them.
+    TooManyGlyphs = 9,
+    /// The page has a redaction mark of another program that was never applied (a `/Redact`
+    /// annotation); answered by [`PlanSpec::foreign`], not by making the page flat.
+    ForeignRedact = 10,
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 7] = [
+    pub const ALL: [Refusal; 10] = [
         Refusal::Unreadable,
         Refusal::TooManyAnnotations,
         Refusal::HiddenLayer,
@@ -939,6 +982,9 @@ impl Refusal {
         Refusal::SharedField,
         Refusal::Collateral,
         Refusal::Unchecked,
+        Refusal::InkUnderMark,
+        Refusal::TooManyGlyphs,
+        Refusal::ForeignRedact,
     ];
 
     pub fn from_u8(v: u8) -> Result<Refusal, ProtocolError> {
@@ -957,6 +1003,9 @@ impl Refusal {
             Refusal::SharedField => "shared_field",
             Refusal::Collateral => "collateral",
             Refusal::Unchecked => "unchecked",
+            Refusal::InkUnderMark => "ink_under_mark",
+            Refusal::TooManyGlyphs => "too_many_glyphs",
+            Refusal::ForeignRedact => "foreign_redact",
         }
     }
 }
@@ -987,6 +1036,10 @@ pub struct RedactPlan {
     /// (a form object or an image used on several pages, the same text): marking it there too
     /// lets the plan go.
     pub also_on: Vec<u32>,
+    /// Where the pages of [`RedactPlan::also_on`] still show text that goes, as a reader sees it
+    /// (whole runs, drawn and visible): the boxes of those places, kind [`ItemKind::Text`], so that
+    /// the window can offer to mark them too. At most [`MAX_PLAN_ITEMS`].
+    pub also_marks: Vec<PlanItem>,
     /// The structure tree held what goes (a text of it, or an element that says what marked content
     /// that goes is), or a page is made flat: the whole tree goes, with `/MarkInfo` and the marks of
     /// the content, as with a flatten (`spec.scrub` then holds [`ScrubSet::STRUCTURE`]).
@@ -1423,7 +1476,14 @@ fn put_plan_spec(out: &mut Vec<u8>, spec: &PlanSpec) {
         out.push(u8::from(m.drawn));
     }
     out.extend_from_slice(&spec.fill);
-    out.push(u8::from(spec.flatten_refused) | u8::from(spec.clear_shared_fields) << 1);
+    let foreign = match spec.foreign {
+        ForeignRedacts::Keep => 0u8,
+        ForeignRedacts::Apply => 1,
+        ForeignRedacts::Remove => 2,
+    };
+    out.push(
+        u8::from(spec.flatten_refused) | u8::from(spec.clear_shared_fields) << 1 | foreign << 2,
+    );
 }
 
 fn get_plan_spec(r: &mut Reader<'_>) -> Result<PlanSpec, ProtocolError> {
@@ -1455,14 +1515,18 @@ fn get_plan_spec(r: &mut Reader<'_>) -> Result<PlanSpec, ProtocolError> {
     }
     let fill = r.color3()?;
     let flags = r.u8()?;
-    if flags > 3 {
-        return Err(ProtocolError::UnknownValue(flags));
-    }
+    let foreign = match flags >> 2 {
+        0 => ForeignRedacts::Keep,
+        1 => ForeignRedacts::Apply,
+        2 => ForeignRedacts::Remove,
+        _ => return Err(ProtocolError::UnknownValue(flags)),
+    };
     let spec = PlanSpec {
         marks,
         fill,
         flatten_refused: flags & 1 != 0,
         clear_shared_fields: flags & 2 != 0,
+        foreign,
     };
     if !spec.is_valid() {
         return Err(ProtocolError::InvalidLength);
@@ -1490,11 +1554,8 @@ fn get_pages(r: &mut Reader<'_>) -> Result<Vec<u32>, ProtocolError> {
     Ok(pages)
 }
 
-fn put_plan(out: &mut Vec<u8>, plan: &RedactPlan) {
-    put_u32(out, plan.id as u32);
-    put_u32(out, (plan.id >> 32) as u32);
-    let items: Vec<&PlanItem> = plan
-        .items
+fn put_items(out: &mut Vec<u8>, items: &[PlanItem]) {
+    let items: Vec<&PlanItem> = items
         .iter()
         .filter(|i| {
             i.rect
@@ -1511,23 +1572,9 @@ fn put_plan(out: &mut Vec<u8>, plan: &RedactPlan) {
             put_f32(out, v);
         }
     }
-    put_pages(out, &plan.flattened);
-    let refusals = &plan.refusals[..plan.refusals.len().min(MAX_REPORT_PAGES)];
-    put_u32(out, refusals.len() as u32);
-    for f in refusals {
-        put_u32(out, f.page);
-        out.push(f.why as u8);
-    }
-    put_pages(out, &plan.also_on);
-    out.push(u8::from(plan.structure));
-    put_verdict(out, &plan.verdict);
-    put_spec(out, &plan.spec);
 }
 
-fn get_plan(r: &mut Reader<'_>) -> Result<RedactPlan, ProtocolError> {
-    let low = r.u32()?;
-    let high = r.u32()?;
-    let id = u64::from(high) << 32 | u64::from(low);
+fn get_items(r: &mut Reader<'_>) -> Result<Vec<PlanItem>, ProtocolError> {
     let count = r.u32()? as usize;
     if count > MAX_PLAN_ITEMS || count > r.remaining() / ITEM_LEN {
         return Err(ProtocolError::InvalidLength);
@@ -1544,6 +1591,32 @@ fn get_plan(r: &mut Reader<'_>) -> Result<RedactPlan, ProtocolError> {
         ];
         items.push(PlanItem { page, kind, rect });
     }
+    Ok(items)
+}
+
+fn put_plan(out: &mut Vec<u8>, plan: &RedactPlan) {
+    put_u32(out, plan.id as u32);
+    put_u32(out, (plan.id >> 32) as u32);
+    put_items(out, &plan.items);
+    put_pages(out, &plan.flattened);
+    let refusals = &plan.refusals[..plan.refusals.len().min(MAX_REPORT_PAGES)];
+    put_u32(out, refusals.len() as u32);
+    for f in refusals {
+        put_u32(out, f.page);
+        out.push(f.why as u8);
+    }
+    put_pages(out, &plan.also_on);
+    put_items(out, &plan.also_marks);
+    out.push(u8::from(plan.structure));
+    put_verdict(out, &plan.verdict);
+    put_spec(out, &plan.spec);
+}
+
+fn get_plan(r: &mut Reader<'_>) -> Result<RedactPlan, ProtocolError> {
+    let low = r.u32()?;
+    let high = r.u32()?;
+    let id = u64::from(high) << 32 | u64::from(low);
+    let items = get_items(r)?;
     let flattened = get_pages(r)?;
     let count = r.u32()? as usize;
     if count > MAX_REPORT_PAGES || count > r.remaining() / 5 {
@@ -1556,6 +1629,7 @@ fn get_plan(r: &mut Reader<'_>) -> Result<RedactPlan, ProtocolError> {
         refusals.push(PageRefusal { page, why });
     }
     let also_on = get_pages(r)?;
+    let also_marks = get_items(r)?;
     let structure = get_bool(r)?;
     let verdict = get_verdict(r)?;
     let spec = get_spec(r)?;
@@ -1565,6 +1639,7 @@ fn get_plan(r: &mut Reader<'_>) -> Result<RedactPlan, ProtocolError> {
         flattened,
         refusals,
         also_on,
+        also_marks,
         structure,
         verdict,
         spec,

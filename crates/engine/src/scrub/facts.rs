@@ -50,6 +50,11 @@ pub struct AnnotFacts {
     /// What it says that a reader shows or follows: `/Contents`, the address of a link.
     pub texts: Vec<String>,
     pub widget: Option<WidgetFacts>,
+    /// The annotation it replies to, or whose state it gives (`/IRT`).
+    pub irt: Option<u32>,
+    /// For a redaction mark (`/Redact`): the boxes it marks, `[x0, y0, x1, y1]`, one for each
+    /// quadrilateral of `/QuadPoints`, or its `/Rect` when it has none.
+    pub quads: Vec<[f32; 4]>,
 }
 
 /// What a redaction reads of the document.
@@ -69,6 +74,23 @@ pub struct Facts {
     pub annots: HashMap<u32, (usize, Vec<AnnotFacts>)>,
     /// Numbers that references name but no object has.
     pub dangling: BTreeSet<u32>,
+    /// Every annotation of every page that is listed by reference, with its page (from 0),
+    /// read without the fields of widgets: the replies and states (`/IRT`) of what goes, and the
+    /// redaction marks other programs left (`/Redact`).
+    pub all: Vec<(u32, AnnotFacts)>,
+}
+
+/// The most annotations of a whole document that are read (see [`Facts::all`]); a document with
+/// more cannot be redacted object by object.
+const MAX_DOCUMENT_ANNOTS: usize = 200_000;
+
+impl Facts {
+    /// The redaction marks of other programs (`/Redact` annotations), with their pages.
+    pub fn foreign_redacts(&self) -> impl Iterator<Item = &(u32, AnnotFacts)> {
+        self.all
+            .iter()
+            .filter(|(_, a)| a.subtype.as_deref() == Some("Redact"))
+    }
 }
 
 /// Reads `bytes` for a redaction of the pages `marked` (from 0): see [`Facts`]. Annotations are
@@ -103,7 +125,7 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
         if listed.len() <= max_annots {
             for a in &listed {
                 match a {
-                    Obj::Ref(m) if g.objs.contains_key(m) => annots.push(annot(&g, *m)),
+                    Obj::Ref(m) if g.objs.contains_key(m) => annots.push(annot(&g, *m, true)),
                     // A dangling entry names nothing a reader shows.
                     Obj::Ref(_) | Obj::Null => {}
                     // Written in place: it cannot be taken out by its number. A box that cannot be
@@ -116,11 +138,29 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
                         parent: None,
                         texts: Vec::new(),
                         widget: None,
+                        irt: None,
+                        quads: Vec::new(),
                     }),
                 }
             }
         }
         out.annots.insert(p, (listed.len(), annots));
+    }
+    for (p, &n) in pages.iter().enumerate() {
+        if let Obj::Array(listed) = g.get(&g.objs[&n].value, "Annots") {
+            for a in listed {
+                if let Obj::Ref(m) = a {
+                    if g.objs.contains_key(m) {
+                        if out.all.len() >= MAX_DOCUMENT_ANNOTS {
+                            return Err(ScrubError::Unreadable(
+                                "the document has more annotations than a redaction reads",
+                            ));
+                        }
+                        out.all.push((p as u32, annot(&g, *m, false)));
+                    }
+                }
+            }
+        }
     }
     Ok(out)
 }
@@ -341,7 +381,39 @@ fn ref_of(d: &Obj, key: &str) -> Option<u32> {
     }
 }
 
-fn annot(g: &Graph, n: u32) -> AnnotFacts {
+/// The boxes of the quadrilaterals of `/QuadPoints` (eight numbers each), or the `/Rect`.
+fn quads_of(g: &Graph, d: &Obj) -> Vec<[f32; 4]> {
+    let mut out = Vec::new();
+    if let Some(q) = g.get(d, "QuadPoints").array() {
+        let nums: Option<Vec<f32>> = q
+            .iter()
+            .map(|x| {
+                g.resolve(x)
+                    .num()
+                    .map(|v| v as f32)
+                    .filter(|v| v.is_finite())
+            })
+            .collect();
+        if let Some(nums) = nums.filter(|n| !n.is_empty() && n.len() % 8 == 0) {
+            for c in nums.chunks(8) {
+                let xs = [c[0], c[2], c[4], c[6]];
+                let ys = [c[1], c[3], c[5], c[7]];
+                let lo = |v: &[f32; 4]| v.iter().copied().fold(f32::INFINITY, f32::min);
+                let hi = |v: &[f32; 4]| v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let r = [lo(&xs), lo(&ys), hi(&xs), hi(&ys)];
+                if r[0] < r[2] && r[1] < r[3] {
+                    out.push(r);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.extend(rect_of(g, d).filter(|r| r[0] < r[2] && r[1] < r[3]));
+    }
+    out
+}
+
+fn annot(g: &Graph, n: u32, with_widget: bool) -> AnnotFacts {
     let d = &g.objs[&n].value;
     let mut texts = Vec::new();
     if let Obj::Str(s) = g.get(d, "Contents") {
@@ -352,7 +424,12 @@ fn annot(g: &Graph, n: u32) -> AnnotFacts {
     }
     texts.retain(|t| !t.trim().is_empty());
     let subtype = classify::annotation_subtype(d).map(str::to_owned);
-    let widget = classify::is_widget(d).then(|| widget(g, n));
+    let widget = (with_widget && classify::is_widget(d)).then(|| widget(g, n));
+    let quads = if subtype.as_deref() == Some("Redact") {
+        quads_of(g, d)
+    } else {
+        Vec::new()
+    };
     AnnotFacts {
         number: n,
         rect: rect_of(g, d),
@@ -361,6 +438,8 @@ fn annot(g: &Graph, n: u32) -> AnnotFacts {
         parent: ref_of(d, "Parent"),
         texts,
         widget,
+        irt: ref_of(d, "IRT"),
+        quads,
     }
 }
 

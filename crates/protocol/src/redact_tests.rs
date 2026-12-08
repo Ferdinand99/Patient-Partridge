@@ -136,7 +136,7 @@ fn unknown_values_are_refused() {
     }]))
     .encode();
     let place_at = found.len() - 6;
-    for (at, value) in [(place_at, 0u8), (place_at, 18), (place_at + 1, 8)] {
+    for (at, value) in [(place_at, 0u8), (place_at, 18), (place_at + 1, 9)] {
         let mut bad = found.clone();
         bad[at] = value;
         assert!(
@@ -801,6 +801,7 @@ fn plan_spec(n: usize) -> PlanSpec {
         fill: [1, 2, 3],
         flatten_refused: true,
         clear_shared_fields: false,
+        foreign: ForeignRedacts::Keep,
     }
 }
 
@@ -818,6 +819,11 @@ fn planned() -> RedactPlan {
             why: Refusal::SharedField,
         }],
         also_on: vec![5, 6],
+        also_marks: vec![PlanItem {
+            page: 5,
+            kind: ItemKind::Text,
+            rect: [5.0, 6.0, 7.0, 8.0],
+        }],
         structure: true,
         verdict: Verdict::Clean,
         spec: spec(),
@@ -908,7 +914,12 @@ fn marks_past_the_cap_or_not_boxes_and_unknown_kinds_are_refused() {
     // A kind of mark, a space or a flag that is not known.
     let good = request(plan_spec(1));
     let kind_at = 1 + 4 + 4 + 4 + 4 + 16;
-    for (at, value) in [(kind_at, 9u8), (kind_at + 1, 2), (good.len() - 1, 4)] {
+    for (at, value) in [
+        (kind_at, 9u8),
+        (kind_at + 1, 2),
+        (good.len() - 1, 12),
+        (good.len() - 1, 16),
+    ] {
         let mut bad = good.clone();
         bad[at] = value;
         assert!(
@@ -925,9 +936,25 @@ fn marks_past_the_cap_or_not_boxes_and_unknown_kinds_are_refused() {
         Err(ProtocolError::UnknownValue(0))
     ));
     assert!(matches!(
-        Refusal::from_u8(8),
-        Err(ProtocolError::UnknownValue(8))
+        Refusal::from_u8(11),
+        Err(ProtocolError::UnknownValue(11))
     ));
+    // The answers to the redaction marks of another program, each with its own flags.
+    for foreign in [
+        ForeignRedacts::Keep,
+        ForeignRedacts::Apply,
+        ForeignRedacts::Remove,
+    ] {
+        let mut spec = plan_spec(2);
+        spec.foreign = foreign;
+        spec.clear_shared_fields = true;
+        let RequestBody::Redact(RedactRequest::Plan { spec: back, .. }) =
+            Request::decode(&request(spec.clone())).unwrap().body
+        else {
+            unreachable!()
+        };
+        assert_eq!(back, spec);
+    }
     for k in ItemKind::ALL {
         assert!(matches!(ItemKind::from_u8(k as u8), Ok(x) if x == k));
     }

@@ -154,6 +154,11 @@ pub fn arb_plan_spec(u: &mut Unstructured) -> Result<PlanSpec> {
         fill: [u.arbitrary()?, u.arbitrary()?, u.arbitrary()?],
         flatten_refused: u.arbitrary()?,
         clear_shared_fields: u.arbitrary()?,
+        foreign: match u.int_in_range(0..=2u8)? {
+            1 => partridge_protocol::ForeignRedacts::Apply,
+            2 => partridge_protocol::ForeignRedacts::Remove,
+            _ => partridge_protocol::ForeignRedacts::Keep,
+        },
     })
 }
 
@@ -249,6 +254,7 @@ pub fn arb_redact_response(u: &mut Unstructured) -> Result<RedactResponse> {
                     rect: [0.0, 0.0, f32::from(u.arbitrary::<u8>()?), 10.0],
                 });
             }
+            let also_marks: Vec<PlanItem> = items.iter().rev().copied().collect();
             let refusals = (0..u.int_in_range(0..=3usize)?)
                 .map(|_| {
                     Ok(PageRefusal {
@@ -267,6 +273,7 @@ pub fn arb_redact_response(u: &mut Unstructured) -> Result<RedactResponse> {
                 flattened: list(u)?,
                 refusals,
                 also_on: list(u)?,
+                also_marks,
                 structure: u.arbitrary()?,
                 verdict: arb_verdict(u)?,
                 spec,
@@ -423,13 +430,18 @@ pub fn check_redact_response_caps(response: &RedactResponse) {
             "too many pages"
         ),
         RedactResponse::Planned(plan) => {
-            assert!(plan.items.len() <= MAX_PLAN_ITEMS, "{} items", plan.items.len());
+            assert!(
+                plan.items.len() <= MAX_PLAN_ITEMS,
+                "{} items",
+                plan.items.len()
+            );
             assert!(
                 plan.flattened.len() <= MAX_REPORT_PAGES
                     && plan.refusals.len() <= MAX_REPORT_PAGES
                     && plan.also_on.len() <= MAX_REPORT_PAGES,
                 "too many pages"
             );
+            assert!(plan.also_marks.len() <= MAX_PLAN_ITEMS, "too many places");
             assert!(!plan.spec.is_empty(), "a plan that checks nothing");
             assert!(
                 plan.spec.needles.len() <= MAX_NEEDLES,

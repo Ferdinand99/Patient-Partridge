@@ -143,10 +143,8 @@ impl State {
         cases.push((kit::pictures_two_pages_pdf(), Vec::new()));
         State {
             engine,
-            file: std::env::temp_dir().join(format!(
-                "partridge-fuzz-redact-{}.pdf",
-                std::process::id()
-            )),
+            file: std::env::temp_dir()
+                .join(format!("partridge-fuzz-redact-{}.pdf", std::process::id())),
             next_id: 1,
             cases,
         }
@@ -252,6 +250,11 @@ impl State {
                         fill: [0, 0, 0],
                         flatten_refused: u.arbitrary().unwrap_or(false),
                         clear_shared_fields: u.arbitrary().unwrap_or(false),
+                        foreign: match u.int_in_range(0..=2u8).unwrap_or(0) {
+                            1 => partridge_protocol::ForeignRedacts::Apply,
+                            2 => partridge_protocol::ForeignRedacts::Remove,
+                            _ => partridge_protocol::ForeignRedacts::Keep,
+                        },
                     };
                     last = match self.ask(RequestBody::Redact(RedactRequest::Plan { doc, spec })) {
                         ResponseBody::Redact(RedactResponse::Planned(plan)) => {
@@ -318,9 +321,11 @@ impl State {
                             if matches!(changed, ResponseBody::Edit(_)) {
                                 if let Some(p) = last.as_ref() {
                                     let id = p.id;
-                                    let stale = self.ask(RequestBody::Redact(
-                                        RedactRequest::Apply { doc, plan: id },
-                                    ));
+                                    let stale =
+                                        self.ask(RequestBody::Redact(RedactRequest::Apply {
+                                            doc,
+                                            plan: id,
+                                        }));
                                     assert!(
                                         matches!(stale, ResponseBody::Error { .. }),
                                         "a plan made before a change was applied after it"

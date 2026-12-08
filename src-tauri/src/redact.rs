@@ -21,8 +21,8 @@ use std::sync::Mutex;
 
 use partridge_engine_client::{
     check_spec_ok, describe_unchecked, CheckRegion, CheckSpec, ClientError, EnginePool,
-    FlattenReport, FlattenShared, FlattenSpec, Flattened, Mark, MarkKind, PlanSpec, RedactPlan,
-    SaveOptions, SaveOutcome, ScrubReport, ScrubSet, Verdict, FLATTEN_DPIS, MAX_MARKS,
+    FlattenReport, FlattenShared, FlattenSpec, Flattened, ForeignRedacts, Mark, MarkKind, PlanSpec,
+    RedactPlan, SaveOptions, SaveOutcome, ScrubReport, ScrubSet, Verdict, FLATTEN_DPIS, MAX_MARKS,
 };
 use serde::Serialize;
 use tauri::State;
@@ -574,10 +574,20 @@ pub struct PlanView {
     flattened: Vec<u32>,
     refusals: Vec<RefusalView>,
     also_on: Vec<u32>,
+    /// The boxes of the places those pages still show it (text, images), to mark them too.
+    also_marks: Vec<ItemView>,
     /// The tags of the document (its structure tree) go too: they held what goes, or a page is
     /// made flat.
     structure: bool,
     check: CheckView,
+}
+
+fn item_view(i: &partridge_engine_client::PlanItem) -> ItemView {
+    ItemView {
+        page: i.page + 1,
+        kind: i.kind.name(),
+        rect: i.rect,
+    }
 }
 
 /// The window's view of a plan.
@@ -585,15 +595,7 @@ pub fn plan_view(plan: &RedactPlan) -> PlanView {
     PlanView {
         id: plan.id.to_string(),
         applies: plan.applies(),
-        items: plan
-            .items
-            .iter()
-            .map(|i| ItemView {
-                page: i.page + 1,
-                kind: i.kind.name(),
-                rect: i.rect,
-            })
-            .collect(),
+        items: plan.items.iter().map(item_view).collect(),
         flattened: plan.flattened.iter().map(|p| p + 1).collect(),
         refusals: plan
             .refusals
@@ -604,8 +606,20 @@ pub fn plan_view(plan: &RedactPlan) -> PlanView {
             })
             .collect(),
         also_on: plan.also_on.iter().map(|p| p + 1).collect(),
+        also_marks: plan.also_marks.iter().map(item_view).collect(),
         structure: plan.structure,
         check: view(&plan.verdict),
+    }
+}
+
+/// The answer of the window to the redaction marks another program left in the document:
+/// `"keep"` (the plan is refused while there are any), `"apply"` or `"remove"`.
+fn foreign_answer(answer: &str) -> Option<ForeignRedacts> {
+    match answer {
+        "keep" => Some(ForeignRedacts::Keep),
+        "apply" => Some(ForeignRedacts::Apply),
+        "remove" => Some(ForeignRedacts::Remove),
+        _ => None,
     }
 }
 
@@ -616,7 +630,13 @@ pub fn plan_spec(
     fill: [u8; 3],
     flatten_refused: bool,
     clear_shared_fields: bool,
+    foreign: &str,
 ) -> Result<PlanSpec, CommandError> {
+    let invalid = || CommandError {
+        code: "redact_invalid".into(),
+        message: "the marked regions cannot be used".into(),
+    };
+    let foreign = foreign_answer(foreign).ok_or_else(invalid)?;
     let spec = PlanSpec {
         marks: marks
             .iter()
@@ -630,12 +650,10 @@ pub fn plan_spec(
         fill,
         flatten_refused,
         clear_shared_fields,
+        foreign,
     };
     if marks.len() > MAX_MARKS || !spec.is_valid() {
-        return Err(CommandError {
-            code: "redact_invalid".into(),
-            message: "the marked regions cannot be used".into(),
-        });
+        return Err(invalid());
     }
     Ok(spec)
 }
@@ -643,6 +661,7 @@ pub fn plan_spec(
 /// Works out what the marked regions of `doc` take out, on a copy of it (nothing changes). The
 /// window gets what goes and what is refused; the needles of the plan stay here.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn redact_plan(
     engine: State<'_, Engine>,
     plans: State<'_, Plans>,
@@ -651,8 +670,9 @@ pub async fn redact_plan(
     fill: [u8; 3],
     flatten_refused: bool,
     clear_shared_fields: bool,
+    foreign: String,
 ) -> Result<PlanView, CommandError> {
-    let spec = plan_spec(&marks, fill, flatten_refused, clear_shared_fields)?;
+    let spec = plan_spec(&marks, fill, flatten_refused, clear_shared_fields, &foreign)?;
     let pool = engine.0.clone();
     plans.drop_plan(doc);
     let plan = blocking(move || pool.redact_plan(doc, spec)).await?;
@@ -739,6 +759,11 @@ mod tests {
                 why: Refusal::HiddenLayer,
             }],
             also_on: vec![3],
+            also_marks: vec![PlanItem {
+                page: 3,
+                kind: ItemKind::Text,
+                rect: [5.0, 6.0, 7.0, 8.0],
+            }],
             structure: true,
             verdict: Verdict::Clean,
             spec: spec(),
@@ -752,6 +777,8 @@ mod tests {
         assert_eq!(v.refusals[0].why, "hidden_layer");
         assert_eq!(v.refusals[0].page, 2);
         assert_eq!(v.also_on, vec![4]);
+        assert_eq!(v.also_marks[0].page, 4);
+        assert_eq!(v.also_marks[0].rect, [5.0, 6.0, 7.0, 8.0]);
         assert!(v.structure);
         let json = serde_json::to_string(&v).unwrap();
         assert!(!json.contains(SECRET), "{json}");
@@ -767,19 +794,43 @@ mod tests {
             [0, 0, 0],
             true,
             false,
+            "keep",
         )
         .unwrap();
         assert!(ok.marks[0].drawn);
         assert!(ok.flatten_refused && !ok.clear_shared_fields);
+        assert_eq!(ok.foreign, ForeignRedacts::Keep);
+        let mark = [MarkView {
+            page: 0,
+            rect: [10.0, 20.0, 30.0, 40.0],
+        }];
+        for (answer, want) in [
+            ("apply", ForeignRedacts::Apply),
+            ("remove", ForeignRedacts::Remove),
+        ] {
+            assert_eq!(
+                plan_spec(&mark, [0, 0, 0], false, false, answer)
+                    .unwrap()
+                    .foreign,
+                want
+            );
+        }
+        assert!(plan_spec(&mark, [0, 0, 0], false, false, "apply-all").is_err());
         for bad in [[30.0, 20.0, 10.0, 40.0], [f32::NAN, 0.0, 1.0, 1.0]] {
             assert_eq!(
-                plan_spec(&[MarkView { page: 0, rect: bad }], [0, 0, 0], false, false)
-                    .unwrap_err()
-                    .code,
+                plan_spec(
+                    &[MarkView { page: 0, rect: bad }],
+                    [0, 0, 0],
+                    false,
+                    false,
+                    "keep"
+                )
+                .unwrap_err()
+                .code,
                 "redact_invalid"
             );
         }
-        assert!(plan_spec(&[], [0, 0, 0], false, false).is_err());
+        assert!(plan_spec(&[], [0, 0, 0], false, false, "keep").is_err());
     }
 
     #[test]
