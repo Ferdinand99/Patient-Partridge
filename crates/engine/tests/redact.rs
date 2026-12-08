@@ -907,7 +907,10 @@ fn a_field_whose_widgets_are_all_marked_goes_without_a_question() {
         &["Lemon Harbour"],
     );
     assert_eq!(
-        p.items.iter().filter(|i| i.kind == ItemKind::Widget).count(),
+        p.items
+            .iter()
+            .filter(|i| i.kind == ItemKind::Widget)
+            .count(),
         2
     );
     assert!(!kit::text_in_file(&out, "(shared)"));
@@ -931,7 +934,10 @@ fn images_page(n: u32) -> Vec<u8> {
         ));
     }
     pdf(
-        &[(&content, &format!(" /Resources << /XObject << {names}>> >>"))],
+        &[(
+            &content,
+            &format!(" /Resources << /XObject << {names}>> >>"),
+        )],
         [400, 400],
         "",
         &extra,
@@ -985,7 +991,10 @@ fn a_result_outside_the_shape_the_check_reads_refuses_every_marked_page() {
         &[(&text_page(), " /Annots [20 0 R]")],
         [400, 400],
         "",
-        &[(20, v("<< /Type /Annot /Subtype /Watermark /Rect [300 20 350 70] >>"))],
+        &[(
+            20,
+            v("<< /Type /Annot /Subtype /Watermark /Rect [300 20 350 70] >>"),
+        )],
     );
     let mut guard = engine();
     let e = &mut guard.0;
@@ -993,7 +1002,10 @@ fn a_result_outside_the_shape_the_check_reads_refuses_every_marked_page() {
     let p = plan(e, doc, spec(vec![user(0, [30.0, 290.0, 300.0, 325.0])])).unwrap();
     assert!(!p.applies());
     assert_eq!(
-        p.refusals.iter().map(|r| (r.page, r.why)).collect::<Vec<_>>(),
+        p.refusals
+            .iter()
+            .map(|r| (r.page, r.why))
+            .collect::<Vec<_>>(),
         vec![(0, Refusal::Unchecked)],
         "{p:?}"
     );
@@ -1016,7 +1028,10 @@ fn a_field_with_another_widget_on_the_same_page_is_refused() {
     let e = &mut guard.0;
     let doc = open(e, &raw, None).unwrap();
     let p = plan(e, doc, spec(vec![user(0, [30.0, 190.0, 250.0, 230.0])])).unwrap();
-    assert_eq!(p.refusals.first().map(|r| r.why), Some(Refusal::SharedField));
+    assert_eq!(
+        p.refusals.first().map(|r| r.why),
+        Some(Refusal::SharedField)
+    );
 }
 
 #[test]
@@ -1136,7 +1151,10 @@ fn a_page_that_would_look_different_outside_the_marks_is_refused_or_made_flat() 
     let marks = vec![user(0, [30.0, 290.0, 300.0, 325.0])];
     let p = plan(e, doc, spec(marks.clone())).unwrap();
     assert_eq!(
-        p.refusals.iter().map(|r| (r.page, r.why)).collect::<Vec<_>>(),
+        p.refusals
+            .iter()
+            .map(|r| (r.page, r.why))
+            .collect::<Vec<_>>(),
         vec![(0, Refusal::Collateral)]
     );
     let flat = plan(
@@ -1184,7 +1202,10 @@ fn the_needles_are_the_runs_of_characters_under_the_marks() {
 #[test]
 fn objects_of_no_size_on_the_page_do_not_refuse_it() {
     // An empty run of text and an empty form object, drawn on the page with the secret.
-    let content = format!("BT /F1 12 Tf 10 10 Td () Tj ET q 1 0 0 1 50 50 cm /Fm1 Do Q {}", text_page());
+    let content = format!(
+        "BT /F1 12 Tf 10 10 Td () Tj ET q 1 0 0 1 50 50 cm /Fm1 Do Q {}",
+        text_page()
+    );
     let raw = pdf(&[(&content, "")], [400, 400], "", &[]);
     let (p, _) = redact(
         &raw,
@@ -1209,7 +1230,11 @@ fn an_image_drawn_on_two_pages_is_named_where_it_stays() {
     let p = plan(e, doc, spec(vec![user(0, [55.0, 55.0, 85.0, 85.0])])).unwrap();
     // The image stays on the second page: named there, and its hash is no needle of the file.
     assert_eq!(p.also_on, vec![1]);
-    assert!(!p.spec.needles.iter().any(|n| n.kind == NeedleKind::ImageSha256));
+    assert!(!p
+        .spec
+        .needles
+        .iter()
+        .any(|n| n.kind == NeedleKind::ImageSha256));
     assert!(p.applies(), "{p:?}");
     // Marked on both pages, nothing of it stays.
     let both = plan(
@@ -1222,7 +1247,11 @@ fn an_image_drawn_on_two_pages_is_named_where_it_stays() {
     )
     .unwrap();
     assert!(both.also_on.is_empty());
-    assert!(both.spec.needles.iter().any(|n| n.kind == NeedleKind::ImageSha256));
+    assert!(both
+        .spec
+        .needles
+        .iter()
+        .any(|n| n.kind == NeedleKind::ImageSha256));
 }
 
 #[test]

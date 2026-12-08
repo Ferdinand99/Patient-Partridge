@@ -1909,7 +1909,10 @@ mod tests {
         // A plan of a redaction works on a copy: the document, what the designer kept of it and the
         // descriptions of its last fill stay; its apply puts another document in place.
         let plan = &reads[reads.len() - 2];
-        assert!(!changes_the_document(plan) && keeps_fill_snapshots(plan), "{plan:?}");
+        assert!(
+            !changes_the_document(plan) && keeps_fill_snapshots(plan),
+            "{plan:?}"
+        );
         assert!(!keeps_fill_snapshots(changes.last().unwrap()));
         // Listing the pictures of a page changes nothing, so what the designer kept stays.
         assert!(!changes_the_document(&RequestBody::Edit(
