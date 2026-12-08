@@ -9,10 +9,11 @@
 #           (counted and listed with its reason); exit 0, or exit 1 without those findings, fails
 #   gone    the full rewrite of the save takes the secret out by itself: exit 0, or exit 2
 #           (counted); exit 1 fails the run
-#   refuse  the chain must decline the file (status refused). In the mode redact this is also the
-#           answer for a hiding place that no region and no hit of a search for its text reaches
-#           (an appearance, an unused font, glyphs PDFium reads in another order): the self-check
-#           of the save finds the secret and nothing is written
+#   refuse  the chain must decline the file (status refused). In the mode redact a hiding place that
+#           no region and no hit of a search for its text reaches (an appearance, glyphs PDFium reads
+#           in another order) has a region of its own there (`redact_regions` of the case), and one
+#           whose hiding place is not drawn (an unused font or form) a region anywhere: the
+#           redaction takes or prunes them
 #   outside the verifier cannot vouch for the file (outside the canonical profile, a page too large
 #           to draw): exit 2 is counted when it reports every problem: item of the column
 #           finding and no other; any other problem, a named problem that is missing, exit 1 or
@@ -219,12 +220,12 @@ image-jbig2.compressed	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;ru
 image-jpeg-comment.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@not undone: DCTDecode
 annot-rich-text-tags.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/RC (markup taken out)
 annot-rich-text-tags.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/RC (markup taken out)
-font-differences-unused.plain	corpus	leak	refuse	clean	clean	valid	ok	text#0@/Differences
-font-differences-unused.compressed	corpus	leak	refuse	clean	clean	valid	ok	text#0@/Differences
-annot-appearance-glyph-codes.plain	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-glyph-codes.compressed	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-form-winansi-undrawn.plain	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-form-winansi-undrawn.compressed	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
+font-differences-unused.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/Differences
+font-differences-unused.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/Differences
+annot-appearance-glyph-codes.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-glyph-codes.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+form-winansi-undrawn.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+form-winansi-undrawn.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
 field-widget-without-ft.plain	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;rule:/V is present
 field-widget-without-ft.compressed	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;rule:/V is present
 doc-xfa-reference.plain	corpus	outside	clean	clean	clean	valid	ok	problem:has /XFA;problem:a stream that no structure of the profile explains
@@ -232,15 +233,15 @@ filter-parms-by-reference.plain	corpus	outside	clean	clean	refuse	valid	ok	probl
 text-compatibility.plain	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Subject
 text-compatibility.compressed	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Subject
 doc-launch-attachment.plain	corpus	outside	clean	clean	clean	valid	ok	problem:an action of the type Launch;problem:an annotation of the subtype FileAttachment;problem:has /EF (an attached file);problem:a stream that no structure of the profile explains
-annot-appearance-without-subtype.plain	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-without-subtype.compressed	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-simple-font-map.plain	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-simple-font-map.compressed	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-identity-map.plain	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-identity-map.compressed	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-partial-map.plain	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-partial-map.compressed	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-empty-map-entries.plain	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-empty-map-entries.compressed	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-text-tj-reversed.plain	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
-text-tj-reversed.compressed	corpus	leak	refuse	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-without-subtype.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-without-subtype.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-simple-font-map.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-simple-font-map.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-identity-map.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-identity-map.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-partial-map.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-partial-map.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-empty-map-entries.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-empty-map-entries.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+text-tj-reversed.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+text-tj-reversed.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
