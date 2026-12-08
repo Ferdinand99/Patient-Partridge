@@ -20,8 +20,12 @@ mod annots;
 pub use annots::*;
 mod author;
 pub use author::*;
+mod edit;
+pub use edit::*;
 #[cfg(test)]
 mod annots_tests;
+#[cfg(test)]
+mod edit_tests;
 mod forms;
 pub use forms::*;
 mod marks;
@@ -42,7 +46,7 @@ pub use signatures::*;
 mod signatures_tests;
 
 /// Version of this protocol. Both sides check it in the `Hello` exchange.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Largest frame (payload) either side accepts: 128 MiB, enough for the biggest allowed bitmap.
 pub const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
@@ -329,6 +333,13 @@ pub enum ErrorCode {
     /// a node of the form, the catalog) holds what the pages to make flat drew: it could be neither
     /// made flat nor taken out with them, so nothing was made flat.
     FlattenSharedDocument = 107,
+    /// The picture is not at the place the window listed it at, or is not the one it listed (the page
+    /// changed since: another tool moved, replaced or deleted something). Nothing was changed.
+    EditStale = 120,
+    /// The picture tools cannot do what was asked: the JPEG for a picture failed its check (the
+    /// message says why), the page holds more pictures than the tool lists, the document is too big
+    /// for the change to be taken back, or there is no picture of that kind at that place.
+    EditRefused = 121,
 }
 
 impl ErrorCode {
@@ -381,6 +392,8 @@ impl ErrorCode {
             105 => ErrorCode::FlattenNeedsScrub,
             106 => ErrorCode::FlattenUserUnit,
             107 => ErrorCode::FlattenSharedDocument,
+            120 => ErrorCode::EditStale,
+            121 => ErrorCode::EditRefused,
             _ => return None,
         })
     }
@@ -435,6 +448,8 @@ impl ErrorCode {
             ErrorCode::FlattenNeedsScrub => "flatten_needs_scrub",
             ErrorCode::FlattenUserUnit => "flatten_user_unit",
             ErrorCode::FlattenSharedDocument => "flatten_shared_document",
+            ErrorCode::EditStale => "edit_stale",
+            ErrorCode::EditRefused => "edit_refused",
         }
     }
 }
@@ -523,6 +538,8 @@ pub enum RequestBody {
     Author(AuthorRequest),
     /// Redaction: the self-check of a file, and the scrub of hidden data (see the `redact` module).
     Redact(RedactRequest),
+    /// The picture tools: list, move, resize, delete and replace pictures (see the `edit` module).
+    Edit(EditRequest),
     /// The annotations of one page that the reader can show and change: markup (highlight,
     /// underline, strike-out), notes, drawings and stamps, and a few kinds that can only be removed.
     /// Links and form fields are not in the list.
@@ -756,6 +773,8 @@ pub enum ResponseBody {
     Author(AuthorResponse),
     /// The answer to a request of redaction.
     Redact(RedactResponse),
+    /// The answer to a request of the picture tools.
+    Edit(EditResponse),
     /// Answer to `ListAnnots`, at most [`MAX_ANNOTS_PER_PAGE`] entries.
     Annots {
         items: Vec<AnnotInfo>,
@@ -984,6 +1003,7 @@ impl Request {
             RequestBody::Sign(request) => request.encode(self.id, &mut out),
             RequestBody::Author(request) => request.encode(self.id, &mut out),
             RequestBody::Redact(request) => request.encode(self.id, &mut out),
+            RequestBody::Edit(request) => request.encode(self.id, &mut out),
             RequestBody::ListAnnots { doc, page } => {
                 out.push(TAG_REQ_LIST_ANNOTS);
                 put_u32(&mut out, self.id);
@@ -1185,6 +1205,9 @@ impl Request {
             }
             t if (redact::FIRST_REQUEST_TAG..=redact::LAST_REQUEST_TAG).contains(&t) => {
                 RequestBody::Redact(RedactRequest::decode(t, &mut r)?)
+            }
+            t if (edit::FIRST_REQUEST_TAG..=edit::LAST_REQUEST_TAG).contains(&t) => {
+                RequestBody::Edit(EditRequest::decode(t, &mut r)?)
             }
             TAG_REQ_FORM_INFO => RequestBody::FormInfo { doc: r.u32()? },
             TAG_REQ_LIST_FORM_FIELDS => RequestBody::ListFormFields {
@@ -1504,6 +1527,7 @@ impl Response {
             ResponseBody::Sign(response) => response.encode(self.id, &mut out),
             ResponseBody::Author(response) => response.encode(self.id, &mut out),
             ResponseBody::Redact(response) => response.encode(self.id, &mut out),
+            ResponseBody::Edit(response) => response.encode(self.id, &mut out),
             ResponseBody::Annots { items } => {
                 out.push(TAG_RES_ANNOTS);
                 put_u32(&mut out, self.id);
@@ -1775,6 +1799,9 @@ impl Response {
             }
             t if (redact::FIRST_RESPONSE_TAG..=redact::LAST_RESPONSE_TAG).contains(&t) => {
                 ResponseBody::Redact(RedactResponse::decode(t, &mut r)?)
+            }
+            t if (edit::FIRST_RESPONSE_TAG..=edit::LAST_RESPONSE_TAG).contains(&t) => {
+                ResponseBody::Edit(EditResponse::decode(t, &mut r)?)
             }
             TAG_RES_ANNOTS => {
                 let count = r.u32()? as usize;
@@ -3566,6 +3593,6 @@ mod tags {
                 "error code {raw} is missing"
             );
         }
-        assert_eq!(PROTOCOL_VERSION, 16);
+        assert_eq!(PROTOCOL_VERSION, 17);
     }
 }

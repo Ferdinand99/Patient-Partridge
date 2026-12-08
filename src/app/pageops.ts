@@ -447,6 +447,44 @@ export class PageOps {
     );
   }
 
+  /**
+   * Runs a change that a tool outside the page panel makes to the document (the picture tools) the way
+   * a page tool runs: one at a time with the others, after what is under way was settled, with the
+   * pages held while it works, and with what goes wrong told. `work` gets a function that lets the
+   * busy box show again after a dialog of the system was open (with `held`, the box waits for it).
+   * Resolves with what `work` returns, or null when the change did not begin or failed (the reader
+   * was told why).
+   */
+  async change<T>(
+    doc: number,
+    title: string,
+    work: (t: PageTarget, release: () => void) => Promise<T>,
+    options: { held?: boolean } = {},
+  ): Promise<T | null> {
+    const t = await this.start([], doc);
+    if (!t || this.working) return null;
+    return this.run(t, title, () => work(t, () => this.release()), { held: options.held === true });
+  }
+
+  /** The edit of a change that went back to a copy of the document, for the tools outside the page panel. */
+  snapshotStep(doc: number, label: string, first: number): Edit | null {
+    const t = this.targetFor(doc);
+    return t ? this.snapshotEdit(t, label, first) : null;
+  }
+
+  /**
+   * Runs the step back or forward of a change of a tool outside the page panel, one at a time with
+   * the page tools. See `exclusive`.
+   */
+  step<T>(doc: number, work: () => Promise<T>): Promise<T> {
+    return this.exclusive(doc, work);
+  }
+
+  /** Says that a step back or forward changed the document (the pages are the same size as before, or not). */
+  restored(doc: number, pages: PageSizePt[]): void {
+    this.applyOnly(doc, { pages });
+  }
+
   /** True when the app process has the form designer. */
   get canDesign(): boolean {
     return this.api.designApply !== undefined;

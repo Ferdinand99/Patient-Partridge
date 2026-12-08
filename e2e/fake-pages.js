@@ -58,6 +58,8 @@
     delayOnly: null,
     // True while a command of the page tools is in the middle of its work (a stop is too late).
     working: false,
+    // What the dialog of a picture replacement answers: "ok" (a JPEG was picked) or "cancel".
+    pictureDialog: "ok",
     labels: (doc) => models.get(doc)?.pages.map((p) => p.id) ?? [],
     sizes: (doc) => models.get(doc)?.pages.map((p) => [p.w, p.h]) ?? [],
     snapshots: (doc) => models.get(doc)?.snaps.size ?? 0,
@@ -74,6 +76,8 @@
     "/docs/form-ten.pdf": { sizes: Array.from({ length: 4 }, () => LETTER), form: true },
     "/docs/design.pdf": { sizes: [LETTER, LETTER], design: true },
     "/docs/design2.pdf": { sizes: [LETTER, LETTER], design: true },
+    "/docs/pictures.pdf": { sizes: [LETTER, LETTER], pictures: true },
+    "/docs/pictures-locked.pdf": { sizes: [LETTER], pictures: true, noPictureRights: true },
   };
   const SOURCES = {
     "/docs/second.pdf": { pages: 2 },
@@ -107,6 +111,10 @@
       fields: spec.form ? [textField()] : null,
       // The widgets the form designer made, in the order of the annotations: { page, name, kind, rect, export, props }.
       design: spec.design ? [] : null,
+      // The pictures: { page, index, token, rect, pixels, format, color }, and what the engine lets be done.
+      pictures: spec.pictures ? startPictures() : null,
+      pictureRights: !spec.noPictureRights,
+      nextToken: 100,
     });
     return {
       doc,
@@ -161,7 +169,7 @@
 
   function keep(m) {
     const token = m.nextSnap++;
-    m.snaps.set(token, { pages: copyPages(m), design: structuredClone(m.design) });
+    m.snaps.set(token, { pages: copyPages(m), design: structuredClone(m.design), pictures: structuredClone(m.pictures) });
     return token;
   }
 
@@ -210,6 +218,39 @@
   }
 
   const bytesOf = (text) => new TextEncoder().encode(text).length;
+
+  // ---- the picture tools --------------------------------------------------------------------
+  // The same rules as the engine: a picture is named by its place on the page and a token, a change
+  // makes a new token, a delete and a replacement keep a copy of the document to go back to, and a
+  // replacement is fitted whole into the box of the old picture.
+  function startPictures() {
+    return [
+      { page: 0, index: 1, token: "11", rect: [72, 92, 272, 192], pixels: [2, 2], format: "flate", color: [220, 30, 30] },
+      { page: 0, index: 2, token: "12", rect: [300, 242, 450, 392], pixels: [2, 2], format: "flate", color: [30, 30, 220] },
+      { page: 1, index: 1, token: "13", rect: [100, 100, 200, 150], pixels: [2, 2], format: "flate", color: [30, 160, 30] },
+    ];
+  }
+
+  const pictureView = (m, p) => ({
+    index: p.index,
+    token: p.token,
+    rect: p.rect,
+    pixels: p.pixels,
+    format: p.format,
+    can: { move: m.pictureRights, resize: m.pictureRights, delete: m.pictureRights, replace: m.pictureRights },
+  });
+
+  function pictureOf(m, args) {
+    if (!m.pictureRights) throw { code: "pages_not_allowed", message: "the document does not allow the contents of its pages to be changed" };
+    const p = m.pictures.find((x) => x.page === args.page && x.index === args.index);
+    if (!p || p.token !== args.token) throw { code: "edit_stale", message: "the picture is not where it was" };
+    return p;
+  }
+
+  const touch = (m, p) => {
+    p.token = String(m.nextToken++);
+    return pictureView(m, p);
+  };
 
   // What the engine holds a field to besides its name (crates/engine/src/author/rules.rs).
   function checkProps(kind, props) {
@@ -370,7 +411,21 @@
         if (!page) throw { code: "page_out_of_range", message: "no such page" };
         const { width: w, height: h } = args;
         const rgba = new Uint8ClampedArray(w * h * 4).fill(255);
-        const band = Math.floor(w * 0.45);
+        for (const p of m.pictures ?? []) {
+          if (p.page !== args.page) continue;
+          const sx = w / page.w;
+          const sy = h / page.h;
+          for (let y = Math.floor(p.rect[1] * sy); y < Math.ceil(p.rect[3] * sy) && y < h; y++) {
+            for (let x = Math.floor(p.rect[0] * sx); x < Math.ceil(p.rect[2] * sx) && x < w; x++) {
+              if (x < 0 || y < 0) continue;
+              const o = (y * w + x) * 4;
+              rgba[o] = p.color[0];
+              rgba[o + 1] = p.color[1];
+              rgba[o + 2] = p.color[2];
+            }
+          }
+        }
+        const band = m.pictures ? 0 : Math.floor(w * 0.45);
         const gray = shade(page.id);
         for (let y = 0; y < h; y++) {
           for (let x = 0; x < band; x++) {
@@ -521,6 +576,50 @@
         m.pages.splice(args.at, 0, fresh(m.next++, [args.width, args.height]));
         return changed(m, snapshot, 1);
       }
+      case "list_pictures": {
+        const m = model(args.doc);
+        if (!m.pictures) return [];
+        return m.pictures.filter((p) => p.page === args.page).map((p) => pictureView(m, p));
+      }
+      case "move_picture": {
+        const m = model(args.doc);
+        const p = pictureOf(m, args);
+        p.rect = p.rect.map((v, i) => v + (i % 2 === 0 ? args.dx : args.dy));
+        return touch(m, p);
+      }
+      case "resize_picture": {
+        const m = model(args.doc);
+        const p = pictureOf(m, args);
+        const [l, t, r, b] = args.rect;
+        if (!(r - l >= 1 && b - t >= 1)) throw { code: "edit_refused", message: "a picture must be at least a point on each side" };
+        p.rect = [l, t, r, b];
+        return touch(m, p);
+      }
+      case "delete_picture": {
+        const m = model(args.doc);
+        const p = pictureOf(m, args);
+        const snapshot = keep(m);
+        m.pictures.splice(m.pictures.indexOf(p), 1);
+        return snapshot;
+      }
+      case "replace_picture": {
+        const m = model(args.doc);
+        const p = pictureOf(m, args);
+        if (pg.pictureDialog === "cancel") return null;
+        const snapshot = keep(m);
+        // A JPEG of 48 by 32 pixels, fitted whole into the old box and centred.
+        const [l, t, r, b] = p.rect;
+        const aspect = 48 / 32;
+        const fitW = Math.min(r - l, (b - t) * aspect);
+        const fitH = fitW / aspect;
+        const cx = (l + r) / 2;
+        const cy = (t + b) / 2;
+        p.rect = [cx - fitW / 2, cy - fitH / 2, cx + fitW / 2, cy + fitH / 2];
+        p.pixels = [48, 32];
+        p.format = "jpeg";
+        p.color = [240, 170, 20];
+        return { item: touch(m, p), snapshot };
+      }
       case "pages_restore": {
         const m = model(args.doc);
         const wanted = m.snaps.get(args.snapshot);
@@ -529,6 +628,7 @@
         const leaving = keep(m);
         m.pages = wanted.pages;
         m.design = wanted.design;
+        m.pictures = wanted.pictures;
         return changed(m, leaving, 0);
       }
       case "pages_insert_pdf": {

@@ -12,10 +12,12 @@ import "./styles/signpicture.css";
 import "./styles/certsign.css";
 import "./styles/forms.css";
 import "./styles/design.css";
+import "./styles/edit.css";
 import { App } from "./app/app";
 import { Updater } from "./app/updater";
 import { api } from "./lib/api";
 import { pagesApi } from "./lib/pagesapi";
+import { editApi } from "./lib/editapi";
 import { blockReload } from "./lib/reload";
 
 function storage(): Storage | null {
@@ -50,6 +52,7 @@ const app = new App(document, {
     return typeof picked === "string" ? [picked] : [];
   },
   pages: pagesApi,
+  edit: editApi,
   setWindowTitle(title) {
     void getCurrentWindow().setTitle(title);
   },

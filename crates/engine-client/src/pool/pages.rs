@@ -13,7 +13,7 @@ use crate::save::{
     verify_written, write_checked, DocInfo, Fingerprint, SaveError, SaveOptions, SaveOutcome,
 };
 use crate::{ClientError, EngineClient, SaveStreamError};
-use partridge_protocol::ErrorCode;
+use partridge_protocol::{ErrorCode, ObjectInfo};
 
 /// How far a transfer of pages has come: bytes done and bytes in all.
 pub type PageProgress<'a> = &'a (dyn Fn(u64, u64) + Sync);
@@ -189,6 +189,60 @@ impl EnginePool {
 
     pub fn pages_restore(&self, handle: u64, snapshot: u32) -> Result<PagesChanged, ClientError> {
         self.page_op(handle, |c, d| c.pages_restore(d, snapshot))
+    }
+
+    /// The pictures of a page (see `EngineClient::list_objects`).
+    pub fn list_objects(&self, handle: u64, page: u32) -> Result<Vec<ObjectInfo>, ClientError> {
+        let h = self.handles(handle)?;
+        h.client.list_objects(h.doc, page)
+    }
+
+    /// Moves a picture (see `EngineClient::move_image`).
+    pub fn move_image(
+        &self,
+        handle: u64,
+        page: u32,
+        index: u32,
+        token: u64,
+        dx: f32,
+        dy: f32,
+    ) -> Result<ObjectInfo, ClientError> {
+        self.page_op(handle, |c, d| c.move_image(d, page, index, token, dx, dy))
+    }
+
+    /// Puts a picture in a new box (see `EngineClient::resize_image`).
+    pub fn resize_image(
+        &self,
+        handle: u64,
+        page: u32,
+        index: u32,
+        token: u64,
+        rect: [f32; 4],
+    ) -> Result<ObjectInfo, ClientError> {
+        self.page_op(handle, |c, d| c.resize_image(d, page, index, token, rect))
+    }
+
+    /// Takes a picture off the page (see `EngineClient::delete_object`).
+    pub fn delete_object(
+        &self,
+        handle: u64,
+        page: u32,
+        index: u32,
+        token: u64,
+    ) -> Result<u32, ClientError> {
+        self.page_op(handle, |c, d| c.delete_object(d, page, index, token))
+    }
+
+    /// Puts a JPEG in the place of a picture (see `EngineClient::replace_image`).
+    pub fn replace_image(
+        &self,
+        handle: u64,
+        page: u32,
+        index: u32,
+        token: u64,
+        jpeg: &[u8],
+    ) -> Result<(ObjectInfo, u32), ClientError> {
+        self.page_op(handle, |c, d| c.replace_image(d, page, index, token, jpeg))
     }
 
     /// Asks whether the form designer can work on the document, and for the names of its fields.

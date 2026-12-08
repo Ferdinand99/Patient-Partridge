@@ -26,6 +26,7 @@ import {
 import { FormLayer, type FormEdit, type FormsApi } from "./forms";
 import { AnnotationLayer, type AnnotLayerEvents } from "./annotlayer";
 import type { DesignLayer, DesignTool } from "./designlayer";
+import type { EditLayer } from "./editlayer";
 import { PageOverlays, type CopyResult, type OverlayApi, type OverlayLimits, type PageLinkInfo } from "./overlays";
 import { RenderScheduler, type RenderJob } from "./scheduler";
 import type { SearchMatch } from "./search";
@@ -144,6 +145,10 @@ export class DocumentView {
   private designMaker: ((pages: PageSizePt[]) => DesignLayer) | null = null;
   /** What the designer has not sent yet, and how to send it (see `setDesign`). */
   private designHooks: DesignHooks | null = null;
+  /** The layer of the picture tools, while they are on. */
+  private edit: EditLayer | null = null;
+  /** Makes the layer of the picture tools for a list of pages; asked again when the pages change. */
+  private editMaker: ((pages: PageSizePt[]) => EditLayer) | null = null;
   /** How many times the picture of a page was asked to be drawn afresh (see `invalidatePage`). */
   private versions = new Map<number, number>();
   /** Those waiting for a page to be drawn (see `whenRedrawn`). */
@@ -251,6 +256,7 @@ export class DocumentView {
     this.forms?.hold(held);
     this.annots.setHeld(held);
     this.design?.setHeld(held);
+    this.edit?.setHeld(held);
   }
 
   /**
@@ -275,6 +281,27 @@ export class DocumentView {
   /** The layer of the designer, while it is on. */
   get designLayer(): DesignLayer | null {
     return this.design;
+  }
+
+  /**
+   * Turns the picture tools on or off. `make` builds their layer for a list of pages, and is called
+   * again when the pages change (the new layer takes over the hold of the old one).
+   */
+  setEditing(make: ((pages: PageSizePt[]) => EditLayer) | null): void {
+    if (this.destroyed) return;
+    this.edit?.destroy();
+    this.editMaker = make;
+    this.edit = make ? make(this.info.pages) : null;
+    this.element.classList.toggle("viewer-editing", make !== null);
+    if (this.edit) {
+      this.edit.setHeld(this.editsHeld);
+      for (const [index, m] of this.mounted) this.edit.mount(index, m.el);
+    }
+  }
+
+  /** The layer of the picture tools, while they are on. */
+  get editLayer(): EditLayer | null {
+    return this.edit;
   }
 
   /**
@@ -351,6 +378,11 @@ export class DocumentView {
     replacedDesign?.destroy();
     this.design = this.designMaker ? this.designMaker(pages) : null;
     if (replacedDesign && this.design) this.design.inherit(replacedDesign);
+    const replacedEdit = this.edit;
+    replacedEdit?.destroy();
+    this.edit = this.editMaker ? this.editMaker(pages) : null;
+    if (replacedEdit && this.edit) this.edit.inherit(replacedEdit);
+    this.edit?.setHeld(this.editsHeld);
     this.design?.setHeld(this.editsHeld);
     this.overlays.setSuspended(this.suspendsText());
     this.lastPage = -1;
@@ -463,6 +495,7 @@ export class DocumentView {
     cancelAnimationFrame(this.frame);
     this.resizeObserver?.disconnect();
     window.removeEventListener("resize", this.onWindowResize);
+    this.edit?.destroy();
     this.design?.destroy();
     this.forms?.destroy();
     for (const index of [...this.mounted.keys()]) this.unmount(index);
@@ -838,6 +871,7 @@ export class DocumentView {
     this.forms?.mount(index, el);
     this.annots.mount(index, el);
     this.design?.mount(index, el);
+    this.edit?.mount(index, el);
     return m;
   }
 
@@ -851,6 +885,7 @@ export class DocumentView {
     this.overlays.unmount(index);
     this.annots.unmount(index);
     this.design?.unmount(index);
+    this.edit?.unmount(index);
     m.el.remove();
     this.mounted.delete(index);
   }

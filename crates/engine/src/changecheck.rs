@@ -14,7 +14,8 @@
 //! # What a snapshot holds
 //!
 //! For every page in the scope: its size and turn, the page objects (kind, bounds rounded to a
-//! hundredth of a point, and a digest of the matrix, the colours and the content: the text of a
+//! hundredth of a point, and a digest of the matrix, the colours, whether it is drawn with transparency
+//! (alpha, a blend mode or a soft mask) and the content: the text of a
 //! text object, the stored bytes and pixel size of an image, the segments of a path, and the
 //! summaries of the objects inside a form object), and the annotations (subtype, box, flags, a
 //! digest of the text they hold, a digest of their appearance, and for a widget the name and the
@@ -782,6 +783,11 @@ impl<'b> Reader<'b> {
                 sum.num(i64::from(c));
             }
         }
+        // Whether the object is drawn with transparency: a fill or stroke alpha, a blend mode or a
+        // soft mask. PDFium writes the first two when it writes a page again, and loses a soft mask
+        // (and some other keys of a graphics state); that shows here.
+        // SAFETY: a read of the object's graphics state.
+        sum.num(i64::from(unsafe { b.FPDFPageObj_HasTransparency(object) }));
         match kind {
             OBJ_TEXT => {
                 let words = self.wide(|buffer, len| unsafe {

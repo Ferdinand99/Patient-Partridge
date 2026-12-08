@@ -51,6 +51,8 @@ mod forms;
 pub use forms::*;
 mod forms_actions;
 pub use forms_actions::*;
+mod edit;
+pub use edit::*;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
