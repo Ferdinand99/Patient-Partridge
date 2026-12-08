@@ -164,7 +164,9 @@ fn redact(
     let p = plan(e, doc, spec(marks)).unwrap();
     assert_eq!(p.verdict, Verdict::Clean, "{p:?}");
     assert!(p.applies(), "{:?}", p.refusals);
-    apply(e, doc, p.id).unwrap();
+    let a = apply(e, doc, p.id).unwrap();
+    // What the apply says it took is what the plan listed.
+    assert_eq!((a.objects + a.annotations) as usize, p.items.len(), "{a:?}");
     let out = save_all(e, doc);
     let _ = ask(e, RequestBody::Close { doc });
     assert_eq!(check(e, &out, &p.spec), Verdict::Clean);
@@ -838,4 +840,313 @@ fn a_tree_that_cannot_be_read_goes_whole() {
     let (p, _, out) = redact_tagged(&raw, false);
     assert!(p.structure);
     assert!(!has(&out, "StructTreeRoot"));
+}
+
+#[test]
+fn a_page_with_as_many_annotations_as_allowed_is_redacted_and_one_without_a_box_is_refused() {
+    // Exactly the most annotations a page may have, none of them under the mark.
+    let annots: Vec<(u32, O)> = (0..MAX_REDACT_ANNOTS as u32)
+        .map(|i| {
+            (
+                100 + i,
+                v("<< /Type /Annot /Subtype /Square /Rect [10 10 20 20] >>"),
+            )
+        })
+        .collect();
+    let list: Vec<String> = annots.iter().map(|(n, _)| format!("{n} 0 R")).collect();
+    let full = pdf(
+        &[(&text_page(), &format!(" /Annots [{}]", list.join(" ")))],
+        [400, 400],
+        "",
+        &annots,
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &full, None).unwrap();
+    let p = plan(e, doc, spec(vec![user(0, [30.0, 290.0, 300.0, 325.0])])).unwrap();
+    assert!(p.applies(), "{:?}", p.refusals);
+    let a = apply(e, doc, p.id).unwrap();
+    // What the apply says it did is what the plan listed.
+    assert_eq!(a.objects as usize, p.items.len());
+    assert_eq!((a.annotations, a.flattened, a.structure), (0, 0, false));
+    let _ = ask(e, RequestBody::Close { doc });
+    // An annotation (by reference) whose box cannot be read: where it is is not known.
+    let boxless = pdf(
+        &[(&text_page(), " /Annots [20 0 R]")],
+        [400, 400],
+        "",
+        &[(20, v("<< /Type /Annot /Subtype /Square >>"))],
+    );
+    let doc = open(e, &boxless, None).unwrap();
+    let p = plan(e, doc, spec(vec![user(0, [30.0, 290.0, 300.0, 325.0])])).unwrap();
+    assert_eq!(p.refusals.first().map(|r| r.why), Some(Refusal::Unreadable));
+    let _ = ask(e, RequestBody::Close { doc });
+}
+
+#[test]
+fn a_field_whose_widgets_are_all_marked_goes_without_a_question() {
+    // Both widgets of the field lie under the marks: nothing of the field is left elsewhere.
+    let raw = pdf(
+        &[("BT /F1 18 Tf 40 300 Td (One) Tj ET", " /Annots [21 0 R 22 0 R]")],
+        [400, 400],
+        " /AcroForm << /Fields [20 0 R] /DA (/F1 10 Tf 0 g) >>",
+        &[
+            (20, v("<< /FT /Tx /T (shared) /V (Lemon Harbour) /Kids [21 0 R 22 0 R] >>")),
+            (21, v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [40 200 240 220] /P 4 0 R >>")),
+            (22, v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [40 100 240 120] /P 4 0 R >>")),
+        ],
+    );
+    let (p, out) = redact(
+        &raw,
+        |_, _| {
+            vec![
+                user(0, [30.0, 190.0, 250.0, 230.0]),
+                user(0, [30.0, 90.0, 250.0, 130.0]),
+            ]
+        },
+        &["Lemon Harbour"],
+    );
+    assert_eq!(
+        p.items.iter().filter(|i| i.kind == ItemKind::Widget).count(),
+        2
+    );
+    assert!(!kit::text_in_file(&out, "(shared)"));
+}
+
+/// A page of `n` small grey images, each with other samples, in a grid of 4 pt cells.
+fn images_page(n: u32) -> Vec<u8> {
+    let mut content = String::new();
+    let mut names = String::new();
+    let mut extra: Vec<(u32, O)> = Vec::new();
+    for i in 0..n {
+        let (x, y) = (10 + 4 * (i % 90), 10 + 4 * (i / 90));
+        content.push_str(&format!("q 3 0 0 3 {x} {y} cm /I{i} Do Q "));
+        names.push_str(&format!("/I{i} {} 0 R ", 100 + i));
+        extra.push((
+            100 + i,
+            s(
+                "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                &[(i % 256) as u8, (i / 256) as u8],
+            ),
+        ));
+    }
+    pdf(
+        &[(&content, &format!(" /Resources << /XObject << {names}>> >>"))],
+        [400, 400],
+        "",
+        &extra,
+    )
+}
+
+#[test]
+fn a_plan_holds_as_many_different_needles_as_a_check_looks_for_and_no_more() {
+    use partridge_protocol::MAX_NEEDLES;
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for (n, refused) in [(MAX_NEEDLES as u32, false), (MAX_NEEDLES as u32 + 1, true)] {
+        let doc = open(e, &images_page(n), None).unwrap();
+        let p = plan(e, doc, spec(vec![user(0, [0.0, 0.0, 400.0, 400.0])]));
+        match p {
+            Ok(p) => {
+                assert!(!refused, "{n}");
+                assert_eq!(p.spec.needles.len(), n as usize);
+                assert!(p.applies(), "{:?}", p.refusals);
+            }
+            Err(code) => assert!(refused && code == ErrorCode::RedactRefused, "{n} {code:?}"),
+        }
+        let _ = ask(e, RequestBody::Close { doc });
+    }
+}
+
+#[test]
+fn a_plan_lists_as_many_objects_as_a_redaction_may_take_and_no_more() {
+    use partridge_protocol::MAX_PLAN_ITEMS;
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for (n, refused) in [(MAX_PLAN_ITEMS, false), (MAX_PLAN_ITEMS + 1, true)] {
+        let content = "0 g 10 10 1 1 re f\n".repeat(n);
+        let doc = open(e, &pdf(&[(&content, "")], [400, 400], "", &[]), None).unwrap();
+        match plan(e, doc, spec(vec![user(0, [5.0, 5.0, 20.0, 20.0])])) {
+            Ok(p) => {
+                assert!(!refused, "{n}");
+                assert_eq!(p.items.len(), n);
+            }
+            Err(code) => assert!(refused && code == ErrorCode::RedactRefused, "{n} {code:?}"),
+        }
+        let _ = ask(e, RequestBody::Close { doc });
+    }
+}
+
+#[test]
+fn a_result_outside_the_shape_the_check_reads_refuses_every_marked_page() {
+    // An annotation of a subtype outside the canonical profile stays (no mark meets it): the result
+    // cannot be checked, so every marked page is refused.
+    let raw = pdf(
+        &[(&text_page(), " /Annots [20 0 R]")],
+        [400, 400],
+        "",
+        &[(20, v("<< /Type /Annot /Subtype /Watermark /Rect [300 20 350 70] >>"))],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let p = plan(e, doc, spec(vec![user(0, [30.0, 290.0, 300.0, 325.0])])).unwrap();
+    assert!(!p.applies());
+    assert_eq!(
+        p.refusals.iter().map(|r| (r.page, r.why)).collect::<Vec<_>>(),
+        vec![(0, Refusal::Unchecked)],
+        "{p:?}"
+    );
+}
+
+#[test]
+fn a_field_with_another_widget_on_the_same_page_is_refused() {
+    // Two widgets of one field on the page, one of them marked: the other still shows the value.
+    let raw = pdf(
+        &[("BT /F1 18 Tf 40 300 Td (One) Tj ET", " /Annots [21 0 R 22 0 R]")],
+        [400, 400],
+        " /AcroForm << /Fields [20 0 R] /DA (/F1 10 Tf 0 g) >>",
+        &[
+            (20, v("<< /FT /Tx /T (shared) /V (Lemon Harbour) /Kids [21 0 R 22 0 R] >>")),
+            (21, v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [40 200 240 220] /P 4 0 R >>")),
+            (22, v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [40 100 240 120] /P 4 0 R >>")),
+        ],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let p = plan(e, doc, spec(vec![user(0, [30.0, 190.0, 250.0, 230.0])])).unwrap();
+    assert_eq!(p.refusals.first().map(|r| r.why), Some(Refusal::SharedField));
+}
+
+#[test]
+fn a_big_image_under_a_mark_is_a_needle_by_its_hash() {
+    // 600 by 600 grey samples: more data than a small limit would hash.
+    let samples: Vec<u8> = (0..600 * 600).map(|i| (i % 251) as u8).collect();
+    let image = s(
+        "/Type /XObject /Subtype /Image /Width 600 /Height 600 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &samples,
+    );
+    let raw = pdf(
+        &[(
+            "q 100 0 0 100 50 50 cm /Im1 Do Q",
+            " /Resources << /XObject << /Im1 20 0 R >> >>",
+        )],
+        [400, 400],
+        "",
+        &[(20, image)],
+    );
+    let (p, _) = redact(&raw, |_, _| vec![user(0, [60.0, 60.0, 90.0, 90.0])], &[]);
+    assert_eq!(
+        p.spec
+            .needles
+            .iter()
+            .filter(|n| n.kind == NeedleKind::ImageSha256)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn the_needle_of_an_image_is_the_hash_of_its_data() {
+    let samples = [10u8, 20, 30, 40];
+    let image = s(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &samples,
+    );
+    let other = s(
+        "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &[50, 60, 70, 80],
+    );
+    let raw = pdf(
+        &[(
+            "q 40 0 0 40 50 50 cm /Im1 Do Q q 40 0 0 40 200 50 cm /Im2 Do Q",
+            " /Resources << /XObject << /Im1 20 0 R /Im2 21 0 R >> >>",
+        )],
+        [400, 400],
+        "",
+        &[(20, image), (21, other)],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    // The document as a save writes it, with both images.
+    let saved = save_all(e, doc);
+    let p = plan(
+        e,
+        doc,
+        spec(vec![
+            user(0, [55.0, 55.0, 85.0, 85.0]),
+            user(0, [205.0, 55.0, 235.0, 85.0]),
+        ]),
+    )
+    .unwrap();
+    let hashes: Vec<&Needle> = p
+        .spec
+        .needles
+        .iter()
+        .filter(|n| n.kind == NeedleKind::ImageSha256)
+        .collect();
+    // Each hash is the one the self-check finds the image by, in the document as a save writes it
+    // (a hash in another form would find nothing).
+    assert_eq!(hashes.len(), 2);
+    let _ = ask(e, RequestBody::Close { doc });
+    for n in hashes {
+        let one = CheckSpec {
+            needles: vec![n.clone()],
+            ..CheckSpec::default()
+        };
+        assert!(matches!(check(e, &saved, &one), Verdict::Found(_)), "{n:?}");
+    }
+}
+
+#[test]
+fn an_empty_drawing_in_a_form_does_not_refuse_the_page() {
+    // A form that draws an empty path and the secret: the path has no bounds, which is no reason
+    // to refuse inside a form.
+    let inner = s(
+        "/Type /XObject /Subtype /Form /BBox [0 0 300 30] /Resources << /Font << /F1 3 0 R >> >>",
+        format!("0 0 m f BT /F1 12 Tf 0 10 Td ({SECRET}) Tj ET").as_bytes(),
+    );
+    let page = "q 1 0 0 1 40 300 cm /Fm1 Do Q";
+    let raw = pdf(&[(page, "")], [400, 400], "", &[(30, inner)]);
+    let region = [35.0, 295.0, 300.0, 330.0];
+    let (p, _) = redact(&raw, |_, _| vec![user(0, region)], &[SECRET]);
+    assert_eq!(p.items.len(), 1);
+}
+
+#[test]
+fn a_page_that_would_look_different_outside_the_marks_is_refused_or_made_flat() {
+    // A shading with a PostScript calculator function, clipped: PDFium does not write it back so
+    // that it looks as it did, so taking an object off the page would change it.
+    let function = s("/FunctionType 4 /Domain [0 1] /Range [0 1]", b"{ }");
+    let content = format!("q 300 20 50 50 re W n /Sh1 sh Q {}", text_page());
+    let raw = pdf(
+        &[(
+            &content,
+            " /Resources << /Font << /F1 3 0 R >> /Shading << /Sh1 << /ShadingType 2 /ColorSpace /DeviceGray /Coords [300 0 350 0] /Function 20 0 R >> >> >>",
+        )],
+        [400, 400],
+        "",
+        &[(20, function)],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let marks = vec![user(0, [30.0, 290.0, 300.0, 325.0])];
+    let p = plan(e, doc, spec(marks.clone())).unwrap();
+    assert_eq!(
+        p.refusals.iter().map(|r| (r.page, r.why)).collect::<Vec<_>>(),
+        vec![(0, Refusal::Collateral)]
+    );
+    let flat = plan(
+        e,
+        doc,
+        PlanSpec {
+            flatten_refused: true,
+            ..spec(marks)
+        },
+    )
+    .unwrap();
+    assert_eq!(flat.flattened, vec![0], "{flat:?}");
 }

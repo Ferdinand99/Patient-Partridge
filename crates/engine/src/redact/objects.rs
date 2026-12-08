@@ -16,7 +16,7 @@ use partridge_protocol::{ItemKind, Needle, NeedleKind, PlanItem, MAX_NEEDLE_LEN}
 use pdfium_render::prelude::*;
 
 use super::marks::{grown, meets, ordered, GROW};
-use crate::edit::image::{sha_of, RawPage};
+use crate::edit::image::RawPage;
 use crate::Failure;
 
 // `FPDF_PAGEOBJ_*`.
@@ -93,7 +93,7 @@ fn kind(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> c_int {
     unsafe { raw.b.FPDFPageObj_GetType(o) }
 }
 
-/// The data of an image as it is stored, hashed. `None` when it cannot be read.
+/// The data of an image as it is stored, hashed (SHA-256). `None` when it cannot be read.
 fn image_hash(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Option<[u8; 32]> {
     // SAFETY: a null buffer asks for the length.
     let len = unsafe {
@@ -109,7 +109,13 @@ fn image_hash(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Option<[u8; 32]> {
         raw.b
             .FPDFImageObj_GetImageDataRaw(o, data.as_mut_ptr() as *mut c_void, len as c_ulong)
     } as usize;
-    (got == len).then(|| sha_of(&data))
+    // The plain SHA-256 of the data, as the self-check and the verifier hash an image (not the
+    // picture tools' own form, which puts the length in front).
+    (got == len).then(|| {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &data).as_ref());
+        out
+    })
 }
 
 /// Every object of the page at every depth of its forms, with the place of the object of the page

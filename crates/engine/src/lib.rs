@@ -1856,6 +1856,7 @@ mod tests {
                 size: 1,
             }),
             RequestBody::Edit(partridge_protocol::EditRequest::ReplaceImageEnd { doc }),
+            RequestBody::Redact(partridge_protocol::RedactRequest::Apply { doc, plan: 1 }),
         ];
         for body in &changes {
             assert!(pins_the_file(body), "{body:?}");
@@ -1891,11 +1892,25 @@ mod tests {
             }),
             RequestBody::Edit(partridge_protocol::EditRequest::ReplaceImageAbort { doc }),
             RequestBody::Redact(partridge_protocol::RedactRequest::Survey { doc }),
+            RequestBody::Redact(partridge_protocol::RedactRequest::Plan {
+                doc,
+                spec: partridge_protocol::PlanSpec {
+                    marks: Vec::new(),
+                    fill: [0; 3],
+                    flatten_refused: false,
+                    clear_shared_fields: false,
+                },
+            }),
             RequestBody::Close { doc },
         ];
         for body in &reads {
             assert!(!pins_the_file(body), "{body:?}");
         }
+        // A plan of a redaction works on a copy: the document, what the designer kept of it and the
+        // descriptions of its last fill stay; its apply puts another document in place.
+        let plan = &reads[reads.len() - 2];
+        assert!(!changes_the_document(plan) && keeps_fill_snapshots(plan), "{plan:?}");
+        assert!(!keeps_fill_snapshots(changes.last().unwrap()));
         // Listing the pictures of a page changes nothing, so what the designer kept stays.
         assert!(!changes_the_document(&RequestBody::Edit(
             partridge_protocol::EditRequest::ListObjects { doc, page: 0 }
