@@ -963,9 +963,83 @@ fn a_locked_in_engine_still_reads_draws_and_searches_the_document_it_was_given()
 /// and the AppContainer on Windows, the profile on macOS): a system call the redaction needed that
 /// the sandbox does not allow would end the program or fail the plan. After it the engine still
 /// cannot open, make, change or delete a file by its path, or reach the network.
+/// Three pages with the word "fox": the first with a comment, a widget of a field whose other
+/// widget is on the third page, and tagged content whose element has an alternative text; the
+/// second draws in a layer that is off (it is made flat).
+fn redaction_document() -> Vec<u8> {
+    use kit::scrub::{file, s, v};
+    let text = |y: u32| format!("BT /F1 18 Tf 72 {y} Td (The quick brown fox) Tj ET");
+    let objs = vec![
+        (
+            1,
+            v("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [20 0 R] /DA (/F1 10 Tf 0 g) >> /OCProperties << /OCGs [30 0 R] /D << /OFF [30 0 R] >> >> /StructTreeRoot 40 0 R /MarkInfo << /Marked true >> >>"),
+        ),
+        (2, v("<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 >>")),
+        (
+            3,
+            v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        ),
+        (
+            4,
+            v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R /Annots [21 0 R 23 0 R] /StructParents 0 >>"),
+        ),
+        (
+            5,
+            s("", format!("/P <</MCID 0>> BDC {} EMC", text(700)).as_bytes()),
+        ),
+        (
+            6,
+            v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> /Properties << /L 30 0 R >> >> /Contents 7 0 R >>"),
+        ),
+        (
+            7,
+            s(
+                "",
+                format!("{} /OC /L BDC {} EMC", text(700), text(500)).as_bytes(),
+            ),
+        ),
+        (
+            8,
+            v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 9 0 R /Annots [22 0 R] >>"),
+        ),
+        (9, s("", text(700).as_bytes())),
+        (
+            20,
+            v("<< /FT /Tx /T (shared) /V (Lemon Harbour) /Kids [21 0 R 22 0 R] >>"),
+        ),
+        (
+            21,
+            v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [72 600 272 620] /P 4 0 R >>"),
+        ),
+        (
+            22,
+            v("<< /Type /Annot /Subtype /Widget /Parent 20 0 R /Rect [72 600 272 620] /P 8 0 R >>"),
+        ),
+        (
+            23,
+            v("<< /Type /Annot /Subtype /Text /Rect [72 400 92 420] /Contents (A note on the fox) >>"),
+        ),
+        (30, v("<< /Type /OCG /Name (Off) >>")),
+        (
+            40,
+            v("<< /Type /StructTreeRoot /K 41 0 R /ParentTree 43 0 R >>"),
+        ),
+        (
+            41,
+            v("<< /Type /StructElem /S /Document /P 40 0 R /K 42 0 R >>"),
+        ),
+        (
+            42,
+            v("<< /Type /StructElem /S /Figure /P 41 0 R /Pg 4 0 R /Alt (A fox) /K 0 >>"),
+        ),
+        (43, v("<< /Nums [0 [42 0 R]] >>")),
+    ];
+    file(&objs, "", false, &[])
+}
+
 #[test]
 fn a_locked_in_engine_redacts_and_still_cannot_reach_files_or_the_network() {
-    let document = kit::TempFile::new("selftest-redact.pdf", &kit::simple_pdf(2));
+    let document = kit::TempFile::new("selftest-redact.pdf", &redaction_document());
     let folder =
         std::env::temp_dir().join(format!("partridge-sandbox-redact-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
@@ -995,20 +1069,22 @@ fn a_locked_in_engine_redacts_and_still_cannot_reach_files_or_the_network() {
         line(lines, "layers").contains(expected_layer()),
         "{lines:#?}"
     );
-    // The whole first page went, the second page is as it was.
-    assert!(
-        line(lines, "redact plan").starts_with("redact plan: applies"),
-        "{lines:#?}"
-    );
-    assert!(
-        line(lines, "redact apply").starts_with("redact apply: ok"),
-        "{lines:#?}"
-    );
+    // The first page went whole (its text, its comment and its widget, the field emptied
+    // everywhere, the tags with it), the second was made flat (drawn and encoded), the third is as
+    // it was but for the value of the field.
+    let plan = line(lines, "redact plan");
+    assert!(plan.starts_with("redact plan: applies"), "{lines:#?}");
+    assert!(plan.contains("flat [1]"), "{plan}");
+    assert!(plan.contains("structure true"), "{plan}");
+    let apply = line(lines, "redact apply");
+    assert!(apply.starts_with("redact apply: ok"), "{lines:#?}");
+    assert!(apply.contains("2 annotations, 1 flat"), "{apply}");
     assert_eq!(line(lines, "redact search 0"), "redact search 0: 0 matches");
-    let second = line(lines, "redact search 1");
+    assert_eq!(line(lines, "redact search 1"), "redact search 1: 0 matches");
+    let third = line(lines, "redact search 2");
     assert!(
-        second != "redact search 1: 0 matches" && !second.contains("FAILED"),
-        "{second}"
+        third != "redact search 2: 0 matches" && !third.contains("FAILED"),
+        "{third}"
     );
     for attempt in [
         "open_file_by_path",
