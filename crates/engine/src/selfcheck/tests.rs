@@ -1365,3 +1365,39 @@ fn a_font_whose_codes_cannot_be_read_could_not_be_checked() {
         Verdict::CouldNotCheck(Unchecked::Font)
     );
 }
+
+#[test]
+fn text_shown_elsewhere_is_found_only_outside_the_content_of_the_pages() {
+    let spec = CheckSpec {
+        needles: vec![Needle::text(NeedleKind::Elsewhere, SECRET)],
+        ..CheckSpec::default()
+    };
+    let text = format!("BT /F1 12 Tf 10 10 Td ({SECRET}) Tj ET");
+    let xmp = format!(
+        "<?xpacket begin=''?><x:xmpmeta xmlns:x='adobe:ns:meta/'><dc:title>{SECRET}</dc:title></x:xmpmeta><?xpacket end='w'?>"
+    );
+    // On the page only (its content and its bytes): the copy stays, nothing is found.
+    let on_page = page_with(stream("", text.as_bytes()), &[], "");
+    assert_eq!(scan(&on_page, &spec), Verdict::Clean);
+    // In the metadata, an attached file, a string of an object: found.
+    let cases: Vec<Vec<u8>> = vec![
+        page_with(
+            stream("", b"BT ET"),
+            &[stream("/Type /Metadata /Subtype /XML", xmp.as_bytes())],
+            "",
+        ),
+        page_with(
+            stream("", b"BT ET"),
+            &[stream("/Type /EmbeddedFile", SECRET.as_bytes())],
+            "",
+        ),
+        page_with(
+            stream("", b"BT ET"),
+            &[format!("<< /Title ({SECRET}) >>").into_bytes()],
+            " /Info 5 0 R",
+        ),
+    ];
+    for (i, file) in cases.iter().enumerate() {
+        assert!(matches!(scan(file, &spec), Verdict::Found(_)), "case {i}");
+    }
+}

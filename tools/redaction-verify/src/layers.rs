@@ -1303,7 +1303,72 @@ mod tests {
 
 #[cfg(test)]
 mod qdf_comment_tests {
-    use super::without_qdf_comments;
+    use super::{direct_length, is_object_line, is_qdf_comment, line_spans, without_qdf_comments};
+
+    #[test]
+    fn the_pieces_of_the_qdf_reader_read_what_qpdf_writes_and_nothing_else() {
+        assert_eq!(
+            line_spans(b"a\r\nbc\rd\n\nlast"),
+            vec![(0, 1), (3, 5), (6, 7), (8, 8), (9, 13)]
+        );
+        assert_eq!(line_spans(b"end\n"), vec![(0, 3)]);
+        assert!(line_spans(b"").is_empty());
+        assert!(is_object_line(b"12 0 obj"));
+        for not in [
+            &b"12 0 objx"[..],
+            b"a 0 obj",
+            b"12 x obj",
+            b"12  0 obj",
+            b" 0 obj",
+            b"12 0",
+            b"12 0 obj x",
+        ] {
+            assert!(!is_object_line(not), "{}", String::from_utf8_lossy(not));
+        }
+        for yes in [
+            &b"%% Original object ID: 12 0"[..],
+            b"%% Page 3",
+            b"%% Contents for page 3",
+        ] {
+            assert!(is_qdf_comment(yes), "{}", String::from_utf8_lossy(yes));
+        }
+        for not in [
+            &b"%% Original object ID: 12"[..],
+            b"%% Original object ID: 12 0 0",
+            b"%% Original object ID: 12 x",
+            b"%% Original object ID:  0",
+            b"%% Page ",
+            b"%% Page 3a",
+            b"%% Contents for page x",
+            b"%% Contents for page ",
+            b"% Page 3",
+        ] {
+            assert!(!is_qdf_comment(not), "{}", String::from_utf8_lossy(not));
+        }
+        assert_eq!(direct_length(b"<< /Length 25 >>"), Some(25));
+        assert_eq!(direct_length(b"<< /Length\n  30>>"), Some(30));
+        assert_eq!(direct_length(b"<< /Length1 4 /Length 25 >>"), Some(25));
+        assert_eq!(direct_length(b"<< /Length 25 /Length1 4 >>"), Some(25));
+        assert_eq!(direct_length(b"<< /Length 6 0 R >>"), None);
+        assert_eq!(direct_length(b"<< /Length /X >>"), None);
+        assert_eq!(direct_length(b"<< /Length1 4 >>"), None);
+        assert_eq!(direct_length(b"<< /Length"), None);
+    }
+
+    #[test]
+    fn a_stream_that_never_ends_runs_to_the_end_of_the_file() {
+        let file = b"3 0 obj\n<< /Length 9 0 R >>\nstream\nabc\n%% Page 2\n9 0 obj";
+        assert_eq!(without_qdf_comments(file), file.to_vec());
+    }
+
+    #[test]
+    fn a_comment_right_after_the_data_of_a_stream_is_read_again() {
+        // A stream whose data (by its length) ends where qpdf's comment of the next object
+        // starts.
+        let file = b"3 0 obj\n<< /Length 2 >>\nstream\nx\n%% Page 2\n9 0 obj\n<< >>\nendobj\n";
+        let text = String::from_utf8(without_qdf_comments(file)).unwrap();
+        assert!(!text.contains("%% Page 2"), "{text}");
+    }
 
     #[test]
     fn only_the_comments_qpdf_writes_before_an_object_are_blanked() {
@@ -1334,5 +1399,24 @@ mod qdf_comment_tests {
         assert_eq!(without_qdf_comments(direct), direct.to_vec());
         let font = b"3 0 obj\n<< /Length1 4 /Length 25 >>\nstream\n%% Page 2\n9 0 obj\nendstream\nendobj\n";
         assert_eq!(without_qdf_comments(font), font.to_vec());
+    }
+
+    #[test]
+    fn a_stream_is_skipped_by_its_length_when_it_is_a_number_and_else_to_its_end() {
+        // Data of 52 bytes that hold a line `endstream` and, after it, what looks like qpdf's
+        // comment before an object: all of it is data.
+        let data = "x\nendstream\n%% Original object ID: 7 0\n7 0 obj\nmore\n";
+        assert_eq!(data.len(), 52);
+        let after = "\nendstream\nendobj\n\n%% Original object ID: 9 0\n9 0 obj\n<< >>\nendobj\n";
+        let direct = format!("3 0 obj\n<< /Length 52 >>\nstream\n{data}{after}");
+        let text = String::from_utf8(without_qdf_comments(direct.as_bytes())).unwrap();
+        assert!(text.contains("%% Original object ID: 7 0"), "{text}");
+        // The comment of object 9, after the stream, is qpdf's.
+        assert!(!text.contains("%% Original object ID: 9 0"), "{text}");
+        // A length past the end of the file is not believed: the stream ends at its first
+        // `endstream` line, and what comes after it is read again.
+        let long = "3 0 obj\n<< /Length 99999 >>\nstream\nx\nendstream\nendobj\n\n%% Page 2\n9 0 obj\n<< >>\nendobj\n";
+        let text = String::from_utf8(without_qdf_comments(long.as_bytes())).unwrap();
+        assert!(!text.contains("%% Page 2"), "{text}");
     }
 }

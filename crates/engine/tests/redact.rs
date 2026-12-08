@@ -2277,3 +2277,146 @@ fn letters_drawn_between_others_are_joined_into_one_needle_for_each_region() {
     assert!(matches!(p.verdict, Verdict::Found(_)), "{p:?}");
     let _ = ask(e, RequestBody::Close { doc: d });
 }
+
+#[test]
+fn reads_between_a_plan_and_its_apply_keep_it() {
+    let raw = pdf(
+        &[(&text_page(), ""), (&text_page(), "")],
+        [400, 400],
+        "",
+        &[],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, [30.0, 290.0, 300.0, 325.0])])).unwrap();
+    assert!(p.applies(), "{p:?}");
+    // Drawing, reading the text of a page, a search and a survey change nothing.
+    for body in [
+        RequestBody::Render {
+            doc: d,
+            page: 1,
+            width: 100,
+            height: 100,
+        },
+        RequestBody::PageText { doc: d, page: 1 },
+        RequestBody::Search {
+            doc: d,
+            page: 1,
+            query: "Kept".into(),
+        },
+        RequestBody::Redact(RedactRequest::Survey { doc: d }),
+    ] {
+        assert!(
+            !matches!(ask(e, body), ResponseBody::Error { .. }),
+            "a read failed"
+        );
+    }
+    apply(e, d, p.id).unwrap();
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
+
+#[test]
+fn applying_the_marks_of_another_program_counts_them_against_the_most_marks_of_a_plan() {
+    let raw = foreign_redact(false);
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    // Tiny marks where nothing is drawn, as many as a plan takes with the one of the document.
+    let marks = |n: usize| -> Vec<Mark> {
+        (0..n)
+            .map(|i| {
+                let x = 5.0 + (i % 40) as f32 * 9.0;
+                let y = 330.0 + (i / 40) as f32 * 2.5;
+                user(0, [x, y, x + 1.0, y + 1.0])
+            })
+            .collect()
+    };
+    let apply_them = |n| PlanSpec {
+        foreign: ForeignRedacts::Apply,
+        ..spec(marks(n))
+    };
+    let at = plan(e, d, apply_them(partridge_protocol::MAX_MARKS - 1));
+    assert!(at.is_ok(), "{at:?}");
+    assert_eq!(
+        plan(e, d, apply_them(partridge_protocol::MAX_MARKS)).err(),
+        Some(ErrorCode::RedactRefused)
+    );
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
+
+#[test]
+fn the_popup_of_a_reply_goes_with_it_and_a_note_that_only_names_it_stays() {
+    let raw = doc(
+        &[(
+            "BT /F1 12 Tf 40 360 Td (Title line) Tj ET",
+            " /Annots [20 0 R 21 0 R 22 0 R 24 0 R]",
+        )],
+        "",
+        &[
+            (
+                20,
+                v("<< /Type /Annot /Subtype /Text /Rect [40 150 60 170] /Contents (Periwinkle Anvil) >>"),
+            ),
+            // A reply with no /Popup of its own; its popup names it as its parent.
+            (
+                21,
+                v("<< /Type /Annot /Subtype /Text /Rect [300 300 320 320] /IRT 20 0 R /Contents (Agreed, the account is 1234 5678) >>"),
+            ),
+            (
+                22,
+                v("<< /Type /Annot /Subtype /Popup /Rect [300 200 380 260] /Parent 21 0 R >>"),
+            ),
+            // A note (no popup) that names the reply as its parent: it is no part of it.
+            (
+                24,
+                v("<< /Type /Annot /Subtype /Text /Rect [200 50 220 70] /Parent 21 0 R /Contents (Stays here) >>"),
+            ),
+        ],
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, [30.0, 140.0, 80.0, 180.0])])).unwrap();
+    assert!(p.applies(), "{p:?}");
+    apply(e, d, p.id).unwrap();
+    let out = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    for t in ["Periwinkle Anvil", "1234 5678", "/Popup"] {
+        assert!(!kit::text_in_file(&out, t), "{t}");
+    }
+    assert!(kit::text_in_file(&out, "Stays here"));
+}
+
+#[test]
+fn a_page_with_exactly_as_many_characters_as_allowed_is_redacted() {
+    // One line of small letters, as many as PDFium counts on the page, and a mark where nothing is.
+    let page = |n: usize| {
+        // Strings of at most 10,000 bytes (PDFium cuts longer ones), drawn one after the other.
+        let mut content = String::from("BT /F1 1 Tf 10 390 Td ");
+        let mut left = n;
+        while left > 0 {
+            let k = left.min(10_000);
+            content.push_str(&format!("({}) Tj ", "x".repeat(k)));
+            left -= k;
+        }
+        content.push_str("ET");
+        doc(&[(&content, "")], "", &[], "")
+    };
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for (n, refused) in [
+        (partridge_protocol::MAX_REDACT_CHARS, false),
+        (partridge_protocol::MAX_REDACT_CHARS + 1, true),
+    ] {
+        let d = open(e, &page(n), None).unwrap();
+        let p = plan(e, d, spec(vec![user(0, [200.0, 100.0, 300.0, 200.0])])).unwrap();
+        assert_eq!(
+            p.refusals.iter().any(|r| r.why == Refusal::TooManyGlyphs),
+            refused,
+            "{n}: {p:?}"
+        );
+        let _ = ask(e, RequestBody::Close { doc: d });
+    }
+}

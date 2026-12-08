@@ -1024,6 +1024,10 @@ mod normal_form_tests {
         assert!(!set.search_value("O\u{2122}Brien").is_empty());
         assert_eq!(pdfdoc_bytes("plain"), None);
         assert_eq!(pdfdoc_bytes("a\u{20AC}"), Some(vec![b'a', 0xA0]));
+        assert_eq!(pdfdoc_bytes("\u{2020}"), Some(vec![0x81]));
+        assert_eq!(pdfdoc_bytes("a\u{2C7}"), Some(vec![b'a', 0x19]));
+        // A C1 control is no character of PDFDocEncoding.
+        assert_eq!(pdfdoc_bytes("a\u{80}\u{20AC}"), None);
         assert_eq!(pdfdoc_bytes("\u{4E00}\u{20AC}"), None);
         assert_eq!(cp1252(&[0x80, 0x92, 0x41]), "\u{20AC}\u{2019}A");
     }
