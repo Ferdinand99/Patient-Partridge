@@ -39,6 +39,11 @@ mod bytes;
 mod objects;
 mod structure;
 
+/// The biggest stream the check inflates, and the most pixels it draws a page in (for the memory a
+/// flatten counts, see `crate::flatten::memory`).
+pub(crate) use bytes::MAX_DECODED;
+pub(crate) use objects::RENDER_PIXELS;
+
 use std::collections::BTreeMap;
 
 pub use partridge_protocol::{

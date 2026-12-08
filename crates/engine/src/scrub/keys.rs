@@ -24,10 +24,14 @@ use partridge_pdftext::{canon, classify, form, shapes};
 use partridge_protocol::{ScrubReport, ScrubSet};
 
 use super::read::{Loaded, Source};
-use super::ScrubError;
+use super::{FlatPage, ScrubError};
 
 /// Object numbers from here on name the merged content of a page (see [`Scrubber::merged`]).
 pub const SYNTHETIC: u32 = 0x8000_0000;
+
+/// Object numbers from here on name what a flat page is written with (see [`super::FlatPage`]):
+/// `FLAT + 2 * i` the content of the `i`th flat page, `FLAT + 2 * i + 1` its image.
+pub const FLAT: u32 = 0xC000_0000;
 
 /// How deep the walks into the page tree, the field tree, name trees and nested values go.
 const MAX_DEPTH: usize = 64;
@@ -119,15 +123,56 @@ impl Graph {
         out
     }
 
+    /// The nodes of the page tree that the catalog's `/Pages` reaches through `/Kids` (the pages
+    /// not counted), and for each page the nodes above it on that way, the nearest last. A node
+    /// that names no `/Parent` is found this way too.
+    pub fn page_nodes(&self) -> (HashSet<u32>, HashMap<u32, Vec<u32>>) {
+        let mut nodes = HashSet::new();
+        let mut above = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut path = Vec::new();
+        if let Some(Obj::Ref(p)) = self.objs[&self.root].value.get("Pages") {
+            self.walk_nodes(*p, &mut seen, &mut path, &mut nodes, &mut above);
+        }
+        (nodes, above)
+    }
+
+    fn walk_nodes(
+        &self,
+        n: u32,
+        seen: &mut HashSet<u32>,
+        path: &mut Vec<u32>,
+        nodes: &mut HashSet<u32>,
+        above: &mut HashMap<u32, Vec<u32>>,
+    ) {
+        if path.len() > MAX_DEPTH || !seen.insert(n) {
+            return;
+        }
+        let Some(l) = self.objs.get(&n) else { return };
+        let d = &l.value;
+        if is_page_node(d) {
+            nodes.insert(n);
+            path.push(n);
+            if let Obj::Array(kids) = self.get(d, "Kids") {
+                for k in kids {
+                    if let Obj::Ref(k) = k {
+                        self.walk_nodes(*k, seen, path, nodes, above);
+                    }
+                }
+            }
+            path.pop();
+        } else if d.is_dict() {
+            above.insert(n, path.clone());
+        }
+    }
+
     fn walk_pages(&self, n: u32, depth: usize, seen: &mut HashSet<u32>, out: &mut Vec<u32>) {
         if depth > MAX_DEPTH || !seen.insert(n) {
             return;
         }
         let Some(l) = self.objs.get(&n) else { return };
         let d = &l.value;
-        let is_node = d.get("Type").and_then(Obj::name) == Some("Pages")
-            || (d.get("Type").is_none() && d.get("Kids").is_some());
-        if is_node {
+        if is_page_node(d) {
             if let Obj::Array(kids) = self.get(d, "Kids") {
                 for k in kids {
                     if let Obj::Ref(k) = k {
@@ -143,6 +188,12 @@ impl Graph {
 
 fn name_is(d: &Obj, key: &str, value: &str) -> bool {
     d.get(key).and_then(Obj::name) == Some(value)
+}
+
+/// Whether a dictionary is a node of the page tree (not a page), as the walk of the pages reads it.
+pub fn is_page_node(d: &Obj) -> bool {
+    d.get("Type").and_then(Obj::name) == Some("Pages")
+        || (d.get("Type").is_none() && d.get("Kids").is_some())
 }
 
 /// The place of the scrub that an action of type `s` belongs to, for the kinds that are always
@@ -421,10 +472,46 @@ pub struct Scrubber<'g> {
     /// The places the dictionary being written lost something of: each counts once for it (a
     /// field, a comment, a page), not once per key.
     pending: BTreeSet<u32>,
+    /// True while the list of article threads of the catalog is written: a dictionary written in
+    /// place there is a thread.
+    in_threads: bool,
+    /// The list of article threads, when it is an object of its own.
+    threads_list: Option<u32>,
+    /// The pages written as an image (see [`super::FlatPage`]), and each page object's place in it.
+    pub flats: &'g [FlatPage],
+    flat: HashMap<u32, usize>,
+    /// With pages made flat: the nodes of the page tree above the pages, whose resources go (a
+    /// form they name would otherwise stay in the file through them), and the resources each other
+    /// page inherits from them, written onto that page instead.
+    tree_nodes: HashSet<u32>,
+    inherited_resources: HashMap<u32, Obj>,
+    /// With pages made flat: what the content of each other owner of resources (a page, a form, a
+    /// tiling pattern, an appearance, a Type 3 font) uses of them; its resources are cut to that.
+    resource_use: HashMap<u32, super::usage::Use>,
+    /// The owners whose content could not be read for sure: a file that keeps one is refused.
+    pub unknown_use: HashSet<u32>,
+    /// With pages made flat: what each glyph of a Type 3 font uses of the font's resources (by
+    /// the stream of the glyph), `None` when it cannot be read; for the fonts written in place.
+    glyph_use: HashMap<u32, Option<super::usage::Use>>,
+    /// With pages made flat: the fonts the default appearances (`/DA`) of the form, of its fields
+    /// and of the annotations that stay name; the default resources of the form (`/DR`) keep only
+    /// those.
+    form_use: super::usage::Use,
+    /// Annotations of pages that stay that go with the flat pages (they draw what those drew).
+    also: Vec<u32>,
+    /// What went with the flat pages: links, other annotations, and widgets.
+    pub flat_links: u32,
+    pub flat_annots: u32,
+    pub flat_widgets: u32,
 }
 
 impl<'g> Scrubber<'g> {
     pub fn new(g: &'g Graph, set: ScrubSet) -> Scrubber<'g> {
+        Scrubber::with_flats(g, set, &[])
+    }
+
+    /// A scrub that also writes the pages of `flats` as an image and nothing else.
+    pub fn with_flats(g: &'g Graph, set: ScrubSet, flats: &'g [FlatPage]) -> Scrubber<'g> {
         Scrubber {
             g,
             set,
@@ -440,7 +527,38 @@ impl<'g> Scrubber<'g> {
             positioned: positioned_objects(g),
             dests: None,
             pending: BTreeSet::new(),
+            in_threads: false,
+            threads_list: match g.objs[&g.root].value.get("Threads") {
+                Some(Obj::Ref(n)) => Some(*n),
+                _ => None,
+            },
+            flats,
+            flat: HashMap::new(),
+            tree_nodes: HashSet::new(),
+            inherited_resources: HashMap::new(),
+            resource_use: HashMap::new(),
+            unknown_use: HashSet::new(),
+            glyph_use: HashMap::new(),
+            form_use: super::usage::Use::default(),
+            also: Vec::new(),
+            flat_links: 0,
+            flat_annots: 0,
+            flat_widgets: 0,
         }
+    }
+
+    /// How many of the annotations of [`Scrubber::also_drop`] went.
+    pub fn also_dropped(&self) -> u32 {
+        self.also
+            .iter()
+            .filter(|n| self.dropped.contains(n))
+            .count() as u32
+    }
+
+    /// Annotations (objects) of pages that stay that go with the flat pages: they draw what the
+    /// flat pages drew. Set before [`Scrubber::run`].
+    pub fn also_drop(&mut self, annotations: &[u32]) {
+        self.also = annotations.to_vec();
     }
 
     /// Whether the scrub takes out `place`; the dictionary being written counts once for it.
@@ -542,6 +660,9 @@ impl<'g> Scrubber<'g> {
         if pages.is_empty() {
             return Err(ScrubError::Unreadable("the document has no pages"));
         }
+        if !self.flats.is_empty() {
+            self.flat_drops(&pages)?;
+        }
         // What goes as a whole, first, so that the lists that name it can leave it out.
         let mut gone_as: HashMap<u32, ScrubSet> = HashMap::new();
         for (&n, l) in &g.objs {
@@ -563,12 +684,18 @@ impl<'g> Scrubber<'g> {
                     .extend(appearance_streams(g, g.get(d, "AP")));
             }
         }
+        if !self.flats.is_empty() {
+            self.form_use = self.form_fonts();
+        }
         for (&n, l) in &g.objs {
             // What goes was counted as a whole above: its own keys do not count again for the
             // place it went with (they still count for the others, such as the value of a field
             // that goes with the whole form).
             let before = gone_as.get(&n).map(|&p| (p, self.report.count(p)));
-            let value = self.tx(&l.value, Some(n), 0)?;
+            self.in_threads = self.threads_list == Some(n);
+            let value = self.tx(&l.value, Some(n), 0);
+            self.in_threads = false;
+            let value = value?;
             if let Some((place, count)) = before {
                 self.report.counts.retain(|(p, _)| *p != place);
                 if count > 0 {
@@ -576,6 +703,122 @@ impl<'g> Scrubber<'g> {
                 }
             }
             self.out.insert(n, value);
+        }
+        Ok(())
+    }
+
+    /// What goes with the pages made flat: every annotation they list that no other page lists
+    /// (a link, a comment, a widget), and every node of the form whose widgets all go that way (a
+    /// field shown only on those pages, with its value; a field with no widget at all is shown on
+    /// no page and stays). A field that a page which stays shows keeps its value there.
+    fn flat_drops(&mut self, pages: &[u32]) -> Result<(), ScrubError> {
+        let g = self.g;
+        for (i, f) in self.flats.iter().enumerate() {
+            let n = *pages.get(f.index).ok_or(ScrubError::Unreadable(
+                "a page to make flat is not in the page tree",
+            ))?;
+            if self.flat.insert(n, i).is_some() {
+                return Err(ScrubError::Unreadable(
+                    "a page is named twice to be made flat",
+                ));
+            }
+        }
+        // The nodes above every page, and what each page inherits of their resources.
+        for &p in pages {
+            let mut at = p;
+            let mut inherited = g.objs[&p].value.get("Resources").is_some();
+            for _ in 0..MAX_DEPTH {
+                let Some(Obj::Ref(up)) = g.objs.get(&at).and_then(|l| l.value.get("Parent")) else {
+                    break;
+                };
+                let up = *up;
+                if !g.objs.contains_key(&up) {
+                    break;
+                }
+                let new_node = self.tree_nodes.insert(up);
+                if !inherited {
+                    if let Some(r) = g.objs[&up].value.get("Resources") {
+                        if !self.flat.contains_key(&p) {
+                            self.inherited_resources.insert(p, r.clone());
+                        }
+                        inherited = true;
+                    }
+                }
+                if !new_node && inherited {
+                    break;
+                }
+                at = up;
+            }
+        }
+        // And every node the catalog reaches through the lists of kids: a node whose pages do not
+        // name it as their parent loses its resources too (pages inherit only through `/Parent`,
+        // so what such a node holds is drawn by none of them).
+        self.tree_nodes.extend(g.page_nodes().0);
+        let listed = |p: u32| -> Vec<u32> {
+            match g.get(&g.objs[&p].value, "Annots") {
+                Obj::Array(a) => a
+                    .iter()
+                    .filter_map(|x| match x {
+                        Obj::Ref(n) => Some(*n),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+        let mut kept: HashSet<u32> = HashSet::new();
+        let mut on_flat: BTreeSet<u32> = BTreeSet::new();
+        for &p in pages {
+            if self.flat.contains_key(&p) {
+                on_flat.extend(listed(p));
+            } else {
+                kept.extend(listed(p));
+            }
+        }
+        let mut gone: BTreeSet<u32> = on_flat
+            .into_iter()
+            .filter(|n| !kept.contains(n) && g.objs.contains_key(n))
+            .collect();
+        // And the annotations of pages that stay that draw what the flat pages drew, when they
+        // are to go with them (see `super::apply_flat_with`).
+        gone.extend(self.also.iter().copied().filter(|n| g.objs.contains_key(n)));
+        for &n in &gone {
+            let d = &g.objs[&n].value;
+            match classify::annotation_subtype(d) {
+                Some("Link") => self.flat_links += 1,
+                Some("Widget") => self.flat_widgets += 1,
+                _ if self.form.is_node(n) => self.flat_widgets += 1,
+                _ => self.flat_annots += 1,
+            }
+            self.dropped.insert(n);
+        }
+        // The nodes above: one goes when it has widgets below it and every one of them went.
+        let nodes: Vec<u32> = self.form.numbers().collect();
+        for n in nodes {
+            if gone.contains(&n) {
+                continue;
+            }
+            let mut widgets = 0usize;
+            let mut all_gone = true;
+            let mut seen = HashSet::new();
+            let mut todo = vec![n];
+            while let Some(m) = todo.pop() {
+                if !seen.insert(m) || seen.len() > 100_000 {
+                    continue;
+                }
+                let is_widget = g
+                    .objs
+                    .get(&m)
+                    .is_some_and(|l| classify::is_widget(&l.value));
+                if is_widget || gone.contains(&m) {
+                    widgets += 1;
+                    all_gone &= gone.contains(&m);
+                }
+                todo.extend(self.form.kids(m));
+            }
+            if widgets > 0 && all_gone {
+                self.dropped.insert(n);
+            }
         }
         Ok(())
     }
@@ -874,6 +1117,9 @@ impl<'g> Scrubber<'g> {
         depth: usize,
     ) -> Result<Vec<(String, Obj)>, ScrubError> {
         let g = self.g;
+        if let Some(&i) = owner.and_then(|n| self.flat.get(&n)) {
+            return self.flat_page(entries, i, depth);
+        }
         let catalog = owner == Some(g.root);
         let page = owner.is_some_and(|n| self.pages.contains(&n));
         let stream = owner.is_some_and(|n| g.is_stream(n));
@@ -883,6 +1129,14 @@ impl<'g> Scrubber<'g> {
         let action = classify::action_type(whole).map(str::to_owned);
         let type3 = name_is(whole, "Subtype", "Type3");
         let pages_node = name_is(whole, "Type", "Pages");
+        // An article thread: by its type, by its place (named by the catalog's `/Threads`), or
+        // written in place in that list. Its `/I` is the thread's information; no other `/I` is
+        // (a button's `/MK /I` is its icon).
+        let thread = name_is(whole, "Type", "Thread")
+            || owner
+                .and_then(|n| self.positioned.get(&n))
+                .is_some_and(|s| shapes::is_thread(s))
+            || (owner.is_none() && self.in_threads);
         let node = if field || widget {
             self.node(owner, whole)
         } else {
@@ -911,6 +1165,9 @@ impl<'g> Scrubber<'g> {
                     self.takes(ScrubSet::PIECE_INFO)
                 }
                 "Thumb" => self.takes(ScrubSet::THUMBNAILS),
+                // A node of the page tree loses its resources when pages are made flat: each page
+                // that inherited them has them written onto it (below).
+                "Resources" if owner.is_some_and(|n| self.tree_nodes.contains(&n)) => true,
                 "AF" | "EF" | "RF" | "EmbeddedFiles" | "Collection" => {
                     self.takes(ScrubSet::ATTACHMENTS)
                 }
@@ -933,8 +1190,8 @@ impl<'g> Scrubber<'g> {
                 }
                 "V" | "DV" | "I" if field => self.takes(ScrubSet::FIELD_VALUES),
                 // The information of an article thread (its title, author, dates, producer): the
-                // document's properties for that thread. No other `/I` holds a dictionary.
-                "I" if g.resolve(v).is_dict() => self.takes(ScrubSet::INFO),
+                // document's properties for that thread.
+                "I" if thread && g.resolve(v).is_dict() => self.takes(ScrubSet::INFO),
                 // The seed value (`/SV`) and the lock (`/Lock`) of a signature field are not what
                 // was typed or chosen: they are what the author of the form asks of a signature
                 // made in it. They stay, cut to their lists (below), and go with the field when
@@ -993,7 +1250,9 @@ impl<'g> Scrubber<'g> {
                     gone
                 }
                 "PageLabels" if catalog => self.takes(ScrubSet::PAGE_LABELS),
-                "AcroForm" if catalog => self.takes_silently(ScrubSet::FORM),
+                "AcroForm" if catalog => {
+                    self.takes_silently(ScrubSet::FORM) || self.form_left_empty(v)
+                }
                 // Void after any rewrite: the permissions and the validation data of signatures,
                 // and a legal attestation. Always taken out (outside the profile).
                 "Perms" | "Legal" | "DSS" if catalog => {
@@ -1032,6 +1291,18 @@ impl<'g> Scrubber<'g> {
                     Obj::Name("Off".to_owned())
                 }
                 "Contents" if page => self.page_contents(v)?,
+                // With pages made flat, every owner of resources keeps only what its own content
+                // uses of them (see `cut_resources`).
+                "Resources" if !self.flats.is_empty() => {
+                    let cut = self.cut_resources(owner, whole, v)?;
+                    self.tx(&cut, None, depth + 1)?
+                }
+                // The default resources of the form (of the form, or of a field that has its own):
+                // the fonts its default appearances name, nothing else.
+                "DR" if !self.flats.is_empty() => match self.form_resources(v) {
+                    Some(x) => self.tx(&x, None, depth + 1)?,
+                    None => continue,
+                },
                 "AP" if annot || field => {
                     self.mark_forms(v, 0);
                     self.tx(v, None, depth + 1)?
@@ -1114,7 +1385,11 @@ impl<'g> Scrubber<'g> {
                         .find(|(p, _)| p == k)
                         .unwrap()
                         .1;
-                    match self.shaped(v, shape, depth)? {
+                    let outer = self.in_threads;
+                    self.in_threads = k == "Threads";
+                    let shaped = self.shaped(v, shape, depth);
+                    self.in_threads = outer;
+                    match shaped? {
                         Some(x) => x,
                         None => continue,
                     }
@@ -1162,9 +1437,284 @@ impl<'g> Scrubber<'g> {
             };
             out.push((k.clone(), value));
         }
+        // The resources a page inherited from a node of the page tree that loses them (pages were
+        // made flat), written onto the page.
+        if let Some(r) = owner
+            .and_then(|n| self.inherited_resources.get(&n))
+            .cloned()
+        {
+            if !entries.iter().any(|(k, _)| k == "Resources") {
+                let r = self.pruned_resources(owner, &r).unwrap_or(r);
+                out.push(("Resources".to_owned(), self.tx(&r, None, depth + 1)?));
+            }
+        }
         Ok(out)
     }
 }
+
+impl Scrubber<'_> {
+    /// With pages made flat: reads what the content of every other owner of resources uses of
+    /// them (see [`super::usage`]): the pages that stay, and every stream with resources (forms,
+    /// tiling patterns, appearances) and Type 3 font. An owner whose content cannot be read for sure
+    /// is noted: a file that keeps it is refused.
+    pub fn read_usage(&mut self, src: &super::read::Source<'_>) {
+        let g = self.g;
+        let flat_pages: HashSet<u32> = {
+            let pages = g.pages();
+            self.flats
+                .iter()
+                .filter_map(|f| pages.get(f.index).copied())
+                .collect()
+        };
+        let decode = |n: u32| -> Option<Vec<u8>> {
+            let (data, rest) = super::write::decoded(src, g, n).ok()?;
+            rest.is_empty().then_some(data)
+        };
+        let pages: HashSet<u32> = g.pages().into_iter().collect();
+        for (&n, l) in &g.objs {
+            let d = &l.value;
+            let mut parts: Vec<u32> = Vec::new();
+            if pages.contains(&n) {
+                if flat_pages.contains(&n) {
+                    continue;
+                }
+                match d.get("Contents") {
+                    Some(Obj::Ref(c)) if g.is_stream(*c) => parts.push(*c),
+                    Some(c) => {
+                        if let Obj::Array(items) = g.resolve(c) {
+                            for x in items {
+                                match x {
+                                    Obj::Ref(c) if g.is_stream(*c) => parts.push(*c),
+                                    _ => {
+                                        self.unknown_use.insert(n);
+                                    }
+                                }
+                            }
+                        } else if !matches!(g.resolve(c), Obj::Null) {
+                            self.unknown_use.insert(n);
+                        }
+                    }
+                    None => {}
+                }
+            } else if l.data.is_some() && d.get("Resources").is_some() {
+                parts.push(n);
+            } else if name_is(d, "Subtype", "Type3") {
+                if let Obj::Dict(procs) = g.get(d, "CharProcs") {
+                    for (_, p) in procs {
+                        match p {
+                            Obj::Ref(c) if g.is_stream(*c) => parts.push(*c),
+                            _ => {
+                                self.unknown_use.insert(n);
+                            }
+                        }
+                    }
+                }
+            } else {
+                continue;
+            }
+            let mut used = super::usage::Use::default();
+            for p in parts {
+                if decode(p).and_then(|data| used.read(&data)).is_none() {
+                    self.unknown_use.insert(n);
+                }
+            }
+            if !self.unknown_use.contains(&n) {
+                self.resource_use.insert(n, used);
+            }
+        }
+        // The glyphs of every Type 3 font, also of those written in place in another dictionary
+        // (a font dictionary of resources), which are owners of their own resources too.
+        let mut glyphs: Vec<u32> = Vec::new();
+        for l in g.objs.values() {
+            type3_glyphs(g, &l.value, 0, &mut glyphs);
+        }
+        for c in glyphs {
+            if self.glyph_use.contains_key(&c) {
+                continue;
+            }
+            let mut used = super::usage::Use::default();
+            let read = g.is_stream(c) && decode(c).and_then(|data| used.read(&data)).is_some();
+            self.glyph_use.insert(c, read.then_some(used));
+        }
+    }
+
+    /// What the glyphs of the Type 3 font `font` use of its resources: `None` when a glyph is not a
+    /// stream of its own or cannot be read for sure.
+    fn type3_use(&self, font: &Obj) -> Option<super::usage::Use> {
+        let mut used = super::usage::Use::default();
+        if let Obj::Dict(procs) = self.g.get(font, "CharProcs") {
+            for (_, p) in procs {
+                let Obj::Ref(c) = p else { return None };
+                used.add_all(self.glyph_use.get(c)?.as_ref()?);
+            }
+        }
+        Some(used)
+    }
+
+    /// With pages made flat: the resources `v` of the dictionary `whole` (object `owner`, or `None`
+    /// for one written in place) cut to what its content uses. An owner whose content could not be
+    /// read keeps them (a file that keeps it is not written, see `write`); a Type 3 font written in
+    /// place is an owner by its glyphs (refused when they cannot be read); resources that no content
+    /// is read with (a dictionary that is no page, form, pattern or Type 3 font) keep none of their
+    /// kinds: nothing draws with them.
+    fn cut_resources(&self, owner: Option<u32>, whole: &Obj, v: &Obj) -> Result<Obj, ScrubError> {
+        let g = self.g;
+        let resolve = |x: &Obj| g.resolve(x).clone();
+        if let Some(n) = owner {
+            if let Some(used) = self.resource_use.get(&n) {
+                return Ok(super::usage::prune(v, used, &resolve));
+            }
+            if self.unknown_use.contains(&n) {
+                return Ok(v.clone());
+            }
+        }
+        if name_is(whole, "Subtype", "Type3") {
+            let used = self.type3_use(whole).ok_or(ScrubError::Unreadable(
+                "the glyphs of a Type 3 font written in place cannot be read",
+            ))?;
+            return Ok(super::usage::prune(v, &used, &resolve));
+        }
+        Ok(super::usage::prune(
+            v,
+            &super::usage::Use::default(),
+            &resolve,
+        ))
+    }
+
+    /// What the default appearances (`/DA`) of the form, of the fields and of the annotations that
+    /// stay name of fonts (a field or an annotation that goes names nothing).
+    fn form_fonts(&self) -> super::usage::Use {
+        let g = self.g;
+        let mut used = super::usage::Use::default();
+        let mut read = |v: &Obj| {
+            if let Obj::Str(s) = g.resolve(v) {
+                // A string that cannot be read whole names what was read of it.
+                let _ = used.read(s);
+            }
+        };
+        if let Some(form) = g.objs[&g.root].value.get("AcroForm") {
+            if let Some(da) = g.resolve(form).get("DA") {
+                read(da);
+            }
+        }
+        for (&n, l) in &g.objs {
+            let d = &l.value;
+            if self.dropped.contains(&n)
+                || self.flat.contains_key(&n)
+                || !(classify::is_annotation(d) || self.is_field(Some(n), d))
+            {
+                continue;
+            }
+            if let Some(da) = d.get("DA") {
+                read(da);
+            }
+        }
+        used
+    }
+
+    /// The default resources of the form cut to the fonts its default appearances name (see
+    /// [`Self::form_fonts`]); every other kind goes. `None` when none is left.
+    fn form_resources(&self, v: &Obj) -> Option<Obj> {
+        let g = self.g;
+        let fonts: Vec<(String, Obj)> = match g.get(g.resolve(v), "Font") {
+            Obj::Dict(f) => f
+                .iter()
+                .filter(|(n, _)| self.form_use.uses("Font", &super::usage::name_bytes(n)))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        (!fonts.is_empty()).then(|| Obj::Dict(vec![("Font".to_owned(), Obj::Dict(fonts))]))
+    }
+
+    /// The resources of `owner` cut to what its content uses (see [`Self::read_usage`]), or `None`
+    /// when they are not cut.
+    fn pruned_resources(&self, owner: Option<u32>, v: &Obj) -> Option<Obj> {
+        let used = self.resource_use.get(&owner?)?;
+        let g = self.g;
+        Some(super::usage::prune(v, used, &|x| g.resolve(x).clone()))
+    }
+
+    /// With pages made flat: whether the form has no field left (its fields were all shown on flat
+    /// pages, or it never had any: PDFium adds a form of fonts alone when it draws a comment
+    /// without an appearance). Such a form goes: a reader complains of a form without fields.
+    fn form_left_empty(&self, form: &Obj) -> bool {
+        if self.flats.is_empty() {
+            return false;
+        }
+        match self.g.get(self.g.resolve(form), "Fields") {
+            Obj::Array(items) => !items.iter().any(|x| match x {
+                Obj::Ref(n) => self.g.objs.contains_key(n) && !self.dropped.contains(n),
+                Obj::Dict(_) => true,
+                _ => false,
+            }),
+            _ => true,
+        }
+    }
+
+    /// A page made flat: its boxes and its rotation as they were, and an image as all it draws (its
+    /// content and resources are written anew, see [`FLAT`]). Nothing else of the page stays: no
+    /// annotation, no bead, no tag, no group, no action.
+    fn flat_page(
+        &mut self,
+        entries: &[(String, Obj)],
+        i: usize,
+        depth: usize,
+    ) -> Result<Vec<(String, Obj)>, ScrubError> {
+        let mut out = Vec::new();
+        for (k, v) in entries {
+            if FLAT_PAGE_KEYS.contains(&k.as_str()) {
+                let value = match plain_shape(k, true, false, false) {
+                    Some(shape) => match self.shaped(v, shape, depth)? {
+                        Some(x) => x,
+                        None => continue,
+                    },
+                    None => self.tx(v, None, depth + 1)?,
+                };
+                out.push((k.clone(), value));
+            }
+        }
+        let i = i as u32;
+        out.push((
+            "Resources".to_owned(),
+            Obj::Dict(vec![(
+                "XObject".to_owned(),
+                Obj::Dict(vec![("Im0".to_owned(), Obj::Ref(FLAT + 2 * i + 1))]),
+            )]),
+        ));
+        out.push(("Contents".to_owned(), Obj::Ref(FLAT + 2 * i)));
+        Ok(out)
+    }
+}
+
+/// The glyph streams (`/CharProcs`) of every Type 3 font in `v`, at any depth.
+fn type3_glyphs(g: &Graph, v: &Obj, depth: usize, out: &mut Vec<u32>) {
+    if depth > MAX_DEPTH * 4 {
+        return;
+    }
+    match v {
+        Obj::Dict(d) => {
+            if name_is(v, "Subtype", "Type3") {
+                if let Obj::Dict(procs) = g.get(v, "CharProcs") {
+                    out.extend(procs.iter().filter_map(|(_, p)| match p {
+                        Obj::Ref(c) => Some(*c),
+                        _ => None,
+                    }));
+                }
+            }
+            for (_, x) in d {
+                type3_glyphs(g, x, depth + 1, out);
+            }
+        }
+        Obj::Array(a) => a.iter().for_each(|x| type3_glyphs(g, x, depth + 1, out)),
+        _ => {}
+    }
+}
+
+/// What a page made flat keeps of its own dictionary.
+pub(super) const FLAT_PAGE_KEYS: [&str; 9] = [
+    "Type", "Parent", "MediaBox", "CropBox", "BleedBox", "TrimBox", "ArtBox", "Rotate", "UserUnit",
+];
 
 /// The shape of the plain value of `key` in a dictionary that is a page, an annotation or a field
 /// (see [`shapes::PAGE_VALUES`]).

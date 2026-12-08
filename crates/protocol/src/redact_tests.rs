@@ -537,3 +537,253 @@ fn a_truncated_check_is_refused_at_every_length() {
         Err(ProtocolError::TrailingBytes(1))
     ));
 }
+
+fn flatten_spec() -> FlattenSpec {
+    FlattenSpec {
+        pages: vec![0, 3, 2],
+        dpi: 300,
+        gray: true,
+        burn: vec![CheckRegion {
+            page: 3,
+            rect: [72.0, 400.5, 122.0, 450.0],
+            fill: [20, 20, 20],
+        }],
+        into_new: false,
+        drop_shared: false,
+    }
+}
+
+#[test]
+fn the_flatten_messages_round_trip_and_have_one_encoding() {
+    let new_document = FlattenSpec {
+        pages: Vec::new(),
+        dpi: FLATTEN_DEFAULT_DPI,
+        gray: false,
+        burn: Vec::new(),
+        into_new: true,
+        drop_shared: false,
+    };
+    let drop_shared = FlattenSpec {
+        drop_shared: true,
+        ..flatten_spec()
+    };
+    for spec in [flatten_spec(), new_document, drop_shared] {
+        assert!(spec.is_valid());
+        let request = Request {
+            id: 5,
+            body: RequestBody::Redact(RedactRequest::Flatten { doc: 7, spec }),
+        };
+        let bytes = request.encode();
+        let back = Request::decode(&bytes).unwrap();
+        assert_eq!(back, request);
+        assert_eq!(back.encode(), bytes);
+        let RequestBody::Redact(r) = &request.body else {
+            unreachable!()
+        };
+        assert!(bytes.len() <= r.encoded_len());
+        assert!(!r.carries_secrets());
+    }
+    let report = FlattenReport {
+        pages: 3,
+        lowered: 1,
+        lowest_dpi: 117,
+        text_pages: 2,
+        links: 4,
+        annotations: 1,
+        fields: 2,
+        structure: true,
+        scrub: report(),
+    };
+    let shared = FlattenShared {
+        pages: vec![1, 4],
+        annotation_pages: vec![2],
+    };
+    for body in [
+        RedactResponse::Flattened(report),
+        RedactResponse::Flattened(FlattenReport::default()),
+        RedactResponse::FlattenShared(shared),
+        RedactResponse::FlattenShared(FlattenShared::default()),
+    ] {
+        let response = Response {
+            id: 9,
+            body: ResponseBody::Redact(body),
+        };
+        let bytes = response.encode();
+        let back = Response::decode(bytes.clone()).unwrap();
+        assert_eq!(back, response);
+        assert_eq!(back.encode(), bytes);
+    }
+}
+
+/// The flags of a flatten have three bits; a fourth is refused, and a list of shared pages longer
+/// than the bytes that follow is refused before anything is kept.
+#[test]
+fn a_flatten_with_an_unknown_flag_or_a_list_too_long_is_refused() {
+    let request = Request {
+        id: 5,
+        body: RequestBody::Redact(RedactRequest::Flatten {
+            doc: 7,
+            spec: flatten_spec(),
+        }),
+    };
+    let bytes = request.encode();
+    // The flags follow the pages and the resolution (300 dpi, grey: flag 1).
+    let at = bytes.windows(3).position(|w| w == [44, 1, 1]).unwrap() + 2;
+    let mut bad = bytes.clone();
+    bad[at] = 8;
+    assert!(Request::decode(&bad).is_err());
+    bad[at] = 5;
+    assert!(Request::decode(&bad).is_ok());
+    let response = Response {
+        id: 9,
+        body: ResponseBody::Redact(RedactResponse::FlattenShared(FlattenShared {
+            pages: vec![1],
+            annotation_pages: Vec::new(),
+        })),
+    };
+    let mut bytes = response.encode();
+    let n = bytes.len();
+    // The count of the first list (before its one page and the count of the second list), made
+    // far larger than the rest of the message.
+    let first = n - 4 - 4 - 4;
+    assert_eq!(bytes[first..first + 4], 1u32.to_le_bytes());
+    bytes[first..first + 4].copy_from_slice(&5000u32.to_le_bytes());
+    assert!(Response::decode(bytes).is_err());
+}
+
+#[test]
+fn a_flatten_that_cannot_be_used_is_not_valid() {
+    let ok = flatten_spec();
+    let bad = [
+        // A resolution off the list.
+        FlattenSpec {
+            dpi: 72,
+            ..ok.clone()
+        },
+        FlattenSpec {
+            dpi: 600,
+            ..ok.clone()
+        },
+        // No pages, or a page twice.
+        FlattenSpec {
+            pages: Vec::new(),
+            ..ok.clone()
+        },
+        FlattenSpec {
+            pages: vec![1, 1],
+            burn: Vec::new(),
+            ..ok.clone()
+        },
+        // A new document names no pages.
+        FlattenSpec {
+            into_new: true,
+            drop_shared: false,
+            ..ok.clone()
+        },
+        // A box on a page that is not made flat, a box that is no box, a colour in grey.
+        FlattenSpec {
+            burn: vec![CheckRegion {
+                page: 9,
+                ..ok.burn[0]
+            }],
+            ..ok.clone()
+        },
+        FlattenSpec {
+            burn: vec![CheckRegion {
+                rect: [10.0, 10.0, 10.0, 20.0],
+                ..ok.burn[0]
+            }],
+            ..ok.clone()
+        },
+        FlattenSpec {
+            burn: vec![CheckRegion {
+                fill: [0, 0, 1],
+                ..ok.burn[0]
+            }],
+            ..ok.clone()
+        },
+        // More than the caps.
+        FlattenSpec {
+            pages: (0..=MAX_FLATTEN_PAGES as u32).collect(),
+            burn: Vec::new(),
+            ..ok.clone()
+        },
+        FlattenSpec {
+            burn: vec![ok.burn[0]; MAX_BURN + 1],
+            ..ok.clone()
+        },
+    ];
+    for spec in bad {
+        assert!(!spec.is_valid(), "{spec:?}");
+    }
+    // At the caps: still valid.
+    let full = FlattenSpec {
+        pages: (0..MAX_FLATTEN_PAGES as u32).collect(),
+        burn: vec![ok.burn[0]; MAX_BURN],
+        ..ok.clone()
+    };
+    assert!(full.is_valid());
+    // A colour box in colour is fine; in grey it must be a grey.
+    assert!(FlattenSpec {
+        gray: false,
+        burn: vec![CheckRegion {
+            fill: [255, 0, 0],
+            ..ok.burn[0]
+        }],
+        ..ok.clone()
+    }
+    .is_valid());
+}
+
+#[test]
+fn a_flatten_out_of_shape_is_refused_by_the_decoder() {
+    let good = Request {
+        id: 5,
+        body: RequestBody::Redact(RedactRequest::Flatten {
+            doc: 7,
+            spec: flatten_spec(),
+        }),
+    }
+    .encode();
+    assert!(Request::decode(&good).is_ok());
+    // The payload: the tag (1), the id (4), the document (4), then the spec: the count of pages
+    // (4), three pages (12), the resolution (2), the flags (1).
+    let at_dpi = 1 + 4 + 4 + 4 + 12;
+    let mut forged = good.clone();
+    forged[at_dpi..at_dpi + 2].copy_from_slice(&120u16.to_le_bytes());
+    assert!(matches!(
+        Request::decode(&forged),
+        Err(ProtocolError::InvalidLength)
+    ));
+    let mut forged = good.clone();
+    forged[at_dpi + 2] = 8;
+    assert!(matches!(
+        Request::decode(&forged),
+        Err(ProtocolError::UnknownValue(8))
+    ));
+    // A page named twice.
+    let mut forged = good.clone();
+    forged[1 + 4 + 4 + 4..1 + 4 + 4 + 8].copy_from_slice(&3u32.to_le_bytes());
+    assert!(matches!(
+        Request::decode(&forged),
+        Err(ProtocolError::InvalidLength)
+    ));
+    // A count of pages larger than the frame.
+    let mut forged = good.clone();
+    forged[1 + 4 + 4..1 + 4 + 4 + 4].copy_from_slice(&9_999u32.to_le_bytes());
+    assert!(Request::decode(&forged).is_err());
+    // A report whose lowered pages are more than its pages.
+    let mut bytes = Response {
+        id: 9,
+        body: ResponseBody::Redact(RedactResponse::Flattened(FlattenReport {
+            pages: 1,
+            ..FlattenReport::default()
+        })),
+    }
+    .encode();
+    bytes[1 + 4 + 4..1 + 4 + 8].copy_from_slice(&2u32.to_le_bytes());
+    assert!(matches!(
+        Response::decode(bytes),
+        Err(ProtocolError::InvalidLength)
+    ));
+}

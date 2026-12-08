@@ -73,6 +73,9 @@
         <symbol id="i-pg-crop" viewBox="0 0 24 24">
           <path d="M7 3.5v13.5h13.5" /><path d="M3.5 7H17v13.5" />
         </symbol>
+        <symbol id="i-pg-image" viewBox="0 0 24 24">
+          <rect x="4" y="3.5" width="16" height="17" rx="1" /><path d="M4 16.5l4.5-4.5 4 4 2.5-2.5 5 5" /><circle cx="15" cy="8.5" r="1.5" />
+        </symbol>
         <symbol id="i-pg-copy-out" viewBox="0 0 24 24">
           <path d="M7 3.5h6.5L18 8v4" /><path d="M13.5 3.5V8H18" /><path d="M6 3.5v16a1 1 0 0 0 1 1h5" />
           <path d="M14 18.5h6.5M17.5 15.5l3 3-3 3" />
@@ -323,6 +326,9 @@
           </button>
           <button class="btn btn-icon btn-plain" id="pt-crop" type="button" title="Crop the picked pages…" aria-label="Crop the picked pages" disabled>
             <svg class="icon" aria-hidden="true"><use href="#i-pg-crop"></use></svg>
+          </button>
+          <button class="btn btn-icon btn-plain" id="pt-flatten" type="button" title="Turn the picked pages into images…" aria-label="Turn the picked pages into images" hidden disabled>
+            <svg class="icon" aria-hidden="true"><use href="#i-pg-image"></use></svg>
           </button>
           <button class="btn btn-icon btn-plain" id="pt-extract" type="button" title="Copy the picked pages to a new file…" aria-label="Copy the picked pages to a new file" disabled>
             <svg class="icon" aria-hidden="true"><use href="#i-pg-copy-out"></use></svg>

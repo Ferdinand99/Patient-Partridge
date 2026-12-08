@@ -26,18 +26,23 @@
 #  18. a run without the passthrough folder of a system fails with --require-mode passthrough, and
 #      CI runs the chain in passthrough and asks for it; the same for the scrub run;
 #  19. in a folder of the scrub run: a file that still holds what the scrub removes, and a scrub
-#      the chain refused where the manifest wants it saved, fail the run.
+#      the chain refused where the manifest wants it saved, fail the run;
+#  20. a run without the flatten folder fails with --require-mode flatten, and CI runs the chain in
+#      the mode flatten and asks for it; in a folder of the flatten run, a file whose page was not
+#      made flat (the passthrough file, which still holds its text) and a flatten the chain refused
+#      where the manifest wants it saved fail the run.
 #
-# usage: scripts/redaction-corpus/proofs.sh DIR [SCRUB_DIR]
+# usage: scripts/redaction-corpus/proofs.sh DIR [SCRUB_DIR [FLATTEN_DIR]]
 #
-# DIR is a folder of redact_batch outputs (mode passthrough) that check.py passes, SCRUB_DIR one of
-# the mode scrub of the same system; neither is changed (the cases are spoiled in copies). Needs
-# what check.py needs.
+# DIR is a folder of redact_batch outputs (mode passthrough) that check.py passes, SCRUB_DIR and
+# FLATTEN_DIR ones of the modes scrub and flatten of the same system; none is changed (the cases
+# are spoiled in copies). Needs what check.py needs.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-dir=${1:?usage: proofs.sh DIR [SCRUB_DIR]}
+dir=${1:?usage: proofs.sh DIR [SCRUB_DIR [FLATTEN_DIR]]}
 scrub_dir=${2:-}
+flatten_dir=${3:-}
 python=$(command -v python3)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -74,7 +79,7 @@ for spoil in "text-run.plain|rule:|'rule:' names no text" \
   "own-simple|no-needles|no-needles needs a rule that the verifier must report"; do
   IFS='|' read -r case bad message <<<"$spoil"
   pattern="${case//./\\.}"
-  sed "s/^\($pattern\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t\).*/\1$bad/" "$here/manifest.tsv" >"$work/manifest.tsv"
+  sed "s/^\($pattern\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t[^\t]*\t\).*/\1$bad/" "$here/manifest.tsv" >"$work/manifest.tsv"
   grep -q "^$case	.*$bad\$" "$work/manifest.tsv" || fail "the manifest could not be spoiled for $case"
   set +e
   out=$("$python" "$here/check.py" --manifest "$work/manifest.tsv" "$dir" 2>&1)
@@ -131,6 +136,38 @@ if [ -n "$scrub_dir" ]; then
   grep -q "FAIL doc-xmp.plain: the chain refused it" <<<"$out" ||
     fail "a refused scrub where a saved file is wanted passed: $out"
   echo "ok: a scrub output that still holds what the scrub removes, or a refused scrub, fails the run"
+fi
+
+# 20. The flatten run must be there, and CI runs and asks for it; a page that was not made flat,
+# and a refusal where a saved file is wanted, fail the run.
+set +e
+out=$("$python" "$here/check.py" --require-mode flatten "$modes" 2>&1)
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "a run without flatten passed --require-mode flatten (exit $rc): $out"
+grep -q "no folder of the mode flatten for " <<<"$out" || fail "the missing mode was not named: $out"
+grep -q -- "for mode in passthrough scrub flatten" "$ci" || fail "CI does not run the chain in the mode flatten"
+grep -q -- "--require-mode flatten" "$ci" || fail "CI does not ask the check for the flatten run"
+echo "ok: the flatten run must be there, and CI runs it and asks for it"
+if [ -n "$flatten_dir" ]; then
+  "$python" "$here/check.py" "$flatten_dir" >/dev/null 2>&1 || fail "check.py does not pass the flatten folder as it is"
+  fcopy="$work/flatten"
+  cp -R "$flatten_dir" "$fcopy"
+  rm -rf "$fcopy/check" "$fcopy/check.tsv"
+  cp "$dir/text-run.plain.pdf" "$fcopy/text-run.plain.pdf"
+  sed -i 's/^\(text-kerned\.plain\t[^\t]*\t[^\t]*\t\)saved\t.*/\1refused\tflatten_failed: spoiled on purpose\t/' "$fcopy/results.tsv"
+  grep -q "^text-kerned.plain.*refused" "$fcopy/results.tsv" || fail "the flatten results could not be spoiled"
+  set +e
+  out=$("$python" "$here/check.py" "$fcopy" 2>&1)
+  rc=$?
+  set -e
+  [ "$rc" -eq 1 ] || fail "check.py passed spoiled flatten outputs (exit $rc)"
+  grep -q "FAIL text-run.plain: the verifier found a leak" <<<"$out" ||
+    grep -q "FAIL text-run.plain: the self-check of the engine calls clean" <<<"$out" ||
+    fail "a page that was not made flat passed: $out"
+  grep -q "FAIL text-kerned.plain: the chain refused it" <<<"$out" ||
+    fail "a refused flatten where a saved file is wanted passed: $out"
+  echo "ok: a page that was not made flat, or a refused flatten, fails the run"
 fi
 
 # 5. A tool of another version.

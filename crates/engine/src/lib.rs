@@ -26,6 +26,7 @@ use source::{GuardedReader, PinRefusal, SourceFile, SourceGuard};
 pub mod annots;
 pub mod author;
 pub mod changecheck;
+pub mod flatten;
 pub mod fonts;
 pub mod form_actions;
 pub mod forms;
@@ -252,7 +253,10 @@ fn pins_the_file(body: &RequestBody) -> bool {
         | RequestBody::RemoveAnnot { .. }
         | RequestBody::RestoreAnnot { .. }
         | RequestBody::Author(AuthorRequest::Apply { .. })
-        | RequestBody::Redact(partridge_protocol::RedactRequest::Scrub { .. }) => true,
+        | RequestBody::Redact(
+            partridge_protocol::RedactRequest::Scrub { .. }
+            | partridge_protocol::RedactRequest::Flatten { .. },
+        ) => true,
         RequestBody::Pages(request) => matches!(
             request,
             PagesRequest::Delete { .. }
@@ -325,6 +329,10 @@ pub struct Engine {
     /// Test builds only: how many fills used the description kept from the fill before them.
     #[cfg(debug_assertions)]
     fill_reuses: u32,
+    /// Test builds only: the next flatten does not fill the boxes it is to burn (its check must
+    /// then refuse it).
+    #[cfg(debug_assertions)]
+    skip_burn: bool,
 }
 
 impl Engine {
@@ -387,6 +395,8 @@ impl Engine {
             spoil_rollback: false,
             #[cfg(debug_assertions)]
             fill_reuses: 0,
+            #[cfg(debug_assertions)]
+            skip_burn: false,
         }
     }
 
@@ -418,6 +428,30 @@ impl Engine {
     #[doc(hidden)]
     pub fn fill_reuses_for_tests(&self) -> u32 {
         self.fill_reuses
+    }
+
+    /// Test builds only: the next flatten leaves the boxes it is to burn as they are drawn, as a
+    /// flatten that forgot them would.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn skip_next_burn_for_tests(&mut self) {
+        self.skip_burn = true;
+    }
+
+    /// Test builds only: the check a flatten holds its result to (see `flatten::check_flat`), with
+    /// the engine's PDFium.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn check_flat_for_tests(
+        &self,
+        bytes: &[u8],
+        flats: &[scrub::FlatPage],
+    ) -> Result<(), ErrorCode> {
+        let pdfium = self
+            .pdfium
+            .as_ref()
+            .map_err(|_| ErrorCode::EngineUnavailable)?;
+        flatten::check_flat(pdfium, bytes, flats).map_err(|(code, _)| code)
     }
 
     /// Test builds only: gives the form of a document a search of its actions that found nothing to
@@ -649,6 +683,9 @@ impl Engine {
             }
             RequestBody::Redact(partridge_protocol::RedactRequest::Scrub { doc, set }) => {
                 self.scrub(pdfium, doc, set, progress)
+            }
+            RequestBody::Redact(partridge_protocol::RedactRequest::Flatten { doc, spec }) => {
+                flatten::run(self, pdfium, doc, spec, progress)
             }
             RequestBody::Outline { doc } => {
                 let document = self.document(doc)?;
@@ -1738,6 +1775,17 @@ mod tests {
             RequestBody::Redact(partridge_protocol::RedactRequest::Scrub {
                 doc,
                 set: partridge_protocol::ScrubSet::DEFAULT,
+            }),
+            RequestBody::Redact(partridge_protocol::RedactRequest::Flatten {
+                doc,
+                spec: partridge_protocol::FlattenSpec {
+                    pages: vec![0],
+                    dpi: partridge_protocol::FLATTEN_DEFAULT_DPI,
+                    gray: false,
+                    burn: Vec::new(),
+                    into_new: false,
+                    drop_shared: false,
+                },
             }),
         ];
         for body in &changes {

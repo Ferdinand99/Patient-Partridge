@@ -85,6 +85,42 @@ export function describeError(error: AppErrorLike, fileName?: string): Described
         detail: `${file} holds something of a kind that the check before saving does not read (an image, an annotation or a structure), so nothing was removed. Making the pages flat takes such parts out.`,
         action: "none",
       };
+    case "flatten_too_large":
+      return {
+        title: "A page is too big to turn into an image",
+        detail: `A page of ${file} is so big that even its image at 72 dpi would be over the limit, so no page was changed.`,
+        action: "none",
+      };
+    case "flatten_failed":
+      return {
+        title: "The pages could not be turned into images",
+        detail: `A page of ${file} could not be drawn, or the result did not pass the check that only an image is left on it, so no page was changed.`,
+        action: "none",
+      };
+    case "flatten_user_unit":
+      return {
+        title: "No flat copy was made",
+        detail: `A page of ${file} says it is drawn in units of a size readers do not keep to (its /UserUnit is not a number from 0.01 to 75000), so its flat copy would come out at another size. No page was changed.`,
+        action: "none",
+      };
+    case "flatten_needs_scrub":
+      return {
+        title: "Remove hidden data first",
+        detail: `${file} holds something beside its pages that the check before saving does not read. Remove hidden data first, then turn the pages into images. No page was changed.`,
+        action: "none",
+      };
+    case "flatten_shared_document":
+      return {
+        title: "Something else holds what these pages draw",
+        detail: `Something in ${file} beside its pages and annotations (a bookmark, a named destination, a form field or a layer) holds what the pages to turn into images draw, so it would stay in the file. Remove hidden data first (bookmarks, destinations, form fields), then turn the pages into images. No page was changed.`,
+        action: "none",
+      };
+    case "flatten_invalid":
+      return {
+        title: "The pages could not be turned into images",
+        detail: `The pages or the resolution asked for cannot be used, so no page of ${file} was changed.`,
+        action: "none",
+      };
     case "engine_stopped":
       return {
         title: "The PDF engine stopped",

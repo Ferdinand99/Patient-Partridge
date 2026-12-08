@@ -55,10 +55,13 @@ mod pages;
 pub use pages::{ExportError, Exported, PagesChanged, PagesCropped};
 mod redact;
 pub use partridge_protocol::{
-    CheckRegion, CheckSpec, Finding, Needle, NeedleKind, Place, ScrubReport, ScrubSet, Unchecked,
-    Verdict,
+    CheckRegion, CheckSpec, Finding, FlattenReport, FlattenShared, FlattenSpec, Needle, NeedleKind,
+    Place, ScrubReport, ScrubSet, Unchecked, Verdict, FLATTEN_DEFAULT_DPI, FLATTEN_DPIS,
+    FLATTEN_MIN_DPI,
 };
-pub use redact::{describe as describe_findings, describe_unchecked, spec_ok as check_spec_ok};
+pub use redact::{
+    describe as describe_findings, describe_unchecked, spec_ok as check_spec_ok, Flattened,
+};
 mod pool;
 pub use pool::{Cancelled, EnginePool, ExtractOptions, InsertOptions, InsertOutcome, PageProgress};
 mod save;

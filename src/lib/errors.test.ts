@@ -28,6 +28,31 @@ describe("describeError: removing hidden data", () => {
   });
 });
 
+describe("describeError: turning pages into images", () => {
+  it("says for every refusal that no page was changed", () => {
+    for (const code of ["flatten_too_large", "flatten_failed", "flatten_invalid", "flatten_needs_scrub", "flatten_user_unit", "flatten_shared_document"]) {
+      const d = describeError({ code, message: "x" }, "report.pdf");
+      expect(d.title).not.toBe("Something went wrong");
+      expect(d.detail).toMatch(/no page.*was changed/i);
+      expect(d.detail).toMatch(/report\.pdf/);
+    }
+  });
+});
+
+describe("describeError: a flatten that needs hidden data removed first", () => {
+  it("says what to do", () => {
+    const d = describeError({ code: "flatten_needs_scrub", message: "x" }, "report.pdf");
+    expect(d.detail).toContain("Remove hidden data first, then turn the pages into images.");
+  });
+
+  it("names what else may hold the drawing of the pages", () => {
+    const d = describeError({ code: "flatten_shared_document", message: "x" }, "report.pdf");
+    expect(d.title).toBe("Something else holds what these pages draw");
+    expect(d.detail).toContain("a bookmark, a named destination, a form field or a layer");
+    expect(d.detail).toContain("then turn the pages into images");
+  });
+});
+
 describe("describeError: saving", () => {
   it("has words for every way a save can fail, and says the file was not changed", () => {
     const codes = [

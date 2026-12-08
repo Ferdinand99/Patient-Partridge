@@ -121,6 +121,8 @@ pub struct Marks {
     /// Images (SHA-256 of their samples) that must stay in the file: drawn where they were not
     /// marked.
     pub keep_images: Vec<String>,
+    /// The pages (from 0) that the mode flatten of the chain makes flat; empty for every page.
+    pub flatten_pages: Vec<u32>,
 }
 
 impl Marks {
@@ -189,6 +191,20 @@ impl Marks {
             keep: self.keep.clone(),
             keep_images: self.keep_images.clone(),
             ..Marks::default()
+        }
+    }
+
+    /// What the flatten mode of the chain must take out: every needle and region of the case (its
+    /// regions are burned into the images) and the scrub of the scrub mode. Nothing must stay: a
+    /// page made flat keeps no text and no image of its own.
+    pub fn flatten_marks(&self) -> Marks {
+        let scrubbed = self.scrub_marks();
+        Marks {
+            scrub: true,
+            scrub_places: scrubbed.scrub_places,
+            keep: Vec::new(),
+            keep_images: Vec::new(),
+            ..self.clone()
         }
     }
 
@@ -515,6 +531,7 @@ fn places() -> Vec<Place> {
         place!("linearized-damaged", "the name in a file that starts with a linearization dictionary whose hint tables are missing (damaged on purpose)", ONE, linearized),
         place!("encrypted", "a title in the clear XMP of a file protected with an empty user password", ONE, encrypted),
         // Images.
+        place!("flatten-shared-resources", "two pages that share their resources; an image and the name only on the first, which the mode flatten makes flat alone", ONE, flatten_shared_resources),
         place!("image-two-colours", "an RGB image whose left half is the secret, marked over that half", ALL, image_two_colours),
         place!("image-soft-mask", "a flat image whose soft mask holds a shape", TWO, image_soft_mask),
         place!("image-stencil", "a stencil mask with a shape", TWO, image_stencil),
@@ -1502,6 +1519,40 @@ fn two_colour_samples() -> Vec<u8> {
         }
     }
     s
+}
+
+/// Two pages with one dictionary of resources between them: the first draws the name and an image
+/// that the second does not use. The mode flatten makes the first page flat alone: the image must
+/// go from the file although the page that stays names the same resources.
+fn flatten_shared_resources() -> Doc {
+    let mut d = Doc::new();
+    let helv = d.helvetica();
+    let im = d.image(100, 50, 3, &two_colour_samples(), "");
+    let shared = d.dict(&format!(
+        "<< /Font << /F1 {helv} 0 R >> /XObject << /Im1 {im} 0 R >> >>"
+    ));
+    for content in [
+        three_lines(&format!(
+            "{}q 200 0 0 100 72 400 cm /Im1 Do Q
+",
+            line(72.0, 700.0, 12.0, NAME)
+        )),
+        three_lines(""),
+    ] {
+        let n = d.reserve();
+        let c = d.stream("", content.as_bytes());
+        d.first_content.get_or_insert(c);
+        d.set(
+            n,
+            Body::Dict(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources {shared} 0 R /Contents {c} 0 R >>"
+            )),
+        );
+        d.pages.push(n);
+    }
+    d.marks = Marks::default().text(NAME).image(&two_colour_samples());
+    d.marks.flatten_pages = vec![0];
+    d
 }
 
 fn image_two_colours() -> Doc {

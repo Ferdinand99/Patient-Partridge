@@ -3,9 +3,10 @@
 
 use arbitrary::{Result, Unstructured};
 use partridge_protocol::{
-    CheckRegion, CheckSpec, Finding, Needle, NeedleKind, Place, RedactRequest, RedactResponse,
-    ScrubReport, ScrubSet, Unchecked, Verdict, IMAGE_HASH_LEN, MAX_CHECK_REGIONS, MAX_FINDINGS,
-    MAX_NEEDLES, MAX_NEEDLE_LEN, MAX_REPORT_PAGES,
+    CheckRegion, CheckSpec, Finding, FlattenReport, FlattenShared, FlattenSpec, Needle, NeedleKind,
+    Place, RedactRequest, RedactResponse, ScrubReport, ScrubSet, Unchecked, Verdict, FLATTEN_DPIS,
+    IMAGE_HASH_LEN, MAX_BURN, MAX_CHECK_REGIONS, MAX_FINDINGS, MAX_FLATTEN_PAGES, MAX_NEEDLES,
+    MAX_NEEDLE_LEN, MAX_REPORT_PAGES,
 };
 
 use crate::chance;
@@ -87,8 +88,48 @@ pub fn arb_scrub_set(u: &mut Unstructured) -> Result<ScrubSet> {
     Ok(ScrubSet::from_bits(u.arbitrary::<u32>()? & ScrubSet::ALL.bits()).unwrap_or(ScrubSet::NONE))
 }
 
+/// A flatten the protocol carries: a resolution of the list, pages each once (none for a new
+/// document), boxes on those pages, grey boxes in grey; now and then the most pages or boxes.
+pub fn arb_flatten_spec(u: &mut Unstructured) -> Result<FlattenSpec> {
+    let into_new = chance(u, 5)?;
+    let gray = u.arbitrary()?;
+    let pages: Vec<u32> = if into_new {
+        Vec::new()
+    } else if chance(u, 30)? {
+        (0..MAX_FLATTEN_PAGES as u32).collect()
+    } else {
+        let n = u.int_in_range(1..=4u32)?;
+        let start = u.int_in_range(0..=10u32)?;
+        (start..start + n).collect()
+    };
+    let boxes = if chance(u, 30)? {
+        MAX_BURN
+    } else {
+        u.int_in_range(0..=3usize)?
+    };
+    let mut burn = Vec::with_capacity(boxes);
+    for _ in 0..boxes {
+        let mut r = arb_region(u)?;
+        if !into_new {
+            r.page = *u.choose(&pages)?;
+        }
+        if gray {
+            r.fill = [r.fill[0]; 3];
+        }
+        burn.push(r);
+    }
+    Ok(FlattenSpec {
+        pages,
+        dpi: *u.choose(&FLATTEN_DPIS)?,
+        gray,
+        burn,
+        into_new,
+        drop_shared: u.arbitrary()?,
+    })
+}
+
 pub fn arb_redact_request(u: &mut Unstructured) -> Result<RedactRequest> {
-    Ok(match u.int_in_range(0..=2u8)? {
+    Ok(match u.int_in_range(0..=3u8)? {
         0 => RedactRequest::Check {
             doc: u.arbitrary()?,
             spec: arb_check_spec(u)?,
@@ -96,9 +137,13 @@ pub fn arb_redact_request(u: &mut Unstructured) -> Result<RedactRequest> {
         1 => RedactRequest::Survey {
             doc: u.arbitrary()?,
         },
-        _ => RedactRequest::Scrub {
+        2 => RedactRequest::Scrub {
             doc: u.arbitrary()?,
             set: arb_scrub_set(u)?,
+        },
+        _ => RedactRequest::Flatten {
+            doc: u.arbitrary()?,
+            spec: arb_flatten_spec(u)?,
         },
     })
 }
@@ -151,10 +196,34 @@ pub fn arb_verdict(u: &mut Unstructured) -> Result<Verdict> {
 }
 
 pub fn arb_redact_response(u: &mut Unstructured) -> Result<RedactResponse> {
-    Ok(match u.int_in_range(0..=2u8)? {
+    Ok(match u.int_in_range(0..=4u8)? {
         0 => RedactResponse::Checked(arb_verdict(u)?),
+        4 => {
+            let list = |u: &mut Unstructured| -> Result<Vec<u32>> {
+                let n = u.int_in_range(0..=8usize)?;
+                (0..n).map(|_| u.arbitrary()).collect()
+            };
+            RedactResponse::FlattenShared(FlattenShared {
+                pages: list(u)?,
+                annotation_pages: list(u)?,
+            })
+        }
         1 => RedactResponse::Surveyed(arb_scrub_report(u)?),
-        _ => RedactResponse::Scrubbed(arb_scrub_report(u)?),
+        2 => RedactResponse::Scrubbed(arb_scrub_report(u)?),
+        _ => {
+            let pages = u.arbitrary()?;
+            RedactResponse::Flattened(FlattenReport {
+                pages,
+                lowered: u.int_in_range(0..=pages)?,
+                lowest_dpi: u.arbitrary()?,
+                text_pages: u.int_in_range(0..=pages)?,
+                links: u.arbitrary()?,
+                annotations: u.arbitrary()?,
+                fields: u.arbitrary()?,
+                structure: u.arbitrary()?,
+                scrub: arb_scrub_report(u)?,
+            })
+        }
     })
 }
 
@@ -225,6 +294,15 @@ pub fn check_redact_request_caps(request: &RedactRequest) {
             Some(*set),
             "an unknown part of the scrub"
         ),
+        RedactRequest::Flatten { spec, .. } => {
+            assert!(spec.is_valid(), "a flatten that cannot be used: {spec:?}");
+            assert!(
+                spec.pages.len() <= MAX_FLATTEN_PAGES,
+                "{} pages",
+                spec.pages.len()
+            );
+            assert!(spec.burn.len() <= MAX_BURN, "{} boxes", spec.burn.len());
+        }
     }
 }
 
@@ -247,6 +325,18 @@ pub fn check_redact_response_caps(response: &RedactResponse) {
         RedactResponse::Surveyed(report) | RedactResponse::Scrubbed(report) => {
             check_report_caps(report)
         }
+        RedactResponse::Flattened(report) => {
+            assert!(
+                report.lowered <= report.pages && report.text_pages <= report.pages,
+                "more pages lowered or with text than pages"
+            );
+            check_report_caps(&report.scrub)
+        }
+        RedactResponse::FlattenShared(shared) => assert!(
+            shared.pages.len() <= MAX_FLATTEN_PAGES
+                && shared.annotation_pages.len() <= MAX_FLATTEN_PAGES,
+            "too many pages"
+        ),
     }
 }
 

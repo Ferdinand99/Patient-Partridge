@@ -13,6 +13,7 @@ import {
 } from "../lib/pages";
 import type { PageSizePt } from "../viewer/layout";
 import { askCrop } from "./cropdialog";
+import { askFlatten } from "./flattendialog";
 import type { OpResult, PageOps, PageTarget } from "./pageops";
 import type { ThumbnailList } from "./thumbnails";
 
@@ -50,6 +51,8 @@ export class PagePanel {
   private readonly tools: HTMLElement;
   private readonly status: HTMLElement;
   private readonly buttons: Record<"left" | "right" | "delete" | "crop" | "extract" | "blank" | "insert", HTMLButtonElement>;
+  /** Turning the picked pages into images (absent when the app cannot). */
+  private readonly flattenButton: HTMLButtonElement | null;
 
   constructor(
     private readonly root: Document,
@@ -74,6 +77,8 @@ export class PagePanel {
     this.buttons.extract.addEventListener("click", () => void this.extract());
     this.buttons.blank.addEventListener("click", () => void this.addBlank());
     this.buttons.insert.addEventListener("click", () => void this.addFiles());
+    this.flattenButton = root.getElementById("pt-flatten") as HTMLButtonElement | null;
+    this.flattenButton?.addEventListener("click", () => void this.flatten());
   }
 
   // ---- what the side panel tells the panel ----------------------------------------------------
@@ -213,6 +218,10 @@ export class PagePanel {
     }
     this.buttons.blank.disabled = !ready;
     this.buttons.insert.disabled = !ready;
+    if (this.flattenButton) {
+      this.flattenButton.hidden = !this.ops.canFlatten;
+      this.flattenButton.disabled = !(ready && has && this.ops.canFlatten);
+    }
   }
 
   // ---- the keyboard --------------------------------------------------------------------------
@@ -410,6 +419,15 @@ export class PagePanel {
     const picked = this.picked();
     if (picked.length === 0) return;
     await this.apply(this.ops.remove(picked));
+  }
+
+  private async flatten(): Promise<void> {
+    const t = this.host.target();
+    const picked = this.picked();
+    if (!t || picked.length === 0) return;
+    const choice = await askFlatten({ layer: this.host.layer, name: t.name, count: picked.length });
+    if (!choice) return;
+    await this.apply(this.ops.flatten(picked, choice));
   }
 
   private async extract(): Promise<void> {

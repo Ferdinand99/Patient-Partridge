@@ -1,5 +1,5 @@
-//! Redaction, from the app's side: the self-check of a file (`Redact(Check)`), and the scrub of
-//! hidden data (`Redact(Survey)` and `Redact(Scrub)`).
+//! Redaction, from the app's side: the self-check of a file (`Redact(Check)`), the scrub of
+//! hidden data (`Redact(Survey)` and `Redact(Scrub)`), and pages made flat (`Redact(Flatten)`).
 //!
 //! The needles of a check are secrets. They go to the engine and nowhere else: the request is
 //! checked here (every needle must be one the protocol carries whole, so that none is dropped on the
@@ -7,8 +7,9 @@
 //! the needles are overwritten when the spec is dropped. The answer names kinds and counts only.
 
 use partridge_protocol::{
-    CheckSpec, ErrorCode, Finding, RedactRequest, RedactResponse, RequestBody, ResponseBody,
-    ScrubReport, ScrubSet, Unchecked, Verdict, MAX_CHECK_REGIONS, MAX_NEEDLES,
+    CheckSpec, ErrorCode, Finding, FlattenReport, FlattenShared, FlattenSpec, RedactRequest,
+    RedactResponse, RequestBody, ResponseBody, ScrubReport, ScrubSet, Unchecked, Verdict,
+    MAX_CHECK_REGIONS, MAX_NEEDLES,
 };
 
 use crate::{ClientError, EngineClient};
@@ -124,6 +125,41 @@ impl EngineClient {
             move |doc| RequestBody::Redact(RedactRequest::Scrub { doc, set }),
             |body| match body {
                 ResponseBody::Redact(RedactResponse::Scrubbed(report)) => Ok(report),
+                other => Err(other),
+            },
+        )
+    }
+}
+
+/// The answer to a flatten: the pages were made flat, or pages that stay (or annotations on them)
+/// draw what they drew, and nothing changed (see [`FlattenShared`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Flattened {
+    Done(FlattenReport),
+    Shared(FlattenShared),
+}
+
+impl EngineClient {
+    /// Makes pages of the engine's document `doc` flat (see `FlattenSpec`). A spec the protocol
+    /// would not carry whole is refused here. Nothing changes when the engine refuses
+    /// (`FlattenTooLarge`, `FlattenFailed`, `ScrubEncrypted` in place, `ScrubUnchecked`).
+    pub fn flatten(&self, doc: u64, spec: FlattenSpec) -> Result<Flattened, ClientError> {
+        if !spec.is_valid() {
+            return Err(refuse(
+                "the pages, the resolution or the boxes to make flat cannot be used",
+            ));
+        }
+        self.call(
+            doc,
+            "flattening of pages",
+            move |doc| RequestBody::Redact(RedactRequest::Flatten { doc, spec }),
+            |body| match body {
+                ResponseBody::Redact(RedactResponse::Flattened(report)) => {
+                    Ok(Flattened::Done(report))
+                }
+                ResponseBody::Redact(RedactResponse::FlattenShared(shared)) => {
+                    Ok(Flattened::Shared(shared))
+                }
                 other => Err(other),
             },
         )

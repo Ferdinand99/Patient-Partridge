@@ -50,7 +50,7 @@ const RENDER_EDGE: i32 = 2;
 const TOLERANCE: i32 = 2;
 
 /// The render check draws the page at most this many pixels.
-const RENDER_PIXELS: f32 = 16_000_000.0;
+pub(crate) const RENDER_PIXELS: f32 = 16_000_000.0;
 
 /// The most characters of a page the check reads.
 const MAX_CHARS: c_int = 4_000_000;

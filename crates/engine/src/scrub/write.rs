@@ -26,7 +26,7 @@ use partridge_pdftext::pdfobj::Obj;
 use partridge_protocol::{ScrubSet, MAX_SAVE_BYTES};
 
 use super::content;
-use super::keys::{Graph, Scrubber, SYNTHETIC};
+use super::keys::{Graph, Scrubber, FLAT, SYNTHETIC};
 use super::read::Source;
 use super::ScrubError;
 
@@ -71,7 +71,10 @@ struct Writer<'a> {
 }
 
 /// Whether a reference is to an object that is written.
-fn kept(s: &Scrubber<'_>, n: u32) -> bool {
+pub(super) fn kept(s: &Scrubber<'_>, n: u32) -> bool {
+    if n >= FLAT {
+        return (((n - FLAT) / 2) as usize) < s.flats.len();
+    }
     if n >= SYNTHETIC {
         return ((n - SYNTHETIC) as usize) < s.merged.len();
     }
@@ -87,19 +90,28 @@ fn collect_refs(v: &Obj, out: &mut Vec<u32>) {
     }
 }
 
-/// Writes the scrubbed document.
+/// The document information that is written (an object of its own), if any.
+pub(super) fn info_object(g: &Graph, s: &Scrubber<'_>, set: ScrubSet) -> Option<u32> {
+    match g.trailer.get("Info") {
+        Some(Obj::Ref(n)) if !set.contains(ScrubSet::INFO) && kept(s, *n) => {
+            s.out.get(n).filter(|v| v.is_dict()).map(|_| *n)
+        }
+        _ => None,
+    }
+}
+
+/// Writes the scrubbed document. With pages made flat, what is to be written is held to the last
+/// check of a flatten first (see `gate`): when `leftovers` is given, what that check finds is put
+/// there instead of refusing the write.
 pub fn write(
     src: &Source<'_>,
     g: &Graph,
     s: &Scrubber<'_>,
     set: ScrubSet,
+    progress: &mut dyn FnMut(u32),
+    leftovers: Option<&mut Vec<u32>>,
 ) -> Result<Written, ScrubError> {
-    let info = match g.trailer.get("Info") {
-        Some(Obj::Ref(n)) if !set.contains(ScrubSet::INFO) && kept(s, *n) => {
-            s.out.get(n).filter(|v| v.is_dict()).map(|_| *n)
-        }
-        _ => None,
-    };
+    let info = info_object(g, s, set);
     let mut w = Writer {
         src,
         g,
@@ -126,6 +138,27 @@ pub fn write(
             todo.extend(found);
         }
     }
+    // An owner of resources whose content could not be read for sure (pages were made flat, and
+    // what it uses of its resources is not known): its resources may hold what only a flat page
+    // drew, so the file is not written.
+    if s.unknown_use.iter().any(|n| w.map.contains_key(n)) {
+        return Err(ScrubError::Unreadable(
+            "content whose use of its resources cannot be read",
+        ));
+    }
+    // Nothing that only a flat page used may be written, by whatever way it is still reached.
+    if !s.flats.is_empty() {
+        let found = super::gate::leftovers(src, g, s, &w.map, info);
+        match leftovers {
+            Some(out) => *out = found,
+            None if !found.is_empty() => {
+                return Err(ScrubError::Unreadable(
+                    "something only a flat page used would be written",
+                ))
+            }
+            None => {}
+        }
+    }
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(format!("%PDF-{}\n", src.version).as_bytes());
     // A line of high bytes, as PDFium writes it: the file is binary.
@@ -135,7 +168,9 @@ pub fn write(
         let n = w.order[i];
         offsets.push(out.len());
         out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
-        if n >= SYNTHETIC {
+        if n >= FLAT {
+            w.flat(&mut out, n - FLAT);
+        } else if n >= SYNTHETIC {
             let parts = &s.merged[(n - SYNTHETIC) as usize];
             let mut data = Vec::new();
             for p in parts {
@@ -157,6 +192,9 @@ pub fn write(
         out.extend_from_slice(b"endobj\n");
         if out.len() > MAX_SAVE_BYTES {
             return Err(ScrubError::TooLarge);
+        }
+        if n >= FLAT || i % 1024 == 1023 {
+            progress(i as u32 + 1);
         }
     }
     let xref = out.len();
@@ -367,9 +405,125 @@ fn is_image_filter(name: &str) -> bool {
     carve::is_image_filter(name)
 }
 
+/// The filters of a stream of the file and their parameters.
+fn filters(g: &Graph, dict: &Obj) -> Result<Filters, ScrubError> {
+    let bad = || ScrubError::Unreadable("a stream whose filters cannot be read");
+    let names: Vec<String> = match dict.get("Filter").map(|f| g.resolve(f)) {
+        None | Some(Obj::Null) => Vec::new(),
+        Some(Obj::Name(n)) => vec![n.clone()],
+        Some(Obj::Array(a)) => a
+            .iter()
+            .map(|x| g.resolve(x).name().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(bad)?,
+        Some(_) => return Err(bad()),
+    };
+    let raw: Vec<Obj> = match dict.get("DecodeParms").map(|p| g.resolve(p)) {
+        None | Some(Obj::Null) => vec![Obj::Null; names.len()],
+        Some(d @ Obj::Dict(_)) => vec![d.clone(); names.len()],
+        Some(Obj::Array(a)) => {
+            let mut v: Vec<Obj> = a.iter().map(|x| g.resolve(x).clone()).collect();
+            v.resize(names.len(), Obj::Null);
+            v
+        }
+        Some(_) => return Err(bad()),
+    };
+    let params = raw
+        .iter()
+        .map(|d| {
+            let n = |k: &str, default: i64| {
+                g.get(d, k).int().unwrap_or(default).clamp(1, 1 << 20) as usize
+            };
+            Params {
+                predictor: g.get(d, "Predictor").int().unwrap_or(1),
+                colors: n("Colors", 1),
+                bits: n("BitsPerComponent", 8),
+                columns: n("Columns", 1),
+                early_change: g.get(d, "EarlyChange").int().unwrap_or(1) != 0,
+            }
+        })
+        .collect();
+    Ok((names, params, raw))
+}
+
+/// The data of stream `n` with every filter undone up to an image codec, and the filters (with
+/// their parameters) that are left.
+pub(super) fn decoded(src: &Source<'_>, g: &Graph, n: u32) -> Result<Decoded, ScrubError> {
+    let l = &g.objs[&n];
+    let range = l
+        .data
+        .clone()
+        .ok_or(ScrubError::Unreadable("not a stream"))?;
+    if ["F", "FFilter", "FDecodeParms"]
+        .iter()
+        .any(|k| l.value.get(k).is_some())
+    {
+        return Err(ScrubError::Unreadable(
+            "a stream whose data is in another file",
+        ));
+    }
+    let (names, params, raw) = filters(g, &l.value)?;
+    let spec = FilterSpec {
+        names: names.clone(),
+        params,
+        unreadable: false,
+    };
+    let d = carve::decode_spec(&src.bytes[range], &spec);
+    if d.problem.is_some() {
+        return Err(ScrubError::Unreadable("a stream that cannot be decoded"));
+    }
+    let rest: Vec<(String, Obj)> = names.into_iter().zip(raw).skip(d.applied.len()).collect();
+    if rest.first().is_some_and(|(f, _)| !is_image_filter(f)) {
+        return Err(ScrubError::Unreadable(
+            "a stream with a filter that is not undone",
+        ));
+    }
+    Ok((d.data, rest))
+}
+
+/// The content of a page made flat: its image, drawn with `matrix` (the unit square of the image
+/// to the page).
+pub(super) fn flat_content(matrix: &[f64; 6]) -> Vec<u8> {
+    let mut out = b"q ".to_vec();
+    for v in matrix {
+        put_real(&mut out, *v);
+        out.push(b' ');
+    }
+    out.extend_from_slice(
+        b"cm /Im0 Do Q
+",
+    );
+    out
+}
+
 impl Writer<'_> {
-    fn resolve<'s>(&'s self, v: &'s Obj) -> &'s Obj {
-        self.g.resolve(v)
+    /// One object of a page made flat (`k` from [`FLAT`]): its content, or its image (eight bits a
+    /// sample, in RGB or in grey, Flate: the data was compressed when the page was drawn, and was
+    /// checked to inflate to exactly the samples of the image).
+    fn flat(&self, out: &mut Vec<u8>, k: u32) {
+        let f = &self.s.flats[(k / 2) as usize];
+        if k.is_multiple_of(2) {
+            self.put_flate(out, &[], &flat_content(&f.matrix));
+        } else {
+            let name = |s: &str| Obj::Name(s.to_owned());
+            let entries = vec![
+                ("Type".to_owned(), name("XObject")),
+                ("Subtype".to_owned(), name("Image")),
+                ("Width".to_owned(), Obj::Int(i64::from(f.width))),
+                ("Height".to_owned(), Obj::Int(i64::from(f.height))),
+                (
+                    "ColorSpace".to_owned(),
+                    name(if f.gray { "DeviceGray" } else { "DeviceRGB" }),
+                ),
+                ("BitsPerComponent".to_owned(), Obj::Int(8)),
+            ];
+            self.put_raw_stream(
+                out,
+                &entries,
+                &f.data,
+                vec![("Filter".to_owned(), Obj::Name("FlateDecode".to_owned()))],
+            );
+        }
     }
 
     /// Writes a value, with references renumbered and null entries left out.
@@ -418,80 +572,8 @@ impl Writer<'_> {
         }
     }
 
-    /// The filters of a stream of the file and their parameters.
-    fn filters(&self, dict: &Obj) -> Result<Filters, ScrubError> {
-        let bad = || ScrubError::Unreadable("a stream whose filters cannot be read");
-        let names: Vec<String> = match dict.get("Filter").map(|f| self.resolve(f)) {
-            None | Some(Obj::Null) => Vec::new(),
-            Some(Obj::Name(n)) => vec![n.clone()],
-            Some(Obj::Array(a)) => a
-                .iter()
-                .map(|x| self.resolve(x).name().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(bad)?,
-            Some(_) => return Err(bad()),
-        };
-        let raw: Vec<Obj> = match dict.get("DecodeParms").map(|p| self.resolve(p)) {
-            None | Some(Obj::Null) => vec![Obj::Null; names.len()],
-            Some(d @ Obj::Dict(_)) => vec![d.clone(); names.len()],
-            Some(Obj::Array(a)) => {
-                let mut v: Vec<Obj> = a.iter().map(|x| self.resolve(x).clone()).collect();
-                v.resize(names.len(), Obj::Null);
-                v
-            }
-            Some(_) => return Err(bad()),
-        };
-        let params = raw
-            .iter()
-            .map(|d| {
-                let n = |k: &str, default: i64| {
-                    self.g.get(d, k).int().unwrap_or(default).clamp(1, 1 << 20) as usize
-                };
-                Params {
-                    predictor: self.g.get(d, "Predictor").int().unwrap_or(1),
-                    colors: n("Colors", 1),
-                    bits: n("BitsPerComponent", 8),
-                    columns: n("Columns", 1),
-                    early_change: self.g.get(d, "EarlyChange").int().unwrap_or(1) != 0,
-                }
-            })
-            .collect();
-        Ok((names, params, raw))
-    }
-
-    /// The data of stream `n` with every filter undone up to an image codec, and the filters (with
-    /// their parameters) that are left.
     fn decoded(&self, n: u32) -> Result<Decoded, ScrubError> {
-        let l = &self.g.objs[&n];
-        let range = l
-            .data
-            .clone()
-            .ok_or(ScrubError::Unreadable("not a stream"))?;
-        if ["F", "FFilter", "FDecodeParms"]
-            .iter()
-            .any(|k| l.value.get(k).is_some())
-        {
-            return Err(ScrubError::Unreadable(
-                "a stream whose data is in another file",
-            ));
-        }
-        let (names, params, raw) = self.filters(&l.value)?;
-        let spec = FilterSpec {
-            names: names.clone(),
-            params,
-            unreadable: false,
-        };
-        let d = carve::decode_spec(&self.src.bytes[range], &spec);
-        if d.problem.is_some() {
-            return Err(ScrubError::Unreadable("a stream that cannot be decoded"));
-        }
-        let rest: Vec<(String, Obj)> = names.into_iter().zip(raw).skip(d.applied.len()).collect();
-        if rest.first().is_some_and(|(f, _)| !is_image_filter(f)) {
-            return Err(ScrubError::Unreadable(
-                "a stream with a filter that is not undone",
-            ));
-        }
-        Ok((d.data, rest))
+        decoded(self.src, self.g, n)
     }
 
     /// Content data cleaned: comments out, tags out when the structure is scrubbed, and the

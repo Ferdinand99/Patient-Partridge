@@ -25,8 +25,8 @@ use partridge_protocol::{
     PROTOCOL_VERSION,
 };
 use partridge_protocol::{
-    CheckRegion, CheckSpec, Finding, Needle, NeedleKind, Place, RedactRequest, RedactResponse,
-    ScrubReport, ScrubSet, Unchecked, Verdict,
+    CheckRegion, CheckSpec, Finding, FlattenSpec, Needle, NeedleKind, Place, RedactRequest,
+    RedactResponse, ScrubReport, ScrubSet, Unchecked, Verdict,
 };
 use partridge_testkit as kit;
 
@@ -131,6 +131,27 @@ fn requests() -> Vec<(&'static str, Request)> {
                 RequestBody::Redact(RedactRequest::Scrub {
                     doc: 1,
                     set: ScrubSet::DEFAULT,
+                }),
+            ),
+        ),
+        (
+            "redact_flatten",
+            b(
+                12,
+                RequestBody::Redact(RedactRequest::Flatten {
+                    doc: 1,
+                    spec: FlattenSpec {
+                        pages: vec![0, 2],
+                        dpi: 150,
+                        gray: false,
+                        burn: vec![CheckRegion {
+                            page: 2,
+                            rect: [72.0, 400.0, 122.0, 450.0],
+                            fill: [0, 0, 0],
+                        }],
+                        into_new: false,
+                        drop_shared: false,
+                    },
                 }),
             ),
         ),

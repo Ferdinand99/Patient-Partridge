@@ -82,6 +82,8 @@ pub(crate) fn read(
         objstm_failed: false,
         unmasked: HashSet::new(),
         kinds: HashMap::new(),
+        threads: HashSet::new(),
+        current: None,
     };
     // Every object of the body by its number, first; the object streams are decoded with that
     // index (their filters and parameters may be references), and their objects are added to it.
@@ -164,12 +166,19 @@ pub(crate) fn read(
         .collect();
     let read_text = !facts.encrypted && !needles.texts.is_empty();
     reader.kinds = through_fonts(file, &streams, &mut reader, read_text);
-    for (_, value) in &inner {
+    let direct_info = thread_rules(&mut reader, &all_trailers);
+    if direct_info > 0 && spec.scrub.contains(ScrubSet::INFO) {
+        reader.report.found(Place::Scrub, None);
+    }
+    for (num, value) in &inner {
+        reader.current = Some(*num);
         reader.walk(value, 0);
     }
     for object in &carving.objects {
+        reader.current = Some(object.num);
         reader.object(file, object, 0);
     }
+    reader.current = None;
     form_rules(&mut reader, &all_trailers);
     for t in &all_trailers {
         if spec.scrub.contains(ScrubSet::INFO)
@@ -655,6 +664,11 @@ struct Reader<'a> {
     unmasked: HashSet<Vec<u8>>,
     /// What the structure says each stream of the file is (`roles`), by where its data starts.
     kinds: HashMap<usize, roles::Kind>,
+    /// The article threads named by the catalog's `/Threads` (by reference): the `/I` of one is the
+    /// thread's information. A thread written in place there is read where it is (see `read`).
+    threads: HashSet<u32>,
+    /// The object being read, while its own dictionary is walked.
+    current: Option<u32>,
 }
 
 /// True for the dictionary of an image that has a mask or is one.
@@ -914,6 +928,45 @@ impl form::FormGraph for IndexGraph<'_> {
             .flat_map(|t| self.dicts_at(t, "Root"))
             .collect()
     }
+}
+
+/// The article threads of the catalog: those named by a reference go into `reader.threads` (their
+/// `/I` is read where the object is walked); the number of threads written in place in the list
+/// whose `/I` holds something is returned.
+fn thread_rules(reader: &mut Reader<'_>, trailers: &[&Dict]) -> u32 {
+    let g = IndexGraph {
+        index: &reader.index,
+        trailers,
+    };
+    let mut threads = HashSet::new();
+    let mut direct = 0;
+    for cat in form::FormGraph::catalogs(&g) {
+        let Some(list) = cat.get(b"Threads") else {
+            continue;
+        };
+        threads.extend(g.refs_of(list));
+        let lists: Vec<&Obj> = match list {
+            Obj::Ref(n, _) => g.index.get(n).into_iter().flatten().collect(),
+            other => vec![other],
+        };
+        for l in lists {
+            if let Obj::Array(items) = l {
+                for item in items {
+                    if let Obj::Dict(d) = item {
+                        if d.get(b"I").is_some_and(|i| match i {
+                            Obj::Dict(x) => !x.0.is_empty(),
+                            Obj::Ref(..) => true,
+                            _ => false,
+                        }) {
+                            direct += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reader.threads = threads;
+    direct
 }
 
 /// The rules of the form, read as a tree with the shared reading of the form (as the scrub reads
@@ -1354,6 +1407,8 @@ impl Reader<'_> {
 
     fn walk_dict(&mut self, dict: &Dict, depth: usize) {
         let field = is_field(dict);
+        let thread = dict.is_name(b"Type", b"Thread")
+            || (depth == 1 && self.current.is_some_and(|n| self.threads.contains(&n)));
         for part in scrubbed_kinds(dict) {
             if self.spec.scrub.contains(part) {
                 self.report.found(Place::Scrub, None);
@@ -1370,9 +1425,11 @@ impl Reader<'_> {
                     self.report.found(Place::Scrub, None);
                 }
             }
-            // The information of an article thread goes with the document's properties (no `/I`
-            // but a thread's holds a dictionary).
+            // The information of an article thread goes with the document's properties: the `/I`
+            // of a thread (by its type, or the object the catalog's `/Threads` names), not the
+            // icon of a button (`/MK /I`).
             if key.as_slice() == b"I"
+                && thread
                 && !field
                 && self.spec.scrub.contains(ScrubSet::INFO)
                 && self.is_dict(value)

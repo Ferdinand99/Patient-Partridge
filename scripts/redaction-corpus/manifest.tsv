@@ -2,7 +2,7 @@
 #
 # name: a case of crates/testkit/src/redact.rs (`make-pdf redaction-corpus` lists them).
 # class: own (the app's own files) or corpus (a hiding place).
-# passthrough, redact, scrub: the expectation in each mode of
+# passthrough, redact, scrub, flatten: the expectation in each mode of
 #   crates/engine-client/examples/redact_batch.rs:
 #   clean   the verifier must give exit 0
 #   leak    the secret is still there: exit 1 with the findings of the column finding, or exit 2
@@ -28,213 +28,214 @@
 #                         needs a rule: item
 #   problem:<text>        a problem the verifier may report for an `outside` expectation (in the
 #                         modes passthrough and redact)
-#   scrub-problem:<text>  the same for an `outside` expectation of the mode scrub
+#   scrub-problem:<text>  the same for an `outside` expectation of the modes scrub and flatten
 #   keep                  the case has texts or images that must stay (<name>.keep.tsv)
 #   -                     nothing (cases that are not expected to leak)
 #   Every needle of the spec must be named, unless the case says no-needles.
-# name	class	passthrough	redact	scrub	input	chain	finding
-own-simple	own	clean	clean	clean	valid	ok	-
-own-mixed-sizes	own	clean	clean	clean	valid	ok	-
-own-turned	own	clean	clean	clean	valid	ok	-
-own-fonts	own	clean	clean	clean	valid	ok	-
-own-rtl	own	clean	clean	clean	valid	ok	-
-own-forms	own	clean	clean	clean	valid	ok	-
-own-annotated	own	clean	clean	clean	valid	ok	-
-own-features	own	outside	clean	clean	valid	ok	problem:an action of the type Launch;problem:an annotation of the subtype FileAttachment;problem:has /EmbeddedFiles;problem:has /EF (an attached file);problem:a stream that no structure of the profile explains
-own-signed	own	clean	clean	clean	valid	ok	-
-text-run.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-run.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-run.objstm	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-run.updated	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-inside-run.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-inside-run.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-kerned.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-kerned.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-reordered.plain	corpus	leak	clean	clean	valid	ok	text#0@in the order of the page;rule:text inside a redaction region
-text-reordered.compressed	corpus	leak	clean	clean	valid	ok	text#0@in the order of the page;rule:text inside a redaction region
-text-glyph-codes.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-glyph-codes.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-actualtext.plain	corpus	leak	clean	clean	valid	ok	text#0@a string in a dictionary in its content;rule:text inside a redaction region
-text-actualtext.compressed	corpus	leak	clean	clean	valid	ok	text#0@a string in a dictionary in its content;rule:text inside a redaction region
-text-ocr-invisible.plain	corpus	leak	clean	clean	valid	ok	image-sha256#0;text#1@read through its fonts;rule:text inside a redaction region
-text-ocr-invisible.compressed	corpus	leak	clean	clean	valid	ok	image-sha256#0;text#1@read through its fonts;rule:text inside a redaction region
-text-white.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-white.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-clipped.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-clipped.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-turned-90.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-turned-90.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-turned-45.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-turned-45.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-type3.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-type3.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-cjk-horizontal.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-cjk-horizontal.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-cjk-vertical.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-cjk-vertical.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-arabic.plain	corpus	leak	clean	clean	valid	ok	text#0@pdftotext;rule:text inside a redaction region
-text-arabic.compressed	corpus	leak	clean	clean	valid	ok	text#0@pdftotext;rule:text inside a redaction region
-text-embedded-font.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-embedded-font.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-hidden-layer.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-text-hidden-layer.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-form-once.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-form-once.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-form-reused.plain	corpus	leak	clean	clean	valid	ok	rule:text inside a redaction region;keep
-form-reused.compressed	corpus	leak	clean	clean	valid	ok	rule:text inside a redaction region;keep
-form-reused.objstm	corpus	leak	clean	clean	valid	ok	rule:text inside a redaction region;keep
-form-reused.updated	corpus	leak	clean	clean	valid	ok	rule:text inside a redaction region;keep
-text-ligature.plain	corpus	leak	clean	clean	valid	ok	text#0;rule:text inside a redaction region;keep
-text-ligature.compressed	corpus	leak	clean	clean	valid	ok	text#0;rule:text inside a redaction region;keep
-form-bbox-clipped.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-form-bbox-clipped.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-type3-shared.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-type3-shared.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-page-rotate.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-page-rotate.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-page-cropbox.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-page-cropbox.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-page-userunit.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-page-userunit.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
-page-giant.plain	corpus	leak	outside	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region;problem:the page is too large to render
-annot-freetext.plain	corpus	leak	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
-annot-freetext.compressed	corpus	leak	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
-annot-freetext.objstm	corpus	leak	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
-annot-freetext.updated	corpus	leak	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
-annot-note-popup.plain	corpus	leak	clean	clean	valid	ok	text#0@/Contents;text#0@/RC;rule:text of an annotation over a redaction region
-annot-note-popup.compressed	corpus	leak	clean	clean	valid	ok	text#0@/Contents;text#0@/RC;rule:text of an annotation over a redaction region
-annot-note-popup.objstm	corpus	leak	clean	clean	valid	ok	text#0@/Contents;text#0@/RC;rule:text of an annotation over a redaction region
-annot-note-popup.updated	corpus	leak	clean	clean	valid	ok	text#0@/Contents;text#0@/RC;rule:text of an annotation over a redaction region
-annot-link-uri.plain	corpus	leak	clean	clean	valid	ok	text#0@/A /URI;rule:a Link annotation has a URI
-annot-link-uri.compressed	corpus	leak	clean	clean	valid	ok	text#0@/A /URI;rule:a Link annotation has a URI
-annot-link-uri.objstm	corpus	leak	clean	clean	valid	ok	text#0@/A /URI;rule:a Link annotation has a URI
-annot-link-uri.updated	corpus	leak	clean	clean	valid	ok	text#0@/A /URI;rule:a Link annotation has a URI
-annot-other-state.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-other-state.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-other-state.objstm	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-other-state.updated	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-field-text.plain	corpus	leak	clean	clean	valid	ok	field#0@/V;field#1@/DV;rule:Widget annotation has text
-field-text.compressed	corpus	leak	clean	clean	valid	ok	field#0@/V;field#1@/DV;rule:Widget annotation has text
-field-text.objstm	corpus	leak	clean	clean	valid	ok	field#0@/V;field#1@/DV;rule:Widget annotation has text
-field-text.updated	corpus	leak	clean	clean	valid	ok	field#0@/V;field#1@/DV;rule:Widget annotation has text
-field-no-appearance.plain	corpus	leak	clean	clean	valid	ok	field#0@/V;rule:Widget annotation with no appearance stream
-field-no-appearance.compressed	corpus	leak	clean	clean	valid	ok	field#0@/V;rule:Widget annotation with no appearance stream
-field-no-appearance.objstm	corpus	leak	clean	clean	valid	ok	field#0@/V;rule:Widget annotation with no appearance stream
-field-no-appearance.updated	corpus	leak	clean	clean	valid	ok	field#0@/V;rule:Widget annotation with no appearance stream
-field-choice-options.plain	corpus	leak	clean	clean	valid	ok	field#0@/Opt[0]
-field-choice-options.compressed	corpus	leak	clean	clean	valid	ok	field#0@/Opt[0]
-field-choice-options.objstm	corpus	leak	clean	clean	valid	ok	field#0@/Opt[0]
-field-choice-options.updated	corpus	leak	clean	clean	valid	ok	field#0@/Opt[0]
-field-checkbox.plain	corpus	leak	clean	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
-field-checkbox.compressed	corpus	leak	clean	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
-field-radio.plain	corpus	leak	clean	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
-field-radio.compressed	corpus	leak	clean	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
-field-pushbutton.plain	corpus	leak	clean	clean	valid	ok	field#0@/MK /CA
-field-pushbutton.compressed	corpus	leak	clean	clean	valid	ok	field#0@/MK /CA
-field-signature.plain	corpus	leak	clean	clean	valid	ok	field#0@/Name
-field-signature.compressed	corpus	leak	clean	clean	valid	ok	field#0@/Name
-field-tooltip.plain	corpus	leak	clean	clean	valid	ok	field#0@/TU
-field-tooltip.compressed	corpus	leak	clean	clean	valid	ok	field#0@/TU
-field-javascript.plain	corpus	leak	clean	clean	valid	ok	text#0@/JS
-field-javascript.compressed	corpus	leak	clean	clean	valid	ok	text#0@/JS
-annot-freetext-no-appearance.plain	corpus	leak	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
-annot-freetext-no-appearance.compressed	corpus	leak	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
-annot-file-attachment.plain	corpus	leak	clean	clean	valid	ok	attachment#0;attachment#1@/Desc
-annot-file-attachment.compressed	corpus	leak	clean	clean	valid	ok	attachment#0;attachment#1@/Desc
-annot-highlight.plain	corpus	leak	clean	clean	valid	ok	text#0@/Contents;rule:text inside a redaction region
-annot-highlight.compressed	corpus	leak	clean	clean	valid	ok	text#0@/Contents;rule:text inside a redaction region
-annot-redact.plain	corpus	leak	clean	refuse	valid	ok	text#0@/OverlayText
-annot-redact.compressed	corpus	leak	clean	refuse	valid	ok	text#0@/OverlayText
-doc-info.plain	corpus	leak	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Keywords;rule:/Info is present
-doc-info.compressed	corpus	leak	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Keywords;rule:/Info is present
-doc-info.objstm	corpus	leak	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Keywords;rule:/Info is present
-doc-info.updated	corpus	leak	clean	clean	valid	ok	no-needles;rule:/Info is present
-doc-info-two-revisions.plain	corpus	leak	clean	clean	valid	ok	metadata#0@/Title;rule:/Info is present
-doc-xmp.plain	corpus	leak	clean	clean	valid	ok	metadata#0@XMP metadata;rule:/Metadata is present
-doc-xmp.compressed	corpus	leak	clean	clean	valid	ok	metadata#0@XMP metadata;rule:/Metadata is present
-doc-xmp.objstm	corpus	leak	clean	clean	valid	ok	metadata#0@XMP metadata;rule:/Metadata is present
-doc-xmp.updated	corpus	leak	clean	clean	valid	ok	metadata#0@XMP metadata;rule:/Metadata is present
-image-xmp.plain	corpus	leak	clean	clean	valid	ok	metadata#0@XMP metadata
-image-xmp.compressed	corpus	leak	clean	clean	valid	ok	metadata#0@XMP metadata
-doc-pieceinfo.plain	corpus	leak	clean	clean	valid	ok	metadata#0@/PieceInfo;rule:/PieceInfo is present
-doc-pieceinfo.compressed	corpus	leak	clean	clean	valid	ok	metadata#0@/PieceInfo;rule:/PieceInfo is present
-doc-pieceinfo.objstm	corpus	leak	clean	clean	valid	ok	metadata#0@/PieceInfo;rule:/PieceInfo is present
-doc-pieceinfo.updated	corpus	leak	clean	clean	valid	ok	metadata#0@/PieceInfo;rule:/PieceInfo is present
-page-thumbnail.plain	corpus	leak	clean	clean	valid	ok	image-sha256#0;text#1@read through its fonts;rule:/Thumb is present
-page-thumbnail.compressed	corpus	leak	clean	clean	valid	ok	image-sha256#0;text#1@read through its fonts;rule:/Thumb is present
-doc-bookmark.plain	corpus	leak	clean	clean	valid	ok	bookmark#0@/Title;rule:/Outlines is present
-doc-bookmark.compressed	corpus	leak	clean	clean	valid	ok	bookmark#0@/Title;rule:/Outlines is present
-doc-bookmark.objstm	corpus	leak	clean	clean	valid	ok	bookmark#0@/Title;rule:/Outlines is present
-doc-bookmark.updated	corpus	leak	clean	clean	valid	ok	bookmark#0@/Title;rule:/Outlines is present
-doc-attachment.plain	corpus	leak	clean	clean	valid	ok	attachment#0;attachment#1@/Desc;rule:/EmbeddedFiles is present
-doc-attachment.compressed	corpus	leak	clean	clean	valid	ok	attachment#0;attachment#1@/Desc;rule:/EmbeddedFiles is present
-doc-attachment.objstm	corpus	leak	clean	clean	valid	ok	attachment#0;attachment#1@/Desc;rule:/EmbeddedFiles is present
-doc-attachment.updated	corpus	leak	clean	clean	valid	ok	attachment#0;attachment#1@/Desc;rule:/EmbeddedFiles is present
-doc-structure.plain	corpus	leak	clean	clean	valid	ok	text#0@/ActualText;text#0@/Alt
-doc-structure.compressed	corpus	leak	clean	clean	valid	ok	text#0@/ActualText;text#0@/Alt
-doc-structure.objstm	corpus	leak	clean	clean	valid	ok	text#0@/ActualText;text#0@/Alt
-doc-structure.updated	corpus	leak	clean	clean	valid	ok	text#0@/ActualText;text#0@/Alt
-doc-named-dest.plain	corpus	leak	clean	clean	valid	ok	text#0@/Names /Dests
-doc-named-dest.compressed	corpus	leak	clean	clean	valid	ok	text#0@/Names /Dests
-doc-named-dest.objstm	corpus	leak	clean	clean	valid	ok	text#0@/Names /Dests
-doc-named-dest.updated	corpus	leak	clean	clean	valid	ok	text#0@/Names /Dests
-old-revision.plain	corpus	gone	clean	clean	valid	ok	-
-orphan-object.plain	corpus	gone	clean	clean	valid	ok	-
-orphan-object.compressed	corpus	gone	clean	clean	valid	ok	-
-orphan-in-update.plain	corpus	gone	clean	clean	valid	ok	-
-linearized-damaged.plain	corpus	leak	clean	clean	damaged	ok	text#0@read through its fonts;rule:text inside a redaction region
-encrypted.plain	corpus	leak	refuse	refuse	valid	ok	metadata#0;rule:/Metadata is present
-image-two-colours.plain	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-two-colours.compressed	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-two-colours.objstm	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-two-colours.updated	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-soft-mask.plain	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:soft mask inside a redaction region is not blank
-image-soft-mask.compressed	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:soft mask inside a redaction region is not blank
-image-stencil.plain	corpus	leak	clean	refuse	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-stencil.compressed	corpus	leak	clean	refuse	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-inline.plain	corpus	leak	clean	clean	valid	ok	rule:the image inside a redaction region is not blank
-image-inline.compressed	corpus	leak	clean	clean	valid	ok	rule:the image inside a redaction region is not blank
-image-jpeg.plain	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-jpeg.compressed	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-ccitt.plain	corpus	leak	clean	refuse	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
-image-ccitt.compressed	corpus	leak	clean	refuse	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
-image-mirrored.plain	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-mirrored.compressed	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-in-form.plain	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-in-form.compressed	corpus	leak	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-in-pattern.plain	corpus	leak	outside	clean	valid	ok	image-sha256#0;rule:x-ray render;problem:an image is drawn through the tiling pattern
-image-in-pattern.compressed	corpus	leak	outside	clean	valid	ok	image-sha256#0;rule:x-ray render;problem:an image is drawn through the tiling pattern
-image-reused.plain	corpus	leak	clean	clean	valid	ok	rule:the image inside a redaction region is not blank;keep
-image-reused.compressed	corpus	leak	clean	clean	valid	ok	rule:the image inside a redaction region is not blank;keep
-image-jpx.plain	corpus	leak	clean	refuse	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
-image-jpx.compressed	corpus	leak	clean	refuse	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
-image-jbig2.plain	corpus	leak	clean	refuse	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
-image-jbig2.compressed	corpus	leak	clean	refuse	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
-image-jpeg-comment.plain	corpus	leak	clean	clean	valid	ok	text#0@not undone: DCTDecode
-annot-rich-text-tags.plain	corpus	leak	clean	clean	valid	ok	text#0@/RC (markup taken out)
-annot-rich-text-tags.compressed	corpus	leak	clean	clean	valid	ok	text#0@/RC (markup taken out)
-font-differences-unused.plain	corpus	leak	clean	clean	valid	ok	text#0@/Differences
-font-differences-unused.compressed	corpus	leak	clean	clean	valid	ok	text#0@/Differences
-annot-appearance-glyph-codes.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-glyph-codes.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-form-winansi-undrawn.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-form-winansi-undrawn.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-field-widget-without-ft.plain	corpus	leak	clean	clean	valid	ok	field#0@/V;rule:/V is present
-field-widget-without-ft.compressed	corpus	leak	clean	clean	valid	ok	field#0@/V;rule:/V is present
-doc-xfa-reference.plain	corpus	outside	clean	clean	valid	ok	problem:has /XFA;problem:a stream that no structure of the profile explains
-filter-parms-by-reference.plain	corpus	outside	clean	clean	valid	ok	problem:it has /DecodeParms and no filter
-text-compatibility.plain	corpus	leak	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Subject
-text-compatibility.compressed	corpus	leak	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Subject
-doc-launch-attachment.plain	corpus	outside	clean	clean	valid	ok	problem:an action of the type Launch;problem:an annotation of the subtype FileAttachment;problem:has /EF (an attached file);problem:a stream that no structure of the profile explains
-annot-appearance-without-subtype.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-without-subtype.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-simple-font-map.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-simple-font-map.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-identity-map.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-identity-map.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-partial-map.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-partial-map.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-empty-map-entries.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-annot-appearance-empty-map-entries.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-text-tj-reversed.plain	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
-text-tj-reversed.compressed	corpus	leak	clean	clean	valid	ok	text#0@read through its fonts
+# name	class	passthrough	redact	scrub	flatten	input	chain	finding
+own-simple	own	clean	clean	clean	clean	valid	ok	-
+own-mixed-sizes	own	clean	clean	clean	clean	valid	ok	-
+own-turned	own	clean	clean	clean	clean	valid	ok	-
+own-fonts	own	clean	clean	clean	clean	valid	ok	-
+own-rtl	own	clean	clean	clean	clean	valid	ok	-
+own-forms	own	clean	clean	clean	clean	valid	ok	-
+own-annotated	own	clean	clean	clean	clean	valid	ok	-
+own-features	own	outside	clean	clean	clean	valid	ok	problem:an action of the type Launch;problem:an annotation of the subtype FileAttachment;problem:has /EmbeddedFiles;problem:has /EF (an attached file);problem:a stream that no structure of the profile explains
+own-signed	own	clean	clean	clean	clean	valid	ok	-
+text-run.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-run.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-run.objstm	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-run.updated	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-inside-run.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-inside-run.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-kerned.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-kerned.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-reordered.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@in the order of the page;rule:text inside a redaction region
+text-reordered.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@in the order of the page;rule:text inside a redaction region
+text-glyph-codes.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-glyph-codes.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-actualtext.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@a string in a dictionary in its content;rule:text inside a redaction region
+text-actualtext.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@a string in a dictionary in its content;rule:text inside a redaction region
+text-ocr-invisible.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;text#1@read through its fonts;rule:text inside a redaction region
+text-ocr-invisible.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;text#1@read through its fonts;rule:text inside a redaction region
+text-white.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-white.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-clipped.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-clipped.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-turned-90.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-turned-90.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-turned-45.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-turned-45.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-type3.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-type3.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-cjk-horizontal.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-cjk-horizontal.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-cjk-vertical.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-cjk-vertical.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-arabic.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@pdftotext;rule:text inside a redaction region
+text-arabic.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@pdftotext;rule:text inside a redaction region
+text-embedded-font.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-embedded-font.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-hidden-layer.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+text-hidden-layer.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+form-once.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+form-once.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+form-reused.plain	corpus	leak	clean	clean	clean	valid	ok	rule:text inside a redaction region;keep
+form-reused.compressed	corpus	leak	clean	clean	clean	valid	ok	rule:text inside a redaction region;keep
+form-reused.objstm	corpus	leak	clean	clean	clean	valid	ok	rule:text inside a redaction region;keep
+form-reused.updated	corpus	leak	clean	clean	clean	valid	ok	rule:text inside a redaction region;keep
+text-ligature.plain	corpus	leak	clean	clean	clean	valid	ok	text#0;rule:text inside a redaction region;keep
+text-ligature.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0;rule:text inside a redaction region;keep
+form-bbox-clipped.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+form-bbox-clipped.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+type3-shared.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+type3-shared.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+page-rotate.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+page-rotate.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+page-cropbox.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+page-cropbox.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+page-userunit.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+page-userunit.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
+page-giant.plain	corpus	leak	outside	clean	refuse	valid	ok	text#0@read through its fonts;rule:text inside a redaction region;problem:the page is too large to render
+annot-freetext.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
+annot-freetext.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
+annot-freetext.objstm	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
+annot-freetext.updated	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
+annot-note-popup.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;text#0@/RC;rule:text of an annotation over a redaction region
+annot-note-popup.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;text#0@/RC;rule:text of an annotation over a redaction region
+annot-note-popup.objstm	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;text#0@/RC;rule:text of an annotation over a redaction region
+annot-note-popup.updated	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;text#0@/RC;rule:text of an annotation over a redaction region
+annot-link-uri.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/A /URI;rule:a Link annotation has a URI
+annot-link-uri.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/A /URI;rule:a Link annotation has a URI
+annot-link-uri.objstm	corpus	leak	clean	clean	clean	valid	ok	text#0@/A /URI;rule:a Link annotation has a URI
+annot-link-uri.updated	corpus	leak	clean	clean	clean	valid	ok	text#0@/A /URI;rule:a Link annotation has a URI
+annot-other-state.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-other-state.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-other-state.objstm	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-other-state.updated	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+field-text.plain	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;field#1@/DV;rule:Widget annotation has text
+field-text.compressed	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;field#1@/DV;rule:Widget annotation has text
+field-text.objstm	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;field#1@/DV;rule:Widget annotation has text
+field-text.updated	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;field#1@/DV;rule:Widget annotation has text
+field-no-appearance.plain	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;rule:Widget annotation with no appearance stream
+field-no-appearance.compressed	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;rule:Widget annotation with no appearance stream
+field-no-appearance.objstm	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;rule:Widget annotation with no appearance stream
+field-no-appearance.updated	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;rule:Widget annotation with no appearance stream
+field-choice-options.plain	corpus	leak	clean	clean	clean	valid	ok	field#0@/Opt[0]
+field-choice-options.compressed	corpus	leak	clean	clean	clean	valid	ok	field#0@/Opt[0]
+field-choice-options.objstm	corpus	leak	clean	clean	clean	valid	ok	field#0@/Opt[0]
+field-choice-options.updated	corpus	leak	clean	clean	clean	valid	ok	field#0@/Opt[0]
+field-checkbox.plain	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
+field-checkbox.compressed	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
+field-radio.plain	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
+field-radio.compressed	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;field#0@/AS;field#0@/AP /N
+field-pushbutton.plain	corpus	leak	clean	clean	clean	valid	ok	field#0@/MK /CA
+field-pushbutton.compressed	corpus	leak	clean	clean	clean	valid	ok	field#0@/MK /CA
+field-signature.plain	corpus	leak	clean	clean	clean	valid	ok	field#0@/Name
+field-signature.compressed	corpus	leak	clean	clean	clean	valid	ok	field#0@/Name
+field-tooltip.plain	corpus	leak	clean	clean	clean	valid	ok	field#0@/TU
+field-tooltip.compressed	corpus	leak	clean	clean	clean	valid	ok	field#0@/TU
+field-javascript.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/JS
+field-javascript.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/JS
+annot-freetext-no-appearance.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
+annot-freetext-no-appearance.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;rule:text of an annotation over a redaction region
+annot-file-attachment.plain	corpus	leak	clean	clean	clean	valid	ok	attachment#0;attachment#1@/Desc
+annot-file-attachment.compressed	corpus	leak	clean	clean	clean	valid	ok	attachment#0;attachment#1@/Desc
+annot-highlight.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;rule:text inside a redaction region
+annot-highlight.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/Contents;rule:text inside a redaction region
+annot-redact.plain	corpus	leak	clean	refuse	clean	valid	ok	text#0@/OverlayText
+annot-redact.compressed	corpus	leak	clean	refuse	clean	valid	ok	text#0@/OverlayText
+doc-info.plain	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Keywords;rule:/Info is present
+doc-info.compressed	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Keywords;rule:/Info is present
+doc-info.objstm	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Keywords;rule:/Info is present
+doc-info.updated	corpus	leak	clean	clean	clean	valid	ok	no-needles;rule:/Info is present
+doc-info-two-revisions.plain	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/Title;rule:/Info is present
+doc-xmp.plain	corpus	leak	clean	clean	clean	valid	ok	metadata#0@XMP metadata;rule:/Metadata is present
+doc-xmp.compressed	corpus	leak	clean	clean	clean	valid	ok	metadata#0@XMP metadata;rule:/Metadata is present
+doc-xmp.objstm	corpus	leak	clean	clean	clean	valid	ok	metadata#0@XMP metadata;rule:/Metadata is present
+doc-xmp.updated	corpus	leak	clean	clean	clean	valid	ok	metadata#0@XMP metadata;rule:/Metadata is present
+image-xmp.plain	corpus	leak	clean	clean	clean	valid	ok	metadata#0@XMP metadata
+image-xmp.compressed	corpus	leak	clean	clean	clean	valid	ok	metadata#0@XMP metadata
+doc-pieceinfo.plain	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/PieceInfo;rule:/PieceInfo is present
+doc-pieceinfo.compressed	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/PieceInfo;rule:/PieceInfo is present
+doc-pieceinfo.objstm	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/PieceInfo;rule:/PieceInfo is present
+doc-pieceinfo.updated	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/PieceInfo;rule:/PieceInfo is present
+page-thumbnail.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;text#1@read through its fonts;rule:/Thumb is present
+page-thumbnail.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;text#1@read through its fonts;rule:/Thumb is present
+doc-bookmark.plain	corpus	leak	clean	clean	clean	valid	ok	bookmark#0@/Title;rule:/Outlines is present
+doc-bookmark.compressed	corpus	leak	clean	clean	clean	valid	ok	bookmark#0@/Title;rule:/Outlines is present
+doc-bookmark.objstm	corpus	leak	clean	clean	clean	valid	ok	bookmark#0@/Title;rule:/Outlines is present
+doc-bookmark.updated	corpus	leak	clean	clean	clean	valid	ok	bookmark#0@/Title;rule:/Outlines is present
+doc-attachment.plain	corpus	leak	clean	clean	clean	valid	ok	attachment#0;attachment#1@/Desc;rule:/EmbeddedFiles is present
+doc-attachment.compressed	corpus	leak	clean	clean	clean	valid	ok	attachment#0;attachment#1@/Desc;rule:/EmbeddedFiles is present
+doc-attachment.objstm	corpus	leak	clean	clean	clean	valid	ok	attachment#0;attachment#1@/Desc;rule:/EmbeddedFiles is present
+doc-attachment.updated	corpus	leak	clean	clean	clean	valid	ok	attachment#0;attachment#1@/Desc;rule:/EmbeddedFiles is present
+doc-structure.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/ActualText;text#0@/Alt
+doc-structure.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/ActualText;text#0@/Alt
+doc-structure.objstm	corpus	leak	clean	clean	clean	valid	ok	text#0@/ActualText;text#0@/Alt
+doc-structure.updated	corpus	leak	clean	clean	clean	valid	ok	text#0@/ActualText;text#0@/Alt
+doc-named-dest.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/Names /Dests
+doc-named-dest.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/Names /Dests
+doc-named-dest.objstm	corpus	leak	clean	clean	clean	valid	ok	text#0@/Names /Dests
+doc-named-dest.updated	corpus	leak	clean	clean	clean	valid	ok	text#0@/Names /Dests
+old-revision.plain	corpus	gone	clean	clean	clean	valid	ok	-
+orphan-object.plain	corpus	gone	clean	clean	clean	valid	ok	-
+orphan-object.compressed	corpus	gone	clean	clean	clean	valid	ok	-
+orphan-in-update.plain	corpus	gone	clean	clean	clean	valid	ok	-
+linearized-damaged.plain	corpus	leak	clean	clean	clean	damaged	ok	text#0@read through its fonts;rule:text inside a redaction region
+encrypted.plain	corpus	leak	refuse	refuse	refuse	valid	ok	metadata#0;rule:/Metadata is present
+flatten-shared-resources.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;text#1
+image-two-colours.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-two-colours.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-two-colours.objstm	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-two-colours.updated	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-soft-mask.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:soft mask inside a redaction region is not blank
+image-soft-mask.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:soft mask inside a redaction region is not blank
+image-stencil.plain	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-stencil.compressed	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-inline.plain	corpus	leak	clean	clean	clean	valid	ok	rule:the image inside a redaction region is not blank
+image-inline.compressed	corpus	leak	clean	clean	clean	valid	ok	rule:the image inside a redaction region is not blank
+image-jpeg.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-jpeg.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-ccitt.plain	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
+image-ccitt.compressed	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
+image-mirrored.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-mirrored.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-in-form.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-in-form.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-in-pattern.plain	corpus	leak	outside	clean	clean	valid	ok	image-sha256#0;rule:x-ray render;problem:an image is drawn through the tiling pattern
+image-in-pattern.compressed	corpus	leak	outside	clean	clean	valid	ok	image-sha256#0;rule:x-ray render;problem:an image is drawn through the tiling pattern
+image-reused.plain	corpus	leak	clean	clean	clean	valid	ok	rule:the image inside a redaction region is not blank;keep
+image-reused.compressed	corpus	leak	clean	clean	clean	valid	ok	rule:the image inside a redaction region is not blank;keep
+image-jpx.plain	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
+image-jpx.compressed	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
+image-jbig2.plain	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
+image-jbig2.compressed	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
+image-jpeg-comment.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@not undone: DCTDecode
+annot-rich-text-tags.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/RC (markup taken out)
+annot-rich-text-tags.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/RC (markup taken out)
+font-differences-unused.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/Differences
+font-differences-unused.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/Differences
+annot-appearance-glyph-codes.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-glyph-codes.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+form-winansi-undrawn.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+form-winansi-undrawn.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+field-widget-without-ft.plain	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;rule:/V is present
+field-widget-without-ft.compressed	corpus	leak	clean	clean	clean	valid	ok	field#0@/V;rule:/V is present
+doc-xfa-reference.plain	corpus	outside	clean	clean	clean	valid	ok	problem:has /XFA;problem:a stream that no structure of the profile explains
+filter-parms-by-reference.plain	corpus	outside	clean	clean	refuse	valid	ok	problem:it has /DecodeParms and no filter
+text-compatibility.plain	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Subject
+text-compatibility.compressed	corpus	leak	clean	clean	clean	valid	ok	metadata#0@/Title;metadata#1@/Subject
+doc-launch-attachment.plain	corpus	outside	clean	clean	clean	valid	ok	problem:an action of the type Launch;problem:an annotation of the subtype FileAttachment;problem:has /EF (an attached file);problem:a stream that no structure of the profile explains
+annot-appearance-without-subtype.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-without-subtype.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-simple-font-map.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-simple-font-map.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-identity-map.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-identity-map.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-partial-map.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-partial-map.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-empty-map-entries.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+annot-appearance-empty-map-entries.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+text-tj-reversed.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
+text-tj-reversed.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts
