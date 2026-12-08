@@ -277,6 +277,7 @@ fn qdf(ctx: &Ctx, rep: &mut Report) {
             return;
         }
     };
+    let bytes = &without_qdf_comments(bytes);
     for h in ctx.set.search(bytes, &[]) {
         push(rep, Layer::Qdf, &h, "qpdf-normalised copy".into());
     }
@@ -293,6 +294,7 @@ fn qdf(ctx: &Ctx, rep: &mut Report) {
     // annotation text, a field value) are searched too.
     if let Some(copies) = &revisions(ctx, rep).copies {
         for (label, bytes) in copies {
+            let bytes = &without_qdf_comments(bytes);
             for h in ctx.set.search(bytes, &[]) {
                 push(rep, Layer::Qdf, &h, format!("{label}qpdf-normalised"));
             }
@@ -306,6 +308,129 @@ fn qdf(ctx: &Ctx, rep: &mut Report) {
             }
         }
     }
+}
+
+/// A QDF copy with the comment lines qpdf writes itself between objects blanked out (made spaces,
+/// so that offsets stay): `%% Original object ID: n g`, `%% Page n` and `%% Contents for page n`,
+/// each on a line of its own right before the line `n g obj` of an object (other such comments
+/// between them). Their words are qpdf's, not the file's. Nothing inside the data of a stream is
+/// blanked, whatever it looks like: a stream runs from its `stream` line for the `/Length` its
+/// dictionary gives (when it is a number), else to the next `endstream` line.
+pub(crate) fn without_qdf_comments(b: &[u8]) -> Vec<u8> {
+    let mut out = b.to_vec();
+    let lines = line_spans(b);
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    // The text of the object being read, for its `/Length`.
+    let mut object_start: Option<usize> = None;
+    while i < lines.len() {
+        let (s, e) = lines[i];
+        let line = &b[s..e];
+        if line == b"stream" {
+            candidates.clear();
+            let data = if e < b.len() { e + 1 } else { e };
+            let length = object_start.and_then(|o| direct_length(&b[o..s]));
+            // Skip the lines of the data.
+            let end = match length {
+                Some(n) if data + n <= b.len() => data + n,
+                _ => {
+                    let mut k = i + 1;
+                    while k < lines.len() && &b[lines[k].0..lines[k].1] != b"endstream" {
+                        k += 1;
+                    }
+                    lines.get(k).map_or(b.len(), |l| l.0)
+                }
+            };
+            i += 1;
+            while i < lines.len() && lines[i].0 < end {
+                i += 1;
+            }
+            continue;
+        }
+        if is_object_line(line) {
+            for (cs, ce) in candidates.drain(..) {
+                out[cs..ce].fill(b' ');
+            }
+            object_start = Some(s);
+        } else if is_qdf_comment(line) {
+            candidates.push((s, e));
+        } else if !line.iter().all(u8::is_ascii_whitespace) {
+            candidates.clear();
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The `[start, end)` of every line of `b` (without its end of line; `\r\n`, `\n` or `\r`).
+fn line_spans(b: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut s = 0;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\n' || b[i] == b'\r' {
+            out.push((s, i));
+            if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
+                i += 1;
+            }
+            s = i + 1;
+        }
+        i += 1;
+    }
+    if s < b.len() {
+        out.push((s, b.len()));
+    }
+    out
+}
+
+/// `n g obj`.
+fn is_object_line(line: &[u8]) -> bool {
+    let parts: Vec<&[u8]> = line.split(|c| *c == b' ').collect();
+    parts.len() == 3
+        && parts[2] == b"obj"
+        && parts[..2]
+            .iter()
+            .all(|p| !p.is_empty() && p.iter().all(u8::is_ascii_digit))
+}
+
+/// One of the comments qpdf writes before an object of a QDF file.
+fn is_qdf_comment(line: &[u8]) -> bool {
+    let number = |p: &[u8]| !p.is_empty() && p.iter().all(u8::is_ascii_digit);
+    if let Some(rest) = line.strip_prefix(b"%% Original object ID: ") {
+        let parts: Vec<&[u8]> = rest.split(|c| *c == b' ').collect();
+        return parts.len() == 2 && parts.iter().all(|p| number(p));
+    }
+    if let Some(rest) = line.strip_prefix(b"%% Page ") {
+        return number(rest);
+    }
+    if let Some(rest) = line.strip_prefix(b"%% Contents for page ") {
+        return number(rest);
+    }
+    false
+}
+
+/// The `/Length` of a stream dictionary when it is a number (not a reference).
+fn direct_length(dict: &[u8]) -> Option<usize> {
+    let at = (0..dict.len().saturating_sub(7)).rev().find(|&i| {
+        &dict[i..i + 7] == b"/Length" && dict.get(i + 7).is_some_and(u8::is_ascii_whitespace)
+    })?;
+    let rest = &dict[at + 7..];
+    let rest = &rest[rest.iter().position(|c| !c.is_ascii_whitespace())?..];
+    let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let after = &rest[digits..];
+    let after = after
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .map(|k| &after[k..])
+        .unwrap_or(&[]);
+    // `n 0 R` is a reference.
+    if after.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(&rest[..digits]).ok()?.parse().ok()
 }
 
 fn first_line(s: &str) -> &str {
@@ -1173,5 +1298,41 @@ mod tests {
         assert_eq!(pnm_payload(b"P5\n# comment\n1 1 255\nx"), Some(&b"x"[..]));
         assert_eq!(pnm_payload(b"P4\n8 1\n\xff"), Some(&b"\xff"[..]));
         assert_eq!(pnm_payload(b"junk"), None);
+    }
+}
+
+#[cfg(test)]
+mod qdf_comment_tests {
+    use super::without_qdf_comments;
+
+    #[test]
+    fn only_the_comments_qpdf_writes_before_an_object_are_blanked() {
+        let file = b"%PDF-1.7\n%QDF-1.0\n\n%% Original object ID: 1 0\n1 0 obj\n<< /Type /Catalog >>\nendobj\n\n%% Page 1\n%% Original object ID: 4 0\n4 0 obj\n<< /Type /Page >>\nendobj\n\n%% Contents for page 1\n%% Original object ID: 5 0\n5 0 obj\n<< /Length 6 0 R >>\nstream\n%% Page 1\n%% Original object ID: 7 0\n7 0 obj\nendstream\nendobj\n\n6 0 obj\n44\nendobj\n";
+        let out = without_qdf_comments(file);
+        assert_eq!(out.len(), file.len());
+        let text = String::from_utf8(out).unwrap();
+        // Between objects: blanked.
+        assert_eq!(text.matches("%% Original object ID").count(), 1);
+        assert_eq!(text.matches("%% Contents for page").count(), 0);
+        // Inside the data of a stream, the same lines stay, however they look.
+        assert!(text.contains("stream\n%% Page 1\n%% Original object ID: 7 0\n7 0 obj\nendstream"));
+        // A comment that is not exactly qpdf's, or not right before an object, stays.
+        for kept in [
+            "%% Page one\n1 0 obj\n",
+            "%% Original object ID: 1 0 x\n1 0 obj\n",
+            "%% Page 1\nnot an object\n1 0 obj\n",
+            "%% Page 1\n",
+        ] {
+            assert_eq!(
+                without_qdf_comments(kept.as_bytes()),
+                kept.as_bytes(),
+                "{kept:?}"
+            );
+        }
+        // A stream with a /Length that is a number is skipped by its length.
+        let direct = b"3 0 obj\n<< /Length 25 >>\nstream\n%% Page 2\n9 0 obj\nendstream\nendobj\n";
+        assert_eq!(without_qdf_comments(direct), direct.to_vec());
+        let font = b"3 0 obj\n<< /Length1 4 /Length 25 >>\nstream\n%% Page 2\n9 0 obj\nendstream\nendobj\n";
+        assert_eq!(without_qdf_comments(font), font.to_vec());
     }
 }
