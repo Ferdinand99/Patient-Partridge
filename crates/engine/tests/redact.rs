@@ -1238,6 +1238,21 @@ fn the_needles_are_the_runs_of_characters_under_the_marks() {
     texts.sort();
     assert_eq!(texts, vec!["Bravo", "Delta"]);
     assert!(p.applies(), "{p:?}");
+    // Two words marked with only spaces between them are one run: one needle with both.
+    let marks: Vec<Mark> = ["Bravo", "Charlie"]
+        .iter()
+        .map(|w| {
+            let (start, len) = find(e, doc, 0, w);
+            drawn(0, text_box(e, doc, 0, start, len))
+        })
+        .collect();
+    let p = plan(e, doc, spec(marks)).unwrap();
+    let texts: Vec<&str> = p.spec.needles.iter().filter_map(Needle::as_text).collect();
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(
+        texts[0].starts_with("Bravo") && texts[0].ends_with("Charlie"),
+        "{texts:?}"
+    );
 }
 
 #[test]
