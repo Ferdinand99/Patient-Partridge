@@ -128,6 +128,9 @@
         <symbol id="i-picture" viewBox="0 0 24 24">
           <rect x="3.5" y="5" width="17" height="14" rx="1.5" /><circle cx="9" cy="10" r="1.75" /><path d="M4 17.5l5-4.5 3.5 3 3-2.5 4.5 4" />
         </symbol>
+        <symbol id="i-redact" viewBox="0 0 24 24">
+          <path d="M5 6.5h14M5 11.5h4M15 11.5h4M5 16.5h14" /><rect x="9" y="9.5" width="6" height="4" fill="currentColor" />
+        </symbol>
         <symbol id="i-replace" viewBox="0 0 24 24">
           <path d="M5 8.5h11.5M13.5 5.5l3 3-3 3" /><path d="M19 15.5H7.5M10.5 12.5l-3 3 3 3" />
         </symbol>
@@ -192,7 +195,9 @@
           <button class="btn btn-icon btn-plain" id="design-button" type="button" title="Edit form: make fillable fields" aria-label="Edit form" aria-pressed="false" aria-controls="designbar" disabled hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-form"></use></svg>
           </button>
-          <button class="btn btn-plain" id="redact-button" type="button" title="Redact: mark regions, and remove everything they touch from the file" aria-label="Redact" aria-pressed="false" aria-controls="redactbar" disabled hidden>Redact</button>
+          <button class="btn btn-icon btn-plain" id="redact-button" type="button" title="Redact: mark regions, and remove everything they touch from the file" aria-label="Redact" aria-pressed="false" aria-controls="redactbar" disabled hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-redact"></use></svg>
+          </button>
           <button class="btn btn-icon btn-plain" id="pictures-button" type="button" title="Edit pictures: move, resize, replace and delete" aria-label="Edit pictures" aria-pressed="false" aria-controls="picturebar" disabled hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-picture"></use></svg>
           </button>

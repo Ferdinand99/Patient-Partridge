@@ -696,3 +696,19 @@ fn marks_that_are_not_boxes_or_on_no_page_are_refused() {
     assert_eq!(apply(e, doc, 12345), Err(ErrorCode::RedactStale));
     let _ = ask(e, RequestBody::Close { doc });
 }
+
+#[test]
+fn the_references_that_name_no_object_are_found() {
+    let raw = pdf(
+        &[(&text_page(), " /Thumb 32 0 R")],
+        [400, 400],
+        "",
+        &[(31, v("<< /A 40 0 R /B 31 0 R >>"))],
+    );
+    let found = partridge_engine::scrub::facts::dangling(&raw).unwrap();
+    // Object 31 is not reached from the catalog, so its reference to 40 is not read; 32 is named by
+    // the page and does not exist.
+    assert!(found.contains(&32), "{found:?}");
+    assert!(!found.contains(&31));
+    assert!(!found.contains(&4));
+}
