@@ -736,6 +736,7 @@ impl Engine {
                 ))
             }
             RequestBody::Redact(partridge_protocol::RedactRequest::Scrub { doc, set }) => {
+                pages::content_writable(self.document(doc)?, ErrorCode::ScrubUnreadable)?;
                 self.scrub(pdfium, doc, set, progress)
             }
             RequestBody::Redact(partridge_protocol::RedactRequest::Flatten { doc, spec }) => {

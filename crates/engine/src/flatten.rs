@@ -538,6 +538,7 @@ pub(crate) fn run(
         ));
     }
     let document = engine.document(doc)?;
+    crate::pages::content_writable(document, ErrorCode::FlattenFailed)?;
     let count = document.pages().len() as u32;
     let indices: Vec<u32> = if spec.into_new {
         (0..count).collect()

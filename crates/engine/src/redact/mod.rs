@@ -222,6 +222,7 @@ pub fn dry_run(
                 "the page tree does not hold the pages PDFium counts",
             ));
         }
+        pages::content_writable(&copy, ErrorCode::RedactRefused)?;
         match objects_on(
             &copy,
             &by_page,
@@ -813,6 +814,7 @@ pub(crate) fn plan(
                 .to_string(),
         ));
     }
+    pages::content_writable(document, ErrorCode::RedactRefused)?;
     engine.check_source(progress)?;
     let password = engine.passwords.get(&doc).map(|s| s.0.as_str());
     let bytes = save::serialise_clean(pdfium, document, password, progress)?;
