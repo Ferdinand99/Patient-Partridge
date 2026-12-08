@@ -22,10 +22,10 @@
       const refusals = [];
       const flattened = [];
       const refused = (m) => m.rect[0] > 306;
-      // A mark low on a page stands for a document with redaction marks of another program: the
-      // plan is refused on that page until the window says to apply or remove them.
+      // A mark at the left edge of a page stands for a document with redaction marks of another
+      // program: the plan is refused on that page until the window says to apply or remove them.
       for (const m of args.marks) {
-        if (m.rect[1] > 600 && args.foreign === "keep" && !refusals.some((r) => r.page === m.page + 1)) {
+        if (m.rect[2] < 100 && args.foreign === "keep" && !refusals.some((r) => r.page === m.page + 1)) {
           refusals.push({ page: m.page + 1, why: "foreign_redact" });
         }
       }

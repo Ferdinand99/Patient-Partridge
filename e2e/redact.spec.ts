@@ -114,7 +114,7 @@ test("the same text elsewhere is offered as marks in one click", async ({ page }
 
 test("redaction marks of another program are applied or removed only when chosen", async ({ page }) => {
   await openRedaction(page);
-  await drag(page, 0, [0.2, 0.8], [0.5, 0.9]);
+  await drag(page, 0, [0.02, 0.3], [0.12, 0.4]);
   await page.locator("#redact-preview").click();
   await expect(page.locator("#redact-apply")).toBeDisabled();
   await expect(page.locator("#redact-flatten")).toBeHidden();
