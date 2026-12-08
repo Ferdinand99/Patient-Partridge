@@ -1681,11 +1681,12 @@ impl Scrubber<'_> {
         Some(super::usage::prune(v, used, &|x| g.resolve(x).clone()))
     }
 
-    /// With pages made flat: whether the form has no field left (its fields were all shown on flat
-    /// pages, or it never had any: PDFium adds a form of fonts alone when it draws a comment
-    /// without an appearance). Such a form goes: a reader complains of a form without fields.
+    /// With pages made flat, or for a redaction: whether the form has no field left (its fields
+    /// were all shown on flat pages or taken out with the regions, or it never had any: PDFium adds
+    /// a form of fonts alone when it draws a comment without an appearance). Such a form goes: a
+    /// reader complains of a form without fields.
     fn form_left_empty(&self, form: &Obj) -> bool {
-        if self.flats.is_empty() {
+        if !self.cuts() {
             return false;
         }
         match self.g.get(self.g.resolve(form), "Fields") {

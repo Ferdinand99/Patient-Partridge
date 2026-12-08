@@ -33,6 +33,8 @@
 #                         modes passthrough and redact)
 #   scrub-problem:<text>  the same for an `outside` expectation of the modes scrub and flatten
 #   keep                  the case has texts or images that must stay (<name>.keep.tsv)
+#   keep-whole            with keep: the texts that must stay share the run of the secret; the mode
+#                         redact takes whole objects, so they go with it and are not looked for there
 #   -                     nothing (cases that are not expected to leak)
 #   Every needle of the spec must be named, unless the case says no-needles.
 # name	class	passthrough	redact	scrub	flatten	input	chain	finding
@@ -87,8 +89,8 @@ form-reused.plain	corpus	leak	clean	clean	clean	valid	ok	rule:text inside a reda
 form-reused.compressed	corpus	leak	clean	clean	clean	valid	ok	rule:text inside a redaction region;keep
 form-reused.objstm	corpus	leak	clean	clean	clean	valid	ok	rule:text inside a redaction region;keep
 form-reused.updated	corpus	leak	clean	clean	clean	valid	ok	rule:text inside a redaction region;keep
-text-ligature.plain	corpus	leak	clean	clean	clean	valid	ok	text#0;rule:text inside a redaction region;keep
-text-ligature.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0;rule:text inside a redaction region;keep
+text-ligature.plain	corpus	leak	clean	clean	clean	valid	ok	text#0;rule:text inside a redaction region;keep;keep-whole
+text-ligature.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0;rule:text inside a redaction region;keep;keep-whole
 form-bbox-clipped.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
 form-bbox-clipped.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
 type3-shared.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@read through its fonts;rule:text inside a redaction region
@@ -206,8 +208,8 @@ image-mirrored.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:
 image-mirrored.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
 image-in-form.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
 image-in-form.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
-image-in-pattern.plain	corpus	leak	outside	clean	clean	valid	ok	image-sha256#0;rule:x-ray render;problem:an image is drawn through the tiling pattern
-image-in-pattern.compressed	corpus	leak	outside	clean	clean	valid	ok	image-sha256#0;rule:x-ray render;problem:an image is drawn through the tiling pattern
+image-in-pattern.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:x-ray render;problem:an image is drawn through the tiling pattern
+image-in-pattern.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:x-ray render;problem:an image is drawn through the tiling pattern
 image-reused.plain	corpus	leak	clean	clean	clean	valid	ok	rule:the image inside a redaction region is not blank;keep
 image-reused.compressed	corpus	leak	clean	clean	clean	valid	ok	rule:the image inside a redaction region is not blank;keep
 image-jpx.plain	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
