@@ -14,7 +14,9 @@
 //! the objects that draw it and without them (in memory), and the copy is seen only where the two
 //! drawings differ. Ink of anything else in the box (a rule, a bar, the text of another object)
 //! is the same in both drawings, so a copy that is white on white, transparent, clipped away, in a
-//! layer that is off, under something opaque or off the page does not count.
+//! layer that is off, under something opaque or off the page does not count. Nor does a copy that
+//! barely stands out from what lies behind it: a pixel counts only when the copy changes its
+//! luminance by at least 15 % of the range (a grey of 0.96 on white, 4 %, is not seen).
 
 use std::collections::BTreeSet;
 use std::os::raw::{c_double, c_int};
@@ -24,7 +26,6 @@ use partridge_protocol::{
 };
 use pdfium_render::prelude::*;
 
-use crate::edit::guard::TOLERANCE;
 use crate::edit::image::RawPage;
 use crate::edit::tiles;
 use crate::selfcheck::bytes::fold;
@@ -37,6 +38,9 @@ const INVISIBLE_MODES: [c_int; 2] = [3, 7];
 const SEEN_SCALE: f32 = 4.0;
 /// The most pixels of one such drawing; a bigger copy is drawn at a smaller scale.
 const SEEN_PIXELS: i64 = 16_000_000;
+/// How much lighter or darker a copy must draw than what lies behind it to be seen: a sixth and a
+/// bit (15 %) of the range of luminance. A copy in a grey of 0.96 on white (4 %) is not.
+const SEEN_CONTRAST: u32 = 15;
 /// The most copies of the needles looked at on one page (each costs two drawings); past it, a
 /// copy does not count as seen (the needle stays: fail closed).
 const MAX_COPIES: usize = 1_000;
@@ -189,7 +193,8 @@ pub(crate) fn shown(document: &PdfDocument<'_>, needles: &[Needle]) -> Shown {
 
 /// Whether the objects `objects` of the page are seen in the boxes `boxes` (user space): the page
 /// drawn without them (set aside in memory, then set back) differs from the page drawn with them
-/// inside every box (`every`), or inside any of them. A drawing that cannot be made sees nothing.
+/// inside every box (`every`), or inside any of them, by a pixel whose luminance changes by at
+/// least [`SEEN_CONTRAST`] percent ([`contrasts`]). A drawing that cannot be made sees nothing.
 fn seen(raw: &RawPage<'_>, objects: &[FPDF_PAGEOBJECT], boxes: &[[f32; 4]], every: bool) -> bool {
     let (b, page) = (raw.b, raw.page);
     if boxes.is_empty() {
@@ -260,8 +265,7 @@ fn seen(raw: &RawPage<'_>, objects: &[FPDF_PAGEOBJECT], boxes: &[[f32; 4]], ever
         for y in d[1].max(area[1])..d[3].min(area[3]) {
             for x in d[0].max(area[0])..d[2].min(area[2]) {
                 let at = ((y - area[1]) * width + (x - area[0])) as usize;
-                let (p, q) = (with[at], without[at]);
-                if (0..3).any(|i| p[i].abs_diff(q[i]) > TOLERANCE) {
+                if contrasts(with[at], without[at]) {
                     return true;
                 }
             }
@@ -273,6 +277,18 @@ fn seen(raw: &RawPage<'_>, objects: &[FPDF_PAGEOBJECT], boxes: &[[f32; 4]], ever
     } else {
         boxes.iter().any(differs)
     }
+}
+
+/// The luminance of a pixel (Rec. 709 weights on its values), times 10,000.
+fn luminance(p: [u8; 3]) -> u32 {
+    2126 * u32::from(p[0]) + 7152 * u32::from(p[1]) + 722 * u32::from(p[2])
+}
+
+/// Whether the pixel `with` (the copy drawn) differs in luminance from `without` (what lies behind
+/// it) by at least [`SEEN_CONTRAST`] percent of the range.
+fn contrasts(with: [u8; 3], without: [u8; 3]) -> bool {
+    let (a, b) = (luminance(with), luminance(without));
+    a.abs_diff(b) * 100 >= SEEN_CONTRAST * 255 * 10_000
 }
 
 /// The characters of a page, read through PDFium's text page.
@@ -409,6 +425,30 @@ mod tests {
         assert_eq!(whole_hits("OLA  nordmann.", "Ola Nordmann"), vec![(0, 12)]);
         assert_eq!(whole_hits("x Ola Nordmann", "Ola Nordmann").len(), 1);
         assert!(whole_hits("Ola Nordmannsen", "Ola Nordmann").is_empty());
+    }
+
+    #[test]
+    fn a_copy_is_seen_only_with_enough_contrast() {
+        let white = [255, 255, 255];
+        // Black, mid grey, and a grey of 0.85 (15 %) on white are seen; 0.86, 0.96 and 0.98 not.
+        assert!(contrasts([0, 0, 0], white));
+        assert!(contrasts([128, 128, 128], white));
+        assert!(contrasts([216, 216, 216], white));
+        assert!(!contrasts([217, 217, 217], white));
+        assert!(!contrasts([245, 245, 245], white));
+        assert!(!contrasts([250, 250, 250], white));
+        // Either way round: light text on a dark bar.
+        assert!(contrasts(white, [0, 0, 0]));
+        assert!(contrasts([39, 39, 39], [0, 0, 0]));
+        assert!(!contrasts([38, 38, 38], [0, 0, 0]));
+        // A colour of the same luminance as what lies behind it is not seen.
+        assert!(!contrasts([255, 0, 0], [54, 54, 54]));
+        assert!(contrasts([255, 0, 0], white));
+        // The weights of the channels.
+        assert_eq!(luminance([1, 0, 0]), 2126);
+        assert_eq!(luminance([0, 1, 0]), 7152);
+        assert_eq!(luminance([0, 0, 1]), 722);
+        assert_eq!(luminance(white), 2_550_000);
     }
 
     #[test]
