@@ -147,7 +147,7 @@ describe("plans in words", () => {
     );
     expect(foreignHelps(plan())).toBe(false);
     // The new refusals of the engine have words, and making the page flat answers them.
-    for (const why of ["ink_under_mark", "too_many_glyphs", "scattered_text"]) {
+    for (const why of ["ink_under_mark", "too_many_glyphs", "scattered_text", "type3_unmeasured"]) {
       const q = plan({ applies: false, refusals: [{ page: 2, why }] });
       expect(planLines(q).some((l) => l.startsWith("Page 2 cannot be redacted object by object: ") && !l.endsWith(`${why}.`))).toBe(true);
       expect(flattenHelps(q)).toBe(true);

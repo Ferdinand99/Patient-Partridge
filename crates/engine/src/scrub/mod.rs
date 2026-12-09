@@ -32,6 +32,7 @@ pub mod facts;
 mod gate;
 mod keys;
 mod read;
+pub(crate) mod type3;
 mod usage;
 mod write;
 

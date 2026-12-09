@@ -975,10 +975,14 @@ pub enum Refusal {
     /// line read in order (drawn over each other, or out of order on the page): another reader may
     /// read the text that stays there in another order, and the check cannot vouch for it.
     ScatteredText = 11,
+    /// The page can draw with a Type 3 font whose glyphs paint outside the boxes they declare, or
+    /// cannot be measured: the bounds of its objects cannot be trusted to hold what they draw, so a
+    /// box over ink could only cover it.
+    Type3Unmeasured = 12,
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 11] = [
+    pub const ALL: [Refusal; 12] = [
         Refusal::Unreadable,
         Refusal::TooManyAnnotations,
         Refusal::HiddenLayer,
@@ -990,6 +994,7 @@ impl Refusal {
         Refusal::TooManyGlyphs,
         Refusal::ForeignRedact,
         Refusal::ScatteredText,
+        Refusal::Type3Unmeasured,
     ];
 
     pub fn from_u8(v: u8) -> Result<Refusal, ProtocolError> {
@@ -1012,6 +1017,7 @@ impl Refusal {
             Refusal::TooManyGlyphs => "too_many_glyphs",
             Refusal::ForeignRedact => "foreign_redact",
             Refusal::ScatteredText => "scattered_text",
+            Refusal::Type3Unmeasured => "type3_unmeasured",
         }
     }
 }

@@ -180,9 +180,27 @@ pub fn check(
 ) -> Verdict {
     let mut report = Report::default();
     if let Some((needles, facts)) = scan_into(file, spec, &mut report, true) {
+        type3_regions(file, spec, &mut report);
         objects::check(pdfium, file, &needles, spec, &facts, &mut report, progress);
     }
     report.verdict()
+}
+
+/// A region on a page that can draw with a Type 3 font whose glyphs paint outside the boxes they
+/// declare, or cannot be measured (the rule a redaction refuses such a page by, see
+/// `crate::scrub::type3`): the bounds of what the page draws cannot be trusted there, so the region
+/// is "could not check" whatever the drawings show.
+fn type3_regions(file: &[u8], spec: &CheckSpec, report: &mut Report) {
+    let mut pages: Vec<u32> = spec.regions.iter().map(|r| r.page).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    if pages.is_empty() {
+        return;
+    }
+    match crate::scrub::facts::untrusted_type3(file, &pages) {
+        Ok(untrusted) if untrusted.is_empty() => {}
+        _ => report.stop(Unchecked::Region),
+    }
 }
 
 #[cfg(test)]

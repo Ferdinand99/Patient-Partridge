@@ -33,6 +33,7 @@
 pub mod guard;
 pub mod image;
 pub mod jpeg;
+pub(crate) mod tiles;
 
 use std::collections::HashMap;
 

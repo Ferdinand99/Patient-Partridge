@@ -72,6 +72,9 @@ pub struct Facts {
     /// Pages (from 0) whose resources hold a tiling pattern that draws an image (or one whose
     /// content cannot be read).
     pub pattern_pages: Vec<u32>,
+    /// Marked pages (from 0) that can draw with a Type 3 font whose glyphs paint outside the boxes
+    /// they declare, or cannot be measured (see [`super::type3`]): their bounds cannot be trusted.
+    pub type3_pages: Vec<u32>,
     /// For each page asked about: how many annotations it lists, and those it lists by reference
     /// (an annotation written in place in the list cannot be named, and refuses the page).
     pub annots: HashMap<u32, (usize, Vec<AnnotFacts>)>,
@@ -119,6 +122,7 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
         let (data, rest) = super::write::decoded(&src, &g, n).ok()?;
         rest.is_empty().then_some(data)
     };
+    out.type3_pages = super::type3::untrusted_pages(&g, marked, &decode);
     for &p in marked {
         let Some(&n) = pages.get(p as usize) else {
             continue;
@@ -172,6 +176,18 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
         }
     }
     Ok(out)
+}
+
+/// The marked pages (from 0, of `pages`) of the document in `bytes` that can draw with a Type 3
+/// font whose glyphs cannot be trusted (see [`super::type3`]): for the self-check.
+pub fn untrusted_type3(bytes: &[u8], pages: &[u32]) -> Result<Vec<u32>, ScrubError> {
+    let src = read::read(bytes)?;
+    let g = Graph::load(&src)?;
+    let decode = |n: u32| -> Option<Vec<u8>> {
+        let (data, rest) = super::write::decoded(&src, &g, n).ok()?;
+        rest.is_empty().then_some(data)
+    };
+    Ok(super::type3::untrusted_pages(&g, pages, &decode))
 }
 
 /// The most nodes of a structure tree that are read; a tree with more is taken as one that holds

@@ -128,6 +128,7 @@ export const REFUSAL_WORDS: Record<string, string> = {
   too_many_glyphs: "it has more characters than a check can place",
   foreign_redact: "another program marked text on it for redaction and never applied the marks",
   scattered_text: "the marked text is made of pieces drawn over each other or out of order, which other readers may join differently",
+  type3_unmeasured: "it draws with a font whose letters reach outside the boxes they claim, so what lies under a mark cannot be told",
 };
 
 const KIND_WORDS: Record<string, [string, string]> = {

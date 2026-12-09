@@ -52,8 +52,8 @@ use partridge_protocol::{
 use pdfium_render::prelude::*;
 
 use crate::changecheck::{self, Expect, Item, Pages, Scope};
-use crate::edit::guard;
 use crate::edit::image::RawPage;
+use crate::edit::{guard, tiles};
 use crate::scrub::facts::{self, Facts};
 use crate::scrub::{self, FlatPage, Redaction, ScrubError};
 use crate::{flatten, pages, save, selfcheck, Engine, Failure};
@@ -200,6 +200,8 @@ pub fn dry_run(
             Some(Refusal::HiddenLayer)
         } else if f.pattern_pages.contains(&p) {
             Some(Refusal::PatternImage)
+        } else if f.type3_pages.contains(&p) {
+            Some(Refusal::Type3Unmeasured)
         } else if *count > MAX_REDACT_ANNOTS {
             Some(Refusal::TooManyAnnotations)
         } else if annots.iter().any(|a| a.number == 0 || a.rect.is_none()) {
@@ -724,6 +726,11 @@ static SPOIL_FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Test builds only: the check of the pages a plan makes flat (`flatten::check_flat`) is to find
 /// the next one spoiled.
 #[cfg(debug_assertions)]
+/// Test builds only: on this thread, every Type 3 glyph is trusted (the rule that refuses pages
+/// drawing with glyphs that paint outside their boxes is off), so that a test reaches the x-ray.
+#[cfg(debug_assertions)]
+pub use crate::scrub::type3::trust_type3_for_tests;
+
 #[doc(hidden)]
 pub fn spoil_next_flat_for_tests() {
     SPOIL_FLAT.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -732,23 +739,30 @@ pub fn spoil_next_flat_for_tests() {
 /// How far inside a region the x-ray looks (the verifier leaves out half a point too).
 pub(crate) const XRAY_EDGE: f32 = 0.5;
 
-/// Whether the page `p` of `copy`, drawn without its annotations, shows only white inside each
-/// region less [`XRAY_EDGE`] (see [`objects_on`]). A page that cannot be drawn shows something.
+/// Whether the page `p` of `copy`, drawn without its annotations and with every object it still
+/// has made to draw opaque black ink ([`tiles::neutralise`]: white, transparent, blended or
+/// invisible ink counts), shows only white inside each region less [`XRAY_EDGE`] and one pixel, at
+/// full resolution ([`tiles::unlike`]; see [`objects_on`]). The page is loaded afresh and changed
+/// in memory only: it is never written from that handle, and the next load reads the page as it
+/// was. A page that cannot be drawn, or a region too big to draw, shows something.
 fn nothing_drawn_inside(
     copy: &PdfDocument<'_>,
     p: u32,
     regions: &[[f32; 4]],
 ) -> Result<bool, Failure> {
-    let frame = RawPage::load(copy, p)?.frame;
-    let Ok(bare) = guard::bare(copy, p) else {
+    let raw = RawPage::load(copy, p)?;
+    if !tiles::neutralise(raw.b, raw.page) {
         return Ok(false);
-    };
-    Ok(regions.iter().all(|r| {
-        let inner = marks::grown(*r, -XRAY_EDGE);
-        inner[0] >= inner[2]
-            || inner[1] >= inner[3]
-            || guard::inked_inside(&bare, frame.drawn_rect(inner)) == 0
-    }))
+    }
+    let boxes: Vec<([f32; 4], [u8; 3])> = regions
+        .iter()
+        .map(|r| marks::grown(*r, -XRAY_EDGE))
+        .filter(|inner| inner[0] < inner[2] && inner[1] < inner[3])
+        .map(|inner| (inner, [255; 3]))
+        .collect();
+    Ok(tiles::unlike(raw.b, raw.page, &boxes, 1, guard::TOLERANCE)
+        .into_iter()
+        .all(|n| n == Some(0)))
 }
 
 /// The images of the pages to make flat, with the regions burned in.
