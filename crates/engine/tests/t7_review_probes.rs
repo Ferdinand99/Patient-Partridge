@@ -300,7 +300,16 @@ fn p01_type3_glyph_drawn_outside_its_declared_box_is_covered_not_removed() {
     match run(&raw, spec(vec![user(0, region)])) {
         Run::Refused(why) => {
             println!("PROBE p01: refused ({why}) - secure");
-            assert!(why.contains("InkUnderMark"), "{why}");
+            // The glyph paints outside the box it declares: the page's bounds cannot be trusted.
+            assert!(why.contains("Type3Unmeasured"), "{why}");
+            // Behind that rule, the x-ray finds the ink.
+            partridge_engine::redact::trust_type3_for_tests(true);
+            let behind = run(&raw, spec(vec![user(0, region)]));
+            partridge_engine::redact::trust_type3_for_tests(false);
+            match behind {
+                Run::Refused(why) => assert!(why.contains("InkUnderMark"), "{why}"),
+                Run::Saved(..) => panic!("PROBE p01: the x-ray let the glyph through"),
+            }
         }
         Run::Saved(p, out) => {
             keep("p01-type3-liar", &out, &p.spec, &[]);

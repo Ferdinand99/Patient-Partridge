@@ -1617,15 +1617,27 @@ fn a_glyph_that_draws_outside_the_box_it_declares_is_refused_and_can_be_made_fla
     let e = &mut guard.0;
     let d = open(e, &raw, None).unwrap();
     let marks = vec![user(0, [130.0, 130.0, 200.0, 200.0])];
+    // The glyph paints outside the box it declares: the bounds of the page cannot be trusted.
     let refused = plan(e, d, spec(marks.clone())).unwrap();
     assert_eq!(
         refused.refusals,
         vec![partridge_protocol::PageRefusal {
             page: 0,
-            why: Refusal::InkUnderMark
+            why: Refusal::Type3Unmeasured
         }]
     );
     assert!(!refused.applies());
+    // Behind that rule, the x-ray sees the ink under the mark.
+    partridge_engine::redact::trust_type3_for_tests(true);
+    let behind = plan(e, d, spec(marks.clone()));
+    partridge_engine::redact::trust_type3_for_tests(false);
+    assert_eq!(
+        behind.unwrap().refusals,
+        vec![partridge_protocol::PageRefusal {
+            page: 0,
+            why: Refusal::InkUnderMark
+        }]
+    );
     let flat = plan(
         e,
         d,
@@ -1672,9 +1684,16 @@ fn a_glyph_whose_declared_box_is_under_the_mark_and_whose_ink_is_elsewhere_is_re
     let mut guard = engine();
     let e = &mut guard.0;
     let d = open(e, &raw, None).unwrap();
-    let p = plan(e, d, spec(vec![user(0, [35.0, 35.0, 55.0, 55.0])])).unwrap();
+    let marks = || spec(vec![user(0, [35.0, 35.0, 55.0, 55.0])]);
+    let p = plan(e, d, marks()).unwrap();
+    assert_eq!(p.refusals[0].why, Refusal::Type3Unmeasured);
+    // Behind the rule for such glyphs, the look outside the regions sees it.
+    partridge_engine::redact::trust_type3_for_tests(true);
+    let p = plan(e, d, marks());
+    partridge_engine::redact::trust_type3_for_tests(false);
     assert_eq!(
-        p.refusals
+        p.unwrap()
+            .refusals
             .iter()
             .map(|r| (r.page, r.why))
             .collect::<Vec<_>>(),
@@ -2621,4 +2640,431 @@ fn a_page_that_says_it_is_something_else_refuses_the_plan() {
         Some(ErrorCode::RedactRefused)
     );
     let _ = ask(e, RequestBody::Close { doc: d });
+}
+
+/// The page of the lying glyph (see [`type3`]) with `content`, its resources with the graphics
+/// states `/G0` (transparent), `/G1` (blend mode Lighten) and `/G2` (overprint of zero ink).
+fn type3_painted(content: &str) -> Vec<u8> {
+    let mut extra = type3("100 0 0 0 100 100 d1", "1000 1000 500 500");
+    extra.extend([
+        (22, v("<< /Type /ExtGState /ca 0 /CA 0 >>")),
+        (23, v("<< /Type /ExtGState /BM /Lighten >>")),
+        (24, v("<< /Type /ExtGState /OP true /op true /OPM 1 >>")),
+    ]);
+    doc(
+        &[(
+            content,
+            " /Resources << /Font << /F1 3 0 R /T3 20 0 R >> /ExtGState << /G0 22 0 R /G1 23 0 R /G2 24 0 R >> >>",
+        )],
+        "",
+        &extra,
+        "",
+    )
+}
+
+/// The lying glyph painted in ways a reader does not see: (name, content, whether the x-ray, with
+/// every object made to draw opaque black ink, can see it).
+fn unseen_paints() -> Vec<(&'static str, String, bool)> {
+    let kept = format!("BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET");
+    vec![
+        (
+            "white on a banner the mark takes",
+            format!("0 g 130 130 70 70 re f 1 g BT /T3 10 Tf 40 40 Td (a) Tj ET 0 g {kept}"),
+            true,
+        ),
+        (
+            "white",
+            format!("1 g BT /T3 10 Tf 40 40 Td (a) Tj ET 0 g {kept}"),
+            true,
+        ),
+        (
+            "transparent",
+            format!("q /G0 gs BT /T3 10 Tf 40 40 Td (a) Tj ET Q {kept}"),
+            true,
+        ),
+        (
+            "blended away",
+            format!("q /G1 gs 0 g BT /T3 10 Tf 40 40 Td (a) Tj ET Q {kept}"),
+            true,
+        ),
+        (
+            "overprinted with no ink",
+            format!("q /G2 gs 0 0 0 0 k BT /T3 10 Tf 40 40 Td (a) Tj ET Q {kept}"),
+            true,
+        ),
+        (
+            "invisible",
+            format!("BT 3 Tr /T3 10 Tf 40 40 Td (a) Tj ET {kept}"),
+            true,
+        ),
+        (
+            "clip only",
+            format!("q BT 7 Tr /T3 10 Tf 40 40 Td (a) Tj ET Q {kept}"),
+            true,
+        ),
+        // A clip cannot be taken off through PDFium: only the rule for such glyphs sees this one.
+        (
+            "clipped away",
+            format!("q 0 0 20 20 re W n BT /T3 10 Tf 40 40 Td (a) Tj ET Q {kept}"),
+            false,
+        ),
+    ]
+}
+
+#[test]
+fn a_glyph_that_paints_outside_its_box_is_refused_however_it_is_painted() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let marks = || spec(vec![user(0, [130.0, 130.0, 200.0, 200.0])]);
+    for (name, content, seen) in unseen_paints() {
+        let raw = type3_painted(&content);
+        let d = open(e, &raw, None).unwrap();
+        // The rule for such glyphs refuses the page, and making it flat takes the glyph.
+        let p = plan(e, d, marks()).unwrap();
+        assert_eq!(
+            p.refusals
+                .iter()
+                .map(|r| (r.page, r.why))
+                .collect::<Vec<_>>(),
+            vec![(0, Refusal::Type3Unmeasured)],
+            "{name}"
+        );
+        let flat = plan(
+            e,
+            d,
+            PlanSpec {
+                flatten_refused: true,
+                ..marks()
+            },
+        )
+        .unwrap();
+        assert!(flat.applies(), "{name}: {flat:?}");
+        assert_eq!(flat.flattened, vec![0], "{name}");
+        // Behind the rule, the x-ray counts the ink however it is painted (a clip aside).
+        partridge_engine::redact::trust_type3_for_tests(true);
+        let behind = plan(e, d, marks());
+        partridge_engine::redact::trust_type3_for_tests(false);
+        let behind = behind.unwrap();
+        if seen {
+            // The x-ray, or (for the banner the mark takes, whose removal shows the white glyph
+            // on the page) the look of the page around what went.
+            let why: Vec<Refusal> = behind.refusals.iter().map(|r| r.why).collect();
+            assert!(
+                why == [Refusal::InkUnderMark] || why == [Refusal::Collateral],
+                "{name}: {why:?}"
+            );
+            assert!(!behind.applies(), "{name}");
+        } else {
+            assert!(behind.refusals.is_empty(), "{name}: {behind:?}");
+        }
+        let _ = ask(e, RequestBody::Close { doc: d });
+    }
+}
+
+#[test]
+fn the_check_never_calls_a_region_clean_over_a_glyph_that_paints_outside_its_box() {
+    let region = [130.0, 130.0, 200.0, 200.0];
+    let spec = CheckSpec {
+        regions: vec![partridge_protocol::CheckRegion {
+            page: 0,
+            rect: region,
+            fill: [0, 0, 0],
+        }],
+        ..CheckSpec::default()
+    };
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for (name, content, seen) in unseen_paints() {
+        // The box over the region, as a redaction draws it, and the glyph under it.
+        let raw = type3_painted(&format!("{content} 0 g 130 130 70 70 re f"));
+        let d = open(e, &raw, None).unwrap();
+        let written = save_all(e, d);
+        let _ = ask(e, RequestBody::Close { doc: d });
+        let verdict = check(e, &written, &spec);
+        assert_ne!(verdict, Verdict::Clean, "{name}");
+        // The x-ray alone (the rule for such glyphs off) counts the ink however it is painted.
+        partridge_engine::redact::trust_type3_for_tests(true);
+        let xray = check(e, &written, &spec);
+        partridge_engine::redact::trust_type3_for_tests(false);
+        let drawn = matches!(&xray, Verdict::Found(f) if f
+            .iter()
+            .any(|f| f.place == partridge_protocol::Place::RegionDrawing));
+        assert_eq!(drawn, seen, "{name}: {xray:?}");
+    }
+    // An honest glyph of the same font beside the box: clean.
+    let honest = doc(
+        &[(
+            "BT /T3 10 Tf 40 40 Td (a) Tj ET 0 g 130 130 70 70 re f",
+            T3_RESOURCES,
+        )],
+        "",
+        &type3("100 0 0 0 100 100 d1", "0 0 100 100"),
+        "",
+    );
+    let d = open(e, &honest, None).unwrap();
+    let written = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    assert_eq!(check(e, &written, &spec), Verdict::Clean);
+}
+
+#[test]
+fn a_region_of_a_giant_page_is_drawn_at_full_resolution() {
+    // A page of 5,000 points a side (more than one drawing of the whole page holds at two pixels a
+    // point), the box of a redaction over the region, and a white sliver of three hundredths of a
+    // point at its widest across it (allowed by what it is, a rule): drawn at full resolution, the
+    // sliver shows; in one drawing of the whole page it would be too faint.
+    let region = [1300.0, 1300.0, 2000.0, 2000.0];
+    let spec = CheckSpec {
+        regions: vec![partridge_protocol::CheckRegion {
+            page: 0,
+            rect: region,
+            fill: [0, 0, 0],
+        }],
+        ..CheckSpec::default()
+    };
+    let giant = |content: &str| -> Vec<u8> {
+        file(
+            &[
+                (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+                (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+                (
+                    3,
+                    v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 5000 5000] /Contents 4 0 R >>"),
+                ),
+                (4, s("", content.as_bytes())),
+            ],
+            "",
+            false,
+            &[],
+        )
+    };
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let box_ = "0 g 1300 1300 700 700 re f";
+    for (content, clean) in [
+        (box_.to_string(), true),
+        (
+            format!("{box_} 1 g 1600 1300 m 1600.03 1300 l 1600 2000 l h f"),
+            false,
+        ),
+    ] {
+        let d = open(e, &giant(&content), None).unwrap();
+        let written = save_all(e, d);
+        let _ = ask(e, RequestBody::Close { doc: d });
+        let verdict = check(e, &written, &spec);
+        if clean {
+            assert_eq!(verdict, Verdict::Clean);
+        } else {
+            assert!(
+                matches!(&verdict, Verdict::Found(f) if f.iter().any(|f| f.place == partridge_protocol::Place::RegionNotCovered)),
+                "{verdict:?}"
+            );
+        }
+    }
+}
+
+/// A document whose page 1 holds the secret under a mark and whose page 2 holds a copy that is
+/// drawn as `page1` draws it, with the graphics state `/G0` (transparent) and the layer `/L1`
+/// (off) among its resources.
+fn unseen_copy(page1: &str) -> Vec<u8> {
+    doc(
+        &[
+            (&text_page(), ""),
+            (
+                page1,
+                " /Resources << /Font << /F1 3 0 R >> /ExtGState << /G0 22 0 R >> /Properties << /L1 21 0 R >> >>",
+            ),
+        ],
+        " /OCProperties << /OCGs [21 0 R] /D << /OFF [21 0 R] >> >>",
+        &[
+            (21, v("<< /Type /OCG /Name (Layer) >>")),
+            (22, v("<< /Type /ExtGState /ca 0 /CA 0 >>")),
+        ],
+        "",
+    )
+}
+
+#[test]
+fn a_copy_nobody_sees_is_not_shown_elsewhere_even_with_ink_in_its_box() {
+    let marks = || spec(vec![user(0, [30.0, 290.0, 330.0, 325.0])]);
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for page1 in [
+        // Grey text on a grey bar.
+        format!("0.5 g 30 190 330 30 re f 0.5 g BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET"),
+        // Transparent text over a rule.
+        format!("0 g 40 203 300 2 re f q /G0 gs BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET Q"),
+        // Text clipped away, over a rule.
+        format!("0 g 40 203 300 2 re f q 0 0 1 1 re W n BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET Q"),
+        // Text in a layer that is off, over a rule.
+        format!("0 g 40 203 300 2 re f /OC /L1 BDC BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET EMC"),
+        // Half of it under an opaque bar drawn after it.
+        format!("BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET 0 g 120 190 200 30 re f"),
+    ] {
+        let raw = unseen_copy(&page1);
+        let d = open(e, &raw, None).unwrap();
+        let p = plan(e, d, marks()).unwrap();
+        assert!(p.also_on.is_empty(), "{page1}: {:?}", p.also_on);
+        assert!(!p.applies(), "{page1}: {p:?}");
+        assert!(p
+            .spec
+            .needles
+            .iter()
+            .all(|n| n.kind != NeedleKind::Elsewhere));
+        let _ = ask(e, RequestBody::Close { doc: d });
+    }
+    // A copy that is seen, over a rule and on a grey bar of another shade: shown on page 2.
+    for page1 in [
+        format!("0 g 40 203 300 2 re f BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET"),
+        format!("0.8 g 30 190 330 30 re f 0.2 g BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET"),
+    ] {
+        let raw = unseen_copy(&page1);
+        let d = open(e, &raw, None).unwrap();
+        let p = plan(e, d, marks()).unwrap();
+        assert!(p.applies(), "{page1}: {p:?}");
+        assert_eq!(p.also_on, vec![1], "{page1}");
+        let _ = ask(e, RequestBody::Close { doc: d });
+    }
+}
+
+#[test]
+fn ordinary_layouts_a_mark_takes_are_not_scattered() {
+    // Two columns, one text object a line, read column by column.
+    let mut two = String::new();
+    for (i, w) in ["Alpha line one", "Bravo line two", "Charlie line three"]
+        .iter()
+        .enumerate()
+    {
+        two.push_str(&format!("BT /F1 12 Tf 40 {} Td ({w}) Tj ET ", 300 - 20 * i));
+    }
+    for (i, w) in ["Delta line four", "Echo line five", "Foxtrot line six"]
+        .iter()
+        .enumerate()
+    {
+        two.push_str(&format!(
+            "BT /F1 12 Tf 220 {} Td ({w}) Tj ET ",
+            300 - 20 * i
+        ));
+    }
+    // Text turned a quarter (it reads up the page), one object a word.
+    let turned = "BT /F1 14 Tf 0 1 -1 0 200 60 Tm (Golfword) Tj ET BT /F1 14 Tf 0 1 -1 0 200 140 Tm (Hotelword) Tj ET BT /F1 14 Tf 0 1 -1 0 200 220 Tm (Indiaword) Tj ET".to_string();
+    // Letters drawn down the page, one object a letter, in two columns.
+    let mut down = String::new();
+    for (i, c) in "Juliett".chars().enumerate() {
+        down.push_str(&format!(
+            "BT /F1 14 Tf 100 {} Td ({c}) Tj ET ",
+            300 - 16 * i
+        ));
+    }
+    for (i, c) in "Kilo".chars().enumerate() {
+        down.push_str(&format!("BT /F1 14 Tf 80 {} Td ({c}) Tj ET ", 300 - 16 * i));
+    }
+    // A word, a superscript drawn with `Ts`, and a word drawn narrow with `Tz`, each an object.
+    let line = "BT /F1 14 Tf 40 300 Td (Lima) Tj ET BT /F1 14 Tf 5 Ts 80 300 Td (2) Tj ET BT /F1 14 Tf 60 Tz 90 300 Td (Mikeword) Tj ET".to_string();
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for (content, region) in [
+        (two, [30.0, 240.0, 380.0, 320.0]),
+        (turned, [180.0, 50.0, 210.0, 320.0]),
+        (down, [70.0, 180.0, 120.0, 320.0]),
+        (line, [30.0, 290.0, 200.0, 325.0]),
+    ] {
+        let raw = doc(&[(&content, "")], "", &[], "");
+        let d = open(e, &raw, None).unwrap();
+        let p = plan(e, d, spec(vec![user(0, region)])).unwrap();
+        assert!(p.applies(), "{content}: {p:?}");
+        let _ = ask(e, RequestBody::Close { doc: d });
+    }
+}
+
+/// A document whose page 2 holds the secret and a redaction mark of another program over it,
+/// written in place in its list of annotations; page 1 is a cover page.
+fn foreign_redact_in_place() -> Vec<u8> {
+    doc(
+        &[
+            ("BT /F1 12 Tf 40 200 Td (Cover page) Tj ET", ""),
+            (
+                &text_page(),
+                " /Annots [<< /Type /Annot /Subtype /Redact /Rect [30 290 330 325] /IC [0 0 0] >>]",
+            ),
+        ],
+        "",
+        &[],
+        "",
+    )
+}
+
+#[test]
+fn redaction_marks_of_another_program_written_in_place_are_offered_too() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let raw = foreign_redact_in_place();
+    let cover = || spec(vec![user(0, [30.0, 190.0, 200.0, 215.0])]);
+    // Kept: refused on its page, with the choice.
+    let d = open(e, &raw, None).unwrap();
+    let kept = plan(e, d, cover()).unwrap();
+    assert_eq!(
+        kept.refusals
+            .iter()
+            .map(|r| (r.page, r.why))
+            .collect::<Vec<_>>(),
+        vec![(1, Refusal::ForeignRedact)]
+    );
+    // Applied as marks: what lies under it goes, and so does the mark.
+    let applied = plan(
+        e,
+        d,
+        PlanSpec {
+            foreign: ForeignRedacts::Apply,
+            ..cover()
+        },
+    )
+    .unwrap();
+    assert!(applied.applies(), "{applied:?}");
+    assert!(applied
+        .items
+        .iter()
+        .any(|i| i.page == 1 && i.kind == ItemKind::Text));
+    apply(e, d, applied.id).unwrap();
+    let out = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    assert!(!kit::text_in_file(&out, SECRET));
+    assert!(!kit::text_in_file(&out, "/Redact"));
+    assert!(kit::text_in_file(&out, KEPT));
+    assert_eq!(check(e, &out, &applied.spec), Verdict::Clean);
+    // Removed: the mark goes, what lay under it stays.
+    let d = open(e, &raw, None).unwrap();
+    let removed = plan(
+        e,
+        d,
+        PlanSpec {
+            foreign: ForeignRedacts::Remove,
+            ..cover()
+        },
+    )
+    .unwrap();
+    assert!(removed.applies(), "{removed:?}");
+    apply(e, d, removed.id).unwrap();
+    let out = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    assert!(!kit::text_in_file(&out, "/Redact"));
+    assert!(kit::text_in_file(&out, SECRET));
+    // The page with the mark marked itself, the mark applied.
+    let d = open(e, &raw, None).unwrap();
+    let own = plan(
+        e,
+        d,
+        PlanSpec {
+            foreign: ForeignRedacts::Apply,
+            ..spec(vec![user(1, [30.0, 90.0, 330.0, 120.0])])
+        },
+    )
+    .unwrap();
+    assert!(own.applies(), "{own:?}");
+    apply(e, d, own.id).unwrap();
+    let out = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    assert!(!kit::text_in_file(&out, SECRET));
+    assert!(!kit::text_in_file(&out, KEPT));
+    assert!(!kit::text_in_file(&out, "/Redact"));
 }
