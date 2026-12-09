@@ -204,7 +204,10 @@ pub fn dry_run(
             Some(Refusal::Type3Unmeasured)
         } else if *count > MAX_REDACT_ANNOTS {
             Some(Refusal::TooManyAnnotations)
-        } else if annots.iter().any(|a| a.number == 0 || a.rect.is_none()) {
+        } else if annots
+            .iter()
+            .any(|a| (a.number == 0 && !a.in_place) || a.rect.is_none())
+        {
             Some(Refusal::Unreadable)
         } else {
             None
@@ -281,7 +284,8 @@ pub fn dry_run(
         let mut clear = Vec::new();
         for a in annots {
             let Some(rect) = a.rect else { continue };
-            if !zones.iter().any(|z| marks::meets(rect, *z)) {
+            // A redaction mark written in place goes by the choice made for such marks (below).
+            if a.in_place || !zones.iter().any(|z| marks::meets(rect, *z)) {
                 continue;
             }
             gone.insert(a.number);
@@ -337,6 +341,10 @@ pub fn dry_run(
     // The redaction marks of other programs go when they were applied or are to be removed.
     if spec.foreign != ForeignRedacts::Keep {
         for (_, a) in g.foreign_redacts() {
+            if a.in_place {
+                redaction.redact_marks_in_place = true;
+                continue;
+            }
             redaction.drop.push(a.number);
             redaction.drop.extend(a.popup);
         }
@@ -718,6 +726,11 @@ fn objects_on(
     Ok(Ok(out))
 }
 
+/// Test builds only: on this thread, every Type 3 glyph is trusted (the rule that refuses pages
+/// drawing with glyphs that paint outside their boxes is off), so that a test reaches the x-ray.
+#[cfg(debug_assertions)]
+pub use crate::scrub::type3::trust_type3_for_tests;
+
 /// Test builds only: the next plan that makes a page flat expects an image of another size there,
 /// as if the rewrite had spoiled it (see [`spoil_next_flat_for_tests`]).
 #[cfg(debug_assertions)]
@@ -726,11 +739,6 @@ static SPOIL_FLAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Test builds only: the check of the pages a plan makes flat (`flatten::check_flat`) is to find
 /// the next one spoiled.
 #[cfg(debug_assertions)]
-/// Test builds only: on this thread, every Type 3 glyph is trusted (the rule that refuses pages
-/// drawing with glyphs that paint outside their boxes is off), so that a test reaches the x-ray.
-#[cfg(debug_assertions)]
-pub use crate::scrub::type3::trust_type3_for_tests;
-
 #[doc(hidden)]
 pub fn spoil_next_flat_for_tests() {
     SPOIL_FLAT.store(true, std::sync::atomic::Ordering::SeqCst);

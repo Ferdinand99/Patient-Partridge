@@ -282,6 +282,9 @@ pub fn apply_flat_with(
 pub struct Redaction {
     pub drop: Vec<u32>,
     pub clear: Vec<u32>,
+    /// The redaction marks of other programs written in place in a list of annotations (not by
+    /// reference) go too: they have no object to name in `drop`.
+    pub redact_marks_in_place: bool,
 }
 
 /// [`apply_flat_with`] for a redaction (see [`Redaction`]): the pages of `flats` are written as
@@ -371,6 +374,7 @@ fn flat_inner(
             drop.extend_from_slice(more);
             s.also_drop(&drop);
             s.clear_values(&r.clear);
+            s.redact_marks_in_place = r.redact_marks_in_place;
         } else if !more.is_empty() {
             s.also_drop(more);
         }

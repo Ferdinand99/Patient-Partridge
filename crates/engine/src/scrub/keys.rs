@@ -505,6 +505,9 @@ pub struct Scrubber<'g> {
     pub prune: bool,
     /// A redaction: the fields (and their widgets) whose value is emptied everywhere, by object.
     clear: HashSet<u32>,
+    /// A redaction: the redaction marks of other programs written in place in a list of
+    /// annotations go (see `super::Redaction::redact_marks_in_place`).
+    pub redact_marks_in_place: bool,
     /// What went with the flat pages: links, other annotations, and widgets.
     pub flat_links: u32,
     pub flat_annots: u32,
@@ -549,6 +552,7 @@ impl<'g> Scrubber<'g> {
             also: Vec::new(),
             prune: false,
             clear: HashSet::new(),
+            redact_marks_in_place: false,
             flat_links: 0,
             flat_annots: 0,
             flat_widgets: 0,
@@ -932,6 +936,9 @@ impl<'g> Scrubber<'g> {
             match x {
                 Obj::Ref(n) if self.dropped.contains(n) || !self.g.objs.contains_key(n) => {}
                 Obj::Null => {}
+                Obj::Dict(_)
+                    if self.redact_marks_in_place
+                        && classify::annotation_subtype(x) == Some("Redact") => {}
                 Obj::Dict(_) => {
                     if let Some((place, counted)) = self.drop_kind(None, x) {
                         if counted {

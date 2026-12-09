@@ -55,6 +55,11 @@ pub struct AnnotFacts {
     /// For a redaction mark (`/Redact`): the boxes it marks, `[x0, y0, x1, y1]`, one for each
     /// quadrilateral of `/QuadPoints`, or its `/Rect` when it has none.
     pub quads: Vec<[f32; 4]>,
+    /// Written in place in the page's list of annotations, not by reference (`number` is 0): it
+    /// cannot be named by its object. Only a redaction mark of another program is read so (the
+    /// writer takes such marks out in place, see `Redaction::redact_marks_in_place`); any other one
+    /// on a marked page refuses the page.
+    pub in_place: bool,
 }
 
 /// What a redaction reads of the document.
@@ -82,7 +87,8 @@ pub struct Facts {
     pub dangling: BTreeSet<u32>,
     /// Every annotation of every page that is listed by reference, with its page (from 0),
     /// read without the fields of widgets: the replies and states (`/IRT`) of what goes, and the
-    /// redaction marks other programs left (`/Redact`).
+    /// redaction marks other programs left (`/Redact`); and the redaction marks written in place
+    /// ([`AnnotFacts::in_place`]).
     pub all: Vec<(u32, AnnotFacts)>,
 }
 
@@ -141,19 +147,9 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
                     Obj::Ref(m) if g.objs.contains_key(m) => annots.push(annot(&g, *m, true)),
                     // A dangling entry names nothing a reader shows.
                     Obj::Ref(_) | Obj::Null => {}
-                    // Written in place: it cannot be taken out by its number. A box that cannot be
-                    // read refuses the page.
-                    _ => annots.push(AnnotFacts {
-                        number: 0,
-                        rect: None,
-                        subtype: None,
-                        popup: None,
-                        parent: None,
-                        texts: Vec::new(),
-                        widget: None,
-                        irt: None,
-                        quads: Vec::new(),
-                    }),
+                    // Written in place: it cannot be taken out by its number. A redaction mark is
+                    // read (the writer takes it out in place); any other refuses the page.
+                    a => annots.push(in_place(&g, a)),
                 }
             }
         }
@@ -162,16 +158,23 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
     for (p, &n) in pages.iter().enumerate() {
         if let Obj::Array(listed) = g.get(&g.objs[&n].value, "Annots") {
             for a in listed {
-                if let Obj::Ref(m) = a {
-                    if g.objs.contains_key(m) {
-                        if out.all.len() >= MAX_DOCUMENT_ANNOTS {
-                            return Err(ScrubError::Unreadable(
-                                "the document has more annotations than a redaction reads",
-                            ));
+                let read = match a {
+                    Obj::Ref(m) if g.objs.contains_key(m) => annot(&g, *m, false),
+                    Obj::Ref(_) | Obj::Null => continue,
+                    a => {
+                        let a = in_place(&g, a);
+                        if !a.in_place {
+                            continue;
                         }
-                        out.all.push((p as u32, annot(&g, *m, false)));
+                        a
                     }
+                };
+                if out.all.len() >= MAX_DOCUMENT_ANNOTS {
+                    return Err(ScrubError::Unreadable(
+                        "the document has more annotations than a redaction reads",
+                    ));
                 }
+                out.all.push((p as u32, read));
             }
         }
     }
@@ -188,6 +191,26 @@ pub fn untrusted_type3(bytes: &[u8], pages: &[u32]) -> Result<Vec<u32>, ScrubErr
         rest.is_empty().then_some(data)
     };
     Ok(super::type3::untrusted_pages(&g, pages, &decode))
+}
+
+/// An annotation written in place in a list of annotations: a redaction mark of another program
+/// with its boxes ([`AnnotFacts::in_place`]), or else one that is not read (no box: it refuses a
+/// marked page).
+fn in_place(g: &Graph, d: &Obj) -> AnnotFacts {
+    let d = g.resolve(d);
+    let redact = classify::annotation_subtype(d) == Some("Redact");
+    AnnotFacts {
+        number: 0,
+        rect: if redact { rect_of(g, d) } else { None },
+        subtype: redact.then(|| "Redact".to_string()),
+        popup: None,
+        parent: None,
+        texts: Vec::new(),
+        widget: None,
+        irt: None,
+        quads: if redact { quads_of(g, d) } else { Vec::new() },
+        in_place: redact,
+    }
 }
 
 /// The most nodes of a structure tree that are read; a tree with more is taken as one that holds
@@ -465,6 +488,7 @@ fn annot(g: &Graph, n: u32, with_widget: bool) -> AnnotFacts {
         widget,
         irt: ref_of(d, "IRT"),
         quads,
+        in_place: false,
     }
 }
 
