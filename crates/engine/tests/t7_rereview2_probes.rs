@@ -11,7 +11,7 @@ mod common;
 
 use common::{ask, engine, error_code, open, save_all, Shot};
 use partridge_protocol::{
-    Applied, CheckSpec, ErrorCode, ForeignRedacts, Mark, MarkKind, Needle, NeedleKind, PlanSpec,
+    Applied, CheckSpec, ErrorCode, ForeignRedacts, Mark, MarkKind, NeedleKind, PlanSpec,
     RedactPlan, RedactRequest, RedactResponse, RequestBody, ResponseBody, Verdict,
 };
 use partridge_testkit as kit;
@@ -131,7 +131,7 @@ fn check(e: &mut partridge_engine::Engine, bytes: &[u8], spec: &CheckSpec) -> Ve
 enum Run {
     /// The plan did not apply (refusals, or the check was not clean), or the request failed.
     Refused(String),
-    Saved(RedactPlan, Vec<u8>),
+    Saved(Box<RedactPlan>, Vec<u8>),
 }
 
 /// Plans `spec` on `raw`, applies it when it applies, saves.
@@ -159,7 +159,7 @@ fn run(raw: &[u8], spec: PlanSpec) -> Run {
     }
     let out = save_all(e, doc);
     let _ = ask(e, RequestBody::Close { doc });
-    Run::Saved(p, out)
+    Run::Saved(Box::new(p), out)
 }
 
 // ---- the verifier's spec (as the K2/K3 harness writes it) --------------------------------------
