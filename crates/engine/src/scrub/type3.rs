@@ -532,8 +532,9 @@ fn measure(
 mod tests {
     use super::*;
 
-    /// The trust of one glyph procedure, with a form `/X` (box 0..50, moved by 10) and an image
-    /// `/I` in the font's resources, and a graphics state `/W` of line width 40.
+    /// The trust of one glyph procedure, with a form `/X` (box 0..50, moved by 10), a form `/Y`
+    /// with a matrix of four numbers and an image `/I` in the font's resources, and the graphics
+    /// states `/W` (line width 40) and `/T` (width 1, round joins, mitre limit 1).
     fn trusted(proc_: &str) -> bool {
         use partridge_testkit::scrub::{file, v};
         let objs = vec![
@@ -545,7 +546,7 @@ mod tests {
             ),
             (
                 4,
-                v("<< /XObject << /X << /Subtype /Form /BBox [0 0 50 50] /Matrix [1 0 0 1 10 10] >> /I << /Subtype /Image >> >> /ExtGState << /W << /LW 40 >> >> >>"),
+                v("<< /XObject << /X << /Subtype /Form /BBox [0 0 50 50] /Matrix [1 0 0 1 10 10] >> /Y << /Subtype /Form /BBox [0 0 50 50] /Matrix [1 0 0 1] >> /I << /Subtype /Image >> >> /ExtGState << /W << /LW 40 >> /T << /LW 1 /LJ 1 /ML 1 >> >> >>"),
             ),
         ];
         let raw = file(&objs, "", false, &[]);
@@ -614,6 +615,95 @@ mod tests {
     }
 
     #[test]
+    fn the_box_of_a_curve_is_its_ends_and_where_it_turns() {
+        // Against the curve sampled finely: the box holds every point, and no more than a hair.
+        let curves = [
+            ((0.0, 50.0), (0.0, 110.0), (100.0, 110.0), (100.0, 50.0)),
+            ((0.0, 0.0), (-30.0, 80.0), (130.0, -40.0), (100.0, 100.0)),
+            ((10.0, 10.0), (10.0, 10.0), (90.0, 90.0), (90.0, 90.0)),
+            ((0.0, 0.0), (50.0, 0.0), (50.0, 0.0), (100.0, 0.0)),
+            ((5.0, 5.0), (200.0, -50.0), (-100.0, 150.0), (40.0, 30.0)),
+        ];
+        for (p0, p1, p2, p3) in curves {
+            let b = cubic_box(p0, p1, p2, p3);
+            let mut want = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            for k in 0..=10_000 {
+                let t = k as f64 / 10_000.0;
+                let u = 1.0 - t;
+                let at = |a: f64, b: f64, c: f64, d: f64| {
+                    u * u * u * a + 3.0 * u * u * t * b + 3.0 * u * t * t * c + t * t * t * d
+                };
+                let (x, y) = (at(p0.0, p1.0, p2.0, p3.0), at(p0.1, p1.1, p2.1, p3.1));
+                want = [
+                    want[0].min(x),
+                    want[1].min(y),
+                    want[2].max(x),
+                    want[3].max(y),
+                ];
+            }
+            for i in 0..4 {
+                assert!(
+                    (b[i] - want[i]).abs() < 1e-3,
+                    "{p0:?} {p1:?} {p2:?} {p3:?}: {b:?} {want:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_box_a_glyph_declares_and_its_slack_are_where_it_says() {
+        // A box away from the origin: a hundredth of its side (1) is let through, more is not.
+        assert!(trusted("100 0 50 50 150 150 d1 49.5 50 100 100 re f"));
+        assert!(!trusted("100 0 50 50 150 150 d1 48.5 50 100 100 re f"));
+        assert!(trusted("100 0 50 50 150 150 d1 50 50 100.5 100.5 re f"));
+        assert!(!trusted("100 0 50 50 150 150 d1 50 50 101.5 100 re f"));
+        assert!(!trusted("100 0 50 50 150 150 d1 50 48.5 100 100 re f"));
+        assert!(!trusted("100 0 50 50 150 150 d1 50 50 100 101.5 re f"));
+        // A box with no width or no height (only one of them): PDFium measures the glyph itself.
+        assert!(trusted("100 0 0 0 100 0 d1 1000 1000 500 500 re f"));
+        assert!(trusted("100 0 0 0 0 100 d1 1000 1000 500 500 re f"));
+        // A glyph without procedures draws nothing.
+        use partridge_testkit::scrub::{file, v};
+        let raw = file(
+            &[
+                (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+                (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+                (
+                    3,
+                    v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /Font << /T3 4 0 R >> >> >>"),
+                ),
+                (4, v("<< /Type /Font /Subtype /Type3 /FontMatrix [0.01 0 0 0.01 0 0] >>")),
+            ],
+            "",
+            false,
+            &[],
+        );
+        assert!(untrusted(&raw, &[0]).is_empty());
+    }
+
+    #[test]
+    fn strokes_reach_by_their_width_join_and_matrix() {
+        // The mitre limit of `M` and of a graphics state, and round joins.
+        assert!(trusted("100 0 0 0 100 100 d1 1 M 3 w 10 10 m 90 10 l S"));
+        assert!(trusted("100 0 0 0 100 100 d1 /T gs 10 10 m 90 10 l S"));
+        // Through a matrix that doubles: the reach doubles too.
+        assert!(trusted(
+            "100 0 0 0 100 100 d1 2 0 0 2 0 0 cm 1 j 2 w 10 10 m 40 10 l S"
+        ));
+        assert!(!trusted(
+            "100 0 0 0 100 100 d1 2 0 0 2 0 0 cm 1 j 2 w 10 1 m 40 1 l S"
+        ));
+        // A curve of four numbers is no `c`; a form whose matrix is not six numbers.
+        assert!(!trusted("100 0 0 0 100 100 d1 0 0 m 10 10 20 20 c f"));
+        assert!(!trusted("100 0 0 0 100 100 d1 /Y Do"));
+    }
+
+    #[test]
     fn a_glyph_that_cannot_be_measured_is_not_trusted() {
         for proc_ in [
             // Text, a shading, a name that is no XObject of the font, an image of no kind.
@@ -667,6 +757,51 @@ mod tests {
             rest.is_empty().then_some(data)
         };
         untrusted_pages(&g, pages, &decode)
+    }
+
+    /// A page that draws a chain of `n` forms, the last with the font whose glyph is `proc_`; the
+    /// first form also names itself (a loop).
+    fn chain(n: u32, proc_: &str) -> Vec<u8> {
+        use partridge_testkit::scrub::{file, s, v};
+        let mut objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /XObject << /F 100 0 R >> >> >>"),
+            ),
+            (4, v("<< /Type /Font /Subtype /Type3 /FontMatrix [0.01 0 0 0.01 0 0] /CharProcs << /a 5 0 R >> >>")),
+            (5, s("", proc_.as_bytes())),
+        ];
+        for k in 0..n {
+            let more = if k + 1 < n {
+                format!("/XObject << /F {} 0 R /Self 100 0 R >>", 101 + k)
+            } else {
+                "/Font << /T3 4 0 R >>".to_string()
+            };
+            objs.push((
+                100 + k,
+                s(
+                    &format!(
+                        "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << {more} >>"
+                    ),
+                    b"",
+                ),
+            ));
+        }
+        file(&objs, "", false, &[])
+    }
+
+    #[test]
+    fn resources_are_followed_through_loops_and_as_deep_as_the_limit() {
+        let honest = "100 0 0 0 100 100 d1 0 0 100 100 re f";
+        let liar = "100 0 0 0 100 100 d1 1000 1000 500 500 re f";
+        // A loop is read once.
+        assert!(untrusted(&chain(3, honest), &[0]).is_empty());
+        assert_eq!(untrusted(&chain(3, liar), &[0]), vec![0]);
+        // The font as deep as is followed, and one form deeper (a page that cannot be read in full).
+        assert!(untrusted(&chain(6, honest), &[0]).is_empty());
+        assert_eq!(untrusted(&chain(9, honest), &[0]), vec![0]);
     }
 
     #[test]

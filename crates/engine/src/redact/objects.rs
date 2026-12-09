@@ -893,7 +893,56 @@ mod tests {
             word(1, 146.3, 497.0, 6.09, 4),
             vec![at(2, 100.0, 400.0, 0.49)]
         ])));
+        // A letter turned a quarter beside a line is a line of its own: the line around it reads
+        // in order.
+        assert!(!scattered(&[
+            at(1, 100.0, 300.0, 0.0),
+            at(2, 97.0, 300.0, FRAC_PI_2),
+            at(3, 120.0, 300.0, 0.0)
+        ]));
+        // Two lines turned a quarter that touch (as a descender of one over the other): no
+        // disorder.
+        let mut left = at(1, 200.0, 60.0, FRAC_PI_2);
+        left.tight = Some([192.0, 60.0, 200.0, 66.0]);
+        let mut right = at(2, 190.0, 62.0, FRAC_PI_2);
+        right.tight = Some([185.0, 62.0, 193.0, 68.0]);
+        assert!(!scattered(&[left, right]));
+        // A step back of more than a quarter of the size, without touching; and, on a line read
+        // right to left, a step forward.
+        let narrow = |mut p: Piece| {
+            let x = p.tight.unwrap()[0];
+            p.tight = Some([x, 100.0, x + 0.5, 107.0]);
+            p
+        };
+        assert!(scattered(
+            &[
+                at(1, 0.0, 100.0, 0.0),
+                at(2, 10.0, 100.0, 0.0),
+                at(3, 5.0, 100.0, 0.0)
+            ]
+            .map(narrow)
+        ));
+        assert!(scattered(
+            &[
+                at(1, 100.0, 100.0, 0.0),
+                at(2, 70.0, 100.0, 0.0),
+                at(3, 80.0, 100.0, 0.0)
+            ]
+            .map(narrow)
+        ));
+        // A line turned a quarter, read out of order from one object to another.
+        assert!(scattered(&cat(&[
+            word(1, 200.0, 60.0, FRAC_PI_2, 2),
+            word(2, 200.0, 20.0, FRAC_PI_2, 2),
+            word(3, 200.0, 100.0, FRAC_PI_2, 2)
+        ])));
         // A character that cannot be placed.
+        let mut lost = at(2, 10.0, 100.0, 0.0);
+        lost.origin = Some((f32::NAN, 100.0));
+        assert!(scattered(&[at(1, 0.0, 100.0, 0.0), lost]));
+        let mut lost = at(2, 10.0, 100.0, 0.0);
+        lost.origin = Some((10.0, f32::INFINITY));
+        assert!(scattered(&[at(1, 0.0, 100.0, 0.0), lost]));
         let mut lost = at(2, 10.0, 100.0, 0.0);
         lost.tight = None;
         assert!(scattered(&[at(1, 0.0, 100.0, 0.0), lost]));

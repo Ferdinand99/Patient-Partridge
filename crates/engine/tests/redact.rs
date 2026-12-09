@@ -2813,7 +2813,9 @@ fn a_region_of_a_giant_page_is_drawn_at_full_resolution() {
     // point), the box of a redaction over the region, and a white sliver of three hundredths of a
     // point at its widest across it (allowed by what it is, a rule): drawn at full resolution, the
     // sliver shows; in one drawing of the whole page it would be too faint.
-    let region = [1300.0, 1300.0, 2000.0, 2000.0];
+    // The region is wider and higher than one tile (2,048 pixels), and the sliver lies in the
+    // last tile.
+    let region = [1300.0, 1300.0, 2700.0, 2700.0];
     let spec = CheckSpec {
         regions: vec![partridge_protocol::CheckRegion {
             page: 0,
@@ -2840,11 +2842,11 @@ fn a_region_of_a_giant_page_is_drawn_at_full_resolution() {
     };
     let mut guard = engine();
     let e = &mut guard.0;
-    let box_ = "0 g 1300 1300 700 700 re f";
+    let box_ = "0 g 1300 1300 1400 1400 re f";
     for (content, clean) in [
         (box_.to_string(), true),
         (
-            format!("{box_} 1 g 1600 1300 m 1600.03 1300 l 1600 2000 l h f"),
+            format!("{box_} 1 g 2500 1300 m 2500.03 1300 l 2500 2700 l h f"),
             false,
         ),
     ] {
@@ -3067,4 +3069,38 @@ fn redaction_marks_of_another_program_written_in_place_are_offered_too() {
     assert!(!kit::text_in_file(&out, SECRET));
     assert!(!kit::text_in_file(&out, KEPT));
     assert!(!kit::text_in_file(&out, "/Redact"));
+}
+
+#[test]
+fn a_region_is_held_to_the_colour_of_its_fill() {
+    // A red box over the region: clean when the fill is red, not when it is blue or green.
+    let raw = doc(&[("1 0 0 rg 130 130 70 70 re f", "")], "", &[], "");
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let written = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    for (fill, clean) in [
+        ([255, 0, 0], true),
+        ([0, 0, 255], false),
+        ([0, 255, 0], false),
+    ] {
+        let spec = CheckSpec {
+            regions: vec![partridge_protocol::CheckRegion {
+                page: 0,
+                rect: [130.0, 130.0, 200.0, 200.0],
+                fill,
+            }],
+            ..CheckSpec::default()
+        };
+        let verdict = check(e, &written, &spec);
+        if clean {
+            assert_eq!(verdict, Verdict::Clean, "{fill:?}");
+        } else {
+            assert!(
+                matches!(&verdict, Verdict::Found(f) if f.iter().any(|f| f.place == partridge_protocol::Place::RegionNotCovered)),
+                "{fill:?}: {verdict:?}"
+            );
+        }
+    }
 }
