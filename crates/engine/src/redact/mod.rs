@@ -752,7 +752,10 @@ pub(crate) const XRAY_EDGE: f32 = 0.5;
 /// invisible ink counts), shows only white inside each region less [`XRAY_EDGE`] and one pixel, at
 /// full resolution ([`tiles::unlike`]; see [`objects_on`]). The page is loaded afresh and changed
 /// in memory only: it is never written from that handle, and the next load reads the page as it
-/// was. A page that cannot be drawn, or a region too big to draw, shows something.
+/// was. A page that cannot be drawn, a region too big to draw, and a region with too few pixels
+/// left to check even when drawn finer (nothing inside it once [`XRAY_EDGE`] is left out, or less
+/// than [`tiles::MIN_SIDE`] pixels across or up at [`tiles::FINE_MAX`]) show something: the x-ray
+/// never passes a region for having nothing to look at.
 fn nothing_drawn_inside(
     copy: &PdfDocument<'_>,
     p: u32,
@@ -762,12 +765,15 @@ fn nothing_drawn_inside(
     if !tiles::neutralise(raw.b, raw.page) {
         return Ok(false);
     }
-    let boxes: Vec<([f32; 4], [u8; 3])> = regions
+    let inner: Vec<[f32; 4]> = regions
         .iter()
         .map(|r| marks::grown(*r, -XRAY_EDGE))
-        .filter(|inner| inner[0] < inner[2] && inner[1] < inner[3])
-        .map(|inner| (inner, [255; 3]))
         .collect();
+    // A region with nothing left inside it to look at is not passed: it cannot be checked.
+    if inner.iter().any(|i| !(i[0] < i[2] && i[1] < i[3])) {
+        return Ok(false);
+    }
+    let boxes: Vec<([f32; 4], [u8; 3])> = inner.into_iter().map(|i| (i, [255; 3])).collect();
     Ok(tiles::unlike(raw.b, raw.page, &boxes, 1, guard::TOLERANCE)
         .into_iter()
         .all(|n| n == Some(0)))

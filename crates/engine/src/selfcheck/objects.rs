@@ -1180,8 +1180,10 @@ fn xray(
 
 /// Draws each region of the page (without its annotations) at full resolution ([`tiles::unlike`]),
 /// and counts the regions that show anything but their colour of `want` (one for each region), less
-/// [`RENDER_EDGE`] pixels at each side. A region that cannot be placed or drawn is "could not
-/// check".
+/// [`RENDER_EDGE`] pixels at each side. A region that cannot be placed or drawn, or that has fewer
+/// than [`tiles::MIN_SIDE`] pixels across or up to look at even when drawn finer (up to
+/// [`tiles::FINE_MAX`] pixels a point), is "could not check": it is never passed for having nothing
+/// to look at.
 fn draw_shows(
     b: &dyn PdfiumLibraryBindings,
     page: FPDF_PAGE,

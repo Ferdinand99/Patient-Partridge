@@ -16,6 +16,15 @@
 //! about 2,000 points a side), and smaller for a giant page, whose regions are then also drawn in
 //! tiles at full resolution.
 //!
+//! A part is never passed for having nothing to look at: when a box has fewer than [`MIN_SIDE`]
+//! pixels across or up (after its edge is left out) in those drawings, it is drawn again finer
+//! ([`fine`]): the whole page once more, in one drawing, at twice, four times ... the scale along
+//! the axis (or axes) where the box is too thin, up to [`FINE_MAX`] pixels a point, so that an
+//! object whose bounds lie elsewhere on the page is still drawn; on a giant page, the box alone in
+//! tiles at that finer scale. A box that has too few pixels even then, or whose finer drawing of
+//! the whole page would have more than [`WHOLE_PIXELS`], cannot be checked (the caller fails
+//! closed).
+//!
 //! [`neutralise`] makes every object of a page draw what it draws as opaque black ink, in memory:
 //! the x-ray counts ink a reader would not see (white, transparent, blended away, overprinted,
 //! invisible text) as ink.
@@ -33,6 +42,15 @@ const TILE: i32 = 2048;
 pub(crate) const MAX_PIXELS: i64 = 1 << 30;
 /// The most pixels of a drawing of a whole page in one bitmap.
 pub(crate) const WHOLE_PIXELS: i64 = 16_000_000;
+/// The fewest pixels a box that is checked has across and up, after its edge is left out: so at
+/// least 16 pixels a box. Ink one pixel wide that crosses the box, in any direction, then meets at
+/// least four of its pixels; the edge left out (for the blend of a neighbour's outline) never takes
+/// all of the box; and a box this size at two pixels a point (2 points) is what the verifier, at
+/// the same resolution, still checks after its own edge.
+pub(crate) const MIN_SIDE: i32 = 4;
+/// The finest drawing of a box that is too small at [`SCALE`], in pixels a point (a box less than
+/// a tenth of a point across, after the edge, has too few pixels even then).
+pub(crate) const FINE_MAX: f32 = 64.0;
 /// How deep form objects are followed by [`neutralise`].
 const MAX_FORM_DEPTH: usize = 16;
 
@@ -50,14 +68,26 @@ pub(crate) struct Canvas {
 /// The page drawn whole at `scale` pixels a point; `None` when it has no usable size or would be
 /// too big to place in pixels.
 pub(crate) fn canvas(b: &dyn PdfiumLibraryBindings, page: FPDF_PAGE, scale: f32) -> Option<Canvas> {
+    canvas_xy(b, page, scale, scale)
+}
+
+/// The page drawn whole at `sx` pixels a point across and `sy` up (as the page is drawn, turned by
+/// its `/Rotate`); `None` when it has no usable size or would be too big to place in pixels.
+pub(crate) fn canvas_xy(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    sx: f32,
+    sy: f32,
+) -> Option<Canvas> {
     // SAFETY: the page is open.
     let width = unsafe { b.FPDF_GetPageWidthF(page) };
     let height = unsafe { b.FPDF_GetPageHeightF(page) };
     let fine = |v: f32| v.is_finite() && v >= 1.0;
-    if !(fine(width) && fine(height) && scale.is_finite() && scale > 0.0) {
+    let scale = |v: f32| v.is_finite() && v > 0.0;
+    if !(fine(width) && fine(height) && scale(sx) && scale(sy)) {
         return None;
     }
-    let (w, h) = ((width * scale).round(), (height * scale).round());
+    let (w, h) = ((width * sx).round(), (height * sy).round());
     // Room for a start that is far off the page, and for the sums of a tile.
     let limit = (i32::MAX / 4) as f32;
     if !(w >= 1.0 && h >= 1.0 && w <= limit && h <= limit) {
@@ -224,11 +254,17 @@ pub(crate) fn draw(
     true
 }
 
+/// Whether a part has at least [`MIN_SIDE`] pixels across and up.
+pub(crate) fn checkable(area: [i32; 4]) -> bool {
+    area[2] - area[0] >= MIN_SIDE && area[3] - area[1] >= MIN_SIDE
+}
+
 /// For each box `(box, colour)` (in the page's user space), how many pixels inside it, less `edge`
 /// pixels at each side, differ from its colour by more than `tolerance` in a channel; `None` for a
-/// box that could not be placed or drawn. The whole page is drawn in one drawing (see the module),
-/// and on a page bigger than [`WHOLE_PIXELS`] at [`SCALE`] each box is drawn again in tiles at full
-/// resolution; the counts of both are added.
+/// box that could not be placed or drawn, or that has too few pixels to check even at
+/// [`FINE_MAX`]. The whole page is drawn in one drawing (see the module); on a page bigger than
+/// [`WHOLE_PIXELS`] at [`SCALE`], and for a box with too few pixels in that drawing, the box is
+/// drawn again in tiles at [`SCALE`] (or finer, see [`fine`]); the counts of both are added.
 pub(crate) fn unlike(
     b: &dyn PdfiumLibraryBindings,
     page: FPDF_PAGE,
@@ -279,17 +315,102 @@ pub(crate) fn unlike(
     for (k, area) in areas.iter().enumerate() {
         out[k] = area.map(|_| counts[k]);
     }
-    if giant {
-        for (k, (r, want)) in boxes.iter().enumerate() {
-            let more = device_box(b, page, &full, *r, edge)
-                .and_then(|a| count_unlike(b, page, &full, a, *want, tolerance));
-            out[k] = match (out[k], more) {
-                (Some(x), Some(y)) => Some(x + y),
-                _ => None,
-            };
+    for (k, (r, want)) in boxes.iter().enumerate() {
+        let coarse = areas[k].is_some_and(checkable);
+        if coarse && !giant {
+            continue;
         }
+        let more = if giant {
+            // The drawing at full resolution, tile by tile (finer where the box is thin).
+            fine_tiles(b, page, *r, edge)
+                .and_then(|(c, a)| count_unlike(b, page, &c, a, *want, tolerance))
+        } else {
+            fine(b, page, *r, edge).and_then(|(c, a)| count_whole(b, page, &c, a, *want, tolerance))
+        };
+        out[k] = match (out[k], more) {
+            (Some(x), Some(y)) => Some(x + y),
+            _ => None,
+        };
     }
     out
+}
+
+/// The coarsest drawing of the whole page at [`SCALE`] pixels a point, or twice, four times ...
+/// that along an axis where it is needed (at most [`FINE_MAX`]), in which the box `r` (less `edge`
+/// pixels at each side) is [`checkable`], with the box's part of it. `None` when there is none,
+/// when that drawing would have more than [`WHOLE_PIXELS`], or when the box cannot be placed.
+pub(crate) fn fine(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    r: [f32; 4],
+    edge: i32,
+) -> Option<(Canvas, [i32; 4])> {
+    let (mut sx, mut sy) = (SCALE, SCALE);
+    loop {
+        let c = canvas_xy(b, page, sx, sy)?;
+        let area = device_box(b, page, &c, r, edge)?;
+        let across = area[2] - area[0] >= MIN_SIDE;
+        let up = area[3] - area[1] >= MIN_SIDE;
+        if across && up {
+            return (i64::from(c.w) * i64::from(c.h) <= WHOLE_PIXELS).then_some((c, area));
+        }
+        if !across {
+            sx *= 2.0;
+        }
+        if !up {
+            sy *= 2.0;
+        }
+        if sx > FINE_MAX || sy > FINE_MAX {
+            return None;
+        }
+    }
+}
+
+/// The coarsest drawing at [`SCALE`] pixels a point, or twice, four times ... that (at most
+/// [`FINE_MAX`]), in which the box `r` (less `edge` pixels at each side) is [`checkable`], with
+/// the box's part of it, to be drawn tile by tile. `None` when there is none, or the box cannot be
+/// placed.
+fn fine_tiles(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    r: [f32; 4],
+    edge: i32,
+) -> Option<(Canvas, [i32; 4])> {
+    let mut scale = SCALE;
+    while scale <= FINE_MAX {
+        let c = canvas(b, page, scale)?;
+        let area = device_box(b, page, &c, r, edge)?;
+        if checkable(area) {
+            return Some((c, area));
+        }
+        scale *= 2.0;
+    }
+    None
+}
+
+/// How many pixels of the part `area` differ from `want` by more than `tolerance` in a channel,
+/// the whole page drawn in one drawing on the canvas `c`. `None` when it cannot be drawn.
+fn count_whole(
+    b: &dyn PdfiumLibraryBindings,
+    page: FPDF_PAGE,
+    c: &Canvas,
+    area: [i32; 4],
+    want: [u8; 3],
+    tolerance: u8,
+) -> Option<u64> {
+    let mut count = 0u64;
+    draw_one(b, page, c, [0, 0, c.w, c.h], &mut |t| {
+        for y in area[1]..area[3] {
+            for x in area[0]..area[2] {
+                let px = t.rgb(x, y);
+                if (0..3).any(|i| px[i].abs_diff(want[i]) > tolerance) {
+                    count += 1;
+                }
+            }
+        }
+        true
+    })?;
+    Some(count)
 }
 
 /// How many pixels of the part `area` differ from `want` by more than `tolerance` in a channel,
@@ -420,5 +541,16 @@ mod tests {
         assert_eq!(pixels([10, 0, 5, 20]), 0);
         assert_eq!(pixels([0, 7, 3, 2]), 0);
         assert_eq!(pixels([-2, -3, 2, 3]), 24);
+    }
+
+    #[test]
+    fn a_part_is_checkable_with_four_pixels_each_way() {
+        assert!(checkable([0, 0, 4, 4]));
+        assert!(checkable([10, 20, 400, 24]));
+        assert!(!checkable([0, 0, 3, 400]));
+        assert!(!checkable([0, 0, 400, 3]));
+        assert!(!checkable([5, 5, 5, 5]));
+        assert!(!checkable([9, 0, 5, 9]));
+        assert_eq!(MIN_SIDE * MIN_SIDE, 16);
     }
 }
