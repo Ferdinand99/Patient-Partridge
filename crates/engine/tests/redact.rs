@@ -1324,7 +1324,9 @@ fn a_character_met_only_by_its_loose_box_is_a_needle() {
     let mut guard = engine();
     let e = &mut guard.0;
     let doc = open(e, &raw, None).unwrap();
-    let p = plan(e, doc, spec(vec![user(0, [35.0, 313.0, 150.0, 314.0])])).unwrap();
+    // (Four points tall: a mark of a point or less has nothing left inside it for the x-ray and
+    // is refused, see `a_thin_region_is_drawn_finer_and_never_passed_for_having_nothing_to_look_at`.)
+    let p = plan(e, doc, spec(vec![user(0, [35.0, 312.0, 150.0, 316.0])])).unwrap();
     let texts: Vec<&str> = p.spec.needles.iter().filter_map(Needle::as_text).collect();
     assert!(texts.iter().any(|t| t.contains("aaaa")), "{texts:?}");
 }
@@ -3205,4 +3207,269 @@ fn only_the_redaction_marks_written_in_place_go_with_them() {
         }
         let _ = ask(e, RequestBody::Close { doc: d });
     }
+}
+
+/// A Type 3 font (object 20, font matrix 0.01) whose glyph `a` has the procedure `proc_`.
+fn type3_proc(proc_: &str) -> Vec<(u32, O)> {
+    vec![
+        (
+            20,
+            v("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 100 100] /FontMatrix [0.01 0 0 0.01 0 0] /CharProcs << /a 21 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [100] /Resources << >> >>"),
+        ),
+        (21, s("", proc_.as_bytes())),
+    ]
+}
+
+/// The refusals of a plan over `rect` of a page that draws the glyph `proc_` at `size` points at
+/// (40, 40), with a kept line of text.
+fn glyph_refusals(proc_: &str, size: u32, rect: [f32; 4]) -> Vec<Refusal> {
+    let content =
+        format!("BT /T3 {size} Tf 40 40 Td (a) Tj ET BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET");
+    let raw = doc(&[(&content, T3_RESOURCES)], "", &type3_proc(proc_), "");
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, rect)])).unwrap();
+    let _ = ask(e, RequestBody::Close { doc: d });
+    if p.refusals.is_empty() {
+        assert!(p.applies(), "{proc_}: {p:?}");
+    }
+    p.refusals.iter().map(|r| r.why).collect()
+}
+
+#[test]
+fn a_glyph_just_outside_its_box_on_any_side_is_refused_and_just_inside_its_slack_is_not() {
+    // At 10 pt a unit is a tenth of a point: the slack is a hundredth of the box (1 unit), less
+    // than half a point. The mark takes the glyph (its box 40..50).
+    let mark = [30.0, 30.0, 60.0, 60.0];
+    let box_ = "100 0 0 0 100 100 d1";
+    for (ink, trusted) in [
+        // Fills on each side: 1.5 units out, and 0.5 units out.
+        ("-1.5 0 50 50 re f", false),
+        ("-0.5 0 50 50 re f", true),
+        ("50 0 51.5 50 re f", false),
+        ("50 0 50.5 50 re f", true),
+        ("0 -1.5 50 50 re f", false),
+        ("0 -0.5 50 50 re f", true),
+        ("0 50 50 51.5 re f", false),
+        ("0 50 50 50.5 re f", true),
+        // Strokes on each side: round joins of width 3 reach 2.1 units out; of width 0.5 at half a
+        // unit inside, 0.15 units in.
+        ("1 j 3 w 10 0 m 90 0 l S", false),
+        ("1 j 3 w 10 100 m 90 100 l S", false),
+        ("1 j 3 w 0 10 m 0 90 l S", false),
+        ("1 j 3 w 100 10 m 100 90 l S", false),
+        ("1 j 0.5 w 10 0.5 m 90 0.5 l S", true),
+        ("1 j 0.5 w 10 99.5 m 90 99.5 l S", true),
+        ("1 j 0.5 w 0.5 10 m 0.5 90 l S", true),
+        ("1 j 0.5 w 99.5 10 m 99.5 90 l S", true),
+    ] {
+        let why = glyph_refusals(&format!("{box_} {ink}"), 10, mark);
+        let want: Vec<Refusal> = if trusted {
+            Vec::new()
+        } else {
+            vec![Refusal::Type3Unmeasured]
+        };
+        assert_eq!(why, want, "{ink}");
+    }
+    // At 100 pt a unit is a point: a hundredth of the box (1 point) is more than half a point, so
+    // the slack is half a point.
+    let mark = [30.0, 30.0, 150.0, 150.0];
+    for (ink, trusted) in [
+        ("0 0 100.4 100.4 re f", true),
+        ("-0.4 -0.4 100 100 re f", true),
+        ("0 0 100.6 100 re f", false),
+        ("0 0 100 100.6 re f", false),
+        ("-0.6 0 100 100 re f", false),
+        ("0 -0.6 100 100 re f", false),
+    ] {
+        let why = glyph_refusals(&format!("{box_} {ink}"), 100, mark);
+        let want: Vec<Refusal> = if trusted {
+            Vec::new()
+        } else {
+            vec![Refusal::Type3Unmeasured]
+        };
+        assert_eq!(why, want, "100 pt: {ink}");
+    }
+    // A wide, thin box (5,000 x 10 points at 100 pt with a font matrix of a thousandth: 50 x 0.1
+    // here at 10 pt and 0.01) lends nothing of its width to its height.
+    let wide = "50000 0 0 0 50000 100 d1";
+    assert_eq!(
+        glyph_refusals(
+            &format!("{wide} 1000 300 4000 280 re f"),
+            10,
+            [30.0, 30.0, 400.0, 60.0]
+        ),
+        vec![Refusal::Type3Unmeasured]
+    );
+}
+
+#[test]
+fn a_thin_region_is_drawn_finer_and_never_passed_for_having_nothing_to_look_at() {
+    // The lying glyph (box 40..50, ink 140..190), behind the rule for such glyphs: a mark of 2 or
+    // 1.2 points over the ink, across or up, is drawn finer and sees it; one under a point tall has
+    // nothing left inside to look at and is refused too.
+    let content = format!("BT /T3 10 Tf 40 40 Td (a) Tj ET BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET");
+    let raw = doc(
+        &[(&content, T3_RESOURCES)],
+        "",
+        &type3("100 0 0 0 100 100 d1", "1000 1000 500 500"),
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    partridge_engine::redact::trust_type3_for_tests(true);
+    for rect in [
+        [150.0, 160.0, 180.0, 162.0],
+        [150.0, 160.0, 180.0, 161.2],
+        [160.0, 150.0, 162.0, 180.0],
+        [160.0, 150.0, 161.2, 180.0],
+        [150.0, 160.0, 180.0, 160.8],
+    ] {
+        let p = plan(e, d, spec(vec![user(0, rect)]));
+        let p = p.unwrap();
+        assert_eq!(
+            p.refusals.iter().map(|r| r.why).collect::<Vec<_>>(),
+            vec![Refusal::InkUnderMark],
+            "{rect:?}"
+        );
+    }
+    // Thin marks over nothing: 2 and 1.2 points are drawn finer and pass; under a point cannot be
+    // checked.
+    for (rect, passes) in [
+        ([150.0, 300.0, 180.0, 302.0], true),
+        ([150.0, 300.0, 180.0, 301.2], true),
+        ([300.0, 150.0, 301.2, 180.0], true),
+        ([150.0, 300.0, 180.0, 300.8], false),
+    ] {
+        let p = plan(e, d, spec(vec![user(0, rect)])).unwrap();
+        assert_eq!(p.refusals.is_empty(), passes, "{rect:?}: {p:?}");
+    }
+    partridge_engine::redact::trust_type3_for_tests(false);
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
+
+#[test]
+fn the_check_of_a_thin_region_draws_it_finer_or_cannot_check_it() {
+    let spec_of = |rect: [f32; 4]| CheckSpec {
+        regions: vec![partridge_protocol::CheckRegion {
+            page: 0,
+            rect,
+            fill: [0, 0, 0],
+        }],
+        ..CheckSpec::default()
+    };
+    let mut guard = engine();
+    let e = &mut guard.0;
+    // The lying glyph under a box of 2 points over its ink, behind the rule for such glyphs: the
+    // x-ray sees the ink (at two pixels a point nothing would be left inside after the edge).
+    let raw = type3_painted(&format!(
+        "BT /T3 10 Tf 40 40 Td (a) Tj ET BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET 0 g 150 160 30 2 re f"
+    ));
+    let d = open(e, &raw, None).unwrap();
+    let written = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    partridge_engine::redact::trust_type3_for_tests(true);
+    let xray = check(e, &written, &spec_of([150.0, 160.0, 180.0, 162.0]));
+    partridge_engine::redact::trust_type3_for_tests(false);
+    assert!(
+        matches!(&xray, Verdict::Found(f) if f.iter().any(|f| f.place == partridge_protocol::Place::RegionDrawing)),
+        "{xray:?}"
+    );
+    // A thin box over nothing: clean when drawn finer; a box too thin to hold four pixels up at
+    // the finest drawing: could not check.
+    let plain = |e: &mut partridge_engine::Engine, content: &str| {
+        let raw = doc(&[(content, "")], "", &[], "");
+        let d = open(e, &raw, None).unwrap();
+        let written = save_all(e, d);
+        let _ = ask(e, RequestBody::Close { doc: d });
+        written
+    };
+    let thin = plain(
+        e,
+        &format!(
+            "BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET 0 g 150 160 30 2 re f 0 g 150 200 30 0.1 re f"
+        ),
+    );
+    assert_eq!(
+        check(e, &thin, &spec_of([150.0, 160.0, 180.0, 162.0])),
+        Verdict::Clean
+    );
+    assert!(matches!(
+        check(e, &thin, &spec_of([150.0, 200.0, 180.0, 200.1])),
+        Verdict::CouldNotCheck(_)
+    ));
+    // White ink under the 2-point box shows as not covered.
+    let spoiled = plain(
+        e,
+        &format!(
+            "BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET 0 g 150 160 30 2 re f 1 g 160 160.5 5 1 re f"
+        ),
+    );
+    assert!(matches!(
+        check(e, &spoiled, &spec_of([150.0, 160.0, 180.0, 162.0])),
+        Verdict::Found(f) if f.iter().any(|f| f.place == partridge_protocol::Place::RegionNotCovered)
+    ));
+}
+
+#[test]
+fn copies_in_near_white_or_without_contrast_are_not_shown_elsewhere() {
+    let marks = || spec(vec![user(0, [30.0, 290.0, 330.0, 325.0])]);
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for (page1, seen) in [
+        (
+            format!("0.96 g BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET"),
+            false,
+        ),
+        (
+            format!("0.9 g BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET"),
+            false,
+        ),
+        (
+            format!("0.6 g 30 190 330 30 re f 0.5 g BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET"),
+            false,
+        ),
+        (
+            format!("0.7 g BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET"),
+            true,
+        ),
+        (
+            format!("0 0 0.6 rg BT /F1 18 Tf 40 200 Td ({SECRET}) Tj ET"),
+            true,
+        ),
+    ] {
+        let raw = unseen_copy(&page1);
+        let d = open(e, &raw, None).unwrap();
+        let p = plan(e, d, marks()).unwrap();
+        if seen {
+            assert!(p.applies(), "{page1}: {p:?}");
+            assert_eq!(p.also_on, vec![1], "{page1}");
+        } else {
+            assert!(p.also_on.is_empty(), "{page1}: {:?}", p.also_on);
+            assert!(!p.applies(), "{page1}: {p:?}");
+        }
+        let _ = ask(e, RequestBody::Close { doc: d });
+    }
+}
+
+#[test]
+fn text_of_one_run_drawn_over_itself_is_scattered_without_a_joined_needle() {
+    // Two words drawn one over the other, both wholly under the mark: one run, whose joined needle
+    // the run already holds (so only the run's own pieces can tell that it is scattered).
+    let content = format!(
+        "BT /F1 12 Tf 100 200 Td (Alpha) Tj ET BT /F1 12 Tf 101 200 Td (Omega) Tj ET BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET"
+    );
+    let raw = doc(&[(&content, "")], "", &[], "");
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, [95.0, 195.0, 160.0, 215.0])])).unwrap();
+    assert_eq!(
+        p.refusals.iter().map(|r| r.why).collect::<Vec<_>>(),
+        vec![Refusal::ScatteredText],
+        "{p:?}"
+    );
+    let _ = ask(e, RequestBody::Close { doc: d });
 }
