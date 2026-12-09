@@ -473,9 +473,9 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
 }
 
 /// The hash of the stored data of every image of a page, at every depth of its forms, with the
-/// bounds (in user space) of the object of the page that places it (the image, or the form object
-/// it is drawn in).
-pub(crate) fn image_placements(raw: &RawPage<'_>) -> Vec<([u8; 32], [f32; 4])> {
+/// image object and the bounds (in user space) of the object of the page that places it (the
+/// image, or the form object it is drawn in).
+pub(crate) fn image_placements(raw: &RawPage<'_>) -> Vec<([u8; 32], FPDF_PAGEOBJECT, [f32; 4])> {
     all_objects(raw)
         .unwrap_or_default()
         .into_iter()
@@ -483,7 +483,7 @@ pub(crate) fn image_placements(raw: &RawPage<'_>) -> Vec<([u8; 32], [f32; 4])> {
         .filter_map(|(o, top, _)| {
             let hash = image_hash(raw, o)?;
             let placed = bounds(raw, raw.object(top)?)?;
-            Some((hash, placed))
+            Some((hash, o, placed))
         })
         .collect()
 }

@@ -9,7 +9,14 @@
 //! needle that a page shows is still looked for in every place of the document outside the
 //! content of its pages (its data, metadata, bookmarks, annotations, fields, names, attached files:
 //! [`NeedleKind::Elsewhere`]); an image needle that a page shows is no needle of the result.
+//!
+//! Whether a copy can be seen is told by difference: its page is drawn twice around the copy, with
+//! the objects that draw it and without them (in memory), and the copy is seen only where the two
+//! drawings differ. Ink of anything else in the box (a rule, a bar, the text of another object)
+//! is the same in both drawings, so a copy that is white on white, transparent, clipped away, in a
+//! layer that is off, under something opaque or off the page does not count.
 
+use std::collections::BTreeSet;
 use std::os::raw::{c_double, c_int};
 
 use partridge_protocol::{
@@ -17,14 +24,22 @@ use partridge_protocol::{
 };
 use pdfium_render::prelude::*;
 
-use crate::edit::guard::{self, Look};
+use crate::edit::guard::TOLERANCE;
 use crate::edit::image::RawPage;
+use crate::edit::tiles;
 use crate::selfcheck::bytes::fold;
 
 /// The most characters of a page that are read.
 const MAX_CHARS: c_int = 4_000_000;
 /// `FPDF_TEXTRENDERMODE_INVISIBLE` and `FPDF_TEXTRENDERMODE_CLIP`: text that draws nothing.
 const INVISIBLE_MODES: [c_int; 2] = [3, 7];
+/// Pixels a point of the drawings that tell whether a copy is seen.
+const SEEN_SCALE: f32 = 4.0;
+/// The most pixels of one such drawing; a bigger copy is drawn at a smaller scale.
+const SEEN_PIXELS: i64 = 16_000_000;
+/// The most copies of the needles looked at on one page (each costs two drawings); past it, a
+/// copy does not count as seen (the needle stays: fail closed).
+const MAX_COPIES: usize = 1_000;
 
 /// What the pages of a result still show of the needles of a plan.
 #[derive(Debug, Default)]
@@ -46,6 +61,8 @@ struct Char {
     rect: Option<[f32; 4]>,
     /// Its text object draws nothing (render mode 3 or 7).
     invisible: bool,
+    /// Its text object.
+    object: FPDF_PAGEOBJECT,
 }
 
 /// For each needle, whether a page of `document` shows it as a reader sees it, the pages (from 0)
@@ -53,10 +70,11 @@ struct Char {
 ///
 /// - A text needle: a whole run of the page's text (no letter or digit right before or after it)
 ///   that reads as the needle (folded as the check folds), each of its characters drawn by a
-///   text object that is not invisible (render mode 3 or 7), and its box inked when the page is
-///   drawn without its annotations (so not white on white, not clipped away, not in a layer that is
-///   off, not off the page).
-/// - An image needle: an image with that hash whose placement on the page is inked in that drawing.
+///   text object that is not invisible (render mode 3 or 7) and seen: the page drawn without the
+///   text objects of the run differs from the page drawn with them inside the box of every
+///   character of the run.
+/// - An image needle: an image with that hash whose placement is seen the same way (the page drawn
+///   without the image differs inside its placement).
 pub(crate) fn shown(document: &PdfDocument<'_>, needles: &[Needle]) -> Shown {
     let texts: Vec<Option<Vec<char>>> = needles
         .iter()
@@ -77,9 +95,8 @@ pub(crate) fn shown(document: &PdfDocument<'_>, needles: &[Needle]) -> Shown {
         let Ok(raw) = RawPage::load(document, page) else {
             continue;
         };
-        // Drawn once, when there is something to look at.
-        let mut look: Option<Option<Look>> = None;
         let mut here = false;
+        let mut copies = 0usize;
         // Text.
         if texts.iter().any(Option::is_some) {
             let chars = page_chars(&raw);
@@ -94,28 +111,38 @@ pub(crate) fn shown(document: &PdfDocument<'_>, needles: &[Needle]) -> Shown {
                         continue;
                     }
                     let run = &chars[first..=last];
-                    if run.iter().any(|c| {
-                        !c.generated && !c.c.is_whitespace() && (c.invisible || c.rect.is_none())
-                    }) {
+                    let drawn: Vec<&Char> = run
+                        .iter()
+                        .filter(|c| !c.generated && !c.c.is_whitespace())
+                        .collect();
+                    if drawn
+                        .iter()
+                        .any(|c| c.invisible || c.rect.is_none() || c.object.is_null())
+                    {
                         continue;
                     }
-                    let lines = line_boxes(run);
-                    let Some(l) = drawing(&mut look, document, page) else {
-                        continue;
-                    };
-                    let boxes: Vec<[f32; 4]> =
-                        lines.iter().map(|b| raw.frame.drawn_rect(*b)).collect();
-                    if !boxes.iter().any(|b| guard::inked_inside(l, *b) > 0) {
+                    copies += 1;
+                    if copies > MAX_COPIES {
+                        break;
+                    }
+                    let objects: Vec<FPDF_PAGEOBJECT> = drawn
+                        .iter()
+                        .map(|c| c.object)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let boxes: Vec<[f32; 4]> = drawn.iter().filter_map(|c| c.rect).collect();
+                    if !seen(&raw, &objects, &boxes, true) {
                         continue;
                     }
                     out.needles[k] = true;
                     here = true;
-                    for b in boxes {
+                    for b in line_boxes(run) {
                         if out.places.len() < MAX_PLAN_ITEMS {
                             out.places.push(PlanItem {
                                 page,
                                 kind: ItemKind::Text,
-                                rect: b,
+                                rect: raw.frame.drawn_rect(b),
                             });
                         }
                     }
@@ -124,7 +151,7 @@ pub(crate) fn shown(document: &PdfDocument<'_>, needles: &[Needle]) -> Shown {
         }
         // Images.
         if wants_images {
-            for (hash, bounds) in super::objects::image_placements(&raw) {
+            for (hash, image, bounds) in super::objects::image_placements(&raw) {
                 let ks: Vec<usize> = needles
                     .iter()
                     .enumerate()
@@ -136,11 +163,8 @@ pub(crate) fn shown(document: &PdfDocument<'_>, needles: &[Needle]) -> Shown {
                 if ks.is_empty() {
                     continue;
                 }
-                let Some(l) = drawing(&mut look, document, page) else {
-                    continue;
-                };
-                let b = raw.frame.drawn_rect(bounds);
-                if guard::inked_inside(l, b) == 0 {
+                copies += 1;
+                if copies > MAX_COPIES || !seen(&raw, &[image], &[bounds], false) {
                     continue;
                 }
                 for k in ks {
@@ -151,7 +175,7 @@ pub(crate) fn shown(document: &PdfDocument<'_>, needles: &[Needle]) -> Shown {
                     out.places.push(PlanItem {
                         page,
                         kind: ItemKind::Image,
-                        rect: b,
+                        rect: raw.frame.drawn_rect(bounds),
                     });
                 }
             }
@@ -163,14 +187,92 @@ pub(crate) fn shown(document: &PdfDocument<'_>, needles: &[Needle]) -> Shown {
     out
 }
 
-/// The page drawn without its annotations, drawn the first time it is asked for.
-fn drawing<'a>(
-    look: &'a mut Option<Option<Look>>,
-    document: &PdfDocument<'_>,
-    page: u32,
-) -> Option<&'a Look> {
-    look.get_or_insert_with(|| guard::bare(document, page).ok())
-        .as_ref()
+/// Whether the objects `objects` of the page are seen in the boxes `boxes` (user space): the page
+/// drawn without them (set aside in memory, then set back) differs from the page drawn with them
+/// inside every box (`every`), or inside any of them. A drawing that cannot be made sees nothing.
+fn seen(raw: &RawPage<'_>, objects: &[FPDF_PAGEOBJECT], boxes: &[[f32; 4]], every: bool) -> bool {
+    let (b, page) = (raw.b, raw.page);
+    if boxes.is_empty() {
+        return false;
+    }
+    let union = boxes.iter().fold(boxes[0], |u, r| {
+        [
+            u[0].min(r[0]),
+            u[1].min(r[1]),
+            u[2].max(r[2]),
+            u[3].max(r[3]),
+        ]
+    });
+    // The scale: fine enough for a full stop of a small font, coarser for a huge copy.
+    let mut scale = SEEN_SCALE;
+    let Some(c) = tiles::canvas(b, page, scale) else {
+        return false;
+    };
+    let Some(area) = tiles::device_box(b, page, &c, union, 0) else {
+        return false;
+    };
+    let need = tiles::pixels(area);
+    if need > SEEN_PIXELS {
+        scale *= (SEEN_PIXELS as f32 / need as f32).sqrt() * 0.99;
+    }
+    let Some(c) = tiles::canvas(b, page, scale) else {
+        return false;
+    };
+    let Some(area) = tiles::device_box(b, page, &c, union, 0) else {
+        return false;
+    };
+    let Some(with) = tiles::snapshot(b, page, &c, area, SEEN_PIXELS) else {
+        return false;
+    };
+    let mut off = Vec::with_capacity(objects.len());
+    for &o in objects {
+        // SAFETY: the object belongs to the loaded page; it is set back below.
+        if raw.b.is_true(unsafe { b.FPDFPageObj_SetIsActive(o, 0) }) {
+            off.push(o);
+        }
+    }
+    let without = if off.len() == objects.len() {
+        tiles::snapshot(b, page, &c, area, SEEN_PIXELS)
+    } else {
+        None
+    };
+    for o in off {
+        // SAFETY: as above.
+        unsafe { b.FPDFPageObj_SetIsActive(o, 1) };
+    }
+    let Some(without) = without else {
+        return false;
+    };
+    let width = (area[2] - area[0]).max(0);
+    let differs = |r: &[f32; 4]| -> bool {
+        let Some(mut d) = tiles::device_box(b, page, &c, *r, 0) else {
+            return false;
+        };
+        // An edge pixel is left out where the box is wide enough: the blend of a neighbour.
+        if d[2] - d[0] >= 3 {
+            d[0] += 1;
+            d[2] -= 1;
+        }
+        if d[3] - d[1] >= 3 {
+            d[1] += 1;
+            d[3] -= 1;
+        }
+        for y in d[1].max(area[1])..d[3].min(area[3]) {
+            for x in d[0].max(area[0])..d[2].min(area[2]) {
+                let at = ((y - area[1]) * width + (x - area[0])) as usize;
+                let (p, q) = (with[at], without[at]);
+                if (0..3).any(|i| p[i].abs_diff(q[i]) > TOLERANCE) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    if every {
+        boxes.iter().all(differs)
+    } else {
+        boxes.iter().any(differs)
+    }
 }
 
 /// The characters of a page, read through PDFium's text page.
@@ -203,6 +305,7 @@ fn page_chars(raw: &RawPage<'_>) -> Vec<Char> {
             generated,
             rect,
             invisible,
+            object,
         });
     }
     // SAFETY: loaded above, closed once.
@@ -275,6 +378,7 @@ mod tests {
                 generated: false,
                 rect: Some([i as f32, 0.0, i as f32 + 1.0, 10.0]),
                 invisible: false,
+                object: std::ptr::null_mut(),
             })
             .collect()
     }
