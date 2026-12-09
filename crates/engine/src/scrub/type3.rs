@@ -3,12 +3,26 @@
 //! draws). A glyph that paints outside that box gives its text object bounds that do not hold what
 //! it draws: a mark over the ink meets no object, so the ink would be covered by the box and stay
 //! in the file. So every Type 3 font a page can draw with (in its resources and in those of what it
-//! draws, at any depth) has each of its glyphs measured by what its procedure paints (paths, with
-//! the width of their strokes, images, forms by their box), in glyph space; a glyph that paints
-//! outside the box it declares, or that cannot be measured (text inside a glyph, a shading, an
-//! operand a strict reader refuses, a stream that cannot be read, more glyphs than are looked at),
-//! makes the page one whose bounds cannot be trusted. A redaction refuses such a marked page (it
-//! can be made flat), and the self-check does not call a region on it clean.
+//! draws, at any depth, a font a graphics state sets included) has each of its glyphs measured by
+//! what its procedure paints (paths, with the width of their strokes, images, and forms by what
+//! they paint), in glyph space; a glyph that paints outside the box it declares, or that cannot be
+//! measured (text inside a glyph, a shading, an operand a strict reader refuses, a stream that
+//! cannot be read, more glyphs than are looked at), makes the page one whose bounds cannot be
+//! trusted. A redaction refuses such a marked page (it can be made flat), and the self-check does
+//! not call a region on it clean.
+//!
+//! What a glyph paints is measured with every clip and soft mask left out: the opaque x-ray behind
+//! this rule cannot take them away (PDFium has no call for it), while another reader, or the
+//! verifier, may draw the page without them. A form inside a glyph is measured by what it paints,
+//! not by its box.
+//!
+//! The slack: ink may lie outside the declared box by at most a hundredth of the box along that
+//! axis (the rounding of the numbers a producer writes), and by at most [`SLACK_POINTS`] on the
+//! page at the largest size the page draws the font at, whichever is smaller. The size is read
+//! from the content of the page (`Tf`, a graphics state's `/Font`, `Tz`, `Tm`, `cm`, forms,
+//! tiling patterns and soft masks, at any depth). A font whose size cannot be told (written in
+//! place in the resources, used where the walk does not reach, or a page whose content cannot be
+//! read in full) gets no slack at all.
 
 use std::collections::{HashMap, HashSet};
 
@@ -25,9 +39,20 @@ const MAX_WORK: usize = 100_000;
 const MAX_GLYPHS: usize = 50_000;
 /// How deep `q` nests in a glyph before it is taken as unreadable.
 const MAX_SAVES: usize = 64;
-/// How far ink may lie outside the box a glyph declares, as a share of the box's longer side (the
-/// rounding of the numbers a producer writes).
+/// How far ink may lie outside the box a glyph declares, as a share of the box along that axis
+/// (the rounding of the numbers a producer writes).
 const SLACK: f64 = 0.01;
+/// How far ink may lie outside the box a glyph declares on the page, in points, at the largest
+/// size the page draws the font at (the x-ray takes out what lies within a point of a region, so
+/// ink this close to the box of a glyph the mark does not meet stays out of the region).
+pub(crate) const SLACK_POINTS: f64 = 0.5;
+/// How deep forms nest inside a glyph before it is taken as unreadable.
+const MAX_GLYPH_FORMS: usize = 8;
+/// The most operators read for one glyph, its forms included; more cannot be measured.
+const MAX_GLYPH_OPS: usize = 1_000_000;
+/// The most operators read in the content of one page (its forms, patterns and soft masks
+/// included) to find the sizes of its Type 3 fonts; past it, no font of the page gets a slack.
+const MAX_PAGE_OPS: usize = 10_000_000;
 
 /// The pages of `pages` (from 0) that draw with a Type 3 font whose glyphs cannot be trusted (see
 /// the module). `decode` gives the data of a stream with its filters undone.
@@ -41,7 +66,7 @@ pub(crate) fn untrusted_pages(
         return Vec::new();
     }
     let all = g.pages();
-    let mut judged: HashMap<u32, bool> = HashMap::new();
+    let mut judged: HashMap<(u32, [u64; 2]), bool> = HashMap::new();
     let mut glyphs = 0usize;
     let mut out = Vec::new();
     for &p in pages {
@@ -87,15 +112,23 @@ fn page_resources(g: &Graph, page: u32) -> Obj {
     Obj::Null
 }
 
+/// How many points of the page one unit of glyph space spans along each axis (`[x, y]`), at the
+/// largest size a page draws a font at; infinite when it cannot be told (no slack then).
+type Reach = [f64; 2];
+
+const UNKNOWN: Reach = [f64::INFINITY, f64::INFINITY];
+
 /// Whether every Type 3 font the page `page` (its object) can draw with has glyphs that can be
-/// trusted. `judged` holds the fonts (by object) judged already, `glyphs` the glyphs measured.
+/// trusted. `judged` holds the fonts (by object and reach) judged already, `glyphs` the glyphs
+/// measured.
 fn page_trusted(
     g: &Graph,
     page: u32,
     decode: &dyn Fn(u32) -> Option<Vec<u8>>,
-    judged: &mut HashMap<u32, bool>,
+    judged: &mut HashMap<(u32, [u64; 2]), bool>,
     glyphs: &mut usize,
 ) -> bool {
+    let mut fonts: Vec<(Option<u32>, Obj)> = Vec::new();
     let mut todo: Vec<(Obj, usize)> = vec![(page_resources(g, page), 0)];
     let mut visited: HashSet<u32> = HashSet::new();
     let mut work = 0usize;
@@ -123,23 +156,18 @@ fn page_trusted(
             _ => continue,
         }
         if g.get(d, "Subtype").name() == Some("Type3") {
-            let fine = match number.and_then(|n| judged.get(&n).copied()) {
-                Some(fine) => fine,
-                None => {
-                    let fine = font_trusted(g, d, decode, glyphs);
-                    if let Some(n) = number {
-                        judged.insert(n, fine);
-                    }
-                    fine
-                }
-            };
-            if !fine {
-                return false;
-            }
+            fonts.push((number, d.clone()));
         }
         for key in ["XObject", "Pattern", "Font", "ExtGState"] {
-            if let Obj::Dict(entries) = g.get(d, key) {
-                todo.extend(entries.iter().map(|(_, x)| (x.clone(), depth + 1)));
+            match g.get(d, key) {
+                Obj::Dict(entries) => {
+                    todo.extend(entries.iter().map(|(_, x)| (x.clone(), depth + 1)));
+                }
+                // The font a graphics state sets: `[font size]`.
+                Obj::Array(items) if key == "Font" => {
+                    todo.extend(items.iter().map(|x| (x.clone(), depth + 1)));
+                }
+                _ => {}
             }
         }
         for key in ["Resources", "SMask", "G"] {
@@ -148,15 +176,315 @@ fn page_trusted(
             }
         }
     }
+    if fonts.is_empty() {
+        return true;
+    }
+    let reaches = sizes(g, page, decode);
+    for (number, font) in fonts {
+        let reach = match (number, &reaches) {
+            (Some(n), Some(r)) => r.get(&n).copied().unwrap_or(UNKNOWN),
+            _ => UNKNOWN,
+        };
+        let key = number.map(|n| (n, [reach[0].to_bits(), reach[1].to_bits()]));
+        let fine = match key.and_then(|k| judged.get(&k).copied()) {
+            Some(fine) => fine,
+            None => {
+                let fine = font_trusted(g, &font, decode, glyphs, reach);
+                if let Some(k) = key {
+                    judged.insert(k, fine);
+                }
+                fine
+            }
+        };
+        if !fine {
+            return false;
+        }
+    }
     true
 }
 
-/// Whether every glyph of the Type 3 font `font` paints inside the box it declares.
+/// The reach (see [`Reach`]) of each Type 3 font (by object) that the content of the page `page`
+/// shows text with, the largest of its uses. `None` when the content cannot be read in full.
+fn sizes(
+    g: &Graph,
+    page: u32,
+    decode: &dyn Fn(u32) -> Option<Vec<u8>>,
+) -> Option<HashMap<u32, Reach>> {
+    let mut data = Vec::new();
+    match g.objs[&page].value.get("Contents") {
+        None | Some(Obj::Null) => {}
+        Some(Obj::Ref(n)) if g.is_stream(*n) => data = decode(*n)?,
+        Some(c) => {
+            for part in g.resolve(c).array()? {
+                let Obj::Ref(n) = part else { return None };
+                data.extend_from_slice(&decode(*n)?);
+                data.push(b'\n');
+            }
+        }
+    }
+    let mut walk = Uses {
+        g,
+        decode,
+        reach: HashMap::new(),
+        ops: 0,
+        whole: true,
+        memo: HashSet::new(),
+    };
+    let start = Text {
+        ctm: IDENTITY,
+        font: None,
+        size: 0.0,
+        scale: 1.0,
+    };
+    walk.stream(&data, &page_resources(g, page), start, 0);
+    walk.whole.then_some(walk.reach)
+}
+
+/// The state of the content that the size of a glyph on the page depends on.
+#[derive(Clone, Copy)]
+struct Text {
+    ctm: Matrix,
+    /// The font selected (its object), when it is one written by reference.
+    font: Option<u32>,
+    size: f64,
+    /// `Tz`, as a factor.
+    scale: f64,
+}
+
+/// The walk of a page's content that finds the sizes of its Type 3 fonts.
+struct Uses<'a> {
+    g: &'a Graph,
+    decode: &'a dyn Fn(u32) -> Option<Vec<u8>>,
+    reach: HashMap<u32, Reach>,
+    ops: usize,
+    /// Every part of the content was read.
+    whole: bool,
+    /// The streams walked already, with the state they were walked in.
+    memo: HashSet<(u32, [u64; 4], Option<u32>, u64, u64)>,
+}
+
+impl Uses<'_> {
+    /// Walks the stream `n` (a form, a pattern, a soft mask's group) in the state `t`, once for
+    /// each state.
+    fn object(&mut self, n: u32, resources: &Obj, t: Text, depth: usize) {
+        let key = (
+            n,
+            [
+                t.ctm[0].to_bits(),
+                t.ctm[1].to_bits(),
+                t.ctm[2].to_bits(),
+                t.ctm[3].to_bits(),
+            ],
+            t.font,
+            t.size.to_bits(),
+            t.scale.to_bits(),
+        );
+        if !self.memo.insert(key) {
+            return;
+        }
+        if depth > MAX_DEPTH {
+            self.whole = false;
+            return;
+        }
+        let Some(data) = (self.decode)(n) else {
+            self.whole = false;
+            return;
+        };
+        self.stream(&data, resources, t, depth);
+    }
+
+    /// Walks the content `data` with the resources `resources`, starting in the state `t`.
+    fn stream(&mut self, data: &[u8], resources: &Obj, start: Text, depth: usize) {
+        let g = self.g;
+        let resources = g.resolve(resources).clone();
+        // The tiling patterns of the resources, in the space of this content.
+        if let Obj::Dict(patterns) = g.get(&resources, "Pattern") {
+            for (_, p) in patterns {
+                let Obj::Ref(n) = p else { continue };
+                let d = g.resolve(p);
+                if g.get(d, "PatternType").int() != Some(1) || !g.is_stream(*n) {
+                    continue;
+                }
+                let Some(m) = matrix(g, d) else {
+                    self.whole = false;
+                    continue;
+                };
+                let t = Text {
+                    ctm: content::mul(&m, &start.ctm),
+                    font: None,
+                    size: 0.0,
+                    scale: 1.0,
+                };
+                let res = g.get(d, "Resources").clone();
+                self.object(*n, &res, t, depth + 1);
+            }
+        }
+        let mut t = start;
+        let mut saved: Vec<Text> = Vec::new();
+        let mut tm = IDENTITY;
+        content::for_each_op(data, &mut |op| {
+            if !self.whole {
+                return;
+            }
+            self.ops += 1;
+            if op.bad || op.inline_unsure || self.ops > MAX_PAGE_OPS {
+                self.whole = false;
+                return;
+            }
+            let n = op.nums();
+            match op.name {
+                b"q" => saved.push(t),
+                b"Q" => {
+                    if let Some(s) = saved.pop() {
+                        t = s;
+                    }
+                }
+                b"cm" if n.len() == 6 => {
+                    t.ctm = content::mul(&[n[0], n[1], n[2], n[3], n[4], n[5]], &t.ctm);
+                }
+                b"BT" => tm = IDENTITY,
+                b"Tm" if n.len() == 6 => tm = [n[0], n[1], n[2], n[3], n[4], n[5]],
+                b"Tz" => {
+                    if let Some(z) = n.last() {
+                        t.scale = *z / 100.0;
+                    }
+                }
+                b"Tf" => {
+                    t.font = op.name_arg().and_then(|name| {
+                        let name = std::str::from_utf8(name).ok()?;
+                        match g.get(&resources, "Font").get(name) {
+                            Some(Obj::Ref(f)) => Some(*f),
+                            _ => None,
+                        }
+                    });
+                    if let Some(s) = n.last() {
+                        t.size = *s;
+                    }
+                }
+                b"gs" => {
+                    let Some(name) = op.name_arg().and_then(|x| std::str::from_utf8(x).ok()) else {
+                        return;
+                    };
+                    let gs = g.get(g.get(&resources, "ExtGState"), name);
+                    if let Some(items) = g.get(gs, "Font").array() {
+                        t.font = match items.first() {
+                            Some(Obj::Ref(f)) => Some(*f),
+                            _ => None,
+                        };
+                        if let Some(s) = items.get(1).and_then(|s| g.resolve(s).num()) {
+                            t.size = s;
+                        }
+                    }
+                    // A soft mask's group is drawn in the space the graphics state is set in.
+                    let mask = g.get(gs, "SMask");
+                    if let Some(group @ Obj::Ref(form)) = mask.get("G") {
+                        let res = g.get(g.resolve(group), "Resources").clone();
+                        let res = if res == Obj::Null {
+                            resources.clone()
+                        } else {
+                            res
+                        };
+                        let inner = Text {
+                            font: None,
+                            size: 0.0,
+                            scale: 1.0,
+                            ..t
+                        };
+                        self.object(*form, &res, inner, depth + 1);
+                    }
+                }
+                b"Tj" | b"TJ" | b"'" | b"\"" => self.shown(&t, &tm),
+                b"Do" => {
+                    let Some(name) = op.name_arg().and_then(|x| std::str::from_utf8(x).ok()) else {
+                        return;
+                    };
+                    let Some(entry @ Obj::Ref(x)) = g.get(&resources, "XObject").get(name) else {
+                        return;
+                    };
+                    let d = g.resolve(entry);
+                    if g.get(d, "Subtype").name() != Some("Form") {
+                        return;
+                    }
+                    let Some(m) = matrix(g, d) else {
+                        self.whole = false;
+                        return;
+                    };
+                    let res = g.get(d, "Resources").clone();
+                    let res = if res == Obj::Null {
+                        resources.clone()
+                    } else {
+                        res
+                    };
+                    let inner = Text {
+                        ctm: content::mul(&m, &t.ctm),
+                        ..t
+                    };
+                    self.object(*x, &res, inner, depth + 1);
+                }
+                _ => {}
+            }
+        });
+    }
+
+    /// Text shown in the state `t` with the text matrix `tm`: the reach of its font, if it is a
+    /// Type 3 font.
+    fn shown(&mut self, t: &Text, tm: &Matrix) {
+        let Some(f) = t.font else { return };
+        let Some(font) = self.g.objs.get(&f).map(|l| &l.value) else {
+            return;
+        };
+        if self.g.get(font, "Subtype").name() != Some("Type3") {
+            return;
+        }
+        let reach = match matrix_of(self.g, font, "FontMatrix") {
+            Some(fm) => {
+                let size: Matrix = [t.size * t.scale, 0.0, 0.0, t.size, 0.0, 0.0];
+                let m = content::mul(&content::mul(&fm, &size), &content::mul(tm, &t.ctm));
+                let r = [m[0].hypot(m[1]), m[2].hypot(m[3])];
+                if r.iter().all(|v| v.is_finite()) {
+                    r
+                } else {
+                    UNKNOWN
+                }
+            }
+            None => UNKNOWN,
+        };
+        let e = self.reach.entry(f).or_insert([0.0, 0.0]);
+        e[0] = e[0].max(reach[0]);
+        e[1] = e[1].max(reach[1]);
+    }
+}
+
+/// The `/Matrix` of a form or a pattern (the identity when it has none); `None` when it is not six
+/// numbers.
+fn matrix(g: &Graph, d: &Obj) -> Option<Matrix> {
+    match g.get(d, "Matrix") {
+        Obj::Null => Some(IDENTITY),
+        _ => matrix_of(g, d, "Matrix"),
+    }
+}
+
+/// The six numbers of the matrix under `key` of `d`.
+fn matrix_of(g: &Graph, d: &Obj, key: &str) -> Option<Matrix> {
+    let a = g.get(d, key).array()?;
+    if a.len() != 6 {
+        return None;
+    }
+    let mut m = [0f64; 6];
+    for (i, x) in a.iter().enumerate() {
+        m[i] = g.resolve(x).num().filter(|v| v.is_finite())?;
+    }
+    Some(m)
+}
+
+/// Whether every glyph of the Type 3 font `font` paints inside the box it declares, with the
+/// slack the font's `reach` on the page allows.
 fn font_trusted(
     g: &Graph,
     font: &Obj,
     decode: &dyn Fn(u32) -> Option<Vec<u8>>,
     glyphs: &mut usize,
+    reach: Reach,
 ) -> bool {
     let procs = match g.get(font, "CharProcs") {
         Obj::Dict(entries) => entries,
@@ -176,7 +504,7 @@ fn font_trusted(
         let Some(data) = decode(*n) else {
             return false;
         };
-        if !glyph_trusted(g, &data, resources) {
+        if !glyph_trusted(g, &data, resources, decode, reach) {
             return false;
         }
     }
@@ -265,34 +593,34 @@ fn cubic_box(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), p3: (f64, f64)) -> 
     out
 }
 
-/// The numbers of a box (four numbers) of a dictionary, ordered.
-fn rect(g: &Graph, d: &Obj, key: &str) -> Option<[f64; 4]> {
-    let a = g.get(d, key).array()?;
-    if a.len() != 4 {
-        return None;
-    }
-    let mut v = [0f64; 4];
-    for (i, x) in a.iter().enumerate() {
-        v[i] = g.resolve(x).num().filter(|n| n.is_finite())?;
-    }
-    Some([
-        v[0].min(v[2]),
-        v[1].min(v[3]),
-        v[0].max(v[2]),
-        v[1].max(v[3]),
-    ])
+/// The slack (in glyph units) of a box `side` units long along an axis where one unit spans
+/// `reach` points on the page: a hundredth of the side, and at most [`SLACK_POINTS`] on the page.
+fn slack(side: f64, reach: f64) -> f64 {
+    let by_points = if reach > 0.0 {
+        SLACK_POINTS / reach
+    } else {
+        f64::INFINITY
+    };
+    (SLACK * side).min(by_points)
 }
 
 /// Whether the glyph procedure `data` (with the font's `resources`) paints inside the box it
-/// declares (or declares none): see the module.
-fn glyph_trusted(g: &Graph, data: &[u8], resources: &Obj) -> bool {
-    match measure(g, data, resources) {
+/// declares (or declares none), with the slack its `reach` allows: see the module.
+fn glyph_trusted(
+    g: &Graph,
+    data: &[u8],
+    resources: &Obj,
+    decode: &dyn Fn(u32) -> Option<Vec<u8>>,
+    reach: Reach,
+) -> bool {
+    match measure(g, data, resources, decode) {
         Some((Some(declared), Some(ink))) => {
-            let slack = SLACK * (declared[2] - declared[0]).max(declared[3] - declared[1]);
-            ink[0] >= declared[0] - slack
-                && ink[1] >= declared[1] - slack
-                && ink[2] <= declared[2] + slack
-                && ink[3] <= declared[3] + slack
+            let sx = slack(declared[2] - declared[0], reach[0]);
+            let sy = slack(declared[3] - declared[1], reach[1]);
+            ink[0] >= declared[0] - sx
+                && ink[1] >= declared[1] - sy
+                && ink[2] <= declared[2] + sx
+                && ink[3] <= declared[3] + sy
         }
         Some(_) => true,
         None => false,
@@ -300,243 +628,286 @@ fn glyph_trusted(g: &Graph, data: &[u8], resources: &Obj) -> bool {
 }
 
 /// The box a glyph procedure declares (`d1` with a box that has an inside; PDFium measures any
-/// other glyph by what it draws) and the box of what it paints, in glyph space. `None` when it
-/// cannot be measured.
+/// other glyph by what it draws) and the box of what it paints, in glyph space, clips and soft
+/// masks left out. `None` when it cannot be measured.
 #[allow(clippy::type_complexity)]
 fn measure(
     g: &Graph,
     data: &[u8],
     resources: &Obj,
+    decode: &dyn Fn(u32) -> Option<Vec<u8>>,
 ) -> Option<(Option<[f64; 4]>, Option<[f64; 4]>)> {
-    let mut state = State {
+    let mut m = Measure {
+        g,
+        decode,
+        ink: None,
+        declared: None,
+        described: false,
+        ops: 0,
+    };
+    let state = State {
         ctm: IDENTITY,
         width: 1.0,
         miter: 10.0,
         join: 0,
     };
-    let mut saved: Vec<State> = Vec::new();
-    let mut path: Option<[f64; 4]> = None;
-    // The current point of the path and where its subpath started, in glyph space.
-    let mut current: Option<(f64, f64)> = None;
-    let mut start: Option<(f64, f64)> = None;
-    let mut ink: Option<[f64; 4]> = None;
-    let mut declared: Option<[f64; 4]> = None;
-    let mut described = false;
-    let mut bad = false;
-    content::for_each_op(data, &mut |op| {
-        if bad {
-            return;
-        }
-        if op.bad || op.inline_unsure {
-            bad = true;
-            return;
-        }
-        let n = op.nums();
-        let num = |i: usize| n.get(i).copied().filter(|v| v.is_finite());
-        match op.name {
-            b"d0" | b"d1" => {
-                if described {
-                    bad = true;
-                    return;
-                }
-                described = true;
-                if op.name == b"d1" {
-                    match (num(2), num(3), num(4), num(5)) {
-                        (Some(x0), Some(y0), Some(x1), Some(y1)) => {
-                            if x1 > x0 && y1 > y0 {
-                                declared = Some([x0, y0, x1, y1]);
+    if !m.paint(data, resources, state, 0) {
+        return None;
+    }
+    if m.ink.is_some_and(|b| b.iter().any(|v| !v.is_finite())) {
+        return None;
+    }
+    Some((m.declared, m.ink))
+}
+
+/// The measure of one glyph: what it declares and what it paints so far.
+struct Measure<'a> {
+    g: &'a Graph,
+    decode: &'a dyn Fn(u32) -> Option<Vec<u8>>,
+    ink: Option<[f64; 4]>,
+    declared: Option<[f64; 4]>,
+    described: bool,
+    ops: usize,
+}
+
+impl Measure<'_> {
+    /// Reads the content `data` (the glyph's procedure at `depth` 0, else a form inside it) with
+    /// `resources`, starting in `start`; `false` when it cannot be measured.
+    fn paint(&mut self, data: &[u8], resources: &Obj, start: State, depth: usize) -> bool {
+        let g = self.g;
+        let mut state = start;
+        let mut saved: Vec<State> = Vec::new();
+        let mut path: Option<[f64; 4]> = None;
+        // The current point of the path and where its subpath started, in glyph space.
+        let mut current: Option<(f64, f64)> = None;
+        let mut begin: Option<(f64, f64)> = None;
+        let mut bad = false;
+        content::for_each_op(data, &mut |op| {
+            if bad {
+                return;
+            }
+            self.ops += 1;
+            if op.bad || op.inline_unsure || self.ops > MAX_GLYPH_OPS {
+                bad = true;
+                return;
+            }
+            let n = op.nums();
+            let num = |i: usize| n.get(i).copied().filter(|v| v.is_finite());
+            match op.name {
+                b"d0" | b"d1" => {
+                    // Only the glyph's own procedure declares, and only once.
+                    if self.described || depth > 0 {
+                        bad = true;
+                        return;
+                    }
+                    self.described = true;
+                    if op.name == b"d1" {
+                        match (num(2), num(3), num(4), num(5)) {
+                            (Some(x0), Some(y0), Some(x1), Some(y1)) => {
+                                if x1 > x0 && y1 > y0 {
+                                    self.declared = Some([x0, y0, x1, y1]);
+                                }
                             }
-                        }
-                        _ => bad = true,
-                    }
-                }
-            }
-            b"q" => {
-                if saved.len() >= MAX_SAVES {
-                    bad = true;
-                } else {
-                    saved.push(state);
-                }
-            }
-            b"Q" => {
-                if let Some(s) = saved.pop() {
-                    state = s;
-                }
-            }
-            b"cm" => match (num(0), num(1), num(2), num(3), num(4), num(5)) {
-                (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) => {
-                    state.ctm = content::mul(&[a, b, c, d, e, f], &state.ctm);
-                }
-                _ => bad = true,
-            },
-            b"w" => match num(0) {
-                Some(w) => state.width = w.abs(),
-                None => bad = true,
-            },
-            b"M" => match num(0) {
-                Some(m) => state.miter = m.abs(),
-                None => bad = true,
-            },
-            b"j" => match num(0) {
-                Some(j) => state.join = j as i64,
-                None => bad = true,
-            },
-            b"gs" => {
-                let gs = op
-                    .name_arg()
-                    .and_then(|name| std::str::from_utf8(name).ok())
-                    .map(|name| g.get(g.get(resources, "ExtGState"), name));
-                match gs {
-                    Some(d @ Obj::Dict(_)) => {
-                        match g.get(d, "LW") {
-                            Obj::Null => {}
-                            w => match w.num().filter(|v| v.is_finite()) {
-                                Some(w) => state.width = w.abs(),
-                                None => bad = true,
-                            },
-                        }
-                        match g.get(d, "ML") {
-                            Obj::Null => {}
-                            m => match m.num().filter(|v| v.is_finite()) {
-                                Some(m) => state.miter = m.abs(),
-                                None => bad = true,
-                            },
-                        }
-                        if let Some(j) = g.get(d, "LJ").int() {
-                            state.join = j;
+                            _ => bad = true,
                         }
                     }
-                    _ => bad = true,
                 }
-            }
-            b"m" | b"l" => match (num(0), num(1)) {
-                (Some(x), Some(y)) => {
-                    let p = content::apply(&state.ctm, x, y);
-                    path = join(path, [p.0, p.1, p.0, p.1]);
-                    if op.name == b"m" {
-                        start = Some(p);
-                    }
-                    current = Some(p);
-                }
-                _ => bad = true,
-            },
-            b"c" | b"v" | b"y" => {
-                let want = if op.name == b"c" { 6 } else { 4 };
-                if n.len() < want || n.iter().any(|v| !v.is_finite()) {
-                    bad = true;
-                    return;
-                }
-                let pts: Vec<(f64, f64)> = (0..want)
-                    .step_by(2)
-                    .map(|k| content::apply(&state.ctm, n[k], n[k + 1]))
-                    .collect();
-                let from = current.unwrap_or(pts[0]);
-                let (c1, c2, to) = match op.name {
-                    b"c" => (pts[0], pts[1], pts[2]),
-                    b"v" => (from, pts[0], pts[1]),
-                    _ => (pts[0], pts[1], pts[1]),
-                };
-                path = join(path, cubic_box(from, c1, c2, to));
-                current = Some(to);
-            }
-            b"re" => match (num(0), num(1), num(2), num(3)) {
-                (Some(x), Some(y), Some(w), Some(h)) => {
-                    path = join(path, through(&state.ctm, [x, y, x + w, y + h]));
-                    let p = content::apply(&state.ctm, x, y);
-                    start = Some(p);
-                    current = Some(p);
-                }
-                _ => bad = true,
-            },
-            b"h" => current = start,
-            b"W" | b"W*" => {}
-            b"n" => path = None,
-            b"f" | b"F" | b"f*" => {
-                if let Some(p) = path.take() {
-                    ink = join(ink, p);
-                }
-            }
-            b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*" => {
-                if let Some(p) = path.take() {
-                    // Half the width of the line, through the matrix at its longest, and as far
-                    // as a mitred join or a square cap may reach.
-                    let [a, b, c, d, ..] = state.ctm;
-                    let stretch = (a * a + b * b + c * c + d * d).sqrt();
-                    let reach = if state.join == 0 {
-                        state.miter.max(std::f64::consts::SQRT_2)
+                b"q" => {
+                    if saved.len() >= MAX_SAVES {
+                        bad = true;
                     } else {
-                        std::f64::consts::SQRT_2
-                    };
-                    let e = state.width / 2.0 * reach * stretch;
-                    ink = join(ink, [p[0] - e, p[1] - e, p[2] + e, p[3] + e]);
+                        saved.push(state);
+                    }
                 }
-            }
-            b"BI" => {
-                if op.inline.is_some() {
-                    ink = join(ink, through(&state.ctm, [0.0, 0.0, 1.0, 1.0]));
-                } else {
-                    bad = true;
+                b"Q" => {
+                    if let Some(s) = saved.pop() {
+                        state = s;
+                    }
                 }
-            }
-            b"Do" => {
-                let x = op
-                    .name_arg()
-                    .and_then(|name| std::str::from_utf8(name).ok())
-                    .map(|name| g.get(g.get(resources, "XObject"), name));
-                match x {
-                    Some(d @ Obj::Dict(_)) => match g.get(d, "Subtype").name() {
-                        Some("Image") => {
-                            ink = join(ink, through(&state.ctm, [0.0, 0.0, 1.0, 1.0]));
-                        }
-                        // A form draws inside its box (it clips to it).
-                        Some("Form") => {
-                            let m = match g.get(d, "Matrix").array() {
-                                None => Some(IDENTITY),
-                                Some(a) if a.len() == 6 => {
-                                    let v: Option<Vec<f64>> = a
-                                        .iter()
-                                        .map(|x| g.resolve(x).num().filter(|v| v.is_finite()))
-                                        .collect();
-                                    v.map(|v| [v[0], v[1], v[2], v[3], v[4], v[5]])
-                                }
-                                Some(_) => None,
-                            };
-                            match (m, rect(g, d, "BBox")) {
-                                (Some(m), Some(b)) => {
-                                    ink = join(ink, through(&content::mul(&m, &state.ctm), b));
-                                }
-                                _ => bad = true,
+                b"cm" => match (num(0), num(1), num(2), num(3), num(4), num(5)) {
+                    (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) => {
+                        state.ctm = content::mul(&[a, b, c, d, e, f], &state.ctm);
+                    }
+                    _ => bad = true,
+                },
+                b"w" => match num(0) {
+                    Some(w) => state.width = w.abs(),
+                    None => bad = true,
+                },
+                b"M" => match num(0) {
+                    Some(m) => state.miter = m.abs(),
+                    None => bad = true,
+                },
+                b"j" => match num(0) {
+                    Some(j) => state.join = j as i64,
+                    None => bad = true,
+                },
+                b"gs" => {
+                    let gs = op
+                        .name_arg()
+                        .and_then(|name| std::str::from_utf8(name).ok())
+                        .map(|name| g.get(g.get(resources, "ExtGState"), name));
+                    match gs {
+                        Some(d @ Obj::Dict(_)) => {
+                            match g.get(d, "LW") {
+                                Obj::Null => {}
+                                w => match w.num().filter(|v| v.is_finite()) {
+                                    Some(w) => state.width = w.abs(),
+                                    None => bad = true,
+                                },
+                            }
+                            match g.get(d, "ML") {
+                                Obj::Null => {}
+                                m => match m.num().filter(|v| v.is_finite()) {
+                                    Some(m) => state.miter = m.abs(),
+                                    None => bad = true,
+                                },
+                            }
+                            if let Some(j) = g.get(d, "LJ").int() {
+                                state.join = j;
                             }
                         }
                         _ => bad = true,
-                    },
-                    _ => bad = true,
+                    }
                 }
+                b"m" | b"l" => match (num(0), num(1)) {
+                    (Some(x), Some(y)) => {
+                        let p = content::apply(&state.ctm, x, y);
+                        path = join(path, [p.0, p.1, p.0, p.1]);
+                        if op.name == b"m" {
+                            begin = Some(p);
+                        }
+                        current = Some(p);
+                    }
+                    _ => bad = true,
+                },
+                b"c" | b"v" | b"y" => {
+                    let want = if op.name == b"c" { 6 } else { 4 };
+                    if n.len() < want || n.iter().any(|v| !v.is_finite()) {
+                        bad = true;
+                        return;
+                    }
+                    let pts: Vec<(f64, f64)> = (0..want)
+                        .step_by(2)
+                        .map(|k| content::apply(&state.ctm, n[k], n[k + 1]))
+                        .collect();
+                    let from = current.unwrap_or(pts[0]);
+                    let (c1, c2, to) = match op.name {
+                        b"c" => (pts[0], pts[1], pts[2]),
+                        b"v" => (from, pts[0], pts[1]),
+                        _ => (pts[0], pts[1], pts[1]),
+                    };
+                    path = join(path, cubic_box(from, c1, c2, to));
+                    current = Some(to);
+                }
+                b"re" => match (num(0), num(1), num(2), num(3)) {
+                    (Some(x), Some(y), Some(w), Some(h)) => {
+                        path = join(path, through(&state.ctm, [x, y, x + w, y + h]));
+                        let p = content::apply(&state.ctm, x, y);
+                        begin = Some(p);
+                        current = Some(p);
+                    }
+                    _ => bad = true,
+                },
+                b"h" => current = begin,
+                // A clip does not narrow what is measured (see the module).
+                b"W" | b"W*" => {}
+                b"n" => path = None,
+                b"f" | b"F" | b"f*" => {
+                    if let Some(p) = path.take() {
+                        self.ink = join(self.ink, p);
+                    }
+                }
+                b"S" | b"s" | b"B" | b"B*" | b"b" | b"b*" => {
+                    if let Some(p) = path.take() {
+                        // Half the width of the line, through the matrix at its longest, and as
+                        // far as a mitred join or a square cap may reach.
+                        let [a, b, c, d, ..] = state.ctm;
+                        let stretch = (a * a + b * b + c * c + d * d).sqrt();
+                        let reach = if state.join == 0 {
+                            state.miter.max(std::f64::consts::SQRT_2)
+                        } else {
+                            std::f64::consts::SQRT_2
+                        };
+                        let e = state.width / 2.0 * reach * stretch;
+                        self.ink = join(self.ink, [p[0] - e, p[1] - e, p[2] + e, p[3] + e]);
+                    }
+                }
+                b"BI" => {
+                    if op.inline.is_some() {
+                        self.ink = join(self.ink, through(&state.ctm, [0.0, 0.0, 1.0, 1.0]));
+                    } else {
+                        bad = true;
+                    }
+                }
+                b"Do" => {
+                    let entry = op
+                        .name_arg()
+                        .and_then(|name| std::str::from_utf8(name).ok())
+                        .and_then(|name| g.get(resources, "XObject").get(name));
+                    let d = entry.map(|e| g.resolve(e));
+                    match (entry, d) {
+                        (Some(_), Some(d @ Obj::Dict(_)))
+                            if g.get(d, "Subtype").name() == Some("Image") =>
+                        {
+                            self.ink = join(self.ink, through(&state.ctm, [0.0, 0.0, 1.0, 1.0]));
+                        }
+                        // A form is measured by what it paints, its box (a clip) left out.
+                        (Some(Obj::Ref(x)), Some(d @ Obj::Dict(_)))
+                            if g.get(d, "Subtype").name() == Some("Form") =>
+                        {
+                            let Some(m) = matrix(g, d) else {
+                                bad = true;
+                                return;
+                            };
+                            if depth >= MAX_GLYPH_FORMS || !g.is_stream(*x) {
+                                bad = true;
+                                return;
+                            }
+                            let Some(inner) = (self.decode)(*x) else {
+                                bad = true;
+                                return;
+                            };
+                            let own = g.get(d, "Resources");
+                            let res = if *own == Obj::Null { resources } else { own };
+                            let at = State {
+                                ctm: content::mul(&m, &state.ctm),
+                                ..state
+                            };
+                            if !self.paint(&inner, res, at, depth + 1) {
+                                bad = true;
+                            }
+                        }
+                        _ => bad = true,
+                    }
+                }
+                // What a glyph's box cannot be told for: text, a shading, a marked-content point
+                // of no paint aside.
+                b"Tj" | b"TJ" | b"'" | b"\"" | b"sh" | b"PS" => bad = true,
+                _ => {}
             }
-            // What a glyph's box cannot be told for: text, a shading, a marked-content point of
-            // no paint aside.
-            b"Tj" | b"TJ" | b"'" | b"\"" | b"sh" | b"PS" => bad = true,
-            _ => {}
-        }
-    });
-    if bad {
-        return None;
+        });
+        !bad
     }
-    if ink.is_some_and(|b| b.iter().any(|v| !v.is_finite())) {
-        return None;
-    }
-    Some((declared, ink))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The trust of one glyph procedure, with a form `/X` (box 0..50, moved by 10), a form `/Y`
-    /// with a matrix of four numbers and an image `/I` in the font's resources, and the graphics
-    /// states `/W` (line width 40) and `/T` (width 1, round joins, mitre limit 1).
+    /// The trust of one glyph procedure at the reach of a font of 1 pt drawn with a matrix of a
+    /// hundredth (so the slack is a hundredth of the box): see [`trusted_at`].
     fn trusted(proc_: &str) -> bool {
-        use partridge_testkit::scrub::{file, v};
+        trusted_at(proc_, [0.01, 0.01])
+    }
+
+    /// The trust of one glyph procedure at `reach`, with a form `/X` (box 0..50, moved by 10), a
+    /// form `/Y` with a matrix of four numbers, a form `/Z` whose box is small but which paints
+    /// 0..500 (clipped by its box and by a clip of its own), a form `/N` that draws `/X`, a form
+    /// `/D` that declares a box, and an image `/I` in the font's resources, and the graphics states
+    /// `/W` (line width 40) and `/T` (width 1, round joins, mitre limit 1).
+    fn trusted_at(proc_: &str, reach: Reach) -> bool {
+        use partridge_testkit::scrub::{file, s, v};
         let objs = vec![
             (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
             (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
@@ -546,14 +917,38 @@ mod tests {
             ),
             (
                 4,
-                v("<< /XObject << /X << /Subtype /Form /BBox [0 0 50 50] /Matrix [1 0 0 1 10 10] >> /Y << /Subtype /Form /BBox [0 0 50 50] /Matrix [1 0 0 1] >> /I << /Subtype /Image >> >> /ExtGState << /W << /LW 40 >> /T << /LW 1 /LJ 1 /ML 1 >> >> >>"),
+                v("<< /XObject << /X 5 0 R /Y 6 0 R /Z 7 0 R /N 8 0 R /D 9 0 R /I << /Subtype /Image >> >> /ExtGState << /W << /LW 40 >> /T << /LW 1 /LJ 1 /ML 1 >> >> >>"),
+            ),
+            (
+                5,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Matrix [1 0 0 1 10 10]", b"0 0 50 50 re f"),
+            ),
+            (
+                6,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 50 50] /Matrix [1 0 0 1]", b"0 0 50 50 re f"),
+            ),
+            (
+                7,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"0 0 10 10 re W n 0 0 500 500 re f"),
+            ),
+            (
+                8,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 10 10] /Resources << /XObject << /X 5 0 R >> >>", b"/X Do"),
+            ),
+            (
+                9,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"100 0 0 0 100 100 d1"),
             ),
         ];
         let raw = file(&objs, "", false, &[]);
         let src = super::super::read::read(&raw).unwrap();
         let g = Graph::load(&src).unwrap();
+        let decode = |n: u32| -> Option<Vec<u8>> {
+            let (data, rest) = super::super::write::decoded(&src, &g, n).ok()?;
+            rest.is_empty().then_some(data)
+        };
         let res = g.objs[&4].value.clone();
-        glyph_trusted(&g, proc_.as_bytes(), &res)
+        glyph_trusted(&g, proc_.as_bytes(), &res, &decode, reach)
     }
 
     #[test]
@@ -704,6 +1099,81 @@ mod tests {
     }
 
     #[test]
+    fn the_slack_is_taken_on_each_side_along_its_own_axis() {
+        // Below the box: a fill or a stroke 2 % below is refused, 0.5 % below is trusted.
+        assert!(trusted("100 0 0 0 100 100 d1 0 -0.5 100 100.5 re f"));
+        assert!(!trusted("100 0 0 0 100 100 d1 0 -2 100 102 re f"));
+        assert!(!trusted("100 0 0 0 100 100 d1 0 -2 100 50 re f"));
+        assert!(trusted("100 0 0 0 100 100 d1 1 j 0.5 w 10 0 m 90 0 l S"));
+        assert!(!trusted("100 0 0 0 100 100 d1 1 j 2 w 10 0 m 90 0 l S"));
+        assert!(!trusted("100 0 0 0 100 100 d1 1 j 2 w 10 100 m 90 100 l S"));
+        assert!(!trusted("100 0 0 0 100 100 d1 1 j 2 w 0 10 m 0 90 l S"));
+        assert!(!trusted("100 0 0 0 100 100 d1 1 j 2 w 100 10 m 100 90 l S"));
+        // A box away from the origin: just inside the slack at the bottom, and just outside.
+        assert!(trusted("100 0 50 50 150 150 d1 50 49.5 100 100 re f"));
+        assert!(!trusted("100 0 50 50 150 150 d1 50 48.9 100 100 re f"));
+        // A wide, thin box lends nothing of its long side to its short side: 50,000 x 100 units
+        // has 500 across and 1 up and down (drawn small, so that half a point is more).
+        let small = [0.0001, 0.0001];
+        let wide = |ink: &str| trusted_at(&format!("50000 0 0 0 50000 100 d1 {ink} re f"), small);
+        assert!(wide("0 0 50400 100"));
+        assert!(!wide("0 0 50600 100"));
+        assert!(wide("0 -0.9 100 100.9"));
+        assert!(!wide("0 0 100 101.5"));
+        assert!(!wide("0 -1.5 100 100"));
+        assert!(!wide("1000 300 4000 280"));
+        // The same box for a tall, narrow glyph.
+        let tall = |ink: &str| trusted_at(&format!("100 0 0 0 100 50000 d1 {ink} re f"), small);
+        assert!(tall("0 0 100 50400"));
+        assert!(!tall("0 0 101.5 100"));
+        assert!(!tall("-1.5 0 100 100"));
+    }
+
+    #[test]
+    fn the_slack_is_at_most_half_a_point_on_the_page() {
+        // One unit is a point on the page: a hundredth of the box (1) is more than half a point,
+        // so half a point (0.5 units) is the slack, on every side.
+        let at = |ink: &str| trusted_at(&format!("100 0 0 0 100 100 d1 {ink} re f"), [1.0, 1.0]);
+        assert!(at("-0.4 -0.4 100.8 100.8"));
+        assert!(!at("-0.6 0 100.6 100"));
+        assert!(!at("0 -0.6 100 100.6"));
+        assert!(!at("0 0 100.6 100"));
+        assert!(!at("0 0 100 100.6"));
+        // Each axis by its own reach: wide on the page across, narrow up.
+        let x = |ink: &str| trusted_at(&format!("100 0 0 0 100 100 d1 {ink} re f"), [10.0, 0.01]);
+        assert!(x("0 -0.9 100.04 100.9"));
+        assert!(!x("0 0 100.06 100"));
+        // A size that cannot be told: no slack at all; a size of nothing: the hundredth.
+        let unknown = |ink: &str| trusted_at(&format!("100 0 0 0 100 100 d1 {ink} re f"), UNKNOWN);
+        assert!(unknown("0 0 100 100"));
+        assert!(!unknown("0 0 100.01 100"));
+        assert!(!unknown("0 -0.01 100 100"));
+        assert!(trusted_at(
+            "100 0 0 0 100 100 d1 0 0 100.9 100 re f",
+            [0.0, 0.0]
+        ));
+        assert_eq!(slack(100.0, 0.0), 1.0);
+        assert_eq!(slack(100.0, 1.0), 0.5);
+        assert_eq!(slack(100.0, 0.1), 1.0);
+    }
+
+    #[test]
+    fn a_form_inside_a_glyph_is_measured_by_what_it_paints() {
+        // Its box is a clip, and clips are left out: a form that paints past its box is outside.
+        assert!(!trusted("100 0 0 0 100 100 d1 /Z Do"));
+        assert!(trusted("100 0 0 0 100 100 d1 0.1 0 0 0.1 0 0 cm /Z Do"));
+        // A form inside a form, with its own resources.
+        assert!(trusted("100 0 0 0 100 100 d1 /N Do"));
+        assert!(!trusted("100 0 0 0 100 100 d1 1 0 0 1 50 0 cm /N Do"));
+        // A form may not declare a box.
+        assert!(!trusted("100 0 0 0 100 100 d1 /D Do"));
+        // A clip of the glyph itself does not narrow what it paints either.
+        assert!(!trusted(
+            "100 0 0 0 100 100 d1 0 0 100 100 re W n 0 0 500 500 re f"
+        ));
+    }
+
+    #[test]
     fn a_glyph_that_cannot_be_measured_is_not_trusted() {
         for proc_ in [
             // Text, a shading, a name that is no XObject of the font, an image of no kind.
@@ -822,5 +1292,107 @@ mod tests {
             trust_type3_for_tests(false);
             assert_eq!(untrusted(&liar, &[0, 1]), vec![0, 1]);
         }
+    }
+
+    /// A page that draws `content` with `/Resources` `res`, where the Type 3 font is object 20
+    /// (FontMatrix a thousandth, one glyph `proc_`); objects 22.. are graphics states, a form, a
+    /// pattern and a soft mask's group that draw with the font.
+    fn sized(content: &str, res: &str, proc_: &str) -> Vec<u8> {
+        use partridge_testkit::scrub::{file, s, v};
+        let font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 21 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>";
+        let objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v(&format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << {res} >> /Contents 5 0 R >>")),
+            ),
+            (5, s("", content.as_bytes())),
+            (20, v(font)),
+            (21, s("", proc_.as_bytes())),
+            (22, v("<< /Type /ExtGState /Font [20 0 R 200] >>")),
+            (23, v("<< /Type /ExtGState /SMask << /S /Luminosity /G 26 0 R >> >>")),
+            (
+                24,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 400 400] /Matrix [2 0 0 2 0 0] /Resources << /Font << /T3 20 0 R >> >>", b"BT /T3 100 Tf (a) Tj ET"),
+            ),
+            (
+                25,
+                s("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Matrix [2 0 0 2 0 0] /Resources << /Font << /T3 20 0 R >> >>", b"BT /T3 100 Tf (a) Tj ET"),
+            ),
+            (
+                26,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 400 400] /Group << /S /Transparency >> /Resources << /Font << /T3 20 0 R >> >>", b"BT /T3 200 Tf (a) Tj ET"),
+            ),
+            (27, v(font)),
+        ];
+        file(&objs, "", false, &[])
+    }
+
+    #[test]
+    fn the_size_of_a_type3_font_is_read_from_where_the_page_draws_it() {
+        // The glyph paints 4 units above its box of 1,000 (a hundredth is 10): at 100 pt a unit is
+        // 0.1 pt and half a point is 5 units (trusted); at 200 pt it is 2.5 units (not).
+        let up = "1000 0 0 0 1000 1000 d1 0 0 1000 1004 re f";
+        let across = "1000 0 0 0 1000 1000 d1 0 0 1004 1000 re f";
+        let font = "/Font << /T3 20 0 R >>";
+        let judge = |content: &str, res: &str, proc_: &str| {
+            untrusted(&sized(content, res, proc_), &[0]).is_empty()
+        };
+        assert!(judge("BT /T3 100 Tf (a) Tj ET", font, up));
+        assert!(!judge("BT /T3 200 Tf (a) Tj ET", font, up));
+        assert!(!judge(
+            "BT /T3 100 Tf [(a) 10 (a)] TJ /T3 200 Tf (a) ' ET",
+            font,
+            up
+        ));
+        // The text matrix and the matrix of the page grow it; a matrix set back by `Q` does not.
+        assert!(!judge("BT /T3 100 Tf 2 0 0 2 0 0 Tm (a) Tj ET", font, up));
+        assert!(!judge("2 0 0 2 0 0 cm BT /T3 100 Tf (a) Tj ET", font, up));
+        assert!(judge(
+            "q 2 0 0 2 0 0 cm Q BT /T3 100 Tf (a) Tj ET",
+            font,
+            up
+        ));
+        assert!(judge(
+            "q BT /T3 200 Tf ET Q BT /T3 100 Tf (a) Tj ET",
+            font,
+            up
+        ));
+        // `Tz` stretches across only.
+        assert!(judge("BT /T3 100 Tf 200 Tz (a) Tj ET", font, up));
+        assert!(!judge("BT /T3 100 Tf 200 Tz (a) Tj ET", font, across));
+        assert!(judge("BT /T3 100 Tf (a) Tj ET", font, across));
+        // A graphics state's /Font (200 pt).
+        assert!(!judge(
+            "q /GF gs BT (a) Tj ET Q",
+            &format!("{font} /ExtGState << /GF 22 0 R >>"),
+            up
+        ));
+        assert!(!judge(
+            "q /GF gs BT (a) Tj ET Q",
+            "/ExtGState << /GF 22 0 R >>",
+            up
+        ));
+        // A form drawn at twice the size, a tiling pattern at twice the size, a soft mask's group.
+        assert!(!judge("/Fm Do", "/XObject << /Fm 24 0 R >>", up));
+        assert!(!judge("", "/Pattern << /P 25 0 R >>", up));
+        assert!(!judge("q /GM gs Q", "/ExtGState << /GM 23 0 R >>", up));
+        // A font the page does not draw with has no size that can be told: no slack.
+        assert!(!judge("", font, up));
+        assert!(judge(
+            "",
+            font,
+            "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f"
+        ));
+        // Nor a font written in place, or a page whose content cannot be read.
+        assert!(!judge("BT /T3 100 Tf (a) Tj ET", "/Font << /T3 << /Subtype /Type3 /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 21 0 R >> >> >>", up));
+        assert!(!judge("BT /T3 100 Tf (a) Tj ( ET", font, up));
+        // A size of nothing: the hundredth alone.
+        assert!(judge("BT /T3 0 Tf (a) Tj ET", font, up));
+        // Two fonts with the same glyphs are each judged at their own size.
+        let two = "/Font << /T3 20 0 R /T4 27 0 R >>";
+        assert!(!judge("BT /T3 100 Tf (a) Tj /T4 200 Tf (a) Tj ET", two, up));
+        assert!(judge("BT /T3 100 Tf (a) Tj /T4 100 Tf (a) Tj ET", two, up));
     }
 }
