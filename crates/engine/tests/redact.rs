@@ -3473,3 +3473,28 @@ fn text_of_one_run_drawn_over_itself_is_scattered_without_a_joined_needle() {
     );
     let _ = ask(e, RequestBody::Close { doc: d });
 }
+
+#[test]
+fn text_of_objects_turned_different_ways_under_one_mark_is_scattered() {
+    // A word turned 15 degrees above a straight one, both under the mark (as the fragments of
+    // perf_structure_forms lie): no reading order joins them as every reader does.
+    let content = format!(
+        "BT /F1 12 Tf 0.9659 0.2588 -0.2588 0.9659 100 200 Tm (Alpha) Tj ET BT /F1 12 Tf 100 180 Td (Omega) Tj ET BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET"
+    );
+    let raw = doc(&[(&content, "")], "", &[], "");
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    let p = plan(e, d, spec(vec![user(0, [95.0, 175.0, 150.0, 225.0])])).unwrap();
+    assert_eq!(
+        p.refusals.iter().map(|r| r.why).collect::<Vec<_>>(),
+        vec![Refusal::ScatteredText],
+        "{p:?}"
+    );
+    // Each alone is read in order.
+    for rect in [[95.0, 196.0, 150.0, 225.0], [95.0, 175.0, 150.0, 192.0]] {
+        let p = plan(e, d, spec(vec![user(0, rect)])).unwrap();
+        assert!(p.refusals.is_empty(), "{rect:?}: {p:?}");
+    }
+    let _ = ask(e, RequestBody::Close { doc: d });
+}

@@ -230,7 +230,7 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
   a form inside it by what the form paints, and the slack is a hundredth of the box along each
   axis but at most half a point at the largest size the page draws the font at, none where that
   size cannot be told), whose marked text is made of pieces of several text objects drawn over
-  each other or out of order on one line, or that still draw something inside a mark once
+  each other, out of order on one line or turned different ways, or that still draw something inside a mark once
   everything the mark meets is gone, cannot be redacted object by object; they can be made flat
   instead. That last look draws the page with every object made opaque black ink (white,
   transparent, blended or invisible ink counts); a clip and a soft mask cannot be taken off through

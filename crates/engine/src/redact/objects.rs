@@ -269,9 +269,11 @@ const BACK_SLACK: f32 = 0.25;
 /// Whether the characters of a needle come from several text objects that are not read in order
 /// on their lines. The characters are grouped into visual lines (the same direction, baselines
 /// within [`LINE_SPREAD`] of the line's size: rotated and vertical text, `Ts` and `Tz` included),
-/// and the needle is scattered when two characters of different objects are drawn over each other
-/// inside one line or across lines of different directions (fragments turned every way, as on the
-/// pages of perf_structure_forms in the pdf.js corpus), or when, inside one line, the text jumps
+/// and the needle is scattered when its objects are turned different ways (no reading order joins
+/// such text as every reader does: pdftotext places the glyphs by where they lie and may interleave
+/// them with fragments that stay, as on the pages of perf_structure_forms in the pdf.js corpus),
+/// when two characters of different objects are drawn over each other inside one line, or when,
+/// inside one line, the text jumps
 /// from one object to another against the line's reading order (forward along the line, or
 /// backward for text read right to left). A move to the next
 /// line, to the top of the next column, or along a turned line is no disorder. The text of a page
@@ -332,6 +334,16 @@ fn scattered(pieces: &[Piece]) -> bool {
                 members: vec![i],
             }),
         }
+    }
+    // Text of several objects turned different ways: no reading order joins it the way every
+    // reader does (pdftotext places such glyphs by where they lie and may interleave them with
+    // fragments that stay), so the needle cannot be held to what other readers find.
+    if lines.iter().any(|a| {
+        lines
+            .iter()
+            .any(|b| a.u.0 * b.u.0 + a.u.1 * b.u.1 < SAME_DIRECTION.cos())
+    }) {
+        return true;
     }
     let over = |a: [f32; 4], b: [f32; 4]| {
         a[0] + OVERLAP_SLACK < b[2]
@@ -888,18 +900,29 @@ mod tests {
             vec![at(2, 141.5, 492.2, 0.49)],
             vec![at(3, 145.6, 491.2, 0.18)]
         ])));
-        // Turned different ways without touching: no disorder seen.
-        assert!(!scattered(&cat(&[
+        // Turned different ways without touching: still scattered (no reading order joins text
+        // turned different ways as every reader does; perf_structure_forms in K3 of fix round 3,
+        // where pdftotext found the joined needle among the fragments that stay).
+        assert!(scattered(&cat(&[
             word(1, 146.3, 497.0, 6.09, 4),
             vec![at(2, 100.0, 400.0, 0.49)]
         ])));
-        // A letter turned a quarter beside a line is a line of its own: the line around it reads
-        // in order.
-        assert!(!scattered(&[
+        assert!(scattered(&[
             at(1, 100.0, 300.0, 0.0),
             at(2, 97.0, 300.0, FRAC_PI_2),
             at(3, 120.0, 300.0, 0.0)
         ]));
+        // Within the tolerance of one direction (2 degrees) it is one direction; past it, two.
+        assert!(!scattered(&cat(&[
+            word(1, 0.0, 100.0, 0.0, 4),
+            word(2, 30.0, 100.0, 0.03, 4)
+        ])));
+        assert!(scattered(&cat(&[
+            word(1, 0.0, 100.0, 0.0, 4),
+            word(2, 30.0, 100.0, 0.04, 4)
+        ])));
+        // One object turned any way is never scattered by itself.
+        assert!(!scattered(&word(1, 0.0, 100.0, 0.7, 4)));
         // Two lines turned a quarter that touch (as a descender of one over the other): no
         // disorder.
         let mut left = at(1, 200.0, 60.0, FRAC_PI_2);

@@ -254,7 +254,8 @@ what cannot be done:
   soft masks left out, and may lie outside its box by at most a hundredth of the box along that axis
   and at most half a point at the largest size the page draws it at; a font set by a graphics state
   counts too), takes text made of pieces of several text objects
-  drawn over each other or out of order on one visual line (other readers may join what stays in
+  drawn over each other, out of order on one visual line, or turned different ways (other readers
+  may join what stays in
   another order), or still shows something inside a mark once everything the mark meets is gone
   (drawn with every object made opaque black ink, so that white, transparent or blended ink counts;
   a thin mark is drawn finer, up to 64 pixels a point, until at least four pixels across and up are

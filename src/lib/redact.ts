@@ -127,7 +127,7 @@ export const REFUSAL_WORDS: Record<string, string> = {
   ink_under_mark: "something is drawn under a mark that cannot be taken out object by object, or a mark is too thin to look under, so a box would only cover it",
   too_many_glyphs: "it has more characters than a check can place",
   foreign_redact: "another program marked text on it for redaction and never applied the marks",
-  scattered_text: "the marked text is made of pieces drawn over each other or out of order, which other readers may join differently",
+  scattered_text: "the marked text is made of pieces drawn over each other, out of order or turned different ways, which other readers may join differently",
   type3_unmeasured: "it draws with a font whose letters reach outside the boxes they claim, so what lies under a mark cannot be told",
 };
 
