@@ -3104,3 +3104,105 @@ fn a_region_is_held_to_the_colour_of_its_fill() {
         }
     }
 }
+
+#[test]
+fn ink_in_a_form_is_drawn_as_ink_and_text_that_strokes_and_clips_is_drawn_as_it_shows() {
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let marks = || spec(vec![user(0, [130.0, 130.0, 200.0, 200.0])]);
+    // The lying glyph drawn white inside a form object: behind the rule for such glyphs, the
+    // x-ray still counts it.
+    let mut extra = type3("100 0 0 0 100 100 d1", "1000 1000 500 500");
+    extra.push((
+        25,
+        s(
+            "/Type /XObject /Subtype /Form /BBox [0 0 400 400] /Resources << /Font << /T3 20 0 R >> >>",
+            b"1 g BT /T3 10 Tf 40 40 Td (a) Tj ET",
+        ),
+    ));
+    let raw = doc(
+        &[(
+            &format!("/Fm Do BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET"),
+            " /Resources << /Font << /F1 3 0 R >> /XObject << /Fm 25 0 R >> >>",
+        )],
+        "",
+        &extra,
+        "",
+    );
+    let d = open(e, &raw, None).unwrap();
+    partridge_engine::redact::trust_type3_for_tests(true);
+    let p = plan(e, d, marks());
+    partridge_engine::redact::trust_type3_for_tests(false);
+    assert_eq!(
+        p.unwrap()
+            .refusals
+            .iter()
+            .map(|r| r.why)
+            .collect::<Vec<_>>(),
+        vec![Refusal::InkUnderMark]
+    );
+    let _ = ask(e, RequestBody::Close { doc: d });
+    // Text that strokes and clips (render modes 5 and 6) away from a region with its box: the
+    // check of the page is clean (its x-ray draws such text as it shows).
+    let content = "q BT 5 Tr /F1 18 Tf 40 300 Td (Stroked and clipped) Tj ET Q q BT 6 Tr /F1 18 Tf 40 60 Td (Filled stroked clipped) Tj ET Q 0 g 130 130 70 70 re f";
+    let raw = doc(&[(content, "")], "", &[], "");
+    let d = open(e, &raw, None).unwrap();
+    let written = save_all(e, d);
+    let _ = ask(e, RequestBody::Close { doc: d });
+    let spec = CheckSpec {
+        regions: vec![partridge_protocol::CheckRegion {
+            page: 0,
+            rect: [130.0, 130.0, 200.0, 200.0],
+            fill: [0, 0, 0],
+        }],
+        ..CheckSpec::default()
+    };
+    assert_eq!(check(e, &written, &spec), Verdict::Clean);
+}
+
+#[test]
+fn only_the_redaction_marks_written_in_place_go_with_them() {
+    // A comment written in place on another page stays when the marks are removed or applied.
+    let raw = doc(
+        &[
+            (
+                "BT /F1 12 Tf 40 200 Td (Cover page) Tj ET",
+                " /Annots [<< /Type /Annot /Subtype /Square /Rect [300 300 320 320] /Contents (A note in place) >>]",
+            ),
+            (
+                &text_page(),
+                " /Annots [<< /Type /Annot /Subtype /Redact /Rect [30 290 330 325] /IC [0 0 0] >>]",
+            ),
+        ],
+        "",
+        &[],
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    for foreign in [ForeignRedacts::Remove, ForeignRedacts::Apply] {
+        let d = open(e, &raw, None).unwrap();
+        let p = plan(
+            e,
+            d,
+            PlanSpec {
+                foreign,
+                ..spec(vec![user(1, [30.0, 90.0, 330.0, 120.0])])
+            },
+        )
+        .unwrap();
+        if p.applies() {
+            apply(e, d, p.id).unwrap();
+            let out = save_all(e, d);
+            assert!(!kit::text_in_file(&out, "/Redact"), "{foreign:?}");
+            assert!(kit::text_in_file(&out, "A note in place"), "{foreign:?}");
+        } else {
+            // A result outside the shape the check reads is refused, never written without it.
+            assert!(
+                p.refusals.iter().all(|r| r.why == Refusal::Unchecked),
+                "{foreign:?}: {p:?}"
+            );
+        }
+        let _ = ask(e, RequestBody::Close { doc: d });
+    }
+}
