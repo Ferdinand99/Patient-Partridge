@@ -211,24 +211,37 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
   one by one between others still make a needle.
 - Only the marked places go. The same content drawn elsewhere (a shared form object, an image used
   twice, the same words, whole and visible) stays and is named in the preview, which offers to mark
-  it too. The same words are still looked for outside the content of the pages; an image drawn
-  elsewhere is not looked for by its hash any more.
+  it too. A copy counts as visible only where the page drawn without it differs from the page drawn
+  with it, inside the box of every letter of it (so not white on white, transparent, clipped away,
+  in a layer that is off or under something opaque, whatever else is inked there). The same words
+  are still looked for outside the content of the pages; an image drawn elsewhere is not looked for
+  by its hash any more.
 - A hiding place that no region reaches (an unused font, the look of a comment elsewhere, glyphs that
   PDFium reads in another order) is not removed by marking; the check of the save then refuses to
   write the file. Remove hidden data, or make the page flat.
 - Pages that draw in a hidden layer, fill with a pattern that draws an image, have more than 500
   annotations or more than 40,000 characters (the independent check places at most 50,000 glyphs
-  of a page), that PDFium cannot write back as they were, or that still draw something inside a
-  mark once everything the mark meets is gone, cannot be redacted object by object; they can be
-  made flat instead.
+  of a page), that PDFium cannot write back as they were, that can draw with a Type 3 font whose
+  glyphs paint outside the boxes they declare or cannot be measured (text or a shading inside a
+  glyph, a stroke whose reach is in doubt: PDFium places such a glyph by its box, so a mark over
+  its ink meets nothing), whose marked text is made of pieces of several text objects drawn over
+  each other or out of order on one line, or that still draw something inside a mark once
+  everything the mark meets is gone, cannot be redacted object by object; they can be made flat
+  instead. That last look draws the page with every object made opaque black ink (white,
+  transparent, blended or invisible ink counts); a clip and a soft mask cannot be taken off through
+  PDFium, which is why the Type 3 rule above stands in front of it. PDFium leaves out of a drawing
+  every object whose bounds lie outside it, so the look draws the whole page in one drawing (at two
+  pixels a point up to about 2,000 points a side, smaller on a bigger page, whose marks are then
+  also drawn at full resolution, tile by tile).
 - Marked content whose properties say what it is (`/Alt`, `/ActualText`, `/E`) loses those keys
   when an object in it goes, also on the objects of the same marked content that stay, and the
   structure tree goes.
 - A field emptied everywhere loses its value, its look and its state (`/AS`) on every widget: a
   check box that stays shows nothing. A choice whose value is also one of its options cannot be
   emptied that way (the options stay, and the check finds the value): make its pages flat.
-- Redaction marks of another program that were never applied are applied or removed only when the
-  person chooses to; until then the plan is refused.
+- Redaction marks of another program that were never applied (listed by reference or written in
+  place in the page's list of annotations) are applied or removed only when the person chooses to;
+  until then the plan is refused.
 - When the tags of the document (its structure tree) describe what goes, they go whole: the document
   is then no longer tagged for screen readers.
 - A redaction cannot be undone, and the document is saved to a new file only.

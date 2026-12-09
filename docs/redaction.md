@@ -248,25 +248,31 @@ what cannot be done:
   counts as hidden), fills shapes with a pattern that draws an image, has more than 500
   annotations or more than 40,000 characters, holds something whose place cannot be read, would
   look different outside the marks once the objects are taken out (PDFium cannot write some
-  content back as it was), or still shows something inside a mark once everything the mark meets
-  is gone (an object whose bounds do not hold what it draws, such as a Type 3 glyph that paints
-  outside the box it declares: a box would only cover it) is refused. Ticking **Turn pages that
-  cannot be redacted into images** makes those pages flat instead, with the regions burned into
-  the image.
+  content back as it was), can draw with a Type 3 font whose glyphs paint outside the boxes they
+  declare or cannot be measured (PDFium places such a glyph by its box, so a mark over its ink would
+  meet nothing and a box would only cover it), takes text made of pieces of several text objects
+  drawn over each other or out of order on one visual line (other readers may join what stays in
+  another order), or still shows something inside a mark once everything the mark meets is gone
+  (drawn with every object made opaque black ink, so that white, transparent or blended ink counts)
+  is refused. Ticking **Turn pages that cannot be redacted into images** makes those pages flat
+  instead, with the regions burned into the image.
 - A marked form field that is also shown elsewhere (another widget of the same field) is refused.
   Ticking **Empty shared form fields everywhere** empties its value and the looks of its other
   widgets.
 - When the same content is still shown elsewhere (a logo or a form object drawn on other pages, the
   same text elsewhere), the preview names those pages: only the marked places go. **Mark the same
   on page N** marks those places in one click. Only what a reader sees counts: the same words as a
-  whole (not inside a longer word), drawn, visible (not invisible text, white on white, clipped
-  away, in a layer that is off or off the page). A copy nobody can see is no reason to stop looking
+  whole (not inside a longer word), drawn, visible: the page drawn without the copy differs from
+  the page drawn with it inside the box of each of its letters (so not invisible text, white on
+  white, transparent, clipped away, in a layer that is off, under something opaque or off the
+  page, whatever else is inked in its box). A copy nobody can see is no reason to stop looking
   for the text, so the check then finds it and the plan does not apply. Text that is still shown
   elsewhere is still looked for everywhere outside the content of the pages (the document's data
   and metadata, bookmarks, comments, form fields, names, tags and attached files).
 - A comment's replies and review states go with it.
 - A document that holds redaction marks of another program that were never applied (`/Redact`
-  annotations, which only mark what is to go: what lies under them is still in the file) is
+  annotations, by reference or written in place in a page's list of annotations, which only mark
+  what is to go: what lies under them is still in the file) is
   refused until a choice is made: **Apply them as marks** (each marked box is redacted with the
   plan, and the marks go) or **Remove them** (the marks go, what lay under them stays). They are
   never applied without that choice.
@@ -289,8 +295,9 @@ the file), and the places every scrub takes out go too. A reference that named n
 document must still name none: if a new object would take its number, nothing is redacted. The
 result is checked by the self-check with what was under the regions (the text, the hashes of the
 images, what the comments said, the values of the fields; a long text is looked for in overlapping
-pieces), the regions (also drawn without the box, so that something the box only covers is
-found) and the scrub, and only a
+pieces), the regions (also drawn without the box and with everything else made opaque black ink,
+so that something the box only covers is found, and not called clean on a page that draws with a
+Type 3 font whose glyphs cannot be trusted) and the scrub, and only a
 clean result can be applied. Every later save of the document is checked the same way.
 
 Encrypted documents cannot be redacted; make a flat copy instead (see "Making pages flat").
