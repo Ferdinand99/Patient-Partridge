@@ -269,9 +269,11 @@ const BACK_SLACK: f32 = 0.25;
 /// Whether the characters of a needle come from several text objects that are not read in order
 /// on their lines. The characters are grouped into visual lines (the same direction, baselines
 /// within [`LINE_SPREAD`] of the line's size: rotated and vertical text, `Ts` and `Tz` included),
-/// and the needle is scattered when, inside one line, two characters of different objects are
-/// drawn over each other, or the text jumps from one object to another against the line's reading
-/// order (forward along the line, or backward for text read right to left). A move to the next
+/// and the needle is scattered when two characters of different objects are drawn over each other
+/// inside one line or across lines of different directions (fragments turned every way, as on the
+/// pages of perf_structure_forms in the pdf.js corpus), or when, inside one line, the text jumps
+/// from one object to another against the line's reading order (forward along the line, or
+/// backward for text read right to left). A move to the next
 /// line, to the top of the next column, or along a turned line is no disorder. The text of a page
 /// whose words lie over each other or out of order on a line is read in other orders by other
 /// readers; the check reads PDFium's order and cannot vouch for theirs. A character that cannot be
@@ -337,18 +339,31 @@ fn scattered(pieces: &[Piece]) -> bool {
             && a[1] + OVERLAP_SLACK < b[3]
             && b[1] + OVERLAP_SLACK < a[3]
     };
-    for l in &lines {
-        let m: Vec<&Piece> = l.members.iter().map(|&i| &pieces[i]).collect();
-        // Drawn over each other.
-        for (i, a) in m.iter().enumerate() {
-            for b in &m[i + 1..] {
-                if a.object != b.object
-                    && over(a.tight.unwrap_or_default(), b.tight.unwrap_or_default())
-                {
-                    return true;
-                }
+    // Drawn over each other: two characters of different objects, in one line, or in lines of
+    // different directions (fragments turned every way over each other). Lines of the same
+    // direction may touch (a descender over the ascender of the line below) and are no disorder.
+    let mut line_of = vec![0usize; pieces.len()];
+    for (k, l) in lines.iter().enumerate() {
+        for &i in &l.members {
+            line_of[i] = k;
+        }
+    }
+    for (i, a) in pieces.iter().enumerate() {
+        for (j, b) in pieces.iter().enumerate().skip(i + 1) {
+            if a.object == b.object
+                || !over(a.tight.unwrap_or_default(), b.tight.unwrap_or_default())
+            {
+                continue;
+            }
+            let (la, lb) = (&lines[line_of[i]], &lines[line_of[j]]);
+            if line_of[i] == line_of[j] || la.u.0 * lb.u.0 + la.u.1 * lb.u.1 < SAME_DIRECTION.cos()
+            {
+                return true;
             }
         }
+    }
+    for l in &lines {
+        let m: Vec<&Piece> = l.members.iter().map(|&i| &pieces[i]).collect();
         // Out of the line's reading order, from one object to another.
         let (Some(first), Some(last)) = (m.first(), m.last()) else {
             continue;
@@ -866,6 +881,18 @@ mod tests {
                 p
             })
         ));
+        // Fragments turned different ways, drawn over each other (perf_structure_forms): the word,
+        // and two letters of two other objects turned 28 and 10 degrees.
+        assert!(scattered(&cat(&[
+            word(1, 146.3, 497.0, 6.09, 4),
+            vec![at(2, 141.5, 492.2, 0.49)],
+            vec![at(3, 145.6, 491.2, 0.18)]
+        ])));
+        // Turned different ways without touching: no disorder seen.
+        assert!(!scattered(&cat(&[
+            word(1, 146.3, 497.0, 6.09, 4),
+            vec![at(2, 100.0, 400.0, 0.49)]
+        ])));
         // A character that cannot be placed.
         let mut lost = at(2, 10.0, 100.0, 0.0);
         lost.tight = None;
