@@ -213,7 +213,9 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
   twice, the same words, whole and visible) stays and is named in the preview, which offers to mark
   it too. A copy counts as visible only where the page drawn without it differs from the page drawn
   with it, inside the box of every letter of it (so not white on white, transparent, clipped away,
-  in a layer that is off or under something opaque, whatever else is inked there). The same words
+  in a layer that is off or under something opaque, whatever else is inked there), by a change of
+  luminance of at least 15 % (a copy in a grey of 0.96 on white is not visible, so its text stays a
+  needle and the plan does not apply). The same words
   are still looked for outside the content of the pages; an image drawn elsewhere is not looked for
   by its hash any more.
 - A hiding place that no region reaches (an unused font, the look of a comment elsewhere, glyphs that
@@ -224,7 +226,10 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
   of a page), that PDFium cannot write back as they were, that can draw with a Type 3 font whose
   glyphs paint outside the boxes they declare or cannot be measured (text or a shading inside a
   glyph, a stroke whose reach is in doubt: PDFium places such a glyph by its box, so a mark over
-  its ink meets nothing), whose marked text is made of pieces of several text objects drawn over
+  its ink meets nothing; what a glyph paints is measured with its clips and soft masks left out,
+  a form inside it by what the form paints, and the slack is a hundredth of the box along each
+  axis but at most half a point at the largest size the page draws the font at, none where that
+  size cannot be told), whose marked text is made of pieces of several text objects drawn over
   each other or out of order on one line, or that still draw something inside a mark once
   everything the mark meets is gone, cannot be redacted object by object; they can be made flat
   instead. That last look draws the page with every object made opaque black ink (white,
@@ -232,7 +237,16 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
   PDFium, which is why the Type 3 rule above stands in front of it. PDFium leaves out of a drawing
   every object whose bounds lie outside it, so the look draws the whole page in one drawing (at two
   pixels a point up to about 2,000 points a side, smaller on a bigger page, whose marks are then
-  also drawn at full resolution, tile by tile).
+  also drawn at full resolution, tile by tile). A mark with fewer than four pixels across or up
+  left to look at is drawn again finer (up to 64 pixels a point); a mark too thin even then (under
+  about a point, as the look leaves half a point out at each edge) is refused, and the check of a
+  save calls such a region "could not check".
+- Giant pages are a limit of the independent verifier: it draws a page at 144 dpi and refuses one
+  of more than 80 million pixels (about 4,470 points a side for a square page, such as the
+  corpus's page-giant), so it cannot judge a redaction on such a page (exit 2, "could not check"),
+  and the release rule's counts of exit 2 list it. The engine still judges such a page (the whole
+  page at a reduced resolution, each mark at full resolution) and refuses what it sees under a mark;
+  what it saves there is confirmed by the self-check only.
 - Marked content whose properties say what it is (`/Alt`, `/ActualText`, `/E`) loses those keys
   when an object in it goes, also on the objects of the same marked content that stay, and the
   structure tree goes.

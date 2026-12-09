@@ -250,10 +250,15 @@ what cannot be done:
   look different outside the marks once the objects are taken out (PDFium cannot write some
   content back as it was), can draw with a Type 3 font whose glyphs paint outside the boxes they
   declare or cannot be measured (PDFium places such a glyph by its box, so a mark over its ink would
-  meet nothing and a box would only cover it), takes text made of pieces of several text objects
+  meet nothing and a box would only cover it; a glyph is measured by everything it paints, clips and
+  soft masks left out, and may lie outside its box by at most a hundredth of the box along that axis
+  and at most half a point at the largest size the page draws it at; a font set by a graphics state
+  counts too), takes text made of pieces of several text objects
   drawn over each other or out of order on one visual line (other readers may join what stays in
   another order), or still shows something inside a mark once everything the mark meets is gone
-  (drawn with every object made opaque black ink, so that white, transparent or blended ink counts)
+  (drawn with every object made opaque black ink, so that white, transparent or blended ink counts;
+  a thin mark is drawn finer, up to 64 pixels a point, until at least four pixels across and up are
+  left to look at, and a mark too thin even then, under about a point, counts as showing something)
   is refused. Ticking **Turn pages that cannot be redacted into images** makes those pages flat
   instead, with the regions burned into the image.
 - A marked form field that is also shown elsewhere (another widget of the same field) is refused.
@@ -265,7 +270,9 @@ what cannot be done:
   whole (not inside a longer word), drawn, visible: the page drawn without the copy differs from
   the page drawn with it inside the box of each of its letters (so not invisible text, white on
   white, transparent, clipped away, in a layer that is off, under something opaque or off the
-  page, whatever else is inked in its box). A copy nobody can see is no reason to stop looking
+  page, whatever else is inked in its box), and by enough to stand out: a pixel counts only where
+  the copy changes its luminance by at least 15 % (a grey of 0.96 on white does not). A copy nobody
+  can see is no reason to stop looking
   for the text, so the check then finds it and the plan does not apply. Text that is still shown
   elsewhere is still looked for everywhere outside the content of the pages (the document's data
   and metadata, bookmarks, comments, form fields, names, tags and attached files).
