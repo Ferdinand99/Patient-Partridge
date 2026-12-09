@@ -241,47 +241,164 @@ fn push_run(run: &mut String, needles: &mut Vec<Needle>) {
     run.clear();
 }
 
-/// A character of a needle: its text object, and its tight box when PDFium gives one.
-type Piece = (usize, Option<[f32; 4]>);
+/// A character of a needle: its text object, its tight box, where its baseline starts (its
+/// origin), the direction it is drawn in (radians, from PDFium's matrix of the character) and the
+/// size it is drawn at (the height of its loose box across that direction), each when PDFium gives
+/// it.
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    object: usize,
+    tight: Option<[f32; 4]>,
+    origin: Option<(f32, f32)>,
+    angle: Option<f32>,
+    size: f32,
+}
 
 /// How far two boxes must overlap (in points, both ways) to count as drawn over each other.
 const OVERLAP_SLACK: f32 = 0.5;
+/// How far apart two directions may be and still be one line (radians, two degrees).
+const SAME_DIRECTION: f32 = 0.035;
+/// How far the baseline of a character may lie from its line's, as a share of the size it is
+/// drawn at: a raised or lowered character (`Ts`, a superscript or a footnote mark) stays in the
+/// line; the next line of a paragraph set solid does not.
+const LINE_SPREAD: f32 = 0.75;
+/// How far back along its line the text may go from a character of one object to one of another,
+/// as a share of the size it is drawn at (a kern, an accent set back over its letter).
+const BACK_SLACK: f32 = 0.25;
 
-/// Whether the characters of a needle come from several text objects that are not one line read
-/// in order: two of different objects are drawn over each other, or, from one object to the next,
-/// the text goes back up the page (above the top of the character before). The text of a page
-/// whose words lie over each other or in no order is read in other orders by other readers; the
-/// check reads PDFium's order and cannot vouch for theirs. A character without a box counts as
-/// out of order.
+/// Whether the characters of a needle come from several text objects that are not read in order
+/// on their lines. The characters are grouped into visual lines (the same direction, baselines
+/// within [`LINE_SPREAD`] of the line's size: rotated and vertical text, `Ts` and `Tz` included),
+/// and the needle is scattered when, inside one line, two characters of different objects are
+/// drawn over each other, or the text jumps from one object to another against the line's reading
+/// order (forward along the line, or backward for text read right to left). A move to the next
+/// line, to the top of the next column, or along a turned line is no disorder. The text of a page
+/// whose words lie over each other or out of order on a line is read in other orders by other
+/// readers; the check reads PDFium's order and cannot vouch for theirs. A character that cannot be
+/// placed (no box, no origin, no direction) counts as out of order.
 fn scattered(pieces: &[Piece]) -> bool {
-    let objects: BTreeSet<usize> = pieces.iter().map(|p| p.0).collect();
+    let objects: BTreeSet<usize> = pieces.iter().map(|p| p.object).collect();
     if objects.len() < 2 {
         return false;
     }
-    if pieces.iter().any(|p| p.1.is_none()) {
+    let placed = |p: &Piece| {
+        p.tight.is_some()
+            && p.origin
+                .is_some_and(|(x, y)| x.is_finite() && y.is_finite())
+            && p.angle.is_some_and(f32::is_finite)
+            && p.size.is_finite()
+    };
+    if !pieces.iter().all(placed) {
         return true;
     }
-    let boxes: Vec<(usize, [f32; 4])> = pieces
-        .iter()
-        .filter_map(|p| p.1.map(|b| (p.0, b)))
-        .collect();
+    // The lines: the direction and baseline of their first character, their size, and their
+    // characters in the order of the needle.
+    struct Line {
+        u: (f32, f32),
+        base: f32,
+        size: f32,
+        members: Vec<usize>,
+    }
+    let dir = |p: &Piece| {
+        let a = p.angle.unwrap_or(0.0);
+        (a.cos(), a.sin())
+    };
+    let across = |p: &Piece, u: (f32, f32)| {
+        let (x, y) = p.origin.unwrap_or((0.0, 0.0));
+        -u.1 * x + u.0 * y
+    };
+    let along = |p: &Piece, u: (f32, f32)| {
+        let (x, y) = p.origin.unwrap_or((0.0, 0.0));
+        u.0 * x + u.1 * y
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    for (i, p) in pieces.iter().enumerate() {
+        let u = dir(p);
+        let home = lines.iter_mut().find(|l| {
+            u.0 * l.u.0 + u.1 * l.u.1 >= SAME_DIRECTION.cos()
+                && (across(p, l.u) - l.base).abs() < LINE_SPREAD * l.size.max(p.size)
+        });
+        match home {
+            Some(l) => {
+                l.size = l.size.max(p.size);
+                l.members.push(i);
+            }
+            None => lines.push(Line {
+                u,
+                base: across(p, u),
+                size: p.size,
+                members: vec![i],
+            }),
+        }
+    }
     let over = |a: [f32; 4], b: [f32; 4]| {
         a[0] + OVERLAP_SLACK < b[2]
             && b[0] + OVERLAP_SLACK < a[2]
             && a[1] + OVERLAP_SLACK < b[3]
             && b[1] + OVERLAP_SLACK < a[3]
     };
-    for (i, (oa, a)) in boxes.iter().enumerate() {
-        for (ob, b) in &boxes[i + 1..] {
-            if oa != ob && over(*a, *b) {
-                return true;
+    for l in &lines {
+        let m: Vec<&Piece> = l.members.iter().map(|&i| &pieces[i]).collect();
+        // Drawn over each other.
+        for (i, a) in m.iter().enumerate() {
+            for b in &m[i + 1..] {
+                if a.object != b.object
+                    && over(a.tight.unwrap_or_default(), b.tight.unwrap_or_default())
+                {
+                    return true;
+                }
             }
         }
+        // Out of the line's reading order, from one object to another.
+        let (Some(first), Some(last)) = (m.first(), m.last()) else {
+            continue;
+        };
+        let forward = along(last, l.u) >= along(first, l.u);
+        let slack = BACK_SLACK * l.size;
+        if m.windows(2).any(|w| {
+            let step = along(w[1], l.u) - along(w[0], l.u);
+            w[0].object != w[1].object && if forward { step < -slack } else { step > slack }
+        }) {
+            return true;
+        }
     }
-    boxes.windows(2).any(|w| {
-        let ((oa, a), (ob, b)) = (w[0], w[1]);
-        oa != ob && (b[1] + b[3]) / 2.0 > a[3]
-    })
+    false
+}
+
+/// The [`Piece`] of the character `i` of the text page, drawn by the object `o`, with its tight and
+/// loose boxes.
+fn piece_of(
+    raw: &RawPage<'_>,
+    text: FPDF_TEXTPAGE,
+    i: c_int,
+    o: FPDF_PAGEOBJECT,
+    tight: Option<[f32; 4]>,
+    loose: Option<[f32; 4]>,
+) -> Piece {
+    let (mut x, mut y) = (0 as c_double, 0 as c_double);
+    // SAFETY: the index is below the count of the loaded text page; the outputs are written.
+    let origin = raw
+        .b
+        .is_true(unsafe { raw.b.FPDFText_GetCharOrigin(text, i, &mut x, &mut y) })
+        .then_some((x as f32, y as f32));
+    // SAFETY: as above. A negative angle is PDFium's error.
+    let angle = Some(unsafe { raw.b.FPDFText_GetCharAngle(text, i) }).filter(|a| *a >= 0.0);
+    // The size across the direction of the character: the side of its loose box (or else its
+    // tight box) that lies across it.
+    let size = match (angle, loose.or(tight)) {
+        (Some(a), Some(b)) => {
+            let (w, h) = (b[2] - b[0], b[3] - b[1]);
+            (a.cos().abs() * h + a.sin().abs() * w).abs()
+        }
+        _ => f32::NAN,
+    };
+    Piece {
+        object: o as usize,
+        tight,
+        origin,
+        angle,
+        size,
+    }
 }
 
 /// What the regions (each `[x0, y0, x1, y1]` in the page's default user space) of a page take.
@@ -368,6 +485,7 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
                 .flatten();
             // SAFETY: the index is below the count.
             let code = unsafe { raw.b.FPDFText_GetUnicode(text, i) };
+            let piece = |o: FPDF_PAGEOBJECT| piece_of(raw, text, i, o, tight, loose);
             let c = char::from_u32(code).unwrap_or('\u{FFFD}');
             // SAFETY: the index is below the count.
             let generated = unsafe { raw.b.FPDFText_IsGenerated(text, i) } == 1;
@@ -392,7 +510,7 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
                 if met_by(z) {
                     joined[k].push(if generated || c.is_control() { ' ' } else { c });
                     if !generated && !c.is_whitespace() {
-                        joined_pieces[k].push((o as usize, tight));
+                        joined_pieces[k].push(piece(o));
                     }
                 }
             }
@@ -401,7 +519,7 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
                 continue;
             }
             if !c.is_whitespace() {
-                run_pieces.push((o as usize, tight));
+                run_pieces.push(piece(o));
             }
             match top_of.get(&(o as usize)) {
                 Some(top) => {
@@ -618,42 +736,149 @@ mod tests {
         assert_eq!(last_end, text.len());
     }
 
+    /// A character of object `o` whose baseline starts at `(x, y)`, drawn in direction `angle`
+    /// (radians) at size 10, with a tight box of 6 by 7 points from its origin along that
+    /// direction.
+    fn at(o: usize, x: f32, y: f32, angle: f32) -> Piece {
+        let (c, s) = (angle.cos(), angle.sin());
+        let corners = [(0.0, 0.0), (6.0, 0.0), (0.0, 7.0), (6.0, 7.0)]
+            .map(|(a, b): (f32, f32)| (x + a * c - b * s, y + a * s + b * c));
+        let lo = |k: usize| {
+            corners
+                .iter()
+                .map(|p| if k == 0 { p.0 } else { p.1 })
+                .fold(f32::INFINITY, f32::min)
+        };
+        let hi = |k: usize| {
+            corners
+                .iter()
+                .map(|p| if k == 0 { p.0 } else { p.1 })
+                .fold(f32::NEG_INFINITY, f32::max)
+        };
+        Piece {
+            object: o,
+            tight: Some([lo(0), lo(1), hi(0), hi(1)]),
+            origin: Some((x, y)),
+            angle: Some(angle),
+            size: 10.0,
+        }
+    }
+
+    /// The characters of `word` of object `o`, from `(x, y)` on, 6 points apart along `angle`.
+    fn word(o: usize, x: f32, y: f32, angle: f32, letters: usize) -> Vec<Piece> {
+        (0..letters)
+            .map(|k| {
+                let d = 6.0 * k as f32;
+                at(o, x + d * angle.cos(), y + d * angle.sin(), angle)
+            })
+            .collect()
+    }
+
     #[test]
-    fn needles_of_several_objects_over_each_other_or_out_of_order_are_scattered() {
-        let p = |o: usize, b: [f32; 4]| (o, Some(b));
-        // One object, whatever its boxes do.
+    fn needles_of_several_objects_over_each_other_or_out_of_order_on_a_line_are_scattered() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let cat = |parts: &[Vec<Piece>]| parts.concat();
+        // One object, whatever its characters do.
+        assert!(!scattered(&[at(1, 0.0, 0.0, 0.0), at(1, 1.0, 1.0, 0.0)]));
+        // Two lines of a paragraph, read down the page; two words of one line; two columns read
+        // column by column (the second starts higher than where the first ended).
+        assert!(!scattered(&cat(&[
+            word(1, 0.0, 100.0, 0.0, 4),
+            word(2, 0.0, 86.0, 0.0, 4)
+        ])));
+        assert!(!scattered(&cat(&[
+            word(1, 0.0, 100.0, 0.0, 4),
+            word(2, 30.0, 100.0, 0.0, 4)
+        ])));
+        assert!(!scattered(&cat(&[
+            word(1, 0.0, 100.0, 0.0, 4),
+            word(2, 0.0, 80.0, 0.0, 4),
+            word(3, 200.0, 100.0, 0.0, 4),
+            word(4, 200.0, 80.0, 0.0, 4),
+        ])));
+        // A line turned a quarter (it reads up the page), one object a word; and one turned the
+        // other way, read down the page.
+        assert!(!scattered(&cat(&[
+            word(1, 200.0, 60.0, FRAC_PI_2, 4),
+            word(2, 200.0, 90.0, FRAC_PI_2, 4)
+        ])));
+        assert!(!scattered(&cat(&[
+            word(1, 200.0, 300.0, 3.0 * FRAC_PI_2, 4),
+            word(2, 200.0, 270.0, 3.0 * FRAC_PI_2, 4)
+        ])));
+        // A column of letters drawn down the page, one object a letter, and a second column.
+        let column = |o0: usize, x: f32| -> Vec<Piece> {
+            (0..5)
+                .map(|k| at(o0 + k, x, 300.0 - 16.0 * k as f32, 0.0))
+                .collect()
+        };
+        assert!(!scattered(&cat(&[column(1, 100.0), column(10, 80.0)])));
+        // A raised character (`Ts`) after a word, and the next word: one line, in order.
+        assert!(!scattered(&cat(&[
+            word(1, 40.0, 300.0, 0.0, 4),
+            vec![at(2, 66.0, 305.0, 0.0)],
+            word(3, 74.0, 300.0, 0.0, 4)
+        ])));
+        // Right to left: backward along the line all the way is its order.
+        assert!(!scattered(&cat(&[
+            word(1, 100.0, 300.0, PI, 3),
+            word(2, 70.0, 300.0, PI, 3)
+        ])));
         assert!(!scattered(&[
-            p(1, [0.0, 0.0, 5.0, 10.0]),
-            p(1, [1.0, 1.0, 6.0, 11.0])
+            at(1, 100.0, 300.0, 0.0),
+            at(2, 70.0, 300.0, 0.0),
+            at(3, 40.0, 300.0, 0.0)
         ]));
-        // Two lines of a paragraph, read down the page; two words of one line.
-        assert!(!scattered(&[
-            p(1, [0.0, 100.0, 5.0, 110.0]),
-            p(1, [5.0, 100.0, 10.0, 110.0]),
-            p(2, [0.0, 86.0, 5.0, 96.0]),
-        ]));
-        assert!(!scattered(&[
-            p(1, [0.0, 100.0, 5.0, 110.0]),
-            p(2, [8.0, 100.0, 13.0, 110.0])
-        ]));
-        // Drawn over each other.
-        assert!(scattered(&[
-            p(1, [0.0, 100.0, 5.0, 110.0]),
-            p(2, [2.0, 102.0, 7.0, 112.0])
-        ]));
+        // Drawn over each other on one line.
+        assert!(scattered(&[at(1, 0.0, 100.0, 0.0), at(2, 2.0, 101.0, 0.0)]));
         // Touching is not over.
         assert!(!scattered(&[
-            p(1, [0.0, 100.0, 5.0, 110.0]),
-            p(2, [5.0, 100.0, 10.0, 110.0])
+            at(1, 0.0, 100.0, 0.0),
+            at(2, 6.0, 100.0, 0.0)
         ]));
-        // Back up the page.
-        assert!(scattered(&[
-            p(1, [0.0, 86.0, 5.0, 96.0]),
-            p(2, [0.0, 100.0, 5.0, 110.0])
-        ]));
-        // A character of another object without a box.
-        assert!(scattered(&[p(1, [0.0, 0.0, 5.0, 10.0]), (2, None)]));
-        assert!(!scattered(&[(1, None), (1, None)]));
+        // Over each other on two lines (a descender into the line below) is no disorder.
+        let mut descender = at(1, 0.0, 100.0, 0.0);
+        descender.tight = Some([0.0, 97.0, 6.0, 107.0]);
+        let mut below = at(2, 2.0, 90.0, 0.0);
+        below.tight = Some([2.0, 90.0, 8.0, 98.5]);
+        assert!(!scattered(&[descender, below]));
+        // A word, then a letter of another object drawn back at its start (as the fragments of
+        // perf_structure_forms lie), and a jump back from one object to another that overlaps
+        // nothing.
+        assert!(scattered(&cat(&[
+            word(1, 100.0, 300.0, 0.0, 4),
+            vec![at(2, 101.0, 299.0, 0.0)]
+        ])));
+        assert!(scattered(&cat(&[
+            word(1, 100.0, 300.0, 0.0, 2),
+            vec![at(2, 60.0, 300.0, 0.0)],
+            word(3, 120.0, 300.0, 0.0, 2)
+        ])));
+        // A step back of less than a quarter of the size is a kern, not disorder.
+        assert!(!scattered(
+            &[
+                at(1, 0.0, 100.0, 0.0),
+                at(2, 5.0, 100.0, 0.0),
+                at(3, 3.5, 100.0, 0.0)
+            ]
+            .map(|mut p| {
+                p.tight = Some([p.tight.unwrap()[0], 100.0, p.tight.unwrap()[0] + 0.5, 107.0]);
+                p
+            })
+        ));
+        // A character that cannot be placed.
+        let mut lost = at(2, 10.0, 100.0, 0.0);
+        lost.tight = None;
+        assert!(scattered(&[at(1, 0.0, 100.0, 0.0), lost]));
+        let mut lost = at(2, 10.0, 100.0, 0.0);
+        lost.origin = None;
+        assert!(scattered(&[at(1, 0.0, 100.0, 0.0), lost]));
+        let mut lost = at(2, 10.0, 100.0, 0.0);
+        lost.angle = None;
+        assert!(scattered(&[at(1, 0.0, 100.0, 0.0), lost]));
+        let mut lost = at(1, 10.0, 100.0, 0.0);
+        lost.tight = None;
+        assert!(!scattered(&[at(1, 0.0, 100.0, 0.0), lost]));
     }
 
     #[test]
