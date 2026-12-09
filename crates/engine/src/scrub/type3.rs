@@ -905,12 +905,16 @@ mod tests {
         trusted_at(proc_, [0.01, 0.01])
     }
 
-    /// The trust of one glyph procedure at `reach`, with a form `/X` (box 0..50, moved by 10), a
+    /// The trust and the measure of one glyph procedure at `reach`, with a form `/X` (box 0..50, moved by 10), a
     /// form `/Y` with a matrix of four numbers, a form `/Z` whose box is small but which paints
     /// 0..500 (clipped by its box and by a clip of its own), a form `/N` that draws `/X`, a form
     /// `/D` that declares a box, and an image `/I` in the font's resources, and the graphics states
     /// `/W` (line width 40) and `/T` (width 1, round joins, mitre limit 1).
-    fn trusted_at(proc_: &str, reach: Reach) -> bool {
+    #[allow(clippy::type_complexity)]
+    fn evaluated(
+        proc_: &str,
+        reach: Reach,
+    ) -> (bool, Option<(Option<[f64; 4]>, Option<[f64; 4]>)>) {
         use partridge_testkit::scrub::{file, s, v};
         let objs = vec![
             (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
@@ -921,7 +925,7 @@ mod tests {
             ),
             (
                 4,
-                v("<< /XObject << /X 5 0 R /Y 6 0 R /Z 7 0 R /N 8 0 R /D 9 0 R /I << /Subtype /Image >> >> /ExtGState << /W << /LW 40 >> /T << /LW 1 /LJ 1 /ML 1 >> >> >>"),
+                v("<< /XObject << /X 5 0 R /Y 6 0 R /Z 7 0 R /N 8 0 R /D 9 0 R /P 10 0 R /S 11 0 R /R 12 0 R /I << /Subtype /Image >> >> /ExtGState << /W << /LW 40 >> /T << /LW 1 /LJ 1 /ML 1 >> >> >>"),
             ),
             (
                 5,
@@ -943,6 +947,14 @@ mod tests {
                 9,
                 s("/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"100 0 0 0 100 100 d1"),
             ),
+            // A PostScript XObject, a form that draws itself, a form without resources (it reads
+            // the glyph's: `/X`).
+            (10, s("/Type /XObject /Subtype /PS", b"")),
+            (
+                11,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << /XObject << /S 11 0 R >> >>", b"/S Do"),
+            ),
+            (12, s("/Type /XObject /Subtype /Form /BBox [0 0 1 1]", b"/X Do")),
         ];
         let raw = file(&objs, "", false, &[]);
         let src = super::super::read::read(&raw).unwrap();
@@ -952,7 +964,61 @@ mod tests {
             rest.is_empty().then_some(data)
         };
         let res = g.objs[&4].value.clone();
-        glyph_trusted(&g, proc_.as_bytes(), &res, &decode, reach)
+        (
+            glyph_trusted(&g, proc_.as_bytes(), &res, &decode, reach),
+            measure(&g, proc_.as_bytes(), &res, &decode),
+        )
+    }
+
+    /// The trust of one glyph procedure at `reach`: see [`evaluated`].
+    fn trusted_at(proc_: &str, reach: Reach) -> bool {
+        evaluated(proc_, reach).0
+    }
+
+    /// The box a glyph procedure paints (see [`evaluated`]); `None` when it cannot be measured.
+    fn ink(proc_: &str) -> Option<[f64; 4]> {
+        evaluated(proc_, UNKNOWN).1.and_then(|m| m.1)
+    }
+
+    #[test]
+    fn the_measure_of_strokes_curves_forms_and_bad_operands_is_exact() {
+        // A stroke through a matrix with every number set: half the width, times the square root
+        // of 2 (round joins), times the matrix's stretch (its four numbers squared and added).
+        let b = ink("100 0 0 0 100 100 d1 3 1 1 3 0 0 cm 1 j 2 w 10 1.5 m 20 1.5 l S").unwrap();
+        let e = std::f64::consts::SQRT_2 * (9.0f64 + 1.0 + 1.0 + 9.0).sqrt();
+        let (x0, y0): (f64, f64) = (3.0 * 10.0 + 1.5, 10.0 + 3.0 * 1.5);
+        let (x1, y1): (f64, f64) = (3.0 * 20.0 + 1.5, 20.0 + 3.0 * 1.5);
+        let want = [
+            x0.min(x1) - e,
+            y0.min(y1) - e,
+            x0.max(x1) + e,
+            y0.max(y1) + e,
+        ];
+        for k in 0..4 {
+            assert!((b[k] - want[k]).abs() < 1e-9, "{b:?} {want:?}");
+        }
+        // `h` goes back to where the subpath started (`m`), and `v` starts its curve there.
+        assert!(trusted(
+            "100 0 0 0 70 70 d1 0 0 m 50 50 l h 100 100 50 50 v f"
+        ));
+        assert!(!trusted("100 0 0 0 100 100 d1 0 50 m 0 200 100 50 v f"));
+        // An operand a strict reader refuses, or an inline image of doubtful end, in an operator
+        // the measure does not otherwise read.
+        assert!(!trusted("100 0 0 0 100 100 d1 1+0 0 Td 0 0 10 10 re f"));
+        assert!(
+            ink("100 0 0 0 100 100 d1 0 0 10 10 re f BI /W 1 /H 1 /BPC 8 /CS /G ID x").is_none()
+        );
+        // A form may declare no box, even when the glyph itself declares none.
+        assert!(!trusted("/D Do"));
+        // A PostScript XObject, a form that draws itself (as deep as forms are followed), and a
+        // form without resources, which reads the glyph's.
+        assert!(!trusted("100 0 0 0 100 100 d1 /P Do"));
+        assert!(!trusted("100 0 0 0 100 100 d1 /S Do"));
+        assert!(trusted("100 0 0 0 100 100 d1 /R Do"));
+        assert_eq!(
+            ink("100 0 0 0 100 100 d1 /R Do"),
+            Some([10.0, 10.0, 60.0, 60.0])
+        );
     }
 
     #[test]
@@ -1302,6 +1368,11 @@ mod tests {
     /// (FontMatrix a thousandth, one glyph `proc_`); objects 22.. are graphics states, a form, a
     /// pattern and a soft mask's group that draw with the font.
     fn sized(content: &str, res: &str, proc_: &str) -> Vec<u8> {
+        sized_with(content, res, proc_, "/Contents 5 0 R")
+    }
+
+    /// [`sized`], with the page's `/Contents` entry `contents`.
+    fn sized_with(content: &str, res: &str, proc_: &str, contents: &str) -> Vec<u8> {
         use partridge_testkit::scrub::{file, s, v};
         let font = "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 21 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>";
         let objs = vec![
@@ -1309,7 +1380,7 @@ mod tests {
             (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
             (
                 3,
-                v(&format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << {res} >> /Contents 5 0 R >>")),
+                v(&format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << {res} >> {contents} >>")),
             ),
             (5, s("", content.as_bytes())),
             (20, v(font)),
@@ -1329,8 +1400,142 @@ mod tests {
                 s("/Type /XObject /Subtype /Form /BBox [0 0 400 400] /Group << /S /Transparency >> /Resources << /Font << /T3 20 0 R >> >>", b"BT /T3 200 Tf (a) Tj ET"),
             ),
             (27, v(font)),
+            // The same at 100 pt (and the identity): a use the walk must find to give the slack.
+            (28, v("<< /Type /ExtGState /Font [20 0 R 100] >>")),
+            (
+                29,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 400 400] /Resources << /Font << /T3 20 0 R >> >>", b"BT /T3 100 Tf (a) Tj ET"),
+            ),
+            (
+                30,
+                s("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 10 10] /XStep 10 /YStep 10 /Resources << /Font << /T3 20 0 R >> >>", b"BT /T3 100 Tf (a) Tj ET"),
+            ),
+            (31, v("<< /Type /ExtGState /SMask << /S /Luminosity /G 32 0 R >> >>")),
+            (
+                32,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 400 400] /Group << /S /Transparency >>", b"BT /T3 100 Tf (a) Tj ET"),
+            ),
+            // A form without resources of its own (it reads the page's).
+            (
+                33,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 400 400]", b"BT /T3 100 Tf (a) Tj ET"),
+            ),
+            // A soft mask's group that shows text with no font of its own.
+            (34, v("<< /Type /ExtGState /SMask << /S /Luminosity /G 35 0 R >> >>")),
+            (
+                35,
+                s("/Type /XObject /Subtype /Form /BBox [0 0 400 400] /Group << /S /Transparency >>", b"BT (a) Tj ET"),
+            ),
+            // The contents as an array written by reference, and a pattern that is no stream.
+            (36, v("[5 0 R]")),
+            (37, v("<< /PatternType 1 >>")),
+            // A shading pattern.
+            (38, v("<< /PatternType 2 /Shading << /ShadingType 2 >> >>")),
         ];
         file(&objs, "", false, &[])
+    }
+
+    /// A page that draws a chain of `n` forms (objects 100..), each drawing the next, the last
+    /// showing the glyph at 100 pt. The forms have no resources of their own: every name is in the
+    /// page's resources, so the walk of the resources stays shallow while the content nests.
+    fn chained(n: u32, proc_: &str) -> Vec<u8> {
+        use partridge_testkit::scrub::{file, s, v};
+        let names: Vec<String> = (0..n).map(|k| format!("/F{k} {} 0 R", 100 + k)).collect();
+        let mut objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v(&format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /T3 20 0 R >> /XObject << {} >> >> /Contents 5 0 R >>", names.join(" "))),
+            ),
+            (5, s("", b"/F0 Do")),
+            (20, v("<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [0.001 0 0 0.001 0 0] /CharProcs << /a 21 0 R >> /Encoding << /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [1000] >>")),
+            (21, s("", proc_.as_bytes())),
+        ];
+        for k in 0..n {
+            let data = if k + 1 < n {
+                format!("/F{} Do", k + 1)
+            } else {
+                "BT /T3 100 Tf (a) Tj ET".to_string()
+            };
+            objs.push((
+                100 + k,
+                s(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 400 400]",
+                    data.as_bytes(),
+                ),
+            ));
+        }
+        file(&objs, "", false, &[])
+    }
+
+    #[test]
+    fn every_use_the_walk_follows_gives_the_font_its_size() {
+        // 4 units out at 100 pt is within half a point: trusted only when the walk finds the use.
+        let up = "1000 0 0 0 1000 1000 d1 0 0 1000 1004 re f";
+        let across = "1000 0 0 0 1000 1000 d1 0 0 1004 1000 re f";
+        let font = "/Font << /T3 20 0 R >>";
+        let judge = |content: &str, res: &str, proc_: &str| {
+            untrusted(&sized(content, res, proc_), &[0]).is_empty()
+        };
+        // A text object starts with the identity matrix again.
+        assert!(judge(
+            "BT 2 0 0 2 0 0 Tm ET BT /T3 100 Tf (a) Tj ET",
+            font,
+            up
+        ));
+        // A form, a tiling pattern, a soft mask's group, a graphics state's font, at 100 pt.
+        assert!(judge("/Fm Do", "/XObject << /Fm 29 0 R >>", up));
+        assert!(judge("", "/Pattern << /P 30 0 R >>", up));
+        assert!(judge(
+            "q /GM gs Q",
+            "/ExtGState << /GM 31 0 R >> /Font << /T3 20 0 R >>",
+            up
+        ));
+        assert!(judge(
+            "q /GF gs BT (a) Tj ET Q",
+            "/ExtGState << /GF 28 0 R >>",
+            up
+        ));
+        // A form without resources reads those it is drawn with (the group of `/GM` above has
+        // none either).
+        assert!(judge(
+            "/Fm Do",
+            "/XObject << /Fm 33 0 R >> /Font << /T3 20 0 R >>",
+            up
+        ));
+        // The font of a soft mask's group is its own: the 200 pt set outside does not reach it.
+        assert!(judge(
+            "BT /T3 100 Tf (a) Tj ET /T3 200 Tf 300 Tz q /GN gs Q",
+            "/ExtGState << /GN 34 0 R >> /Font << /T3 20 0 R >>",
+            up
+        ));
+        // A graphics state's font replaces the one set before.
+        assert!(!judge(
+            "BT /T3 100 Tf (a) Tj ET q /GF gs BT (a) Tj ET Q",
+            &format!("{font} /ExtGState << /GF 22 0 R >>"),
+            up
+        ));
+        // `Tz` is a percentage: 50 halves the width (at 200 pt, a unit across is 0.1 pt).
+        assert!(judge("BT /T3 200 Tf 50 Tz (a) Tj ET", font, across));
+        assert!(!judge("BT /T3 200 Tf 50 Tz (a) Tj ET", font, up));
+        // A matrix of too few numbers is left out, as a reader leaves it out.
+        assert!(judge("BT /T3 100 Tf 2 0 0 2 Tm (a) Tj ET", font, up));
+        assert!(judge("2 0 0 2 cm BT /T3 100 Tf (a) Tj ET", font, up));
+        // An operand a strict reader refuses: the content cannot be read in full.
+        assert!(!judge("BT /T3 100 Tf 1+0 0 Td (a) Tj ET", font, up));
+        // Contents written as an array by reference; a pattern that is no stream and a shading
+        // pattern are passed over.
+        let raw = sized_with("BT /T3 100 Tf (a) Tj ET", font, up, "/Contents 36 0 R");
+        assert!(untrusted(&raw, &[0]).is_empty());
+        assert!(judge(
+            "BT /T3 100 Tf (a) Tj ET",
+            "/Font << /T3 20 0 R >> /Pattern << /P 37 0 R /S 38 0 R >>",
+            up
+        ));
+        // Forms as deep as the walk follows, and one deeper (no size can be told).
+        assert!(untrusted(&chained(16, up), &[0]).is_empty());
+        assert!(!untrusted(&chained(17, up), &[0]).is_empty());
     }
 
     #[test]

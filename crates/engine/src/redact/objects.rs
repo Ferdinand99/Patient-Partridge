@@ -921,6 +921,11 @@ mod tests {
             word(1, 0.0, 100.0, 0.0, 4),
             word(2, 30.0, 100.0, 0.04, 4)
         ])));
+        // Two lines turned 53 and 37 degrees, far apart: two directions.
+        assert!(scattered(&cat(&[
+            word(1, 0.0, 100.0, 0.927, 4),
+            word(2, 200.0, 300.0, 0.6435, 4)
+        ])));
         // One object turned any way is never scattered by itself.
         assert!(!scattered(&word(1, 0.0, 100.0, 0.7, 4)));
         // Two lines turned a quarter that touch (as a descender of one over the other): no
