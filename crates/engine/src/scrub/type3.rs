@@ -251,6 +251,10 @@ struct Text {
     scale: f64,
 }
 
+/// A stream walked, with the state it was walked in: its object, the matrix (without its move), the
+/// font, the size and `Tz`.
+type Walked = (u32, [u64; 4], Option<u32>, u64, u64);
+
 /// The walk of a page's content that finds the sizes of its Type 3 fonts.
 struct Uses<'a> {
     g: &'a Graph,
@@ -260,7 +264,7 @@ struct Uses<'a> {
     /// Every part of the content was read.
     whole: bool,
     /// The streams walked already, with the state they were walked in.
-    memo: HashSet<(u32, [u64; 4], Option<u32>, u64, u64)>,
+    memo: HashSet<Walked>,
 }
 
 impl Uses<'_> {
