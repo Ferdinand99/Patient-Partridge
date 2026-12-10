@@ -458,36 +458,34 @@ fn invisible_and_coloured_text_keeps_its_look() {
 
 #[test]
 fn a_run_met_only_by_its_bounds_and_not_by_a_glyph_stays_as_it_is() {
-    // The region lies below the line, more than a point under every glyph's boxes but inside the
-    // bounds PDFium gives a run of a font with a deep box.
-    let raw = pdf_with(
-        "BT /F2 18 Tf 20 300 Td (Name: Zebracorn Quillfeather) Tj ET",
-        &[(
-            20,
-            v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /FontDescriptor 21 0 R >>"),
-        ), (
-            21,
-            v("<< /Type /FontDescriptor /FontName /Helvetica /Flags 32 /FontBBox [-166 -2000 1000 931] /ItalicAngle 0 /Ascent 718 /Descent -207 /CapHeight 718 /StemV 88 >>"),
-        )],
-        "/Font << /F1 3 0 R /F2 20 0 R >>",
+    // A kerning of five ems inside one run leaves a gap of 100 points between its words: the
+    // region in the gap meets the bounds of the run and no glyph of it.
+    let raw = pdf(
+        "BT /F1 20 Tf 20 300 Td [(Name) -5000 (Zebracorn)] TJ ET",
+        &[],
+        "",
     );
     let mut guard = engine();
     let e = &mut guard.0;
     let doc = open(e, &raw, None).unwrap();
+    let region = [100.0, 300.0, 140.0, 310.0];
     let p = plan(
         e,
         doc,
-        spec(vec![mark(
-            0,
-            [150.0, 270.0, 250.0, 290.0],
-            MarkKind::Partial,
-            false,
-        )]),
+        spec(vec![mark(0, region, MarkKind::Partial, false)]),
+    )
+    .unwrap();
+    // A mark of whole objects over the same region does meet the run (by its bounds).
+    let whole = plan(
+        e,
+        doc,
+        spec(vec![mark(0, region, MarkKind::Objects, false)]),
     )
     .unwrap();
     let _ = ask(e, RequestBody::Close { doc });
-    assert!(p.items.is_empty(), "{:?}", p.items);
+    assert!(p.items.is_empty(), "{p:?}");
     assert!(p.applies());
+    assert_eq!(kinds(&whole), vec![ItemKind::Text], "{:?}", whole.items);
 }
 
 #[test]

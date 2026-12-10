@@ -1071,6 +1071,13 @@ mod tests {
         assert!(!flat(&[1.0, 0.01, 0.0, 1.0, 0.0, 0.0]));
         assert!(!flat(&[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
         assert!(!flat(&[1.0, 0.0, 0.0, -1.0, 0.0, 0.0]));
+        // A hundred-thousandth of the scale may turn or skew; more may not.
+        assert!(flat(&[10.0, 5e-5, 0.0, 10.0, 0.0, 0.0]));
+        assert!(flat(&[10.0, 0.0, -5e-5, 10.0, 0.0, 0.0]));
+        assert!(!flat(&[10.0, 0.0, 2e-3, 10.0, 0.0, 0.0]));
+        // No size along an axis is not a run drawn horizontally.
+        assert!(!flat(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+        assert!(!flat(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
     }
 
     #[test]
@@ -1094,6 +1101,22 @@ mod tests {
         let mut lost = ch('x', 1.0);
         lost.origin = None;
         assert!(glyphs_of(&[lost], &met).is_none());
+        // One letter of a glyph met is enough; a glyph is white space only when all of its
+        // letters are.
+        let mut i = ch('i', 100.0);
+        i.tight = Some([103.0, 10.0, 104.0, 18.0]);
+        i.loose = Some([103.0, 8.0, 104.0, 20.0]);
+        let mut f = ch('F', 100.0);
+        f.tight = Some([200.0, 10.0, 205.0, 18.0]);
+        f.loose = Some([200.0, 8.0, 206.0, 20.0]);
+        let only_i = |b: [f32; 4]| b[0] > 102.0 && b[0] < 150.0;
+        let lig = glyphs_of(&[f, i], &only_i).unwrap();
+        assert_eq!(lig.len(), 1);
+        assert!(lig[0].met);
+        let mixed = glyphs_of(&[ch(' ', 50.0), ch('x', 50.0)], &met).unwrap();
+        assert!(!mixed[0].blank);
+        let spaces = glyphs_of(&[ch(' ', 50.0), ch(' ', 50.0)], &met).unwrap();
+        assert!(spaces[0].blank);
     }
 
     #[test]
@@ -1137,5 +1160,11 @@ mod tests {
         );
         assert_eq!(paired(&c(&[(1, "a")]), &glyphs(&["a", "b"])), None);
         assert_eq!(paired(&c(&[(1, "")]), &glyphs(&[])), None);
+        // A code read as a space before a glyph it does not stand for is left out; a code read as
+        // nothing takes that glyph.
+        assert_eq!(
+            paired(&c(&[(1, "a"), (2, " "), (3, "")]), &glyphs(&["a", "Fi"])),
+            Some(vec![1, 3])
+        );
     }
 }
