@@ -1002,6 +1002,13 @@ mod tests {
             "100 0 0 0 70 70 d1 0 0 m 50 50 l h 100 100 50 50 v f"
         ));
         assert!(!trusted("100 0 0 0 100 100 d1 0 50 m 0 200 100 50 v f"));
+        // `v` is not `y`: from (0, 0) with the control point (100, 0) to (50, 100), the curve whose
+        // first control point is its start reaches x = 64 (at t = 0.8); read as `y` (the second
+        // control point at its end) it would reach only 62.5.
+        let b = ink("100 0 0 0 100 100 d1 0 0 m 100 0 50 100 v f").unwrap();
+        assert!((b[2] - 64.0).abs() < 1e-9, "{b:?}");
+        let b = ink("100 0 0 0 100 100 d1 0 0 m 100 0 50 100 50 100 c f").unwrap();
+        assert!((b[2] - 62.5).abs() < 1e-9, "{b:?}");
         // An operand a strict reader refuses, or an inline image of doubtful end, in an operator
         // the measure does not otherwise read.
         assert!(!trusted("100 0 0 0 100 100 d1 1+0 0 Td 0 0 10 10 re f"));
