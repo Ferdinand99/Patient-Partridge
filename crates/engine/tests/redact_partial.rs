@@ -624,3 +624,20 @@ fn runs_split_after_objects_that_go_come_back_in_their_own_places() {
     let e = &mut guard.0;
     kept_in_place(e, &raw, &out, &["Name:", "Other:", "Kept line"]);
 }
+
+#[test]
+fn stroked_text_keeps_the_joins_and_caps_of_its_strokes() {
+    // Thick strokes with round joins and caps: parts drawn with the default (mitred) joins and
+    // butt caps would look different, so the run would not be split.
+    let raw = pdf(
+        "1 j 1 J 0 0 1 RG 2.5 w BT 1 Tr /F1 40 Tf 10 300 Td (Name: Wyvern Quillfeather) Tj ET",
+        &[],
+        "",
+    );
+    let m = over(&raw, "Wyvern", MarkKind::Partial);
+    let (p, out) = redact(&raw, &[m], &["Wyvern"]);
+    assert_eq!(kinds(&p), vec![ItemKind::Glyphs], "{:?}", p.items);
+    let mut guard = engine();
+    let e = &mut guard.0;
+    kept_in_place(e, &raw, &out, &["Name:", "Quillfeather"]);
+}

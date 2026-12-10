@@ -950,25 +950,27 @@ pub(crate) fn read_back(
                 let Some(got) = chars.get(&(o as usize)) else {
                     return false;
                 };
-                let Some(got) = glyphs_of(got, &|_| false) else {
-                    return false;
-                };
-                // White space is left out on both sides: PDFium may read a space as one it puts
-                // there itself, and a space draws nothing.
-                let got: Vec<&Glyph> = got.iter().filter(|g| !g.blank).collect();
-                let want: Vec<&Glyph> = part.glyphs.iter().filter(|g| !g.blank).collect();
-                got.len() == want.len()
-                    && got.iter().zip(&want).all(|(g, want)| {
-                        g.text == want.text
-                            && (g.origin.0 - want.origin.0).abs() <= POSITION_TOLERANCE
-                            && (g.origin.1 - want.origin.1).abs() <= POSITION_TOLERANCE
-                    })
+                glyphs_of(got, &|_| false).is_some_and(|got| same_glyphs(&got, &part.glyphs))
             });
         if !fine {
             bad.push(*index);
         }
     }
     bad
+}
+
+/// Whether the glyphs read back (`got`) are those that were meant (`want`): the same characters,
+/// each glyph within [`POSITION_TOLERANCE`] of where it was. White space is left out on both
+/// sides: PDFium may read a space as one it puts there itself, and a space draws nothing.
+fn same_glyphs(got: &[Glyph], want: &[Glyph]) -> bool {
+    let got: Vec<&Glyph> = got.iter().filter(|g| !g.blank).collect();
+    let want: Vec<&Glyph> = want.iter().filter(|g| !g.blank).collect();
+    got.len() == want.len()
+        && got.iter().zip(&want).all(|(g, w)| {
+            g.text == w.text
+                && (g.origin.0 - w.origin.0).abs() <= POSITION_TOLERANCE
+                && (g.origin.1 - w.origin.1).abs() <= POSITION_TOLERANCE
+        })
 }
 
 #[cfg(debug_assertions)]
@@ -1166,5 +1168,52 @@ mod tests {
             paired(&c(&[(1, "a"), (2, " "), (3, "")]), &glyphs(&["a", "Fi"])),
             Some(vec![1, 3])
         );
+    }
+
+    #[test]
+    fn what_is_read_back_must_be_the_same_glyphs_where_they_were() {
+        let at = |t: &str, x: f64, y: f64| Glyph {
+            origin: (x, y),
+            ..g(t, false)
+        };
+        let want = [at("a", 10.0, 5.0), at(" ", 16.0, 5.0), at("b", 20.0, 5.0)];
+        assert!(same_glyphs(&want, &want));
+        // A space PDFium leaves out, or reads where there was none, does not count.
+        assert!(same_glyphs(
+            &[at("a", 10.0, 5.0), at("b", 20.0, 5.0)],
+            &want
+        ));
+        assert!(same_glyphs(
+            &[
+                at("a", 10.0, 5.0),
+                at(" ", 13.0, 5.0),
+                at(" ", 16.0, 5.0),
+                at("b", 20.0, 5.0)
+            ],
+            &want
+        ));
+        // Within the tolerance, and past it along either axis.
+        assert!(same_glyphs(
+            &[at("a", 10.015, 5.0), at("b", 20.0, 4.985)],
+            &want
+        ));
+        assert!(!same_glyphs(
+            &[at("a", 10.03, 5.0), at("b", 20.0, 5.0)],
+            &want
+        ));
+        assert!(!same_glyphs(
+            &[at("a", 10.0, 5.0), at("b", 20.0, 5.03)],
+            &want
+        ));
+        // Other characters, or another number of glyphs.
+        assert!(!same_glyphs(
+            &[at("a", 10.0, 5.0), at("c", 20.0, 5.0)],
+            &want
+        ));
+        assert!(!same_glyphs(&[at("a", 10.0, 5.0)], &want));
+        assert!(!same_glyphs(
+            &[at("a", 10.0, 5.0), at("b", 20.0, 5.0), at("c", 30.0, 5.0)],
+            &want
+        ));
     }
 }
