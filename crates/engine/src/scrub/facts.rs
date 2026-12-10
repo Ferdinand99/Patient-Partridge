@@ -384,6 +384,9 @@ fn dangling_in(g: &Graph) -> BTreeSet<u32> {
         .collect()
 }
 
+/// The codes each text object of a page shows, by page (see [`shown_codes`]).
+pub type ShownCodes = std::collections::BTreeMap<u32, Vec<Option<Vec<u32>>>>;
+
 /// The codes shown by each text object (`BT` .. `ET`, in the order of the content) of each page
 /// of `pages` (from 0) of the document in `bytes`, for the partial redaction of text: the content
 /// of a page that PDFium wrote again with every text object changed, so that each text object is
@@ -393,10 +396,7 @@ fn dangling_in(g: &Graph) -> BTreeSet<u32> {
 /// from the answer when its content cannot be read in full or is not in that shape (a text object
 /// that shows more than once or not at all, an operand a strict reader refuses, a showing
 /// operator outside a text object, an inline image whose end is in doubt).
-pub fn shown_codes(
-    bytes: &[u8],
-    pages: &[u32],
-) -> Result<std::collections::BTreeMap<u32, Vec<Option<Vec<u32>>>>, ScrubError> {
+pub fn shown_codes(bytes: &[u8], pages: &[u32]) -> Result<ShownCodes, ScrubError> {
     use partridge_pdftext::content::{self, ShownItem};
     let src = read::read(bytes)?;
     let g = Graph::load(&src)?;

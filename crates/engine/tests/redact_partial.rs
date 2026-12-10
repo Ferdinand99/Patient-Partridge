@@ -512,3 +512,41 @@ fn a_split_that_does_not_apply_gives_way_to_the_whole_run() {
     assert!(!kit::text_in_file(&out, SECRET));
     assert!(kit::text_in_file(&out, "Kept line"));
 }
+
+#[test]
+fn a_split_that_does_not_apply_stays_the_plan_when_whole_objects_do_not_apply_either() {
+    // The secret is also in invisible text elsewhere on the page: no plan of the marked word takes it
+    // out, split or whole, so the plan is the split one that was asked for, and it is refused.
+    let raw = file(
+        &[
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [4 0 R] /Count 1 >>")),
+            (
+                3,
+                v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+            ),
+            (
+                4,
+                v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>"),
+            ),
+            (
+                5,
+                s(
+                    "",
+                    b"BT /F1 18 Tf 20 300 Td (Name: Zebracorn Quillfeather, see below) Tj ET BT 3 Tr /F1 12 Tf 20 100 Td (Quillfeather, see below) Tj ET",
+                ),
+            ),
+        ],
+        "",
+        false,
+        &[],
+    );
+    let m = over(&raw, SECRET, MarkKind::Partial);
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let p = plan(e, doc, spec(vec![m])).unwrap();
+    let _ = ask(e, RequestBody::Close { doc });
+    assert!(!p.applies());
+    assert_eq!(kinds(&p), vec![ItemKind::Glyphs], "{:?}", p.items);
+}
