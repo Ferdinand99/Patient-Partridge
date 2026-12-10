@@ -244,7 +244,8 @@ all** in the search bar marks every hit.
 
 ### Only the marked letters
 
-With **Only the marked letters** (on by default), a line of text keeps what the mark does not touch:
+With **Only what lies under the marks** (on by default), a line of text keeps what the mark does not
+touch:
 of a run of text the engine can split, only the glyphs whose letters a region meets go (a letter's
 tight or loose box meeting the region grown by a point; a ligature goes whole when one of its letters
 is marked). The preview outlines exactly those glyphs. What stays of the run is made again as new text
@@ -347,3 +348,37 @@ clean result can be applied. Every later save of the document is checked the sam
 
 Encrypted documents cannot be redacted; make a flat copy instead (see "Making pages flat").
 
+
+### Keeping the rest of pictures
+
+The same choice, **Only what lies under the marks**, keeps the rest of pictures: a picture drawn on
+the page keeps everything outside the regions, and only its pixels under them go. Drawings,
+shadings, comments and everything else a region touches still go whole.
+
+- A pixel goes when the square it covers on the page, through the picture's own placement (turned,
+  mirrored or slanted, whatever its angle), meets the region grown by one point.
+- A picture that holds the whole region (no edge of it inside) keeps its place: the pixels that go
+  take the colour of the box, and the picture is written again on its own, without loss (8 bits a
+  sample, Flate). Under the box it is then one colour, as a page background is.
+- A picture that a region runs off, or one with a mask (a soft mask, a stencil mask or a colour key
+  mask, which can hold a shape of its own), is cut instead: the pixels that go are the box, in the
+  picture's own grid, of every pixel the regions meet, and what is left becomes up to four new
+  pictures around it, each placed where those pixels were. No picture then lies under the region at
+  all, and the mask goes with the pixels it shaped.
+- The new pictures are read back before the page is touched: every pixel that stays must read back
+  as it was (its colour, and its transparency for a masked picture), every pixel that goes as the
+  colour of the box. Anything else, and the picture goes whole.
+- A picture goes whole as before when it cannot be changed in part: a stencil mask, an inline
+  image, a picture inside a form object or a pattern, one in a layer, with alternates or a
+  `/Decode` array, one drawn with transparency of its own or through a clip that is not a rectangle
+  holding the whole picture (the new picture has none of those), or one of more than 24 million
+  pixels.
+- A picture also drawn elsewhere keeps its other placements: only the marked one changes, and the
+  preview names the pages that still show the picture, as for whole objects.
+- The old picture leaves the page, and with it its data, filters, masks, alternates and thumbnails,
+  unless another placement still draws it. The check looks for it by the hash of its data as stored
+  and by the hash of its samples (its data with every filter undone that is not a picture codec), so
+  that it is found stored again in another way.
+- The check of the result holds a picture under a region to what the independent verifier holds it
+  to: every pixel under the region has the colour of the box, and the picture lies there only as a
+  page background does (it holds the whole region, with no clip that cuts into it), or not at all.

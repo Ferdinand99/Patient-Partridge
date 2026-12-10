@@ -202,7 +202,7 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
 
 ## Redacting regions
 
-- Only the marked letters of a line of text go (with **Only the marked letters**, on by default)
+- Only the marked letters of a line of text go (with **Only what lies under the marks**, on by default)
   where the engine can take them out of their run of text: a run of the page itself (not inside a
   group of content), drawn horizontally (not turned, skewed, mirrored or vertical), not used as a
   clip, in a simple font that is not Type 3 or a composite font with `Identity-H` (CJK included),
@@ -216,8 +216,8 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
   or look exactly as they did (a run under a clip that hides some of it, say), and a run whose kept
   parts fail any other check of the page (a thick outline of a kept letter that reaches into the
   region, say): the preview then shows the whole run. A page is refused (and offered to be made
-  flat) only when taking the whole runs fails too. Everything else (an image, a drawing, a comment) still goes whole. Removing
-  only the pixels of an image under a region comes later.
+  flat) only when taking the whole runs fails too. A drawing, a shading or a comment still goes
+  whole; of a picture only the pixels under a region go (below).
 - A letter goes when its box (the tight one or the loose one) meets the region grown by a point,
   so a letter right next to the mark goes too; a ligature (one glyph for several letters) goes
   whole when one of its letters is marked. A space next to a mark goes with it.
@@ -235,8 +235,30 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
   justification inside them, can be read off the file. A short name, or one of a known list, can be
   guessed from that width alone (the glyph-position attack on redactions). Whole objects leave a gap
   too, but only one per run; marked letters leave one per word, and an exact one. Where the width
-  matters, take whole objects (**Only the marked letters** off) or make the page flat.
-- A scanned page is one image: marking a word on it removes the whole scan (the preview shows it).
+  matters, take whole objects (**Only what lies under the marks** off) or make the page flat.
+- Without **Only what lies under the marks**, a scanned page is one image: marking a word on it
+  removes the whole scan (the preview shows it). With it, the scan keeps everything outside the
+  marks.
+- A picture that keeps the rest is stored again without loss: a JPEG, a JPEG 2000, a JBIG2 or CCITT
+  scan, a 16-bit, indexed or CMYK picture becomes 8-bit gray or RGB samples with Flate, so the file
+  grows (a scan of one bit a pixel by up to eight times before compression; a CMYK picture is
+  stored in the RGB colours PDFium shows it in). A picture with a mask, or one that a region runs
+  off, is cut into up to four pictures around what goes: the pixels just outside a region, up to
+  one point and the rest of the pixels the region's edge passes through, go with it. PDFium draws
+  the pieces with samples of their own, so at their seams a pixel of a drawing may differ by a
+  shade from the picture drawn whole (the check of what changed outside the marks does not look
+  inside a picture that is cut; the pieces are held to the old pixels one by one instead).
+- A picture that keeps the rest loses what the new picture cannot carry: its tags (marked content
+  and its structure element) and its name. Pictures that would lose more (a layer, transparency, a
+  clip, alternates, a `/Decode` array) go whole instead. Pictures inside forms and patterns,
+  stencil masks and inline images always go whole.
+- Only the pictures a region meets are stored again. A JBIG2, CCITT or JPEG 2000 picture elsewhere
+  in the document stays as it is, and the check of the save cannot read such a picture (it is
+  outside the shape the engine writes): the redaction is then refused, and the pages can be made
+  flat instead.
+- The hashes of a picture that goes are needles of every later save: of its data as stored and of
+  its samples. A page of many small pictures under one mark therefore reaches the limit of 256
+  needles at 128 pictures (the plan is then refused; mark fewer at once, or make the page flat).
 - Text under a region of fewer than three letters is not looked for by the check of later saves
   (it would be found in almost every file); what lies in the region itself is still checked. All
   the letters a region meets are also looked for joined, in the order of the text, so letters drawn
