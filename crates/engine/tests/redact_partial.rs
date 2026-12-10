@@ -591,3 +591,31 @@ fn past_six_rounds_of_splitting_a_page_has_its_runs_taken_whole() {
     assert_eq!(kinds(&p), vec![ItemKind::Text; 3], "{:?}", p.items);
     assert!(!kit::text_in_file(&out, "Zebracorn"));
 }
+
+#[test]
+fn runs_split_after_objects_that_go_come_back_in_their_own_places() {
+    // A shape drawn first and two lines of text, all three met by one mark: the shape goes, both
+    // runs are split and their parts come back where the runs were (after the shape's place),
+    // in the order of the page; a line that stays untouched keeps its place too.
+    let raw = pdf(
+        "0 0 1 rg 100 250 80 80 re f 0 g BT /F1 18 Tf 20 300 Td (Name: Zebracorn Quillfeather, see) Tj ET BT /F1 18 Tf 20 270 Td (Other: Kari Quillfeather, also) Tj ET BT /F1 12 Tf 20 100 Td (Kept line) Tj ET",
+        &[],
+        "",
+    );
+    let (p, out) = redact(
+        &raw,
+        &[mark(0, [150.0, 265.0, 250.0, 320.0], MarkKind::Partial, false)],
+        &[],
+    );
+    let mut k = kinds(&p);
+    k.sort();
+    assert_eq!(
+        k,
+        vec![ItemKind::Path, ItemKind::Glyphs, ItemKind::Glyphs],
+        "{:?}",
+        p.items
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    kept_in_place(e, &raw, &out, &["Name:", "Other:", "Kept line"]);
+}
