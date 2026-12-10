@@ -141,7 +141,7 @@ pub fn write(
     // An owner of resources whose content could not be read for sure (pages were made flat, and
     // what it uses of its resources is not known): its resources may hold what only a flat page
     // drew, so the file is not written.
-    if s.unknown_use.iter().any(|n| w.map.contains_key(n)) {
+    if !s.flats.is_empty() && s.unknown_use.iter().any(|n| w.map.contains_key(n)) {
         return Err(ScrubError::Unreadable(
             "content whose use of its resources cannot be read",
         ));
@@ -449,7 +449,12 @@ fn filters(g: &Graph, dict: &Obj) -> Result<Filters, ScrubError> {
 /// The data of stream `n` with every filter undone up to an image codec, and the filters (with
 /// their parameters) that are left.
 pub(super) fn decoded(src: &Source<'_>, g: &Graph, n: u32) -> Result<Decoded, ScrubError> {
-    let l = &g.objs[&n];
+    // A reference to an object the file does not have (a glyph procedure, a part of a page's
+    // content) is no stream.
+    let l = g
+        .objs
+        .get(&n)
+        .ok_or(ScrubError::Unreadable("not a stream"))?;
     let range = l
         .data
         .clone()

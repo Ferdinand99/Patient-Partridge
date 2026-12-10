@@ -688,6 +688,26 @@ impl EnginePool {
         client.flatten(doc, spec)
     }
 
+    /// Works out a redaction of whole objects (see `EngineClient::redact_plan`).
+    pub fn redact_plan(
+        &self,
+        handle: u64,
+        spec: partridge_protocol::PlanSpec,
+    ) -> Result<partridge_protocol::RedactPlan, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.redact_plan(doc, spec)
+    }
+
+    /// Puts the result of a plan in place (see `EngineClient::redact_apply`).
+    pub fn redact_apply(
+        &self,
+        handle: u64,
+        plan: u64,
+    ) -> Result<partridge_protocol::Applied, ClientError> {
+        let (client, doc) = self.entry(handle)?;
+        client.redact_apply(doc, plan)
+    }
+
     /// The scripts the engine of a document had no font for when PDFium asked.
     pub fn font_report(&self, handle: u64) -> Result<Vec<FontScript>, ClientError> {
         let (client, doc) = self.entry(handle)?;

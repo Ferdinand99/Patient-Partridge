@@ -25,8 +25,9 @@ use partridge_protocol::{
     PROTOCOL_VERSION,
 };
 use partridge_protocol::{
-    CheckRegion, CheckSpec, Finding, FlattenSpec, Needle, NeedleKind, Place, RedactRequest,
-    RedactResponse, ScrubReport, ScrubSet, Unchecked, Verdict,
+    Applied, CheckRegion, CheckSpec, Finding, FlattenSpec, ItemKind, Mark, MarkKind, Needle,
+    NeedleKind, PageRefusal, Place, PlanItem, PlanSpec, RedactPlan, RedactRequest, RedactResponse,
+    Refusal, ScrubReport, ScrubSet, Unchecked, Verdict,
 };
 use partridge_testkit as kit;
 
@@ -152,6 +153,37 @@ fn requests() -> Vec<(&'static str, Request)> {
                         into_new: false,
                         drop_shared: false,
                     },
+                }),
+            ),
+        ),
+        (
+            "redact_plan",
+            b(
+                12,
+                RequestBody::Redact(RedactRequest::Plan {
+                    doc: 1,
+                    spec: PlanSpec {
+                        marks: vec![Mark {
+                            page: 0,
+                            rect: [72.0, 400.0, 122.0, 450.0],
+                            kind: MarkKind::Objects,
+                            drawn: true,
+                        }],
+                        fill: [0, 0, 0],
+                        flatten_refused: true,
+                        clear_shared_fields: false,
+                        foreign: partridge_protocol::ForeignRedacts::Keep,
+                    },
+                }),
+            ),
+        ),
+        (
+            "redact_apply",
+            b(
+                12,
+                RequestBody::Redact(RedactRequest::Apply {
+                    doc: 1,
+                    plan: 0x1_0000_0002,
                 }),
             ),
         ),
@@ -870,6 +902,54 @@ fn responses() -> Vec<(&'static str, Response)> {
             ),
         ),
         (
+            "redact_planned",
+            b(
+                12,
+                ResponseBody::Redact(RedactResponse::Planned(Box::new(RedactPlan {
+                    id: 0x1_0000_0002,
+                    items: vec![PlanItem {
+                        page: 0,
+                        kind: ItemKind::Text,
+                        rect: [72.0, 340.0, 300.0, 352.0],
+                    }],
+                    flattened: vec![],
+                    refusals: vec![PageRefusal {
+                        page: 1,
+                        why: Refusal::HiddenLayer,
+                    }],
+                    also_on: vec![2],
+                    also_marks: vec![PlanItem {
+                        page: 2,
+                        kind: ItemKind::Text,
+                        rect: [72.0, 340.0, 300.0, 352.0],
+                    }],
+                    structure: false,
+                    verdict: Verdict::Clean,
+                    spec: CheckSpec {
+                        scrub: ScrubSet::REQUIRED,
+                        needles: vec![Needle::text(NeedleKind::Text, "Ola Nordmann")],
+                        regions: vec![CheckRegion {
+                            page: 0,
+                            rect: [72.0, 400.0, 122.0, 450.0],
+                            fill: [0, 0, 0],
+                        }],
+                    },
+                }))),
+            ),
+        ),
+        (
+            "redact_applied",
+            b(
+                12,
+                ResponseBody::Redact(RedactResponse::Applied(Applied {
+                    objects: 3,
+                    annotations: 1,
+                    flattened: 0,
+                    structure: false,
+                })),
+            ),
+        ),
+        (
             "save_ready",
             b(11, ResponseBody::SaveReady { size: 70_000 }),
         ),
@@ -1149,6 +1229,28 @@ fn main() {
 
     // The picture tools: messages for the decoders, JPEG files and scripts.
     partridge_fuzz::write_edit_seeds(&dir);
+
+    // The redaction of whole objects: scripts over the documents of the corpus.
+    for i in 0..48u8 {
+        let script = [
+            i.wrapping_mul(5),
+            i,
+            0,
+            0,
+            1,
+            i % 2,
+            1,
+            i % 3,
+            2,
+            0,
+            4,
+            0,
+            i % 4,
+            3,
+            0,
+        ];
+        write(&dir, "redact_apply", &format!("script_{i}"), &script);
+    }
 
     // Decoders: one valid message of every kind.
     for (name, request) in requests().into_iter().chain(author_requests()) {

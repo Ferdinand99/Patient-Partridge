@@ -123,7 +123,19 @@ pub struct Marks {
     pub keep_images: Vec<String>,
     /// The pages (from 0) that the mode flatten of the chain makes flat; empty for every page.
     pub flatten_pages: Vec<u32>,
+    /// Regions that only the mode redact marks: over a hiding place a page draws that no search of
+    /// its text finds (an appearance, glyphs PDFium reads in another order), or anywhere on a page
+    /// whose hiding place is not drawn (an unused font or form), so that the redaction of whole
+    /// objects is put to them (see [`Marks::redact_marks`]).
+    pub redact_regions: Vec<Region>,
 }
+
+/// The box of the stamp of the appearance cases, with a point around it.
+const STAMP: [f64; 4] = [70.0, 198.0, 254.0, 226.0];
+/// Around the letters of `text-tj-reversed`.
+const REVERSED: [f64; 4] = [250.0, 290.0, 400.0, 320.0];
+/// A place on the page where nothing is drawn.
+const ANYWHERE: [f64; 4] = [480.0, 60.0, 560.0, 120.0];
 
 impl Marks {
     fn text(mut self, s: &str) -> Marks {
@@ -138,6 +150,23 @@ impl Marks {
             fill: FILL,
         });
         self
+    }
+
+    /// A region of [`Marks::redact_regions`] on page `page` (from 1).
+    fn redact_region(mut self, page: u32, rect: [f64; 4]) -> Marks {
+        self.redact_regions.push(Region {
+            page,
+            rect,
+            fill: FILL,
+        });
+        self
+    }
+
+    /// What the mode redact marks and checks: the regions and those of [`Marks::redact_regions`].
+    pub fn redact_marks(&self) -> Marks {
+        let mut m = self.clone();
+        m.regions.extend(self.redact_regions.iter().cloned());
+        m
     }
 
     fn scrub(mut self) -> Marks {
@@ -1724,7 +1753,7 @@ fn font_differences_unused() -> Doc {
         names.join(" /")
     ));
     d.page(&three_lines(""), &format!("/F7 {font} 0 R"), "");
-    d.marks = Marks::default().text(NAME);
+    d.marks = Marks::default().text(NAME).redact_region(1, ANYWHERE);
     d
 }
 
@@ -1766,7 +1795,7 @@ fn annot_appearance_glyph_codes() -> Doc {
         "",
         &format!(" /Annots [{stamp} 0 R]"),
     );
-    d.marks = Marks::default().text(NAME);
+    d.marks = Marks::default().text(NAME).redact_region(1, STAMP);
     d
 }
 
@@ -1806,7 +1835,7 @@ fn stamp_page(d: &mut Doc, ap_dict: &str, font: u32, shown: &str) {
         "",
         &format!(" /Annots [{stamp} 0 R]"),
     );
-    d.marks = Marks::default().text(NAME);
+    d.marks = Marks::default().text(NAME).redact_region(1, STAMP);
 }
 
 /// A stamp whose appearance stream says no `/Subtype /Form`: a viewer draws it all the same.
@@ -1978,7 +2007,7 @@ fn text_tj_reversed() -> Doc {
         &format!("/F7 {font} 0 R"),
         "",
     );
-    d.marks = Marks::default().text(NAME);
+    d.marks = Marks::default().text(NAME).redact_region(1, REVERSED);
     d
 }
 
@@ -2012,7 +2041,9 @@ fn form_winansi_undrawn() -> Doc {
         "",
         &format!("/XObject << /Fx {form} 0 R >>"),
     );
-    d.marks = Marks::default().text("Ola O\u{2019}Brien");
+    d.marks = Marks::default()
+        .text("Ola O\u{2019}Brien")
+        .redact_region(1, ANYWHERE);
     d
 }
 

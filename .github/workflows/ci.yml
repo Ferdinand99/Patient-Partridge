@@ -394,14 +394,16 @@ jobs:
   # run the redaction corpus (the hiding places and the app's own files, crates/testkit/src/redact.rs)
   # through the real engine in its sandbox and the save path of the app
   # (crates/engine-client/examples/redact_batch.rs), and keep what they wrote as artifacts; the job
-  # "Redaction outputs" judges them on Linux. Three runs, each in a folder of its own: the mode
+  # "Redaction outputs" judges them on Linux. Four runs, each in a folder of its own: the mode
   # passthrough (the chain saves each file as it is, so the verifier must still find every hiding
   # place where it is; it stays after the redaction engine exists), the mode scrub (the hidden
   # data is removed and the file saved with the self-check, so the verifier must find each output
   # inside the canonical profile with nothing of the scrub left) and the mode flatten (after the
   # scrub every page is made flat with the regions of the case burned in, so the verifier must give
-  # exit 0 with every needle and region of the case). The step that adds the redaction request
-  # adds a run in the mode redact next to them.
+  # exit 0 with every needle and region of the case), and the mode redact (the regions of the case
+  # and the hits of a search for its texts are redacted as whole objects, the hidden data removed,
+  # and the file saved with its self-check: the verifier must give exit 0 with every needle and
+  # region of the case, or the chain must decline the file).
   redaction-outputs-make:
     name: Redaction outputs, made on ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -454,7 +456,7 @@ jobs:
             root=$(cygpath -m "$root")
           fi
           pdfium=$(ls -d vendor/pdfium/*/ | head -n 1)
-          for mode in passthrough scrub flatten; do
+          for mode in passthrough scrub flatten redact; do
             "target/debug/examples/redact_batch$exe" --mode "$mode" \
               --engine "$root/target/debug/partridge-engine$exe" \
               --pdfium-dir "$root/${pdfium%/}" --out "$RUNNER_TEMP/redaction-outputs/$mode"
@@ -508,11 +510,13 @@ jobs:
             -v "$GITHUB_WORKSPACE:/w" -v "$RUNNER_TEMP/outputs:/o" redaction-verify:ci \
             python3 /w/scripts/redaction-corpus/check.py --table /o/table.md \
             --require-mode passthrough --require-mode scrub --require-mode flatten \
+            --require-mode redact \
             /o/redaction-outputs-linux/passthrough /o/redaction-outputs-windows/passthrough \
             /o/redaction-outputs-macos/passthrough /o/redaction-outputs-linux/scrub \
             /o/redaction-outputs-windows/scrub /o/redaction-outputs-macos/scrub \
             /o/redaction-outputs-linux/flatten /o/redaction-outputs-windows/flatten \
-            /o/redaction-outputs-macos/flatten
+            /o/redaction-outputs-macos/flatten /o/redaction-outputs-linux/redact \
+            /o/redaction-outputs-windows/redact /o/redaction-outputs-macos/redact
       - name: The check fails when it must
         run: |
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \

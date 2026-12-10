@@ -170,7 +170,7 @@ The extra readings and joins can, in rare layouts, refuse a correct redaction: t
 
 What it removes and how is in [redaction.md](redaction.md). Its edges:
 
-- *Hidden layers stay.* Optional content that is off when the document opens is never removed (removing `/OCProperties` would show it). The box names the pages that draw in such a layer; making them flat (Turn into images) takes the hidden content out. A page is named when its resources, its forms or its annotations name a hidden layer, whether or not its content draws with it.
+- *Hidden layers stay.* Optional content that is off when the document opens is never removed (removing `/OCProperties` would show it). The box names the pages that draw in such a layer; making them flat (Turn into images) takes the hidden content out. A page is named when its resources, its forms or its annotations name a hidden layer, or a membership dictionary whose policy or visibility expression hides what it marks (one that cannot be evaluated counts as hidden), whether or not its content draws with it.
 - *Refused documents.* Nothing is removed from an encrypted document, from one with a part that cannot be read (a stream whose length or filters do not add up, a cross-reference stream, objects in object streams after PDFium's rewrite, a reference to a generation the object does not have, a string longer than the readers of the check take), or from one whose result the check could not read: an image in JPEG 2000, JBIG2 or CCITT, a stencil mask with a decode array, image data longer than its samples, an unapplied redaction annotation of another program, a watermark, printer's mark or trap network annotation, a form or pattern that draws resources without resources of its own, and the other structures outside the canonical profile. The message says that nothing was removed; the redaction of pages (making them flat, re-encoding images) is the way out.
 - *What fields and comments show.* "What was typed or chosen in form fields" takes the values and the appearances that show them (text, choice and signature fields, and widgets whose type cannot be told); of check boxes and radio buttons the state goes to off and `/Opt` goes, but the names of their states stay in their appearances (often the same words as the export value): they are the form, as are the options of a combo box, tooltips and the captions of push buttons. "The whole form" removes all of it. "Text of comments" removes free text comments whole, because their appearance draws the text; the appearances of other comments (a stamp, a drawing) stay.
 - *Later work.* Until the document is closed, every save removes the chosen kinds again, also from fields filled and comments added after the removal (the box and a line under the toolbar say so).
@@ -199,6 +199,67 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
 - *Colour.* The image is in RGB or grey: colours of other spaces (CMYK, spot colours) are what PDFium shows on screen. Transparency over the page is flattened onto white.
 - *`/UserUnit`.* The resolution is counted in points of the page; on a page with a `/UserUnit` the image has the same number of pixels as on a page of the same size in points.
 - *Refused documents.* What only the flat pages held may be of any kind (an image in JPEG 2000, an unapplied redaction annotation): it goes with them. What the scrub that comes with a flatten cannot make checkable outside the pages (document data of an older kind, for one) refuses the flatten, and the message says to remove hidden data first, then make the pages flat.
+
+## Redacting regions
+
+- Whole objects only: a run of text, an image or a drawing that a region touches goes entirely, also
+  the parts outside the region. Removing only the characters or the pixels under a region comes later.
+- A scanned page is one image: marking a word on it removes the whole scan (the preview shows it).
+- Text under a region of fewer than three letters is not looked for by the check of later saves
+  (it would be found in almost every file); what lies in the region itself is still checked. All
+  the letters a region meets are also looked for joined, in the order of the text, so letters drawn
+  one by one between others still make a needle.
+- Only the marked places go. The same content drawn elsewhere (a shared form object, an image used
+  twice, the same words, whole and visible) stays and is named in the preview, which offers to mark
+  it too. A copy counts as visible only where the page drawn without it differs from the page drawn
+  with it, inside the box of every letter of it (so not white on white, transparent, clipped away,
+  in a layer that is off or under something opaque, whatever else is inked there), by a change of
+  luminance of at least 15 % (a copy in a grey of 0.96 on white is not visible, so its text stays a
+  needle and the plan does not apply). The same words
+  are still looked for outside the content of the pages; an image drawn elsewhere is not looked for
+  by its hash any more.
+- A hiding place that no region reaches (an unused font, the look of a comment elsewhere, glyphs that
+  PDFium reads in another order) is not removed by marking; the check of the save then refuses to
+  write the file. Remove hidden data, or make the page flat.
+- Pages that draw in a hidden layer, fill with a pattern that draws an image, have more than 500
+  annotations or more than 40,000 characters (the independent check places at most 50,000 glyphs
+  of a page), that PDFium cannot write back as they were, that can draw with a Type 3 font whose
+  glyphs paint outside the boxes they declare or cannot be measured (text or a shading inside a
+  glyph, a stroke whose reach is in doubt: PDFium places such a glyph by its box, so a mark over
+  its ink meets nothing; what a glyph paints is measured with its clips and soft masks left out,
+  a form inside it by what the form paints, and the slack is a hundredth of the box along each
+  axis but at most half a point at the largest size the page draws the font at, none where that
+  size cannot be told), whose marked text is made of pieces of several text objects drawn over
+  each other, out of order on one line or turned different ways, or that still draw something inside a mark once
+  everything the mark meets is gone, cannot be redacted object by object; they can be made flat
+  instead. That last look draws the page with every object made opaque black ink (white,
+  transparent, blended or invisible ink counts); a clip and a soft mask cannot be taken off through
+  PDFium, which is why the Type 3 rule above stands in front of it. PDFium leaves out of a drawing
+  every object whose bounds lie outside it, so the look draws the whole page in one drawing (at two
+  pixels a point up to about 2,000 points a side, smaller on a bigger page, whose marks are then
+  also drawn at full resolution, tile by tile). A mark with fewer than four pixels across or up
+  left to look at is drawn again finer (up to 64 pixels a point); a mark too thin even then (under
+  about a point, as the look leaves half a point out at each edge) is refused, and the check of a
+  save calls such a region "could not check".
+- Giant pages are a limit of the independent verifier: it draws a page at 144 dpi and refuses one
+  of more than 80 million pixels (about 4,470 points a side for a square page, such as the
+  corpus's page-giant), so it cannot judge a redaction on such a page (exit 2, "could not check"),
+  and the release rule's counts of exit 2 list it. The engine still judges such a page (the whole
+  page at a reduced resolution, each mark at full resolution) and refuses what it sees under a mark;
+  what it saves there is confirmed by the self-check only.
+- Marked content whose properties say what it is (`/Alt`, `/ActualText`, `/E`) loses those keys
+  when an object in it goes, also on the objects of the same marked content that stay, and the
+  structure tree goes.
+- A field emptied everywhere loses its value, its look and its state (`/AS`) on every widget: a
+  check box that stays shows nothing. A choice whose value is also one of its options cannot be
+  emptied that way (the options stay, and the check finds the value): make its pages flat.
+- Redaction marks of another program that were never applied (listed by reference or written in
+  place in the page's list of annotations) are applied or removed only when the person chooses to;
+  until then the plan is refused.
+- When the tags of the document (its structure tree) describe what goes, they go whole: the document
+  is then no longer tagged for screen readers.
+- A redaction cannot be undone, and the document is saved to a new file only.
+- Encrypted documents cannot be redacted (make a flat copy).
 
 ## Quitting with unsaved changes
 

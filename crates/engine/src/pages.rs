@@ -760,6 +760,26 @@ fn page_is_sound(document: &PdfDocument<'_>, index: PdfPageIndex) -> bool {
     document.pages().page_size(index).is_ok()
 }
 
+/// Refuses (with `code`) to write the content of a page of `document` when a page of it cannot be
+/// found: PDFium counts a page whose dictionary says it is something else than a page (a `/Type`
+/// that is not `/Page`), cannot find it again, and stops while it writes the content of any page
+/// of such a document (found by the fuzz target `redact_apply`). Every path that has PDFium write
+/// page content (the picture tools, a redaction) or rewrites the pages of the document (a flatten,
+/// a removal of hidden data) asks this first.
+pub(crate) fn content_writable(document: &PdfDocument<'_>, code: ErrorCode) -> Result<(), Failure> {
+    let list = document.pages();
+    match (0..list.len()).find(|i| !page_is_sound(document, *i)) {
+        None => Ok(()),
+        Some(bad) => Err((
+            code,
+            format!(
+                "page {} of this document cannot be found in its list of pages (it says it is something else than a page), so the content of its pages cannot be written again",
+                bad + 1
+            ),
+        )),
+    }
+}
+
 /// The form designer may change the document: it is open, nothing holds its bytes, it is not too
 /// big, and its permissions allow its pages to be changed. Returns the number of pages.
 pub(crate) fn designer_ready(engine: &Engine, doc: u32) -> Result<usize, Failure> {

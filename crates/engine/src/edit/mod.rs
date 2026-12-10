@@ -33,6 +33,7 @@
 pub mod guard;
 pub mod image;
 pub mod jpeg;
+pub(crate) mod tiles;
 
 use std::collections::HashMap;
 
@@ -101,6 +102,15 @@ pub(crate) fn handle(
     request: EditRequest,
     progress: &mut dyn FnMut(u32),
 ) -> Result<ResponseBody, Failure> {
+    // A change of a picture has PDFium write the content of its page again.
+    if let EditRequest::MoveImage { doc, .. }
+    | EditRequest::ResizeImage { doc, .. }
+    | EditRequest::DeleteObject { doc, .. }
+    | EditRequest::ReplaceImageBegin { doc, .. }
+    | EditRequest::ReplaceImageEnd { doc } = &request
+    {
+        crate::pages::content_writable(engine.document(*doc)?, ErrorCode::EditRefused)?;
+    }
     let response = match request {
         EditRequest::ListObjects { doc, page } => list(engine, doc, page)?,
         EditRequest::MoveImage {

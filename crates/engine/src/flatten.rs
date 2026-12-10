@@ -267,8 +267,8 @@ fn luma(r: u8, g: u8, b: u8) -> u8 {
 }
 
 /// A page drawn for a flatten, and what PDFium tells of it.
-struct Drawn {
-    flat: FlatPage,
+pub(crate) struct Drawn {
+    pub(crate) flat: FlatPage,
     dpi: u16,
     text: bool,
     links: u32,
@@ -278,17 +278,21 @@ struct Drawn {
 
 /// How a page is drawn: its place, the resolution and the size of its image, its visible box and
 /// its turns.
-struct Plan {
+pub(crate) struct Plan {
     index: u32,
     dpi: u16,
-    w: u32,
-    h: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
     visible: [f32; 4],
     turns: u8,
 }
 
 /// How page `index` of `document` is drawn for a flatten.
-fn plan(document: &PdfDocument<'_>, index: u32, spec: &FlattenSpec) -> Result<Plan, Failure> {
+pub(crate) fn plan(
+    document: &PdfDocument<'_>,
+    index: u32,
+    spec: &FlattenSpec,
+) -> Result<Plan, Failure> {
     let page = document
         .pages()
         .get(index as PdfPageIndex)
@@ -315,7 +319,7 @@ fn plan(document: &PdfDocument<'_>, index: u32, spec: &FlattenSpec) -> Result<Pl
 }
 
 /// Draws a page of `document` for a flatten, as `plan` says.
-fn draw(
+pub(crate) fn draw(
     document: &PdfDocument<'_>,
     plan: &Plan,
     spec: &FlattenSpec,
@@ -534,6 +538,7 @@ pub(crate) fn run(
         ));
     }
     let document = engine.document(doc)?;
+    crate::pages::content_writable(document, ErrorCode::FlattenFailed)?;
     let count = document.pages().len() as u32;
     let indices: Vec<u32> = if spec.into_new {
         (0..count).collect()

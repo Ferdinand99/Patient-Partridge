@@ -229,3 +229,84 @@ check refused with nothing changed, the flat copy of an encrypted document), and
 the redaction corpus in the mode `flatten`: every page of every case is made flat with the regions
 of the case burned in, after the scrub, and the verifier must give exit 0 with every needle and
 region of the case.
+
+## Redacting regions (whole objects)
+
+**Redact** in the toolbar turns on the marking of regions: drag over what is to go. Everything a
+region touches is removed whole: a run of text (the whole line or block PDFium keeps as one object,
+not only the words under the mark), an image (a scanned page is one image, so it goes whole with the
+words on it), a drawing, a shading, a group of content (a form object, with everything it draws), and
+every comment, link, attachment and form field whose box meets the region, with its popup and every
+state of its look (also hidden ones, and those without a look, which a reader would draw from their
+text). A filled black box covers each region. **Redact all** in the search bar marks every hit.
+
+**Preview** shows, before anything changes, what goes beyond the marks (outlined on the pages), and
+what cannot be done:
+
+- A page that draws in a hidden layer (a layer that is off when the document opens, also through
+  a membership dictionary with a policy or a visibility expression; one that cannot be evaluated
+  counts as hidden), fills shapes with a pattern that draws an image, has more than 500
+  annotations or more than 40,000 characters, holds something whose place cannot be read, would
+  look different outside the marks once the objects are taken out (PDFium cannot write some
+  content back as it was), can draw with a Type 3 font whose glyphs paint outside the boxes they
+  declare or cannot be measured (PDFium places such a glyph by its box, so a mark over its ink would
+  meet nothing and a box would only cover it; a glyph is measured by everything it paints, clips and
+  soft masks left out, and may lie outside its box by at most a hundredth of the box along that axis
+  and at most half a point at the largest size the page draws it at; a font set by a graphics state
+  counts too), takes text made of pieces of several text objects
+  drawn over each other, out of order on one visual line, or turned different ways (other readers
+  may join what stays in
+  another order), or still shows something inside a mark once everything the mark meets is gone
+  (drawn with every object made opaque black ink, so that white, transparent or blended ink counts;
+  a thin mark is drawn finer, up to 64 pixels a point, until at least four pixels across and up are
+  left to look at, and a mark too thin even then, under about a point, counts as showing something)
+  is refused. Ticking **Turn pages that cannot be redacted into images** makes those pages flat
+  instead, with the regions burned into the image.
+- A marked form field that is also shown elsewhere (another widget of the same field) is refused.
+  Ticking **Empty shared form fields everywhere** empties its value and the looks of its other
+  widgets.
+- When the same content is still shown elsewhere (a logo or a form object drawn on other pages, the
+  same text elsewhere), the preview names those pages: only the marked places go. **Mark the same
+  on page N** marks those places in one click. Only what a reader sees counts: the same words as a
+  whole (not inside a longer word), drawn, visible: the page drawn without the copy differs from
+  the page drawn with it inside the box of each of its letters (so not invisible text, white on
+  white, transparent, clipped away, in a layer that is off, under something opaque or off the
+  page, whatever else is inked in its box), and by enough to stand out: a pixel counts only where
+  the copy changes its luminance by at least 15 % (a grey of 0.96 on white does not). A copy nobody
+  can see is no reason to stop looking
+  for the text, so the check then finds it and the plan does not apply. Text that is still shown
+  elsewhere is still looked for everywhere outside the content of the pages (the document's data
+  and metadata, bookmarks, comments, form fields, names, tags and attached files).
+- A comment's replies and review states go with it.
+- A document that holds redaction marks of another program that were never applied (`/Redact`
+  annotations, by reference or written in place in a page's list of annotations, which only mark
+  what is to go: what lies under them is still in the file) is
+  refused until a choice is made: **Apply them as marks** (each marked box is redacted with the
+  plan, and the marks go) or **Remove them** (the marks go, what lay under them stays). They are
+  never applied without that choice.
+- When the tags of the document (its structure tree, which screen readers use) hold what goes (a
+  text of the tree names it, or the element of something that goes has an alternative, actual or
+  expansion text that says what it is), the whole tree goes with it, with `/MarkInfo` and the marks
+  in the content, as when pages are made flat. Removing only a part of the tree would leave the rest
+  to describe what was there. The preview and the bar say so, and so does the line after Redact.
+
+**Redact** applies exactly what the preview showed, after a yes. It cannot be undone: the history
+of the document is emptied (a step back would bring the content back). The document is then saved
+to a new file only ("name (redacted).pdf" is offered); the original is never written over.
+
+How it is done: the engine works the whole redaction out on a copy of the document. It takes the
+objects off each marked page with PDFium, checks that exactly those went (and that the page looks
+the same outside the regions and what went), draws the boxes, and writes the copy out. The scrub's
+writer then rewrites it in one revision: the annotations and fields go, the resources of every page
+are cut to what its content still uses (so an image or a font only a removed object drew goes from
+the file), and the places every scrub takes out go too. A reference that named no object in the
+document must still name none: if a new object would take its number, nothing is redacted. The
+result is checked by the self-check with what was under the regions (the text, the hashes of the
+images, what the comments said, the values of the fields; a long text is looked for in overlapping
+pieces), the regions (also drawn without the box and with everything else made opaque black ink,
+so that something the box only covers is found, and not called clean on a page that draws with a
+Type 3 font whose glyphs cannot be trusted) and the scrub, and only a
+clean result can be applied. Every later save of the document is checked the same way.
+
+Encrypted documents cannot be redacted; make a flat copy instead (see "Making pages flat").
+

@@ -81,10 +81,23 @@
   }
 }
 
-/* Narrower still: the picture tools have a button of their own, and the zoom list gives up the room for it. */
+/* Narrower still: the picture tools and redaction have buttons of their own, and the zoom list, the
+   page box and the separators give up the room for them. */
 @media (max-width: 520px) {
   .zoom-box .select {
     width: 4rem;
+  }
+
+  .page-box input {
+    width: 3.25em;
+  }
+
+  .page-total {
+    min-width: 2em;
+  }
+
+  .toolbar-sep {
+    margin-inline: 0;
   }
 }
 

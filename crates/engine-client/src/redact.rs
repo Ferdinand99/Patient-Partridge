@@ -1,5 +1,7 @@
 //! Redaction, from the app's side: the self-check of a file (`Redact(Check)`), the scrub of
-//! hidden data (`Redact(Survey)` and `Redact(Scrub)`), and pages made flat (`Redact(Flatten)`).
+//! hidden data (`Redact(Survey)` and `Redact(Scrub)`), pages made flat (`Redact(Flatten)`), and the
+//! redaction of whole objects (`Redact(Plan)` and `Redact(Apply)`). A plan carries the needles of
+//! what it takes out: they stay with the app (see `src-tauri/src/redact.rs`).
 //!
 //! The needles of a check are secrets. They go to the engine and nowhere else: the request is
 //! checked here (every needle must be one the protocol carries whole, so that none is dropped on the
@@ -7,9 +9,9 @@
 //! the needles are overwritten when the spec is dropped. The answer names kinds and counts only.
 
 use partridge_protocol::{
-    CheckSpec, ErrorCode, Finding, FlattenReport, FlattenShared, FlattenSpec, RedactRequest,
-    RedactResponse, RequestBody, ResponseBody, ScrubReport, ScrubSet, Unchecked, Verdict,
-    MAX_CHECK_REGIONS, MAX_NEEDLES,
+    Applied, CheckSpec, ErrorCode, Finding, FlattenReport, FlattenShared, FlattenSpec, PlanSpec,
+    RedactPlan, RedactRequest, RedactResponse, RequestBody, ResponseBody, ScrubReport, ScrubSet,
+    Unchecked, Verdict, MAX_CHECK_REGIONS, MAX_NEEDLES,
 };
 
 use crate::{ClientError, EngineClient};
@@ -160,6 +162,39 @@ impl EngineClient {
                 ResponseBody::Redact(RedactResponse::FlattenShared(shared)) => {
                     Ok(Flattened::Shared(shared))
                 }
+                other => Err(other),
+            },
+        )
+    }
+}
+
+impl EngineClient {
+    /// Works out a redaction of whole objects on a copy of the document (see `Redact(Plan)`): what
+    /// it takes out, what it refuses, and the check of its result. Changes nothing. The plan holds
+    /// the needles of what it takes out.
+    pub fn redact_plan(&self, doc: u64, spec: PlanSpec) -> Result<RedactPlan, ClientError> {
+        if !spec.is_valid() {
+            return Err(refuse("the marks of the redaction cannot be used"));
+        }
+        self.call(
+            doc,
+            "plan of a redaction",
+            move |doc| RequestBody::Redact(RedactRequest::Plan { doc, spec }),
+            |body| match body {
+                ResponseBody::Redact(RedactResponse::Planned(plan)) => Ok(*plan),
+                other => Err(other),
+            },
+        )
+    }
+
+    /// Puts the result of the plan `plan` in place of the document (see `Redact(Apply)`).
+    pub fn redact_apply(&self, doc: u64, plan: u64) -> Result<Applied, ClientError> {
+        self.call(
+            doc,
+            "redaction",
+            move |doc| RequestBody::Redact(RedactRequest::Apply { doc, plan }),
+            |body| match body {
+                ResponseBody::Redact(RedactResponse::Applied(applied)) => Ok(applied),
                 other => Err(other),
             },
         )

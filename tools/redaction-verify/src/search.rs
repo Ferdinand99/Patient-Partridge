@@ -254,7 +254,8 @@ pub fn text_forms(b: &[u8]) -> Vec<String> {
 }
 
 /// Bytes as text: UTF-8 when they are; else every reading a reader may take: UTF-8 with the bytes
-/// that are no UTF-8 replaced (what a browser makes of a parameter), Latin-1, and PDFDocEncoding.
+/// that are no UTF-8 replaced (what a browser makes of a parameter), Latin-1, Windows-1252 (the
+/// quotes and dashes of a word processor) and PDFDocEncoding.
 fn bytes_texts(b: &[u8]) -> Vec<String> {
     match std::str::from_utf8(b) {
         Ok(s) => vec![s.to_owned()],
@@ -262,6 +263,7 @@ fn bytes_texts(b: &[u8]) -> Vec<String> {
             let mut v = vec![
                 String::from_utf8_lossy(b).into_owned(),
                 b.iter().map(|c| char::from(*c)).collect(),
+                cp1252(b),
                 pdfdoc(b),
             ];
             v.dedup();
@@ -270,19 +272,64 @@ fn bytes_texts(b: &[u8]) -> Vec<String> {
     }
 }
 
+/// The characters Windows-1252 gives the bytes 0x80 to 0x9F (the five it leaves undefined are read
+/// as Latin-1).
+const CP1252_80: [char; 32] = [
+    '\u{20AC}', '\u{81}', '\u{201A}', '\u{192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2C6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8D}', '\u{17D}', '\u{8F}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{2DC}', '\u{2122}', '\u{161}', '\u{203A}', '\u{153}', '\u{9D}', '\u{17E}', '\u{178}',
+];
+
+/// Bytes read as Windows-1252.
+pub fn cp1252(b: &[u8]) -> String {
+    b.iter()
+        .map(|&c| match c {
+            0x80..=0x9F => CP1252_80[usize::from(c - 0x80)],
+            _ => char::from(c),
+        })
+        .collect()
+}
+
+/// The bytes of a text that PDFDocEncoding gives (as qpdf reads a string that has no byte order
+/// mark), when every character of it is one of PDFDocEncoding and one is not that of Latin-1:
+/// such a string may have been written as Latin-1 or Windows-1252 (0xA0 a no-break space, not a
+/// euro sign), so its bytes are read that way too.
+fn pdfdoc_bytes(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut differs = false;
+    for c in text.chars() {
+        let byte = if let Some(i) = PDFDOC_80.iter().position(|x| *x == c) {
+            0x80 + i as u8
+        } else if let Some(i) = PDFDOC_18.iter().position(|x| *x == c) {
+            0x18 + i as u8
+        } else {
+            match u8::try_from(u32::from(c)) {
+                Ok(b) if pdfdoc(&[b]).starts_with(c) => b,
+                _ => return None,
+            }
+        };
+        differs |= byte >= 0x80 || (0x18..0x20).contains(&byte);
+        out.push(byte);
+    }
+    differs.then_some(out)
+}
+
 /// The decoded forms of a value that may be a URI (a link, a file specification, the target of an
-/// action, a resource of XMP): percent escapes undone, again until nothing changes (at most three
-/// times, for an escape of an escape), each in every reading of its bytes (see [`bytes_texts`]),
+/// action, a resource of XMP): percent escapes undone, again until nothing changes (at most
+/// six times, for escapes of escapes), each in every reading of its bytes (see
+/// [`bytes_texts`]),
 /// and `+` read as a space (as in the query of a URL and the headers of a `mailto:` address). Each
 /// form is a superset reading; the value as it is is not among them.
 pub fn uri_variants(value: &str) -> Vec<String> {
+    const URI_ROUNDS: usize = 6;
     let mut out: Vec<String> = Vec::new();
     if !value.contains('%') && !value.contains('+') {
         return out;
     }
     let mut stages: Vec<String> = vec![value.to_owned()];
     let mut frontier: Vec<String> = vec![value.to_owned()];
-    for _ in 0..3 {
+    for _ in 0..URI_ROUNDS {
         let mut next: Vec<String> = Vec::new();
         for cur in &frontier {
             for t in bytes_texts(&percent_decode(cur)) {
@@ -354,6 +401,11 @@ impl Keyed {
 /// reading of it.
 fn keyed_forms(text: &str, uri: bool) -> Vec<Keyed> {
     let mut raws = vec![text.to_owned()];
+    // A string read as PDFDocEncoding may have been written as Latin-1 or Windows-1252.
+    if let Some(bytes) = pdfdoc_bytes(text) {
+        raws.push(bytes.iter().map(|c| char::from(*c)).collect());
+        raws.push(cp1252(&bytes));
+    }
     if uri {
         raws.extend(uri_variants(text));
     }
@@ -939,15 +991,45 @@ mod normal_form_tests {
             "mailto:ola@example.invalid?subject=Ola%2BNordmann",
             "https://example.invalid/?n=Ola%2520Nordmann",
             "https://example.invalid/?n=Ola%252520Nordmann",
+            // Five escapes deep.
+            "https://example.invalid/?n=Ola%2525252520Nordmann",
         ] {
             assert!(found(v), "{v:?}");
         }
+        let set = NeedleSet::new(&[(0, "Ola Nordm\u{e5}nn")], Features::default());
+        assert!(!set
+            .search_value("https://example.invalid/?n=Ola%20Nordm%E5nn")
+            .is_empty());
+        // Windows-1252 escaped: an apostrophe of a word processor.
+        let set = NeedleSet::new(&[(0, "Ola O\u{2019}Brien")], Features::default());
+        assert!(!set
+            .search_value("https://example.invalid/?n=Ola%20O%92Brien")
+            .is_empty());
         assert!(!found("https://example.invalid/?n=Ola%20Nordberg"));
         assert_eq!(uri_variants("plain"), Vec::<String>::new());
         assert_eq!(
             uri_variants("a%2541"),
             vec!["a%41".to_owned(), "aA".to_owned()]
         );
+    }
+
+    #[test]
+    fn a_string_read_as_pdfdocencoding_is_also_read_as_latin1_and_windows_1252() {
+        // `<4F6C61A04E6F72646D616E6E>`: qpdf reads 0xA0 as a euro sign; Latin-1 as a no-break
+        // space.
+        let set = NeedleSet::new(&[(0, "Ola Nordmann")], Features::default());
+        assert!(!set.search_value("Ola\u{20AC}Nordmann").is_empty());
+        // 0x92: PDFDocEncoding gives a trade mark sign, Windows-1252 an apostrophe.
+        let set = NeedleSet::new(&[(0, "O\u{2019}Brien")], Features::default());
+        assert!(!set.search_value("O\u{2122}Brien").is_empty());
+        assert_eq!(pdfdoc_bytes("plain"), None);
+        assert_eq!(pdfdoc_bytes("a\u{20AC}"), Some(vec![b'a', 0xA0]));
+        assert_eq!(pdfdoc_bytes("\u{2020}"), Some(vec![0x81]));
+        assert_eq!(pdfdoc_bytes("a\u{2C7}"), Some(vec![b'a', 0x19]));
+        // A C1 control is no character of PDFDocEncoding.
+        assert_eq!(pdfdoc_bytes("a\u{80}\u{20AC}"), None);
+        assert_eq!(pdfdoc_bytes("\u{4E00}\u{20AC}"), None);
+        assert_eq!(cp1252(&[0x80, 0x92, 0x41]), "\u{20AC}\u{2019}A");
     }
 
     #[test]

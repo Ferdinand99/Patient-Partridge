@@ -34,6 +34,7 @@ pub mod forms;
 pub mod metadata;
 pub mod pages;
 pub mod pagetree;
+pub mod redact;
 pub mod save;
 pub mod scrub;
 pub mod selfcheck;
@@ -193,8 +194,20 @@ fn changes_the_document(body: &RequestBody) -> bool {
             | RequestBody::Redact(
                 partridge_protocol::RedactRequest::Check { .. }
                     | partridge_protocol::RedactRequest::Survey { .. }
+                    | partridge_protocol::RedactRequest::Plan { .. }
             )
     )
+}
+
+/// True for a request that can change an open document: [`changes_the_document`], and the changes
+/// of the form designer, which look after the designer's own cache but change the document all the
+/// same. A plan of a redaction made before such a request is stale.
+fn changes_a_document(body: &RequestBody) -> bool {
+    changes_the_document(body)
+        || matches!(
+            body,
+            RequestBody::Author(partridge_protocol::AuthorRequest::Apply { .. })
+        )
 }
 
 /// The answer of one fill (see `Engine::fill_once`).
@@ -232,6 +245,7 @@ fn keeps_fill_snapshots(body: &RequestBody) -> bool {
             | RequestBody::Redact(
                 partridge_protocol::RedactRequest::Check { .. }
                     | partridge_protocol::RedactRequest::Survey { .. }
+                    | partridge_protocol::RedactRequest::Plan { .. }
             )
     )
 }
@@ -264,7 +278,8 @@ fn pins_the_file(body: &RequestBody) -> bool {
         )
         | RequestBody::Redact(
             partridge_protocol::RedactRequest::Scrub { .. }
-            | partridge_protocol::RedactRequest::Flatten { .. },
+            | partridge_protocol::RedactRequest::Flatten { .. }
+            | partridge_protocol::RedactRequest::Apply { .. },
         ) => true,
         RequestBody::Pages(request) => matches!(
             request,
@@ -334,6 +349,16 @@ pub struct Engine {
     scrubs: HashMap<u32, partridge_protocol::ScrubSet>,
     /// The JPEG of a picture tool that is on its way for each document (see the `edit` module).
     edit_uploads: edit::Uploads,
+    /// The last plan of a redaction of each document, until anything changes the document (see the
+    /// `redact` module).
+    redact_plans: HashMap<u32, redact::Stored>,
+    /// How many plans were made: part of the id of each.
+    redact_ids: u32,
+    /// The change counter: every request that changes a document (any document, the form designer's
+    /// changes too) adds one before it runs, and an apply of a redaction adds one after it. A plan
+    /// keeps the count it was made at, and `Apply` refuses it when the count moved since (see
+    /// [`changes_a_document`]).
+    changes: u64,
     /// Test builds only: the next rollback of a fill puts back a copy that lost an annotation.
     #[cfg(debug_assertions)]
     spoil_rollback: bool,
@@ -403,6 +428,9 @@ impl Engine {
             fill_snapshots: HashMap::new(),
             scrubs: HashMap::new(),
             edit_uploads: HashMap::new(),
+            redact_plans: HashMap::new(),
+            redact_ids: 0,
+            changes: 0,
             #[cfg(debug_assertions)]
             spoil_rollback: false,
             #[cfg(debug_assertions)]
@@ -557,6 +585,17 @@ impl Engine {
         if changes_the_document(&request.body) {
             self.author_bytes.clear();
         }
+        // A plan of a redaction is of the document as it was: any change makes it stale (the
+        // apply of a plan takes its own plan out, and counts itself once it is done).
+        if changes_a_document(&request.body)
+            && !matches!(
+                request.body,
+                RequestBody::Redact(partridge_protocol::RedactRequest::Apply { .. })
+            )
+        {
+            self.changes = self.changes.wrapping_add(1);
+            self.redact_plans.clear();
+        }
         if !keeps_fill_snapshots(&request.body) {
             self.fill_snapshots.clear();
         }
@@ -638,6 +677,7 @@ impl Engine {
                 self.fill_snapshots.remove(&doc);
                 self.scrubs.remove(&doc);
                 self.edit_uploads.remove(&doc);
+                self.redact_plans.remove(&doc);
                 Ok(ResponseBody::Closed)
             }
             RequestBody::Pages(request) => pages::handle(self, pdfium, request, progress),
@@ -696,10 +736,17 @@ impl Engine {
                 ))
             }
             RequestBody::Redact(partridge_protocol::RedactRequest::Scrub { doc, set }) => {
+                pages::content_writable(self.document(doc)?, ErrorCode::ScrubUnreadable)?;
                 self.scrub(pdfium, doc, set, progress)
             }
             RequestBody::Redact(partridge_protocol::RedactRequest::Flatten { doc, spec }) => {
                 flatten::run(self, pdfium, doc, spec, progress)
+            }
+            RequestBody::Redact(partridge_protocol::RedactRequest::Plan { doc, spec }) => {
+                redact::plan(self, pdfium, doc, spec, progress)
+            }
+            RequestBody::Redact(partridge_protocol::RedactRequest::Apply { doc, plan }) => {
+                redact::apply(self, pdfium, doc, plan, progress)
             }
             RequestBody::Outline { doc } => {
                 let document = self.document(doc)?;
@@ -1830,6 +1877,7 @@ mod tests {
                 size: 1,
             }),
             RequestBody::Edit(partridge_protocol::EditRequest::ReplaceImageEnd { doc }),
+            RequestBody::Redact(partridge_protocol::RedactRequest::Apply { doc, plan: 1 }),
         ];
         for body in &changes {
             assert!(pins_the_file(body), "{body:?}");
@@ -1865,11 +1913,29 @@ mod tests {
             }),
             RequestBody::Edit(partridge_protocol::EditRequest::ReplaceImageAbort { doc }),
             RequestBody::Redact(partridge_protocol::RedactRequest::Survey { doc }),
+            RequestBody::Redact(partridge_protocol::RedactRequest::Plan {
+                doc,
+                spec: partridge_protocol::PlanSpec {
+                    marks: Vec::new(),
+                    fill: [0; 3],
+                    flatten_refused: false,
+                    clear_shared_fields: false,
+                    foreign: partridge_protocol::ForeignRedacts::Keep,
+                },
+            }),
             RequestBody::Close { doc },
         ];
         for body in &reads {
             assert!(!pins_the_file(body), "{body:?}");
         }
+        // A plan of a redaction works on a copy: the document, what the designer kept of it and the
+        // descriptions of its last fill stay; its apply puts another document in place.
+        let plan = &reads[reads.len() - 2];
+        assert!(
+            !changes_the_document(plan) && keeps_fill_snapshots(plan),
+            "{plan:?}"
+        );
+        assert!(!keeps_fill_snapshots(changes.last().unwrap()));
         // Listing the pictures of a page changes nothing, so what the designer kept stays.
         assert!(!changes_the_document(&RequestBody::Edit(
             partridge_protocol::EditRequest::ListObjects { doc, page: 0 }

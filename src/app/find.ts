@@ -18,6 +18,11 @@ export interface FindDeps {
   onEngineLost(target: FindTarget, error: AppErrorLike): void;
   /** How long typing must rest before a search starts, in milliseconds. */
   debounceMs?: number;
+  /**
+   * Marks every match of the search for redaction ("Redact all hits"): for each page (from 0), the
+   * matches as the first character and the count. Without it the button is not shown.
+   */
+  redactAll?(target: FindTarget, found: ReadonlyMap<number, readonly [number, number][]>): void;
 }
 
 interface State {
@@ -87,6 +92,15 @@ export class FindBar {
     byId(root, "find-next").addEventListener("click", () => this.step(1));
     byId(root, "find-prev").addEventListener("click", () => this.step(-1));
     byId(root, "find-close").addEventListener("click", () => this.close());
+    const redact = root.getElementById("find-redact");
+    if (redact && deps.redactAll) {
+      redact.hidden = false;
+      redact.addEventListener("click", () => {
+        const t = this.target;
+        const session = t ? this.stateOf(t).session : null;
+        if (t && session && session.done && !session.hasFailed) deps.redactAll?.(t, session.foundPages());
+      });
+    }
     this.input.addEventListener("input", () => {
       clearTimeout(this.timer);
       this.timer = setTimeout(() => this.search(), this.deps.debounceMs ?? 250);

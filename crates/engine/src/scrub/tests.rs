@@ -488,13 +488,21 @@ fn hidden_layers_are_found_wherever_a_page_draws_with_them() {
         ),
         vec![0]
     );
-    // A membership dictionary that names the hidden group only in its visibility expression.
+    // A membership dictionary is evaluated as a reader does: its visibility expression of the
+    // hidden group is hidden, its negation is shown.
+    assert_eq!(
+        hidden_pages(
+            " /Resources << /Font << /F1 5 0 R >> /Properties << /m 11 0 R >> >>",
+            &[(11, v("<< /Type /OCMD /VE [/And 10 0 R] >>"))]
+        ),
+        vec![0]
+    );
     assert_eq!(
         hidden_pages(
             " /Resources << /Font << /F1 5 0 R >> /Properties << /m 11 0 R >> >>",
             &[(11, v("<< /Type /OCMD /VE [/Not 10 0 R] >>"))]
         ),
-        vec![0]
+        Vec::<u32>::new()
     );
 }
 

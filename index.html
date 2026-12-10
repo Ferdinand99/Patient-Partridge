@@ -128,6 +128,9 @@
         <symbol id="i-picture" viewBox="0 0 24 24">
           <rect x="3.5" y="5" width="17" height="14" rx="1.5" /><circle cx="9" cy="10" r="1.75" /><path d="M4 17.5l5-4.5 3.5 3 3-2.5 4.5 4" />
         </symbol>
+        <symbol id="i-redact" viewBox="0 0 24 24">
+          <path d="M5 6.5h14M5 11.5h4M15 11.5h4M5 16.5h14" /><rect x="9" y="9.5" width="6" height="4" fill="currentColor" />
+        </symbol>
         <symbol id="i-replace" viewBox="0 0 24 24">
           <path d="M5 8.5h11.5M13.5 5.5l3 3-3 3" /><path d="M19 15.5H7.5M10.5 12.5l-3 3 3 3" />
         </symbol>
@@ -191,6 +194,9 @@
           </button>
           <button class="btn btn-icon btn-plain" id="design-button" type="button" title="Edit form: make fillable fields" aria-label="Edit form" aria-pressed="false" aria-controls="designbar" disabled hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-form"></use></svg>
+          </button>
+          <button class="btn btn-icon btn-plain" id="redact-button" type="button" title="Redact: mark regions, and remove everything they touch from the file" aria-label="Redact" aria-pressed="false" aria-controls="redactbar" disabled hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-redact"></use></svg>
           </button>
           <button class="btn btn-icon btn-plain" id="pictures-button" type="button" title="Edit pictures: move, resize, replace and delete" aria-label="Edit pictures" aria-pressed="false" aria-controls="picturebar" disabled hidden>
             <svg class="icon" aria-hidden="true"><use href="#i-picture"></use></svg>
@@ -285,6 +291,19 @@
             <svg class="icon" aria-hidden="true"><use href="#i-redo"></use></svg>
           </button>
         </div>
+        <div class="annotbar redactbar" id="redactbar" role="toolbar" aria-label="Redact" aria-orientation="horizontal" hidden>
+          <span class="redactbar-label"><span>Redact</span></span>
+          <span class="muted" id="redact-count">0 regions marked</span>
+          <span class="annotbar-note muted" id="redact-note"></span>
+          <span class="grow"></span>
+          <label class="redact-choice" hidden><input type="checkbox" id="redact-flatten"> Turn pages that cannot be redacted into images</label>
+          <label class="redact-choice" hidden><input type="checkbox" id="redact-clear-fields"> Empty shared form fields everywhere</label>
+          <label class="redact-choice" hidden>Redaction marks of another program <select id="redact-foreign"><option value="keep">Keep (nothing is redacted)</option><option value="apply">Apply them as marks</option><option value="remove">Remove them</option></select></label>
+          <button class="btn btn-plain" id="redact-also" type="button" title="Mark the places other pages still show what the marks remove" hidden></button>
+          <button class="btn btn-plain" id="redact-clear" type="button" disabled>Clear marks</button>
+          <button class="btn" id="redact-preview" type="button" title="Show what the marks remove" disabled>Preview</button>
+          <button class="btn btn-primary" id="redact-apply" type="button" title="Remove what the preview shows. This cannot be undone." disabled>Redact</button>
+        </div>
         <div class="annotbar picturebar" id="picturebar" role="toolbar" aria-label="Edit pictures" aria-orientation="horizontal" hidden>
           <span class="picturebar-label"><svg class="icon" aria-hidden="true"><use href="#i-picture"></use></svg><span>Pictures</span></span>
           <span class="annotbar-note muted" id="picture-note"></span>
@@ -316,6 +335,7 @@
           <button class="btn btn-icon btn-plain" id="find-next" type="button" title="Next match (Enter)" aria-label="Next match">
             <svg class="icon" aria-hidden="true"><use href="#i-chevron-down"></use></svg>
           </button>
+          <button class="btn btn-plain" id="find-redact" type="button" title="Mark every match for redaction" hidden>Redact all</button>
           <button class="btn btn-icon btn-plain" id="find-close" type="button" title="Close (Esc)" aria-label="Close search">
             <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
           </button>

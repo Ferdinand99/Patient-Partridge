@@ -66,6 +66,21 @@ pub(crate) struct Frame {
 }
 
 impl Frame {
+    /// A frame of these parts (tests only).
+    #[cfg(test)]
+    pub(crate) fn new_for_tests(l: [[f64; 2]; 2], t: [f64; 2]) -> Frame {
+        Frame { l, t }
+    }
+
+    /// The frame of a page drawn as it is, without a turn or an offset (tests only).
+    #[cfg(test)]
+    pub(crate) fn identity_for_tests() -> Frame {
+        Frame {
+            l: [[1.0, 0.0], [0.0, 1.0]],
+            t: [0.0, 0.0],
+        }
+    }
+
     /// A frame from the three points that fix it: where the page's origin, its first unit vector
     /// and its second unit vector land (in drawn units, not rounded).
     fn from_probes(origin: [f64; 2], x_unit: [f64; 2], y_unit: [f64; 2]) -> Option<Frame> {
@@ -148,8 +163,8 @@ impl Frame {
 
 /// A page loaded for a change, closed again when it is dropped.
 pub(crate) struct RawPage<'b> {
-    b: &'b dyn PdfiumLibraryBindings,
-    page: FPDF_PAGE,
+    pub(crate) b: &'b dyn PdfiumLibraryBindings,
+    pub(crate) page: FPDF_PAGE,
     pub(crate) frame: Frame,
 }
 
@@ -221,12 +236,12 @@ impl<'b> RawPage<'b> {
         }
     }
 
-    fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         // SAFETY: the page is loaded.
         usize::try_from(unsafe { self.b.FPDFPage_CountObjects(self.page) }).unwrap_or(0)
     }
 
-    fn object(&self, index: u32) -> Option<FPDF_PAGEOBJECT> {
+    pub(crate) fn object(&self, index: u32) -> Option<FPDF_PAGEOBJECT> {
         // SAFETY: the page is loaded; PDFium answers null for an index it does not have.
         let o = unsafe { self.b.FPDFPage_GetObject(self.page, index as c_int) };
         (!o.is_null()).then_some(o)
@@ -234,7 +249,7 @@ impl<'b> RawPage<'b> {
 
     /// Puts the content of the page back together from its objects. Without it the document still
     /// holds the page as it was.
-    fn regenerate(&self) -> Result<(), Failure> {
+    pub(crate) fn regenerate(&self) -> Result<(), Failure> {
         // SAFETY: the page is loaded.
         if unsafe { self.b.FPDFPage_GenerateContent(self.page) } != 0 {
             Ok(())

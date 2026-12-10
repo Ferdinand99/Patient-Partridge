@@ -497,8 +497,17 @@ pub struct Scrubber<'g> {
     /// and of the annotations that stay name; the default resources of the form (`/DR`) keep only
     /// those.
     form_use: super::usage::Use,
-    /// Annotations of pages that stay that go with the flat pages (they draw what those drew).
+    /// Annotations of pages that stay that go with the flat pages (they draw what those drew), or,
+    /// without flat pages, the annotations a redaction takes out (see [`Scrubber::also_drop`]).
     also: Vec<u32>,
+    /// A redaction: every owner of resources keeps only what its own content uses of them, also
+    /// without flat pages (the objects a redaction took off a page leave their resources behind).
+    pub prune: bool,
+    /// A redaction: the fields (and their widgets) whose value is emptied everywhere, by object.
+    clear: HashSet<u32>,
+    /// A redaction: the redaction marks of other programs written in place in a list of
+    /// annotations go (see `super::Redaction::redact_marks_in_place`).
+    pub redact_marks_in_place: bool,
     /// What went with the flat pages: links, other annotations, and widgets.
     pub flat_links: u32,
     pub flat_annots: u32,
@@ -541,6 +550,9 @@ impl<'g> Scrubber<'g> {
             glyph_use: HashMap::new(),
             form_use: super::usage::Use::default(),
             also: Vec::new(),
+            prune: false,
+            clear: HashSet::new(),
+            redact_marks_in_place: false,
             flat_links: 0,
             flat_annots: 0,
             flat_widgets: 0,
@@ -556,9 +568,26 @@ impl<'g> Scrubber<'g> {
     }
 
     /// Annotations (objects) of pages that stay that go with the flat pages: they draw what the
-    /// flat pages drew. Set before [`Scrubber::run`].
+    /// flat pages drew. Without flat pages: the annotations a redaction takes out (each with the
+    /// nodes of the form above it that are left with no widget). Set before [`Scrubber::run`].
     pub fn also_drop(&mut self, annotations: &[u32]) {
         self.also = annotations.to_vec();
+    }
+
+    /// The fields (and widgets) whose value a redaction empties everywhere: their `/V`, `/DV`,
+    /// `/RV` and `/I`, and the appearances of their widgets, go. Set before [`Scrubber::run`].
+    pub fn clear_values(&mut self, objects: &[u32]) {
+        self.clear = objects.iter().copied().collect();
+    }
+
+    /// Whether resources are cut to what content uses: with pages made flat, or for a redaction.
+    fn cuts(&self) -> bool {
+        !self.flats.is_empty() || self.prune
+    }
+
+    /// Whether the value of this field or widget is emptied by a redaction.
+    fn clears(&self, owner: Option<u32>) -> bool {
+        owner.is_some_and(|n| self.clear.contains(&n))
     }
 
     /// Whether the scrub takes out `place`; the dictionary being written counts once for it.
@@ -662,6 +691,14 @@ impl<'g> Scrubber<'g> {
         }
         if !self.flats.is_empty() {
             self.flat_drops(&pages)?;
+        } else if !self.also.is_empty() {
+            let gone: BTreeSet<u32> = self
+                .also
+                .iter()
+                .copied()
+                .filter(|n| g.objs.contains_key(n))
+                .collect();
+            self.drop_annotations(gone);
         }
         // What goes as a whole, first, so that the lists that name it can leave it out.
         let mut gone_as: HashMap<u32, ScrubSet> = HashMap::new();
@@ -782,6 +819,14 @@ impl<'g> Scrubber<'g> {
         // And the annotations of pages that stay that draw what the flat pages drew, when they
         // are to go with them (see `super::apply_flat_with`).
         gone.extend(self.also.iter().copied().filter(|n| g.objs.contains_key(n)));
+        self.drop_annotations(gone);
+        Ok(())
+    }
+
+    /// Takes the annotations `gone` out (counted by kind), and every node of the form above them
+    /// that has widgets below it and is left with none.
+    fn drop_annotations(&mut self, gone: BTreeSet<u32>) {
+        let g = self.g;
         for &n in &gone {
             let d = &g.objs[&n].value;
             match classify::annotation_subtype(d) {
@@ -820,7 +865,6 @@ impl<'g> Scrubber<'g> {
                 self.dropped.insert(n);
             }
         }
-        Ok(())
     }
 
     fn tx(&mut self, v: &Obj, owner: Option<u32>, depth: usize) -> Result<Obj, ScrubError> {
@@ -892,6 +936,9 @@ impl<'g> Scrubber<'g> {
             match x {
                 Obj::Ref(n) if self.dropped.contains(n) || !self.g.objs.contains_key(n) => {}
                 Obj::Null => {}
+                Obj::Dict(_)
+                    if self.redact_marks_in_place
+                        && classify::annotation_subtype(x) == Some("Redact") => {}
                 Obj::Dict(_) => {
                     if let Some((place, counted)) = self.drop_kind(None, x) {
                         if counted {
@@ -1186,9 +1233,18 @@ impl<'g> Scrubber<'g> {
                 }
                 "RC" => self.takes(ScrubSet::RICH_TEXT),
                 "RV" if field => {
-                    self.takes(ScrubSet::RICH_TEXT) | self.takes(ScrubSet::FIELD_VALUES)
+                    self.takes(ScrubSet::RICH_TEXT)
+                        | self.takes(ScrubSet::FIELD_VALUES)
+                        | self.clears(owner)
                 }
-                "V" | "DV" | "I" if field => self.takes(ScrubSet::FIELD_VALUES),
+                "V" | "DV" | "I" if field => {
+                    self.takes(ScrubSet::FIELD_VALUES) | self.clears(owner)
+                }
+                // A widget of a field whose value a redaction empties: its look showed the value,
+                // and its state (`/AS`, the name of the look it shows: `/Yes` of a check box, the
+                // chosen button of a radio group) still says it. With no look and no state left the
+                // widget is off, as its field has no value.
+                "AP" | "AS" if widget && self.clears(owner) => true,
                 // The information of an article thread (its title, author, dates, producer): the
                 // document's properties for that thread.
                 "I" if thread && g.resolve(v).is_dict() => self.takes(ScrubSet::INFO),
@@ -1293,7 +1349,7 @@ impl<'g> Scrubber<'g> {
                 "Contents" if page => self.page_contents(v)?,
                 // With pages made flat, every owner of resources keeps only what its own content
                 // uses of them (see `cut_resources`).
-                "Resources" if !self.flats.is_empty() => {
+                "Resources" if self.cuts() => {
                     let cut = self.cut_resources(owner, whole, v)?;
                     self.tx(&cut, None, depth + 1)?
                 }
@@ -1635,11 +1691,12 @@ impl Scrubber<'_> {
         Some(super::usage::prune(v, used, &|x| g.resolve(x).clone()))
     }
 
-    /// With pages made flat: whether the form has no field left (its fields were all shown on flat
-    /// pages, or it never had any: PDFium adds a form of fonts alone when it draws a comment
-    /// without an appearance). Such a form goes: a reader complains of a form without fields.
+    /// With pages made flat, or for a redaction: whether the form has no field left (its fields
+    /// were all shown on flat pages or taken out with the regions, or it never had any: PDFium adds
+    /// a form of fonts alone when it draws a comment without an appearance). Such a form goes: a
+    /// reader complains of a form without fields.
     fn form_left_empty(&self, form: &Obj) -> bool {
-        if self.flats.is_empty() {
+        if !self.cuts() {
             return false;
         }
         match self.g.get(self.g.resolve(form), "Fields") {
@@ -1775,15 +1832,22 @@ fn outline_items(g: &Graph, root: &Obj) -> u32 {
 const MAX_LAYER_WORK: usize = 100_000;
 
 /// The optional content groups that are off when the document opens, and the pages (from 0) that
-/// use one of them: in a property of their content (with the resources they inherit from the page
-/// tree), of a form, a pattern, a Type 3 font or a soft mask they draw (at any depth), on an
-/// XObject, on one of their annotations or in the appearance of one. A membership dictionary that
-/// names a hidden group anywhere (`/OCGs` or `/VE`) counts as hidden. A page is named when its
-/// resources name such a group, whether or not its content draws with it, and when the search
-/// reaches its limits.
+/// draw with optional content that is hidden then: in a property of their content (with the
+/// resources they inherit from the page tree), of a form, a pattern, a Type 3 font or a soft mask
+/// they draw (at any depth), on an XObject, on one of their annotations or in the appearance of
+/// one. A group is hidden when the default configuration (`/D`) turns it off; a membership
+/// dictionary is evaluated as a reader does (its `/VE` expression, else its policy `/P` over its
+/// `/OCGs`: `AllOn`, `AnyOn`, `AnyOff`, `AllOff`), and one that cannot be evaluated (an unknown
+/// policy, an expression that is not one, a cycle, a configuration that changes states by use
+/// (`/AS`)) counts as hidden. A page is named when its resources name such content, whether or not
+/// its content draws with it, and when the search reaches its limits. The count is of the groups
+/// that are off (at least one when a page is named).
 pub fn hidden_layers(g: &Graph) -> (u32, Vec<u32>) {
     let cat = &g.objs[&g.root].value;
     let ocp = g.get(cat, "OCProperties");
+    if !ocp.is_dict() {
+        return (0, Vec::new());
+    }
     let groups: Vec<u32> = match g.get(ocp, "OCGs") {
         Obj::Array(a) => a
             .iter()
@@ -1807,42 +1871,159 @@ pub fn hidden_layers(g: &Graph) -> (u32, Vec<u32>) {
             _ => HashSet::new(),
         }
     };
-    let hidden: HashSet<u32> = if g.get(d, "BaseState").name() == Some("OFF") {
-        let on = list("ON");
-        groups.iter().copied().filter(|n| !on.contains(n)).collect()
-    } else {
-        list("OFF")
+    let base_off = g.get(d, "BaseState").name() == Some("OFF");
+    let (on, off) = (list("ON"), list("OFF"));
+    // A configuration that sets states by use (print, view, zoom...) cannot be evaluated here.
+    let by_use = matches!(g.get(d, "AS"), Obj::Array(a) if !a.is_empty());
+    let group_off = |n: u32| {
+        if base_off {
+            !on.contains(&n)
+        } else {
+            off.contains(&n)
+        }
     };
-    if hidden.is_empty() {
-        return (0, Vec::new());
-    }
-    // Whether a value names a hidden group, itself or through a membership dictionary.
-    let names_hidden = |v: &Obj| -> bool {
-        if let Obj::Ref(n) = v {
-            if hidden.contains(n) {
-                return true;
-            }
+    let hidden: HashSet<u32> = groups.iter().copied().filter(|n| group_off(*n)).collect();
+    // Whether a value of `/OC` (or a property list of marked content) hides what it marks.
+    let hides = |v: &Obj| -> bool {
+        match visible(g, v, &group_off, &groups, 0) {
+            Some(Visibility::NotOptional) => false,
+            Some(Visibility::On) => by_use,
+            Some(Visibility::Off) | None => true,
         }
-        let m = g.resolve(v);
-        if name_is(m, "Type", "OCMD") || m.get("OCGs").is_some() || m.get("VE").is_some() {
-            let mut members = Vec::new();
-            for key in ["OCGs", "VE"] {
-                if let Some(x) = m.get(key) {
-                    refs(x, &mut members);
-                    refs(g.resolve(x), &mut members);
-                }
-            }
-            return members.iter().any(|n| hidden.contains(n));
-        }
-        false
     };
     let mut pages = Vec::new();
     for (i, p) in g.pages().into_iter().enumerate() {
-        if page_uses(g, p, &names_hidden) {
+        if page_uses(g, p, &hides) {
             pages.push(i as u32);
         }
     }
-    (hidden.len() as u32, pages)
+    let count = hidden.len() as u32;
+    let count = if pages.is_empty() {
+        count
+    } else {
+        count.max(1)
+    };
+    (count, pages)
+}
+
+/// What a value of `/OC` says of what it marks (see [`visible`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    /// It is no optional content group or membership dictionary (a property list of another kind).
+    NotOptional,
+    On,
+    Off,
+}
+
+/// How deep a visibility expression (`/VE`) may nest.
+const MAX_VE_DEPTH: usize = 32;
+
+/// Whether the optional content `v` names is on in the default configuration: a group by its state
+/// (`group_off`), a membership dictionary by its `/VE` expression or its policy over its groups.
+/// `None` when it cannot be evaluated (counted as hidden).
+fn visible(
+    g: &Graph,
+    v: &Obj,
+    group_off: &dyn Fn(u32) -> bool,
+    groups: &[u32],
+    depth: usize,
+) -> Option<Visibility> {
+    if depth > MAX_VE_DEPTH {
+        return None;
+    }
+    let state = |n: u32| {
+        if group_off(n) {
+            Visibility::Off
+        } else {
+            Visibility::On
+        }
+    };
+    let d = g.resolve(v);
+    let is_group = name_is(d, "Type", "OCG")
+        || matches!(v, Obj::Ref(n) if groups.contains(n) && !name_is(d, "Type", "OCMD"));
+    if is_group {
+        return match v {
+            Obj::Ref(n) => Some(state(*n)),
+            // A group written in place has no number its state could be given by.
+            _ => None,
+        };
+    }
+    let membership = name_is(d, "Type", "OCMD") || d.get("OCGs").is_some() || d.get("VE").is_some();
+    if !membership {
+        return Some(Visibility::NotOptional);
+    }
+    if let Some(ve) = d.get("VE") {
+        return expression(g, ve, group_off, depth + 1).map(|on| {
+            if on {
+                Visibility::On
+            } else {
+                Visibility::Off
+            }
+        });
+    }
+    let members: Vec<Visibility> = match d.get("OCGs").map(|x| (x, g.resolve(x))) {
+        None | Some((_, Obj::Null)) => return Some(Visibility::On),
+        Some((Obj::Ref(n), r)) if !matches!(r, Obj::Array(_)) => vec![state(*n)],
+        Some((_, Obj::Array(items))) => {
+            let mut out = Vec::with_capacity(items.len());
+            for x in items {
+                match x {
+                    Obj::Ref(n) => out.push(state(*n)),
+                    _ => return None,
+                }
+            }
+            out
+        }
+        _ => return None,
+    };
+    if members.is_empty() {
+        return Some(Visibility::On);
+    }
+    let on = |m: &Visibility| *m == Visibility::On;
+    let shown = match d.get("P").map(|x| g.resolve(x)) {
+        None => members.iter().any(on),
+        Some(p) => match p.name() {
+            Some("AnyOn") => members.iter().any(on),
+            Some("AllOn") => members.iter().all(on),
+            Some("AnyOff") => !members.iter().all(on),
+            Some("AllOff") => !members.iter().any(on),
+            _ => return None,
+        },
+    };
+    Some(if shown {
+        Visibility::On
+    } else {
+        Visibility::Off
+    })
+}
+
+/// The value of a visibility expression: a group (by reference), or an array whose first element
+/// is `/And`, `/Or` (one operand or more) or `/Not` (one), and whose operands are expressions.
+fn expression(g: &Graph, e: &Obj, group_off: &dyn Fn(u32) -> bool, depth: usize) -> Option<bool> {
+    if depth > MAX_VE_DEPTH {
+        return None;
+    }
+    if let Obj::Ref(n) = e {
+        match g.resolve(e) {
+            Obj::Array(_) => {}
+            d if name_is(d, "Type", "OCG") || d.is_dict() => return Some(!group_off(*n)),
+            _ => return None,
+        }
+    }
+    let Obj::Array(items) = g.resolve(e) else {
+        return None;
+    };
+    let (op, operands) = items.split_first()?;
+    let values = operands
+        .iter()
+        .map(|x| expression(g, x, group_off, depth + 1))
+        .collect::<Option<Vec<bool>>>()?;
+    match (op.name()?, values.len()) {
+        ("Not", 1) => Some(!values[0]),
+        ("And", n) if n >= 1 => Some(values.iter().all(|v| *v)),
+        ("Or", n) if n >= 1 => Some(values.iter().any(|v| *v)),
+        _ => None,
+    }
 }
 
 /// Whether page `p` draws in a hidden layer (see [`hidden_layers`]).

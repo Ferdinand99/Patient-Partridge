@@ -1,7 +1,8 @@
 //! Redaction in the app process: what must be gone from a document's next save (the needles, the
 //! regions and the scrub), the self-check of a file against it, the scrub of hidden data
-//! ("Fjern skjulte data": the survey of what a document holds, and its removal), and pages made
-//! flat (an image of each page and nothing else).
+//! ("Fjern skjulte data": the survey of what a document holds, and its removal), pages made
+//! flat (an image of each page and nothing else), and the redaction of whole objects ("Sladd": a
+//! plan of what marked regions take out, shown to the person, and its apply).
 //!
 //! The needles are secrets. They live in the memory of this process and of the engine, and nowhere
 //! else: never in the window (an answer to it names kinds and counts, never a value), never in a
@@ -20,8 +21,8 @@ use std::sync::Mutex;
 
 use partridge_engine_client::{
     check_spec_ok, describe_unchecked, CheckRegion, CheckSpec, ClientError, EnginePool,
-    FlattenReport, FlattenShared, FlattenSpec, Flattened, SaveOptions, SaveOutcome, ScrubReport,
-    ScrubSet, Verdict, FLATTEN_DPIS,
+    FlattenReport, FlattenShared, FlattenSpec, Flattened, ForeignRedacts, Mark, MarkKind, PlanSpec,
+    RedactPlan, SaveOptions, SaveOutcome, ScrubReport, ScrubSet, Verdict, FLATTEN_DPIS, MAX_MARKS,
 };
 use serde::Serialize;
 use tauri::State;
@@ -488,12 +489,365 @@ pub async fn redaction_check(
     Ok(view(&verdict))
 }
 
+/// The spec of the last plan of each document, held here (never in the window) until it is
+/// applied or another plan is made, by the handle of the document and the id of the plan.
+/// The documents a plan was applied to are kept too: they are saved to a new file only (V4).
+#[derive(Default)]
+pub struct Plans(
+    Mutex<HashMap<u64, (u64, CheckSpec)>>,
+    Mutex<std::collections::HashSet<u64>>,
+);
+
+impl Plans {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, (u64, CheckSpec)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn applied(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<u64>> {
+        self.1.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a redaction was applied to `doc`: it has no file of its own any more.
+    pub fn was_applied(&self, doc: u64) -> bool {
+        self.applied().contains(&doc)
+    }
+
+    fn keep(&self, doc: u64, id: u64, spec: CheckSpec) {
+        self.lock().insert(doc, (id, spec));
+    }
+
+    /// The spec of plan `id` of `doc`, taken out (a plan is applied once).
+    fn take(&self, doc: u64, id: u64) -> Option<CheckSpec> {
+        let mut all = self.lock();
+        match all.get(&doc) {
+            Some((held, _)) if *held == id => all.remove(&doc).map(|(_, spec)| spec),
+            _ => None,
+        }
+    }
+
+    /// A new plan is made: the last one goes.
+    fn drop_plan(&self, doc: u64) {
+        self.lock().remove(&doc);
+    }
+
+    /// The document closed: its plan goes, and what was applied to it.
+    pub fn forget(&self, doc: u64) {
+        self.lock().remove(&doc);
+        self.applied().remove(&doc);
+    }
+}
+
+/// A mark from the window: a page from 0 and a box on the page as it is drawn (`[left, top,
+/// right, bottom]` in points from the top left).
+#[derive(Debug, serde::Deserialize, Clone, Copy, PartialEq)]
+pub struct MarkView {
+    pub page: u32,
+    pub rect: [f32; 4],
+}
+
+/// One thing a plan takes out, for the window (pages from 1).
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemView {
+    page: u32,
+    kind: &'static str,
+    rect: [f32; 4],
+}
+
+/// A refused page, for the window (from 1), and why.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RefusalView {
+    page: u32,
+    why: &'static str,
+}
+
+/// A plan, for the window: what goes, what is refused, what stays elsewhere, and its check. Never a
+/// needle: the window learns kinds, boxes and counts.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanView {
+    /// The id to apply it with (a number the window gives back; it says nothing of the content).
+    id: String,
+    applies: bool,
+    items: Vec<ItemView>,
+    flattened: Vec<u32>,
+    refusals: Vec<RefusalView>,
+    also_on: Vec<u32>,
+    /// The boxes of the places those pages still show it (text, images), to mark them too.
+    also_marks: Vec<ItemView>,
+    /// The tags of the document (its structure tree) go too: they held what goes, or a page is
+    /// made flat.
+    structure: bool,
+    check: CheckView,
+}
+
+fn item_view(i: &partridge_engine_client::PlanItem) -> ItemView {
+    ItemView {
+        page: i.page + 1,
+        kind: i.kind.name(),
+        rect: i.rect,
+    }
+}
+
+/// The window's view of a plan.
+pub fn plan_view(plan: &RedactPlan) -> PlanView {
+    PlanView {
+        id: plan.id.to_string(),
+        applies: plan.applies(),
+        items: plan.items.iter().map(item_view).collect(),
+        flattened: plan.flattened.iter().map(|p| p + 1).collect(),
+        refusals: plan
+            .refusals
+            .iter()
+            .map(|r| RefusalView {
+                page: r.page + 1,
+                why: r.why.name(),
+            })
+            .collect(),
+        also_on: plan.also_on.iter().map(|p| p + 1).collect(),
+        also_marks: plan.also_marks.iter().map(item_view).collect(),
+        structure: plan.structure,
+        check: view(&plan.verdict),
+    }
+}
+
+/// The answer of the window to the redaction marks another program left in the document:
+/// `"keep"` (the plan is refused while there are any), `"apply"` or `"remove"`.
+fn foreign_answer(answer: &str) -> Option<ForeignRedacts> {
+    match answer {
+        "keep" => Some(ForeignRedacts::Keep),
+        "apply" => Some(ForeignRedacts::Apply),
+        "remove" => Some(ForeignRedacts::Remove),
+        _ => None,
+    }
+}
+
+/// The plan the window asked for: its marks (pages from 0, boxes as drawn), the colour of the
+/// boxes, and the answers to what a first plan refused.
+pub fn plan_spec(
+    marks: &[MarkView],
+    fill: [u8; 3],
+    flatten_refused: bool,
+    clear_shared_fields: bool,
+    foreign: &str,
+) -> Result<PlanSpec, CommandError> {
+    let invalid = || CommandError {
+        code: "redact_invalid".into(),
+        message: "the marked regions cannot be used".into(),
+    };
+    let foreign = foreign_answer(foreign).ok_or_else(invalid)?;
+    let spec = PlanSpec {
+        marks: marks
+            .iter()
+            .map(|m| Mark {
+                page: m.page,
+                rect: m.rect,
+                kind: MarkKind::Objects,
+                drawn: true,
+            })
+            .collect(),
+        fill,
+        flatten_refused,
+        clear_shared_fields,
+        foreign,
+    };
+    if marks.len() > MAX_MARKS || !spec.is_valid() {
+        return Err(invalid());
+    }
+    Ok(spec)
+}
+
+/// Works out what the marked regions of `doc` take out, on a copy of it (nothing changes). The
+/// window gets what goes and what is refused; the needles of the plan stay here.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn redact_plan(
+    engine: State<'_, Engine>,
+    plans: State<'_, Plans>,
+    doc: u64,
+    marks: Vec<MarkView>,
+    fill: [u8; 3],
+    flatten_refused: bool,
+    clear_shared_fields: bool,
+    foreign: String,
+) -> Result<PlanView, CommandError> {
+    let spec = plan_spec(&marks, fill, flatten_refused, clear_shared_fields, &foreign)?;
+    let pool = engine.0.clone();
+    plans.drop_plan(doc);
+    let plan = blocking(move || pool.redact_plan(doc, spec)).await?;
+    let view = plan_view(&plan);
+    if plan.applies() {
+        plans.keep(doc, plan.id, plan.spec);
+    }
+    Ok(view)
+}
+
+/// What an apply took out, for the window.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedView {
+    objects: u32,
+    annotations: u32,
+    flattened: u32,
+    structure: bool,
+}
+
+/// Applies the plan `id` of `doc`. Its spec is held for every later save of the document before the
+/// engine changes anything (see [`Redactions::put`]), and given back as it was when the engine
+/// refuses (the document is then as it was). A redacted document is always saved to a new file
+/// (V4): it has no file of its own from now on, so a save asks for a name, which starts as
+/// "<name> (redacted).pdf", and the original is never written over.
+#[tauri::command]
+pub async fn redact_apply(
+    engine: State<'_, Engine>,
+    plans: State<'_, Plans>,
+    redactions: State<'_, Redactions>,
+    doc: u64,
+    id: String,
+) -> Result<AppliedView, CommandError> {
+    let stale = || CommandError {
+        code: "redact_stale".into(),
+        message: "the document changed since the redaction was planned; plan it again".into(),
+    };
+    let id: u64 = id.parse().map_err(|_| stale())?;
+    let Some(spec) = plans.take(doc, id) else {
+        return Err(stale());
+    };
+    let held = redactions.get(doc);
+    redactions.put(doc, spec)?;
+    let pool = engine.0.clone();
+    let copy = pool.clone();
+    match blocking(move || pool.redact_apply(doc, id)).await {
+        Ok(a) => {
+            copy.make_untitled(doc);
+            plans.applied().insert(doc);
+            Ok(AppliedView {
+                objects: a.objects,
+                annotations: a.annotations,
+                flattened: a.flattened,
+                structure: a.structure,
+            })
+        }
+        Err(e) => {
+            redactions.restore(doc, held);
+            Err(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use partridge_engine_client::{Finding, Needle, NeedleKind, Place, SaveError, Unchecked};
 
     const SECRET: &str = "Ola Nordmann";
+
+    #[test]
+    fn the_window_sees_what_a_plan_takes_and_never_a_needle() {
+        use partridge_engine_client::{ItemKind, PageRefusal, PlanItem, Refusal};
+        let plan = RedactPlan {
+            id: 0x1_0000_0003,
+            items: vec![PlanItem {
+                page: 0,
+                kind: ItemKind::Text,
+                rect: [1.0, 2.0, 3.0, 4.0],
+            }],
+            flattened: vec![2],
+            refusals: vec![PageRefusal {
+                page: 1,
+                why: Refusal::HiddenLayer,
+            }],
+            also_on: vec![3],
+            also_marks: vec![PlanItem {
+                page: 3,
+                kind: ItemKind::Text,
+                rect: [5.0, 6.0, 7.0, 8.0],
+            }],
+            structure: true,
+            verdict: Verdict::Clean,
+            spec: spec(),
+        };
+        let v = plan_view(&plan);
+        assert_eq!(v.id, "4294967299");
+        assert!(!v.applies);
+        assert_eq!(v.items[0].page, 1);
+        assert_eq!(v.items[0].kind, "text");
+        assert_eq!(v.flattened, vec![3]);
+        assert_eq!(v.refusals[0].why, "hidden_layer");
+        assert_eq!(v.refusals[0].page, 2);
+        assert_eq!(v.also_on, vec![4]);
+        assert_eq!(v.also_marks[0].page, 4);
+        assert_eq!(v.also_marks[0].rect, [5.0, 6.0, 7.0, 8.0]);
+        assert!(v.structure);
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(!json.contains(SECRET), "{json}");
+    }
+
+    #[test]
+    fn a_plan_is_asked_for_with_boxes_as_drawn_and_broken_marks_are_refused() {
+        let ok = plan_spec(
+            &[MarkView {
+                page: 0,
+                rect: [10.0, 20.0, 30.0, 40.0],
+            }],
+            [0, 0, 0],
+            true,
+            false,
+            "keep",
+        )
+        .unwrap();
+        assert!(ok.marks[0].drawn);
+        assert!(ok.flatten_refused && !ok.clear_shared_fields);
+        assert_eq!(ok.foreign, ForeignRedacts::Keep);
+        let mark = [MarkView {
+            page: 0,
+            rect: [10.0, 20.0, 30.0, 40.0],
+        }];
+        for (answer, want) in [
+            ("apply", ForeignRedacts::Apply),
+            ("remove", ForeignRedacts::Remove),
+        ] {
+            assert_eq!(
+                plan_spec(&mark, [0, 0, 0], false, false, answer)
+                    .unwrap()
+                    .foreign,
+                want
+            );
+        }
+        assert!(plan_spec(&mark, [0, 0, 0], false, false, "apply-all").is_err());
+        for bad in [[30.0, 20.0, 10.0, 40.0], [f32::NAN, 0.0, 1.0, 1.0]] {
+            assert_eq!(
+                plan_spec(
+                    &[MarkView { page: 0, rect: bad }],
+                    [0, 0, 0],
+                    false,
+                    false,
+                    "keep"
+                )
+                .unwrap_err()
+                .code,
+                "redact_invalid"
+            );
+        }
+        assert!(plan_spec(&[], [0, 0, 0], false, false, "keep").is_err());
+    }
+
+    #[test]
+    fn a_plan_is_applied_once_and_only_the_last_one() {
+        let plans = Plans::default();
+        plans.keep(1, 7, spec());
+        assert!(plans.take(1, 6).is_none());
+        assert!(plans.take(1, 7).is_some());
+        assert!(plans.take(1, 7).is_none());
+        plans.keep(1, 8, spec());
+        plans.drop_plan(1);
+        assert!(plans.take(1, 8).is_none());
+        plans.applied().insert(1);
+        assert!(plans.was_applied(1));
+        plans.forget(1);
+        assert!(!plans.was_applied(1));
+    }
 
     fn spec() -> CheckSpec {
         CheckSpec {

@@ -77,7 +77,9 @@ def parse_finding(text):
     `;`: `<needle>#<i>` (a hit of that needle), `<needle>#<i>@<text>` (a hit whose place contains
     the text), `rule:<text>` (a rule hit whose rule contains the text), `no-needles` (no needle hit
     at all), `problem:<text>` (a problem of the verifier that may be there), `keep` (the case has
-    texts or images that must stay), `-` (nothing)."""
+    texts or images that must stay), `keep-whole` (with `keep`: in the mode redact, which takes
+    whole objects, the texts that must stay share the run of the secret and go with it, so they are
+    not looked for there), `-` (nothing)."""
     out = []
     for token in (t.strip() for t in text.split(";")):
         if token in ("", "-"):
@@ -86,6 +88,8 @@ def parse_finding(text):
             out.append(("none", None, None))
         elif token == "keep":
             out.append(("keep", None, None))
+        elif token == "keep-whole":
+            out.append(("keep-whole", None, None))
         elif token.startswith(("rule:", "problem:", "scrub-problem:")):
             kind, _, value = token.partition(":")
             if not value.strip():
@@ -205,7 +209,7 @@ def missing_findings(out, spec, finding):
     needle_hits = [l for l in leaks if re.search(r" (\S+ #\d+) \[sha256 [0-9a-f]+\] at ", l)]
     lacking = []
     for kind, a, b in finding:
-        if kind in ("problem", "scrub-problem", "keep"):
+        if kind in ("problem", "scrub-problem", "keep", "keep-whole"):
             continue
         if kind == "none":
             if needle_hits:
@@ -298,6 +302,11 @@ def check_case(d, name, m, mode, status, detail, selfcheck, verifier, logs):
     keep_path = d / f"{name}.keep.tsv"
     # A page made flat keeps nothing of its own: what must stay in the other modes is not looked for.
     wants_keep = mode != "flatten" and any(k == "keep" for k, _, _ in m["finding"])
+    # The mode redact takes whole objects: texts in the run of the secret go with it.
+    whole = mode == "redact" and any(k == "keep-whole" for k, _, _ in m["finding"])
+    if whole:
+        wants_keep = False
+        keep_path = d / f"{name}.keep-not-looked-for"
     if wants_keep and not keep_path.is_file():
         return red("the manifest says something must stay, but the keep file is missing")
     if keep_path.is_file() and not wants_keep:

@@ -455,8 +455,10 @@ async fn close_pdf(
     known: State<'_, LinkMemory>,
     update_state: State<'_, UpdateState>,
     redactions: State<'_, redact::Redactions>,
+    plans: State<'_, redact::Plans>,
     doc: u64,
 ) -> Result<(), CommandError> {
+    plans.forget(doc);
     known
         .0
         .lock()
@@ -554,6 +556,7 @@ async fn save_pdf_as(
     engine: State<'_, Engine>,
     update_state: State<'_, UpdateState>,
     redactions: State<'_, redact::Redactions>,
+    plans: State<'_, redact::Plans>,
     doc: u64,
     allow_signed: bool,
 ) -> Result<Option<SavedInfo>, CommandError> {
@@ -572,7 +575,9 @@ async fn save_pdf_as(
     };
     // A flat copy of a protected document has no file of its own: its name says what it is, next
     // to the file it was made from.
-    let start = if pool.is_untitled(doc) {
+    let start = if plans.was_applied(doc) {
+        redacted_name(&current)
+    } else if pool.is_untitled(doc) {
         flat_copy_name(&current)
     } else if signed {
         copy_name(&current)
@@ -617,6 +622,15 @@ fn copy_name(current: &std::path::Path) -> PathBuf {
 }
 
 /// The name a flat copy of the file `current` starts from: next to it, "(flat copy)" added.
+/// The name a redacted document is offered to be saved as, next to the file it was made from (V4).
+fn redacted_name(current: &std::path::Path) -> PathBuf {
+    let stem = current
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document".to_string());
+    current.with_file_name(format!("{stem} (redacted).pdf"))
+}
+
 fn flat_copy_name(current: &std::path::Path) -> PathBuf {
     let stem = current
         .file_stem()
@@ -949,6 +963,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Pending::default())
         .manage(redact::Redactions::default())
+        .manage(redact::Plans::default())
         .setup(|app| {
             let positions_file = app
                 .path()
@@ -1020,6 +1035,8 @@ pub fn run() {
             redact::scrub_survey,
             redact::scrub_apply,
             redact::flatten_pages,
+            redact::redact_plan,
+            redact::redact_apply,
             set_dirty,
             save_pdf,
             save_pdf_as,

@@ -35,9 +35,10 @@
 //! The needles are secrets: they are never written to a log or an error, the answer names only
 //! kinds and counts, and every copy the check makes of them is overwritten when it is let go of.
 
-mod bytes;
+pub(crate) mod bytes;
 mod objects;
 mod structure;
+pub(crate) use structure::text_forms;
 
 /// The biggest stream the check inflates, and the most pixels it draws a page in (for the memory a
 /// flatten counts, see `crate::flatten::memory`).
@@ -56,12 +57,32 @@ use pdfium_render::prelude::Pdfium;
 pub(crate) struct Report {
     pub(crate) found: BTreeMap<(Place, Option<NeedleKind>), u32>,
     pub(crate) stop: Option<Unchecked>,
+    /// What is being searched is the text of the document's metadata (its markup taken out) or
+    /// an attached file: a place of the document outside the content of its pages (see
+    /// [`NeedleKind::Elsewhere`]).
+    pub(crate) document_stream: bool,
 }
 
 impl Report {
+    /// Something of the needle kind `needle` (or of none) was found at `place`. A needle of
+    /// [`NeedleKind::Elsewhere`] counts only in the text of the document outside the content of its
+    /// pages: the strings of its objects, the text of its metadata and its attached files, and the
+    /// annotations and fields as PDFium reads them (the copies a page still shows stay). Not in the
+    /// syntax of PDF: names and keys (`/Type /Page`), or the tags of XML.
     pub fn found(&mut self, place: Place, needle: Option<NeedleKind>) {
+        if needle == Some(NeedleKind::Elsewhere) && !self.outside_the_pages(place) {
+            return;
+        }
         let count = self.found.entry((place, needle)).or_insert(0);
         *count = count.saturating_add(1);
+    }
+
+    fn outside_the_pages(&self, place: Place) -> bool {
+        match place {
+            Place::String | Place::Annotation | Place::FormField => true,
+            Place::Stream => self.document_stream,
+            _ => false,
+        }
     }
 
     pub fn stop(&mut self, why: Unchecked) {
@@ -159,9 +180,27 @@ pub fn check(
 ) -> Verdict {
     let mut report = Report::default();
     if let Some((needles, facts)) = scan_into(file, spec, &mut report, true) {
+        type3_regions(file, spec, &mut report);
         objects::check(pdfium, file, &needles, spec, &facts, &mut report, progress);
     }
     report.verdict()
+}
+
+/// A region on a page that can draw with a Type 3 font whose glyphs paint outside the boxes they
+/// declare, or cannot be measured (the rule a redaction refuses such a page by, see
+/// `crate::scrub::type3`): the bounds of what the page draws cannot be trusted there, so the region
+/// is "could not check" whatever the drawings show.
+fn type3_regions(file: &[u8], spec: &CheckSpec, report: &mut Report) {
+    let mut pages: Vec<u32> = spec.regions.iter().map(|r| r.page).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    if pages.is_empty() {
+        return;
+    }
+    match crate::scrub::facts::untrusted_type3(file, &pages) {
+        Ok(untrusted) if untrusted.is_empty() => {}
+        _ => report.stop(Unchecked::Region),
+    }
 }
 
 #[cfg(test)]

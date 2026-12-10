@@ -46,6 +46,9 @@ import { AnnotBar } from "./annotbar";
 import { askCertificateSignature } from "./certsign";
 import { DesignBar } from "./designbar";
 import { PictureBar } from "./picturebar";
+import { RedactBar } from "./redactbar";
+import { Redactor } from "./redactor";
+import { charRects, hitBoxes, type RedactApi } from "../lib/redact";
 import { PictureEditor } from "./picturetools";
 import type { PictureToolsApi } from "../lib/edit";
 import { FormDesigner } from "./formdesigner";
@@ -115,6 +118,8 @@ export interface AppDeps {
     };
   /** The picture tools (move, resize, replace and delete a picture). Without it the button is not shown. */
   edit?: PictureToolsApi;
+  /** The redaction of whole objects. Without it the button is not shown. */
+  redact?: RedactApi;
   /** Shows the file dialog. Resolves with the chosen paths, or an empty list when cancelled. */
   pickFiles(): Promise<string[]>;
   setWindowTitle(title: string): void;
@@ -420,6 +425,8 @@ export class App {
   private readonly picturebar: PictureBar;
   /** The picture tools ("Edit pictures"), when the app process has them. */
   private pictures: PictureEditor | null = null;
+  private readonly redactbar: RedactBar;
+  private redactor: Redactor | null = null;
   /** The form designer ("Edit form"), when the app process has it. */
   private designer: FormDesigner | null = null;
   private readonly annotStatus: HTMLElement;
@@ -500,6 +507,28 @@ export class App {
       undo: () => void this.undoActive(),
       redo: () => void this.redoActive(),
     });
+    this.redactbar = new RedactBar(root, {
+      toggle: (open) => void this.setRedacting(open),
+      preview: () => void this.redactor?.preview(),
+      apply: () => void this.redactor?.apply(),
+      clear: () => this.redactor?.clearMarks(),
+      setFlatten: (on) => {
+        if (this.redactor) this.redactor.flattenRefused = on;
+        this.syncRedactBar();
+      },
+      setClearFields: (on) => {
+        if (this.redactor) this.redactor.clearSharedFields = on;
+        this.syncRedactBar();
+      },
+      setForeign: (answer) => {
+        if (this.redactor) this.redactor.foreign = answer;
+        this.syncRedactBar();
+      },
+      markAlso: () => {
+        this.redactor?.markAlso();
+        this.syncRedactBar();
+      },
+    });
     this.copyStatus = byId(root, "copy-status");
     this.printRoot = byId(root, "print-root");
     this.find = new FindBar(root, {
@@ -509,6 +538,24 @@ export class App {
         if (lost) void this.documentLost(lost, error);
       },
       debounceMs: deps.findDebounceMs,
+      redactAll: deps.redact
+        ? (target, found) => {
+            void (async () => {
+              const marks: { page: number; rect: [number, number, number, number] }[] = [];
+              for (const [page, hits] of found) {
+                const text = await this.api.getPageText(target.doc, page);
+                const rects = charRects(text.rects);
+                for (const [start, len] of hits) {
+                  for (const rect of hitBoxes(rects, start, len)) {
+                    marks.push({ page, rect });
+                  }
+                }
+              }
+              const n = this.redactHits(marks);
+              this.announce(n === 1 ? "1 match marked for redaction" : `${n} matches marked for redaction`);
+            })();
+          }
+        : undefined,
     });
     this.pageAnnounce = byId(root, "pt-announce");
     this.pageOps = null;
@@ -565,6 +612,17 @@ export class App {
           notice: (options) => showNotice(this.noticeLayer, options),
           announce: (text) => this.announce(text),
           changed: () => this.syncPictureBar(),
+          lost: host.lost,
+          pageChanged: (doc, page) => this.sidebar.pageChanged(doc, page),
+        });
+      }
+      if (deps.redact) {
+        this.redactor = new Redactor(deps.redact, {
+          target: () => this.pictureTarget(this.active),
+          ops,
+          notice: (options) => showNotice(this.noticeLayer, options),
+          announce: (text) => this.announce(text),
+          changed: () => this.syncRedactBar(),
           lost: host.lost,
           pageChanged: (doc, page) => this.sidebar.pageChanged(doc, page),
         });
@@ -1750,6 +1808,59 @@ export class App {
     });
     this.syncDesignBar();
     this.syncPictureBar();
+    this.redactor?.follow();
+    this.syncRedactBar();
+  }
+
+  /** Opens or closes redaction ("Redact"). Opening it closes the other tools that take the pointer. */
+  private async setRedacting(open: boolean): Promise<void> {
+    const redactor = this.redactor;
+    if (!redactor) return;
+    if (open && this.active?.signedHere) {
+      await this.tellSigned("redaction");
+      return;
+    }
+    if (open) {
+      if (this.annotOpen) this.setAnnotating(false);
+      if (this.designer?.open) await this.setDesigning(false);
+      if (this.pictures?.open) await this.setPicturing(false);
+      redactor.openMode();
+    } else {
+      redactor.closeMode();
+    }
+    this.syncRedactBar();
+    if (open && redactor.open) this.redactbar.focusBar();
+  }
+
+  /** Marks every hit of the search in the document in front for redaction ("Redact all hits"). */
+  redactHits(marks: { page: number; rect: [number, number, number, number] }[]): number {
+    const redactor = this.redactor;
+    if (!redactor || this.active?.signedHere) return 0;
+    if (!redactor.open) void this.setRedacting(true);
+    const n = redactor.addMarks(marks);
+    this.syncRedactBar();
+    return n;
+  }
+
+  /** Brings the bar of redaction in step with the document in front. */
+  private syncRedactBar(): void {
+    const r = this.redactor;
+    this.redactbar.render({
+      available: r !== null,
+      open: r?.open ?? false,
+      enabled: r !== null && this.active !== null,
+      marks: r?.currentMarks.length ?? 0,
+      canPreview: r?.canPreview ?? false,
+      canApply: r?.canApply ?? false,
+      offersFlatten: r?.offersFlatten ?? false,
+      offersClear: r?.offersClear ?? false,
+      flatten: r?.flattenRefused ?? false,
+      clearFields: r?.clearSharedFields ?? false,
+      offersForeign: r?.offersForeign ?? false,
+      foreign: r?.foreign ?? "keep",
+      alsoOffer: r?.alsoOffer ?? null,
+      note: r?.note ?? null,
+    });
   }
 
   /** Opens or closes the form designer ("Edit form"). Opening it closes the annotation bar. */
@@ -1763,6 +1874,7 @@ export class App {
     if (open) {
       if (this.annotOpen) this.setAnnotating(false);
       if (this.pictures?.open) await this.setPicturing(false);
+      if (this.redactor?.open) await this.setRedacting(false);
       await designer.openMode();
     } else {
       await designer.closeMode();
@@ -1789,6 +1901,7 @@ export class App {
     if (open) {
       if (this.annotOpen) this.setAnnotating(false);
       if (this.designer?.open) await this.setDesigning(false);
+      if (this.redactor?.open) await this.setRedacting(false);
       pictures.openMode();
     } else {
       pictures.closeMode();
