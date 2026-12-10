@@ -39,6 +39,7 @@
 
 pub mod marks;
 pub mod objects;
+pub mod partial_text;
 pub mod reused;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -216,8 +217,16 @@ pub fn dry_run(
             refusals.insert(p, why);
         }
     }
-    // Objects, on a copy; again on a fresh copy when a page has to be left out.
+    // Objects, on a copy; again on a fresh copy when a page has to be left out, or a run of text
+    // split more finely.
     let mut regions: BTreeMap<u32, Vec<[f32; 4]>> = BTreeMap::new();
+    let partial_pages: Vec<u32> = by_page
+        .iter()
+        .filter(|(_, ms)| ms.iter().any(|m| m.kind == MarkKind::Partial))
+        .map(|(p, _)| *p)
+        .collect();
+    let mut codes: Option<BTreeMap<u32, partial_text::PageCodes>> = None;
+    let mut split = Split::default();
     let (copy, worked) = loop {
         let copy = pdfium
             .load_pdf_from_byte_slice(bytes, None)
@@ -228,22 +237,29 @@ pub fn dry_run(
             ));
         }
         pages::content_writable(&copy, ErrorCode::RedactRefused)?;
+        let codes =
+            codes.get_or_insert_with(|| partial_text::read_codes(pdfium, bytes, &partial_pages));
         match objects_on(
             &copy,
             &by_page,
             &refusals,
             spec.fill,
             &mut regions,
+            codes,
+            &split,
             progress,
         )? {
             Ok(worked) => break (copy, worked),
             // Each round refuses one more page, so the rounds come to an end; a page that is refused
             // already is never named again.
-            Err((page, why)) => {
+            Err(Retry::Refuse(page, why)) => {
                 if refusals.insert(page, why).is_some() {
                     return Err(refused("a refused page was worked on again"));
                 }
             }
+            // Each round splits a run more finely (or takes it whole), so these rounds come to an
+            // end too; past a number of them a page that asks for more has no run split any more.
+            Err(Retry::Split(runs)) => split.again(&runs)?,
         }
     };
     let mut needles: Vec<Needle> = Vec::new();
@@ -577,8 +593,66 @@ fn gone_met(a: &facts::AnnotFacts, zones: &[[f32; 4]]) -> bool {
         .is_some_and(|r| zones.iter().any(|z| marks::meets(r, *z)))
 }
 
-/// The pages worked on, or the page to refuse and why (see [`objects_on`]).
-type PageWork = Result<BTreeMap<u32, Worked>, (u32, Refusal)>;
+/// Why the work on the copy starts again (see [`objects_on`]).
+#[derive(Debug)]
+enum Retry {
+    /// The page is refused, for this reason.
+    Refuse(u32, Refusal),
+    /// These runs of text (page, place among the objects of the page) did not pass the damage check
+    /// of the partial redaction: they are split more finely the next time.
+    Split(Vec<(u32, u32)>),
+}
+
+/// The pages worked on, or why the work starts again (see [`objects_on`]).
+type PageWork = Result<BTreeMap<u32, Worked>, Retry>;
+
+/// After this many rounds of splitting more finely, a page that asks for one more has no run of
+/// text split any more (every run its regions meet goes whole): the rounds come to an end however
+/// many runs a page has.
+const MAX_SPLIT_ROUNDS: usize = 6;
+
+/// How finely the runs of text are split, as the rounds of the work on the copy found it.
+#[derive(Debug, Default)]
+struct Split {
+    levels: partial_text::Levels,
+    /// Pages none of whose runs is split any more.
+    whole_pages: BTreeSet<u32>,
+    rounds: usize,
+}
+
+impl Split {
+    /// Splits `runs` more finely (see [`Retry::Split`]).
+    fn again(&mut self, runs: &[(u32, u32)]) -> Result<(), Failure> {
+        if runs.is_empty() {
+            return Err(refused(
+                "a run of text failed its check and could not be named",
+            ));
+        }
+        self.rounds += 1;
+        if self.rounds > MAX_SPLIT_ROUNDS {
+            let pages: BTreeSet<u32> = runs.iter().map(|(p, _)| *p).collect();
+            for page in pages {
+                if !self.whole_pages.insert(page) {
+                    return Err(refused(
+                        "a page whose text is no longer split was split again",
+                    ));
+                }
+            }
+            return Ok(());
+        }
+        for &(page, index) in runs {
+            let level = self
+                .levels
+                .entry((page, index))
+                .or_insert(partial_text::Level::Runs);
+            if *level == partial_text::Level::Whole {
+                return Err(refused("a run of text taken whole was split again"));
+            }
+            *level = level.next();
+        }
+        Ok(())
+    }
+}
 
 /// What one page gave up.
 #[derive(Debug, Default)]
@@ -596,80 +670,119 @@ struct Worked {
 /// boxes (see the module). `Ok(Err((page, why)))` names a page that is to be refused: PDFium did
 /// not write it back as it was (the copy is spoiled), or what is on it could not be read or placed.
 /// The work starts again on a fresh copy without that page.
+#[allow(clippy::too_many_arguments)]
 fn objects_on(
     copy: &PdfDocument<'_>,
     by_page: &BTreeMap<u32, Vec<Mark>>,
     refusals: &BTreeMap<u32, Refusal>,
     fill: [u8; 3],
     regions: &mut BTreeMap<u32, Vec<[f32; 4]>>,
+    codes: &BTreeMap<u32, partial_text::PageCodes>,
+    split: &Split,
     progress: &mut dyn FnMut(u32),
 ) -> Result<PageWork, Failure> {
     let mut out = BTreeMap::new();
     regions.clear();
     for (done, (&p, ms)) in by_page.iter().enumerate() {
         progress(done as u32 + 1);
+        let refuse = |why: Refusal| -> Result<PageWork, Failure> { Ok(Err(Retry::Refuse(p, why))) };
         // A page that cannot be placed has no regions: it is refused, and cannot be made flat
         // either (there would be nothing to burn in).
-        let unplaced = if refusals.contains_key(&p) {
-            None
-        } else {
-            Some(Err((p, Refusal::Unreadable)))
-        };
+        let unplaced = !refusals.contains_key(&p);
         let raw = match RawPage::load(copy, p) {
             Ok(raw) => raw,
-            Err(_) => match unplaced {
-                Some(e) => return Ok(e),
-                None => continue,
-            },
+            Err(_) if unplaced => return refuse(Refusal::Unreadable),
+            Err(_) => continue,
         };
-        let Some(rs) = ms
+        // Each mark in user space, and whether it is of kind partial (on a page whose runs of text
+        // are still split).
+        let soft = !split.whole_pages.contains(&p);
+        let Some(placed) = ms
             .iter()
-            .map(|m| marks::user_rect(&raw.frame, m))
-            .collect::<Option<Vec<[f32; 4]>>>()
+            .map(|m| {
+                marks::user_rect(&raw.frame, m).map(|r| (r, soft && m.kind == MarkKind::Partial))
+            })
+            .collect::<Option<Vec<([f32; 4], bool)>>>()
         else {
-            match unplaced {
-                Some(e) => return Ok(e),
-                None => continue,
+            if unplaced {
+                return refuse(Refusal::Unreadable);
             }
+            continue;
         };
-        // Regions that overlap become one: the box of one would otherwise lie across the other.
-        let rs = marks::merged(rs);
+        // Regions that overlap become one: the box of one would otherwise lie across the other. A
+        // joined region is of kind partial only when all of its marks are.
+        let rs = marks::merged(placed.iter().map(|(r, _)| *r).collect());
+        let kinds: Vec<bool> = rs
+            .iter()
+            .map(|z| {
+                placed
+                    .iter()
+                    .filter(|(r, _)| marks::meets(*r, *z))
+                    .all(|(_, k)| *k)
+            })
+            .collect();
         regions.insert(p, rs.clone());
         if refusals.contains_key(&p) {
             continue;
         }
-        let found = objects::find(&raw, p, &rs);
+        let partial = objects::Partial {
+            kinds: &kinds,
+            codes: codes.get(&p),
+            levels: &split.levels,
+        };
+        let found = objects::find(&raw, p, &rs, Some(&partial));
         drop(raw);
         if found.unreadable {
-            return Ok(Err((p, Refusal::Unreadable)));
+            return refuse(Refusal::Unreadable);
         }
         // More characters than the verifier places on a page: a check could not vouch for it.
         if found.chars > MAX_REDACT_CHARS {
-            return Ok(Err((p, Refusal::TooManyGlyphs)));
+            return refuse(Refusal::TooManyGlyphs);
         }
         // Text a region takes from scattered pieces: other readers may join what stays otherwise.
         if found.scattered {
-            return Ok(Err((p, Refusal::ScatteredText)));
+            return refuse(Refusal::ScatteredText);
         }
+        // The runs of text split on this page, to split more finely when they fail a check.
+        let all_runs = || -> PageWork {
+            Err(Retry::Split(
+                found.rebuild.iter().map(|r| (p, r.index)).collect(),
+            ))
+        };
         let scope = Scope::everything(Pages::These(vec![p]));
         let describe = |d: &PdfDocument<'_>| changecheck::snapshot(d, &scope).ok();
         // Drawn first: drawing a page may write appearances of its annotations (a widget without
         // one), which the description must already see.
         let Ok(look) = guard::look(copy, p) else {
-            return Ok(Err((p, Refusal::Collateral)));
+            return refuse(Refusal::Collateral);
         };
         let Some(before) = describe(copy) else {
-            return Ok(Err((p, Refusal::Collateral)));
+            return refuse(Refusal::Collateral);
         };
-        // The objects go.
+        // The objects go. The parts of the runs of text that are split are made first: a new
+        // object holds the font of its run, which goes with the run.
+        let mut made = None;
         if !found.remove.is_empty() {
             let raw = RawPage::load(copy, p)?;
+            if !found.rebuild.is_empty() {
+                let Some(document) = crate::annots::raw_document(copy) else {
+                    return Err(refused("the document cannot be reached"));
+                };
+                match partial_text::make(&raw, document, &found.rebuild) {
+                    Ok(m) => made = Some(m),
+                    Err(runs) => {
+                        return Ok(Err(Retry::Split(
+                            runs.into_iter().map(|i| (p, i)).collect(),
+                        )))
+                    }
+                }
+            }
             if objects::remove(&raw, &found.remove).is_err() {
-                return Ok(Err((p, Refusal::Collateral)));
+                return refuse(Refusal::Collateral);
             }
         }
         let Some(after) = describe(copy) else {
-            return Ok(Err((p, Refusal::Collateral)));
+            return refuse(Refusal::Collateral);
         };
         let gone: BTreeSet<Item> = found
             .remove
@@ -677,24 +790,54 @@ fn objects_on(
             .map(|&index| Item::Object { page: p, index })
             .collect();
         if !changecheck::diff(&before, &after, &Expect::Removed(gone)).is_empty() {
-            return Ok(Err((p, Refusal::Collateral)));
+            return refuse(Refusal::Collateral);
         }
+        // What stays of the runs that are split comes back where each run was: taking the new
+        // objects out again must give the page as it was without the runs.
+        let mut placed: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut parted = None;
+        if let Some(mut m) = made {
+            {
+                let raw = RawPage::load(copy, p)?;
+                match partial_text::insert(&raw, &mut m, &found.remove) {
+                    Ok(at) => placed = at,
+                    Err(_) => return Ok(all_runs()),
+                }
+            }
+            drop(m);
+            let Some(now) = describe(copy) else {
+                return Ok(all_runs());
+            };
+            let new: BTreeSet<Item> = placed
+                .iter()
+                .flat_map(|(_, at)| at.iter().map(|&index| Item::Object { page: p, index }))
+                .collect();
+            if !changecheck::diff(&now, &after, &Expect::Removed(new)).is_empty() {
+                return Ok(all_runs());
+            }
+            parted = Some(now);
+        }
+        let after = parted.unwrap_or(after);
         // The x-ray: with the objects that meet the regions gone and before the boxes come, the
         // page must show nothing inside a region. What it still draws there belongs to an object
         // whose bounds do not hold what it draws (a Type 3 glyph that paints outside the box it
-        // declares, say), which no test by bounds finds; a box would only cover it.
+        // declares, say), which no test by bounds finds; a box would only cover it. The parts of
+        // the runs that are split are drawn too: none of their glyphs may reach a region.
         if !nothing_drawn_inside(copy, p, &rs)? {
-            return Ok(Err((p, Refusal::InkUnderMark)));
+            return refuse(Refusal::InkUnderMark);
         }
-        // The boxes come.
+        // The boxes come. The parts of the runs that are split are written again with them: PDFium
+        // keeps the resources (a font, a graphics state) of the objects it writes, and would drop
+        // those of new objects it does not write again.
         {
             let raw = RawPage::load(copy, p)?;
+            partial_text::touch(&raw, &placed);
             if objects::boxes(&raw, &rs, fill).is_err() {
-                return Ok(Err((p, Refusal::Collateral)));
+                return refuse(Refusal::Collateral);
             }
         }
         let Some(boxed) = describe(copy) else {
-            return Ok(Err((p, Refusal::Collateral)));
+            return refuse(Refusal::Collateral);
         };
         let added = Expect::Added {
             page: p,
@@ -702,15 +845,41 @@ fn objects_on(
             annots: 0,
         };
         if !changecheck::diff(&after, &boxed, &added).is_empty() {
-            return Ok(Err((p, Refusal::Collateral)));
+            return refuse(Refusal::Collateral);
         }
-        // Nothing looks different outside the regions and what went.
+        // Nothing looks different outside the regions and what went (of a run that is split, only
+        // its glyphs that go): a run whose parts look different is split more finely.
         let frame = RawPage::load(copy, p)?.frame;
         let mut skips: Vec<[f32; 4]> = rs.iter().map(|r| frame.drawn_rect(*r)).collect();
         skips.extend(found.items.iter().map(|i| i.rect));
-        match guard::look(copy, p) {
-            Ok(now) if guard::differing_outside(&look, &now, &skips) == 0 => {}
-            _ => return Ok(Err((p, Refusal::Collateral))),
+        let Ok(now) = guard::look(copy, p) else {
+            return refuse(Refusal::Collateral);
+        };
+        let differing = guard::differing_outside(&look, &now, &skips);
+        if differing != 0 {
+            let failed: Vec<(u32, u32)> = found
+                .rebuild
+                .iter()
+                .filter(|r| {
+                    let mut more = skips.clone();
+                    more.push(frame.drawn_rect(r.bounds));
+                    guard::differing_outside(&look, &now, &more) < differing
+                })
+                .map(|r| (p, r.index))
+                .collect();
+            if !failed.is_empty() {
+                return Ok(Err(Retry::Split(failed)));
+            }
+            return refuse(Refusal::Collateral);
+        }
+        // The parts read back from the page as PDFium wrote it: the same characters, each glyph
+        // where it was.
+        if !placed.is_empty() {
+            let raw = RawPage::load(copy, p)?;
+            let bad = partial_text::read_back(&raw, &found.rebuild, &placed);
+            if !bad.is_empty() {
+                return Ok(Err(Retry::Split(bad.into_iter().map(|i| (p, i)).collect())));
+            }
         }
         out.insert(
             p,

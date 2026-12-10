@@ -94,7 +94,7 @@ pub fn trust_type3_for_tests(trust: bool) {
 }
 
 /// The resources of a page (its own, or those of the nearest node above it).
-fn page_resources(g: &Graph, page: u32) -> Obj {
+pub(super) fn page_resources(g: &Graph, page: u32) -> Obj {
     let mut cur = &g.objs[&page].value;
     let mut seen = HashSet::new();
     for _ in 0..MAX_DEPTH {

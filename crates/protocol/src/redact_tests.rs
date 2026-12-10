@@ -794,7 +794,11 @@ fn plan_spec(n: usize) -> PlanSpec {
             .map(|i| Mark {
                 page: i as u32 % 3,
                 rect: [10.0, 20.0, 30.0 + i as f32, 40.0],
-                kind: MarkKind::Objects,
+                kind: if i % 3 == 2 {
+                    MarkKind::Partial
+                } else {
+                    MarkKind::Objects
+                },
                 drawn: i % 2 == 0,
             })
             .collect(),
@@ -955,6 +959,27 @@ fn marks_past_the_cap_or_not_boxes_and_unknown_kinds_are_refused() {
         };
         assert_eq!(back, spec);
     }
+    // The kinds of marks: whole objects and partial; the next value is not one.
+    assert_eq!(MarkKind::from_u8(1).unwrap(), MarkKind::Objects);
+    assert_eq!(MarkKind::from_u8(2).unwrap(), MarkKind::Partial);
+    assert!(matches!(
+        MarkKind::from_u8(3),
+        Err(ProtocolError::UnknownValue(3))
+    ));
+    assert!(matches!(
+        ItemKind::from_u8(10),
+        Err(ProtocolError::UnknownValue(10))
+    ));
+    assert_eq!(ItemKind::Glyphs.name(), "glyphs");
+    // A plan of partial marks goes there and back as it was.
+    let partial = plan_spec(3);
+    assert_eq!(partial.marks[2].kind, MarkKind::Partial);
+    let RequestBody::Redact(RedactRequest::Plan { spec: back, .. }) =
+        Request::decode(&request(partial.clone())).unwrap().body
+    else {
+        unreachable!()
+    };
+    assert_eq!(back, partial);
     for k in ItemKind::ALL {
         assert!(matches!(ItemKind::from_u8(k as u8), Ok(x) if x == k));
     }

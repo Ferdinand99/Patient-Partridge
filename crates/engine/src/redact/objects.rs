@@ -9,13 +9,14 @@
 //! order of the text, and the SHA-256 of the data of every image that meets one (also inside a form
 //! object that goes).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::raw::{c_double, c_int, c_ulong, c_void};
 
 use partridge_protocol::{ItemKind, Needle, NeedleKind, PlanItem, MAX_NEEDLE_LEN};
 use pdfium_render::prelude::*;
 
 use super::marks::{grown, meets, ordered, GROW};
+use super::partial_text::{self, Decision, Levels, PageCodes, Rebuild};
 use crate::edit::image::RawPage;
 use crate::Failure;
 
@@ -66,6 +67,17 @@ pub(crate) struct Found {
     /// `/ActualText`, `/E`): those keys are taken out of the properties (see [`remove`]), which
     /// the objects that stay in the same marked content share, and the structure tree goes.
     pub described: bool,
+    /// The runs of text that regions of kind partial split: each is in `remove`, and its parts
+    /// are made again (see [`super::partial_text`]).
+    pub rebuild: Vec<Rebuild>,
+}
+
+/// What a page needs for the partial redaction of text: for each region, whether it is of kind
+/// partial; the codes of its runs of text; and how finely each run is split this time.
+pub(crate) struct Partial<'a> {
+    pub kinds: &'a [bool],
+    pub codes: Option<&'a PageCodes>,
+    pub levels: &'a Levels,
 }
 
 /// The keys of the properties of marked content that say what the content is.
@@ -428,10 +440,24 @@ fn piece_of(
     }
 }
 
-/// What the regions (each `[x0, y0, x1, y1]` in the page's default user space) of a page take.
-pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found {
+/// What the regions (each `[x0, y0, x1, y1]` in the page's default user space) of a page take. With
+/// `partial` (which of the regions are of kind partial, see [`Partial`]), the runs of text that only
+/// regions of kind partial meet are split instead of taken whole when they can be (see
+/// [`super::partial_text`]).
+pub(crate) fn find(
+    raw: &RawPage<'_>,
+    page: u32,
+    regions: &[[f32; 4]],
+    partial: Option<&Partial<'_>>,
+) -> Found {
     let mut found = Found::default();
     let zones: Vec<[f32; 4]> = regions.iter().map(|r| grown(*r, GROW)).collect();
+    let decisions: BTreeMap<u32, Decision> = match partial {
+        Some(p) if p.kinds.len() == zones.len() => {
+            partial_text::decide(raw, page, &zones, p.kinds, p.codes, p.levels)
+        }
+        _ => BTreeMap::new(),
+    };
     let hit = |b: [f32; 4]| zones.iter().any(|z| meets(b, *z));
     let Some(objects) = all_objects(raw) else {
         found.unreadable = true;
@@ -584,6 +610,21 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
         // SAFETY: loaded above, closed once.
         unsafe { raw.b.FPDFText_ClosePage(text) };
     }
+    // The runs of text the regions of kind partial meet only by their bounds stay as they are;
+    // those they split go, and their parts are made again.
+    for (i, d) in decisions {
+        match d {
+            Decision::Untouched => {
+                found.remove.remove(&i);
+            }
+            Decision::Rebuild(r) => {
+                if found.remove.contains(&i) {
+                    found.rebuild.push(r);
+                }
+            }
+            Decision::Whole => {}
+        }
+    }
     // What ties the objects that go to the structure tree.
     for (o, top, depth) in &objects {
         if found.remove.contains(top) {
@@ -602,6 +643,17 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
             found.unreadable = true;
             continue;
         };
+        // A run that is split: the stretches of glyphs that go, one box each.
+        if let Some(r) = found.rebuild.iter().find(|r| r.index == i) {
+            for g in &r.gone {
+                found.items.push(PlanItem {
+                    page,
+                    kind: ItemKind::Glyphs,
+                    rect: raw.frame.drawn_rect(*g),
+                });
+            }
+            continue;
+        }
         let t = kind(raw, o);
         let Some(b) = bounds(raw, o) else {
             // A run of text with no bounds that a character of which was met: listed without a box

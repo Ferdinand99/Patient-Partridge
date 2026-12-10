@@ -384,6 +384,130 @@ fn dangling_in(g: &Graph) -> BTreeSet<u32> {
         .collect()
 }
 
+/// The codes shown by each text object (`BT` .. `ET`, in the order of the content) of each page
+/// of `pages` (from 0) of the document in `bytes`, for the partial redaction of text: the content
+/// of a page that PDFium wrote again with every text object changed, so that each text object is
+/// one `BT` .. `ET` with one showing operator (see `redact::partial_text::read_codes`). An entry is
+/// `None` when its font is not one whose codes are read here: a simple font that is not Type 3
+/// (one byte a code), or a composite font with `Identity-H` (two bytes a code). A page is missing
+/// from the answer when its content cannot be read in full or is not in that shape (a text object
+/// that shows more than once or not at all, an operand a strict reader refuses, a showing
+/// operator outside a text object, an inline image whose end is in doubt).
+pub fn shown_codes(
+    bytes: &[u8],
+    pages: &[u32],
+) -> Result<std::collections::BTreeMap<u32, Vec<Option<Vec<u32>>>>, ScrubError> {
+    use partridge_pdftext::content::{self, ShownItem};
+    let src = read::read(bytes)?;
+    let g = Graph::load(&src)?;
+    let decode = |n: u32| -> Option<Vec<u8>> {
+        let (data, rest) = super::write::decoded(&src, &g, n).ok()?;
+        rest.is_empty().then_some(data)
+    };
+    let all = g.pages();
+    let mut out = std::collections::BTreeMap::new();
+    'pages: for &p in pages {
+        let Some(&n) = all.get(p as usize) else {
+            continue;
+        };
+        let mut data = Vec::new();
+        match g.objs[&n].value.get("Contents") {
+            None | Some(Obj::Null) => {}
+            Some(Obj::Ref(c)) if g.is_stream(*c) => match decode(*c) {
+                Some(d) => data = d,
+                None => continue,
+            },
+            Some(c) => {
+                let Some(parts) = g.resolve(c).array() else {
+                    continue;
+                };
+                for part in parts {
+                    let Obj::Ref(c) = part else { continue 'pages };
+                    let Some(d) = decode(*c) else { continue 'pages };
+                    data.extend_from_slice(&d);
+                    data.push(b'\n');
+                }
+            }
+        }
+        if content::has_unsure_inline_image(&data) {
+            continue;
+        }
+        let resources = super::type3::page_resources(&g, n);
+        let fonts = g.get(&resources, "Font");
+        // The width of the codes of a font, by its name in the resources (`None`: not read).
+        let width = |name: &[u8]| -> Option<usize> {
+            let name = std::str::from_utf8(name).ok()?;
+            let font = g.get(fonts, name);
+            match g.get(font, "Subtype").name()? {
+                "Type1" | "MMType1" | "TrueType" => Some(1),
+                "Type0" => (g.get(font, "Encoding").name()? == "Identity-H").then_some(2),
+                _ => None,
+            }
+        };
+        let mut objects: Vec<Option<Vec<u32>>> = Vec::new();
+        let mut inside = false;
+        let mut font: Option<Vec<u8>> = None;
+        let mut shown: Option<Vec<u8>> = None;
+        let mut shows = 0usize;
+        let mut whole = true;
+        content::for_each_op_while(&data, &mut |op| {
+            if op.bad {
+                whole = false;
+                return false;
+            }
+            match op.name {
+                b"BT" if !inside => {
+                    inside = true;
+                    shows = 0;
+                    shown = None;
+                }
+                b"ET" if inside => {
+                    inside = false;
+                    if shows != 1 {
+                        whole = false;
+                        return false;
+                    }
+                    let codes = font.as_deref().and_then(width).and_then(|w| {
+                        let s = shown.take()?;
+                        (!s.is_empty() && s.len() % w == 0).then(|| {
+                            s.chunks(w)
+                                .map(|c| c.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b)))
+                                .collect()
+                        })
+                    });
+                    objects.push(codes);
+                }
+                b"BT" | b"ET" => {
+                    whole = false;
+                    return false;
+                }
+                b"Tf" => font = op.name_arg().map(<[u8]>::to_vec),
+                _ => {
+                    if let Some(items) = content::shown(op) {
+                        if !inside {
+                            whole = false;
+                            return false;
+                        }
+                        shows += 1;
+                        let mut s = Vec::new();
+                        for it in items {
+                            if let ShownItem::Str(b) = it {
+                                s.extend_from_slice(&b);
+                            }
+                        }
+                        shown = Some(s);
+                    }
+                }
+            }
+            true
+        });
+        if whole && !inside {
+            out.insert(p, objects);
+        }
+    }
+    Ok(out)
+}
+
 fn refs(v: &Obj, out: &mut Vec<u32>) {
     match v {
         Obj::Ref(n) => out.push(*n),
