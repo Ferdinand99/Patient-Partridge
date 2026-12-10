@@ -267,11 +267,12 @@ impl Samples {
     }
 }
 
+/// A bitmap read back: its width and height, red, green and blue of each pixel, and its alpha
+/// when it has one.
+type Read = (u32, u32, Vec<u8>, Option<Vec<u8>>);
+
 /// Reads a PDFium bitmap into red, green and blue (and gray), `None` for a format it is not.
-fn read_bitmap(
-    b: &dyn PdfiumLibraryBindings,
-    bitmap: FPDF_BITMAP,
-) -> Option<(u32, u32, Vec<u8>, Option<Vec<u8>>)> {
+fn read_bitmap(b: &dyn PdfiumLibraryBindings, bitmap: FPDF_BITMAP) -> Option<Read> {
     if bitmap.is_null() {
         return None;
     }
@@ -403,7 +404,11 @@ fn samples_of(
     } else {
         None
     };
-    let gray = rgb.chunks_exact(3).all(|p| p[0] == p[1] && p[1] == p[2]);
+    let gray = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .all(|p| p[0] == p[1] && p[1] == p[2]);
     Some(Samples {
         w,
         h,
@@ -762,7 +767,7 @@ pub(crate) fn change(
             steps.push((*index, Some(k)));
         }
     }
-    steps.sort_by(|a, b| b.0.cmp(&a.0));
+    steps.sort_by_key(|s| std::cmp::Reverse(s.0));
     for (index, work) in &steps {
         let Some(old) = raw.object(*index) else {
             return Err(super::refused("an object to take out is not on the page"));
