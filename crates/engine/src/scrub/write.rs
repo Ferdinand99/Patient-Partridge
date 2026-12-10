@@ -449,7 +449,12 @@ fn filters(g: &Graph, dict: &Obj) -> Result<Filters, ScrubError> {
 /// The data of stream `n` with every filter undone up to an image codec, and the filters (with
 /// their parameters) that are left.
 pub(super) fn decoded(src: &Source<'_>, g: &Graph, n: u32) -> Result<Decoded, ScrubError> {
-    let l = &g.objs[&n];
+    // A reference to an object the file does not have (a glyph procedure, a part of a page's
+    // content) is no stream.
+    let l = g
+        .objs
+        .get(&n)
+        .ok_or(ScrubError::Unreadable("not a stream"))?;
     let range = l
         .data
         .clone()

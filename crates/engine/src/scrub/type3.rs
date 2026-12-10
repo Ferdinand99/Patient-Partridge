@@ -1364,6 +1364,39 @@ mod tests {
         }
     }
 
+    /// References to objects the file does not have (found by the fuzzing of `redact_apply`: a
+    /// glyph procedure that is not there panicked in the decoding of streams).
+    #[test]
+    fn objects_the_file_does_not_have_are_not_read() {
+        use partridge_testkit::scrub::{file, s, v};
+        let page = |procs: &str| {
+            file(
+                &[
+                    (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+                    (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+                    (
+                        3,
+                        v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents [6 0 R 99 0 R] /Resources << /Font << /T3 4 0 R >> /ExtGState << /GM << /SMask << /S /Luminosity /G 98 0 R >> >> >> >> >>"),
+                    ),
+                    (
+                        4,
+                        v(&format!("<< /Type /Font /Subtype /Type3 /FontMatrix [0.01 0 0 0.01 0 0] /CharProcs << {procs} >> >>")),
+                    ),
+                    (5, s("", b"100 0 0 0 100 100 d1 0 0 100 100 re f")),
+                    (6, s("", b"q /GM gs Q BT /T3 1 Tf (a) Tj ET")),
+                ],
+                "",
+                false,
+                &[],
+            )
+        };
+        // A part of the content and a soft mask's group that are not there: the size cannot be
+        // told (no slack), and the glyph that paints inside its box is trusted.
+        assert!(untrusted(&page("/a 5 0 R"), &[0]).is_empty());
+        // A glyph procedure that is not there cannot be measured: the page cannot be trusted.
+        assert_eq!(untrusted(&page("/a 5 0 R /b 97 0 R"), &[0]), vec![0]);
+    }
+
     /// A page that draws `content` with `/Resources` `res`, where the Type 3 font is object 20
     /// (FontMatrix a thousandth, one glyph `proc_`); objects 22.. are graphics states, a form, a
     /// pattern and a soft mask's group that draw with the font.
