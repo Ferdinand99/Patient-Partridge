@@ -865,11 +865,24 @@ fn the_check_holds_a_picture_under_a_region_to_hold_all_of_it_with_no_clip() {
         result(&o).to_vec()
     };
     let whole = make("q 100 0 0 100 100 500 cm /Im1 Do Q");
-    // Inside the picture: like a page background.
+    // Inside the picture: like a page background; also up to its very edges (and only up to
+    // them: a point past the top or the right edge is its edge in the region).
     assert_eq!(
         check_regions(&whole, &[[120.0, 520.0, 180.0, 580.0]]),
         Verdict::Clean
     );
+    assert_eq!(
+        check_regions(&whole, &[[100.0, 500.0, 200.0, 600.0]]),
+        Verdict::Clean
+    );
+    assert!(found_image(&check_regions(
+        &whole,
+        &[[120.0, 520.0, 180.0, 601.0]]
+    )));
+    assert!(found_image(&check_regions(
+        &whole,
+        &[[120.0, 520.0, 201.0, 580.0]]
+    )));
     // Over its edge (the edge is a shape in the region), and over a corner.
     assert!(found_image(&check_regions(
         &whole,
@@ -885,10 +898,49 @@ fn the_check_holds_a_picture_under_a_region_to_hold_all_of_it_with_no_clip() {
         &clipped,
         &[[120.0, 520.0, 180.0, 580.0]]
     )));
+    // Turned a quarter (x 100..200, y 500..600): inside it, and over its top edge, which is the
+    // edge of its own width.
+    let turned = make("q 0 100 -100 0 200 500 cm /Im1 Do Q");
+    assert_eq!(
+        check_regions(&turned, &[[120.0, 520.0, 180.0, 580.0]]),
+        Verdict::Clean
+    );
+    assert!(found_image(&check_regions(
+        &turned,
+        &[[120.0, 550.0, 180.0, 650.0]]
+    )));
+    assert!(found_image(&check_regions(
+        &turned,
+        &[[50.0, 520.0, 150.0, 580.0]]
+    )));
     // Clipped by a box that holds the region: no shape in it.
-    let wide = make("q 90 490 120 120 re W n 100 0 0 100 100 500 cm /Im1 Do Q");
+    let wide = make("q 110 510 100 80 re W n 100 0 0 100 100 500 cm /Im1 Do Q");
     assert_eq!(
         check_regions(&wide, &[[120.0, 520.0, 180.0, 580.0]]),
         Verdict::Clean
     );
+    // The same inside a form: the check does not place a clip of a form's content, so it cannot
+    // tell that the clip holds the region (stricter than it need be, never looser).
+    let input = doc(
+        "q /Fm1 Do Q",
+        "/XObject << /Fm1 11 0 R >>",
+        vec![
+            (
+                10,
+                image(10, 10, "/ColorSpace /DeviceRGB /BitsPerComponent 8", &black),
+            ),
+            (
+                11,
+                s(
+                    "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << /Im1 10 0 R >> >>",
+                    b"q 110 510 100 80 re W n 100 0 0 100 100 500 cm /Im1 Do Q",
+                ),
+            ),
+        ],
+    );
+    let in_form = result(&plan(&input, vec![objects([500.0, 20.0, 520.0, 40.0])])).to_vec();
+    assert!(found_image(&check_regions(
+        &in_form,
+        &[[120.0, 520.0, 180.0, 580.0]]
+    )));
 }

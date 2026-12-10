@@ -900,6 +900,113 @@ mod tests {
         tree(&doc(Some(root), more)).unwrap().unwrap()
     }
 
+    #[test]
+    fn what_the_dictionary_of_each_image_says_is_known_by_its_data() {
+        use partridge_testkit::scrub::s;
+        let base = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8";
+        let kinds: [(&str, ImageFacts); 10] = [
+            ("/ColorSpace /DeviceGray", ImageFacts::default()),
+            (
+                "/ColorSpace /DeviceGray /SMask 30 0 R",
+                ImageFacts {
+                    masked: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /Mask [0 10]",
+                ImageFacts {
+                    masked: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /SMaskInData 1",
+                ImageFacts {
+                    masked: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /SMaskInData 0.5",
+                ImageFacts {
+                    masked: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /SMaskInData 0",
+                ImageFacts::default(),
+            ),
+            (
+                "/ImageMask true",
+                ImageFacts {
+                    stencil: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /OC 31 0 R",
+                ImageFacts {
+                    special: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /Alternates []",
+                ImageFacts {
+                    special: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /Decode [1 0]",
+                ImageFacts {
+                    special: true,
+                    ..ImageFacts::default()
+                },
+            ),
+        ];
+        let names: String = (0..kinds.len())
+            .map(|i| format!("/I{i} {} 0 R ", 10 + i))
+            .collect();
+        let mut objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v(&format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /XObject << {names}>> >> >>"
+                )),
+            ),
+            (30, s(&format!("{base} /ColorSpace /DeviceGray"), &[200])),
+            (31, v("<< /Type /OCG /Name (L) >>")),
+        ];
+        for (i, (keys, _)) in kinds.iter().enumerate() {
+            objs.push((10 + i as u32, s(&format!("{base} {keys}"), &[i as u8])));
+        }
+        let f = facts(&file(&objs, "", false, &[]), &[], 10).unwrap();
+        for (i, (keys, want)) in kinds.iter().enumerate() {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &[i as u8]).as_ref());
+            assert_eq!(f.images.get(&hash), Some(want), "{keys}");
+        }
+        // Two images with the same data are one entry with the flags of both.
+        let objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /XObject << /A 10 0 R /B 11 0 R >> >> >>"),
+            ),
+            (10, s(&format!("{base} /ColorSpace /DeviceGray"), &[7])),
+            (11, s(&format!("{base} /ColorSpace /DeviceGray /Decode [1 0]"), &[7])),
+        ];
+        let f = facts(&file(&objs, "", false, &[]), &[], 10).unwrap();
+        assert_eq!(f.images.len(), 1);
+        assert!(f.images.values().all(|i| i.special && !i.masked));
+    }
+
     /// The boxes of a `/Redact` annotation with these keys, read as a redaction reads them.
     fn redact_boxes(keys: &str) -> Vec<[f32; 4]> {
         redact_boxes_in(" /Rect [10 20 110 60]", keys)
