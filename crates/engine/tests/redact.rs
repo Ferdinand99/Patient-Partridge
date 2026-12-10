@@ -3351,6 +3351,58 @@ fn a_thin_region_is_drawn_finer_and_never_passed_for_having_nothing_to_look_at()
 }
 
 #[test]
+fn a_thin_region_whose_finer_drawing_would_be_too_big_is_refused() {
+    // A page of 1,500 points a side: one drawing of it at two pixels a point (3,000 x 3,000) is
+    // allowed. A mark 2 points tall over nothing keeps 1 point inside once the x-ray's half-point
+    // edge is left out, so it needs eight pixels a point up: a drawing of 3,000 x 12,000 pixels,
+    // more than one drawing of a whole page may hold. It cannot be checked and is refused (on the
+    // page of 400 points above, the same mark is drawn finer and passes). A mark 6 points tall
+    // needs no finer drawing and passes.
+    let raw = file(
+        &[
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [4 0 R] /Count 1 >>")),
+            (
+                3,
+                v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+            ),
+            (
+                4,
+                v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 1500 1500] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>"),
+            ),
+            (
+                5,
+                s(
+                    "",
+                    format!("BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET").as_bytes(),
+                ),
+            ),
+        ],
+        "",
+        false,
+        &[],
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let d = open(e, &raw, None).unwrap();
+    for (rect, passes) in [
+        ([150.0, 700.0, 180.0, 702.0], false),
+        ([150.0, 700.0, 180.0, 706.0], true),
+    ] {
+        let p = plan(e, d, spec(vec![user(0, rect)])).unwrap();
+        assert_eq!(p.refusals.is_empty(), passes, "{rect:?}: {p:?}");
+        if !passes {
+            assert_eq!(
+                p.refusals.iter().map(|r| r.why).collect::<Vec<_>>(),
+                vec![Refusal::InkUnderMark],
+                "{rect:?}"
+            );
+        }
+    }
+    let _ = ask(e, RequestBody::Close { doc: d });
+}
+
+#[test]
 fn the_check_of_a_thin_region_draws_it_finer_or_cannot_check_it() {
     let spec_of = |rect: [f32; 4]| CheckSpec {
         regions: vec![partridge_protocol::CheckRegion {
