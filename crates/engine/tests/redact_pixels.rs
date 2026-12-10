@@ -507,8 +507,14 @@ fn a_secret_in_a_soft_mask_goes_with_the_samples_it_shapes() {
     );
     let out = result(&o);
     // Cut: no picture under the region, and the pieces keep their own alpha (a soft mask each,
-    // or none where they are opaque).
-    for piece in images(out, 0) {
+    // or none where they are opaque). The picture was cut, not taken away whole.
+    let pieces = images(out, 0);
+    assert!(!pieces.is_empty(), "the pieces around the region stay");
+    assert!(
+        contains(out, b"/SMask"),
+        "the pieces keep the alpha of their samples"
+    );
+    for piece in pieces {
         for y in 0..piece.h {
             for x in 0..piece.w {
                 for r in &regions {

@@ -879,6 +879,10 @@ mod tests {
         let upright = M([40.0, 0.0, 0.0, 20.0, 0.0, 0.0]);
         let (_, b) = met_samples(&upright, 4, 2, &[[12.0, 2.0, 18.0, 18.0]]).unwrap();
         assert_eq!(b, [1, 0, 2, 2]);
+        // One sample alone is a box of one.
+        let (_, one) = met_samples(&upright, 4, 2, &[[2.0, 12.0, 8.0, 18.0]]).unwrap();
+        assert_eq!(one, [0, 0, 1, 1]);
+        assert_eq!(pieces(4, 2, one), vec![[0, 1, 4, 2], [1, 0, 4, 1]]);
         assert_eq!(pieces(4, 2, b), vec![[0, 0, 1, 2], [2, 0, 4, 2]]);
         assert_eq!(
             pieces(10, 10, [3, 4, 6, 7]),
@@ -895,6 +899,30 @@ mod tests {
         }
         // The square of a box of samples.
         assert_eq!(cut_square(4, 2, [1, 0, 3, 1]), [0.25, 0.5, 0.75, 1.0]);
+    }
+
+    #[test]
+    fn a_part_keeps_its_samples_and_its_alpha_only_where_it_needs_one() {
+        // 3 x 2: the left column transparent, the rest opaque.
+        let s = Samples {
+            w: 3,
+            h: 2,
+            rgb: (0..18).collect(),
+            alpha: Some(vec![0, 255, 255, 10, 255, 255]),
+            gray: false,
+        };
+        let right = s.part([1, 0, 3, 2]);
+        assert_eq!((right.w, right.h), (2, 2));
+        assert_eq!(right.rgb, vec![3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17]);
+        assert_eq!(right.alpha, None, "all opaque: no mask");
+        let left = s.part([0, 1, 2, 2]);
+        assert_eq!(left.rgb, vec![9, 10, 11, 12, 13, 14]);
+        assert_eq!(left.alpha, Some(vec![10, 255]));
+        let opaque = Samples {
+            alpha: None,
+            ..s.clone()
+        };
+        assert_eq!(opaque.part([0, 0, 1, 1]).alpha, None);
     }
 
     #[test]
@@ -932,6 +960,22 @@ mod tests {
         let (x, y) = inv.apply(12.0, 23.0);
         assert!((x - 1.0).abs() < 1e-9 && (y - 1.0).abs() < 1e-9);
         assert!(M([1.0, 2.0, 2.0, 4.0, 0.0, 0.0]).invert().is_none());
+        // A matrix that all but collapses the image has no inverse; one just above the limit has.
+        assert!(M([1e-13, 0.0, 0.0, 1.0, 0.0, 0.0]).invert().is_none());
+        assert!(M([1e-12, 0.0, 0.0, 1.0, 0.0, 0.0]).invert().is_some());
+        assert!(M([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]).invert().is_none());
+        // Composition and inversion of matrices with every entry in use: a point goes through the
+        // inner one first.
+        let a = M([2.0, 0.5, -0.75, 3.0, 11.0, -7.0]);
+        let b = M([0.3, -1.25, 0.8, 0.6, 4.5, 2.5]);
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (2.5, -3.5)] {
+            let (bx, by) = b.apply(x, y);
+            let want = a.apply(bx, by);
+            let got = a.after(&b).apply(x, y);
+            assert!((got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9);
+            let (ix, iy) = a.invert().unwrap().apply(a.apply(x, y).0, a.apply(x, y).1);
+            assert!((ix - x).abs() < 1e-9 && (iy - y).abs() < 1e-9);
+        }
         let t = M([0.5, 0.0, 0.0, 0.5, 0.5, 0.0]);
         let (x, y) = m.after(&t).apply(1.0, 1.0);
         assert!((x - 12.0).abs() < 1e-9 && (y - 21.5).abs() < 1e-9);

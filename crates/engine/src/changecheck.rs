@@ -1343,6 +1343,22 @@ mod tests {
         one.pages[0].objects.as_mut().unwrap()[1] = object(3, 99, 7);
         assert!(diff(&before, &one, &Expect::Split { item, into: 1 }).is_empty());
         assert_eq!(n, before.pages[0].objects.as_ref().unwrap().len());
+        // A split names one page: the same place on another page stays as it was.
+        let other = Item::Object { page: 2, index: 0 };
+        let mut there = base();
+        let list = there.pages[1].objects.as_mut().unwrap();
+        list.remove(0);
+        list.insert(0, object(3, 81, 9));
+        list.insert(0, object(3, 80, 9));
+        assert!(diff(
+            &before,
+            &there,
+            &Expect::Split {
+                item: other,
+                into: 2
+            }
+        )
+        .is_empty());
         // A split item that is also removed or replaced, or an annotation split, is a wrong
         // expectation.
         for expect in [
