@@ -868,7 +868,17 @@ fn one_object(
         OBJ_TEXT => {}
         OBJ_PATH => path(b, object, outer, bounds, &hit, regions, tally, report),
         OBJ_SHADING => report.found(Place::RegionDrawing, None),
-        OBJ_IMAGE => image(b, page, object, outer, &hit, regions, tally.facts, report),
+        OBJ_IMAGE => image(
+            b,
+            page,
+            object,
+            outer,
+            depth,
+            &hit,
+            regions,
+            tally.facts,
+            report,
+        ),
         OBJ_FORM => {
             if depth >= MAX_FORM_DEPTH {
                 report.stop(Unchecked::TooDeep);
@@ -996,14 +1006,17 @@ fn is_rectangle(b: &dyn PdfiumLibraryBindings, object: FPDF_PAGEOBJECT, outer: M
 }
 
 /// An image that meets a region: every sample whose square meets the region must be the fill
-/// colour. An image with a mask or transparency, a stencil, and one whose samples PDFium does not
-/// hand out cannot be compared.
+/// colour, and an image may lie under a region only like a page background: its square holds the
+/// whole region, with no clip that cuts into it (else what it draws there has the shape of its
+/// edge or of the clip, as the x-ray of the verifier draws it). An image with a mask or
+/// transparency, a stencil, and one whose samples PDFium does not hand out cannot be compared.
 #[allow(clippy::too_many_arguments)]
 fn image(
     b: &dyn PdfiumLibraryBindings,
     page: FPDF_PAGE,
     object: FPDF_PAGEOBJECT,
     outer: Matrix,
+    depth: usize,
     hit: &[usize],
     regions: &[&CheckRegion],
     facts: &Facts,
@@ -1087,6 +1100,7 @@ fn image(
         let region = inner(regions[i]);
         let fill = regions[i].fill;
         let mut differs = false;
+        let mut under = false;
         'rows: for y in 0..h {
             for x in 0..w {
                 // The square of the sample in the unit square of the image (row 0 is the top).
@@ -1099,6 +1113,7 @@ fn image(
                 if !meets(through.bounds(square), region) {
                     continue;
                 }
+                under = true;
                 let at = y as usize * stride as usize + x as usize * bpp;
                 let close = |v: u8, want: u8| (i32::from(v) - i32::from(want)).abs() <= TOLERANCE;
                 let same = match format {
@@ -1118,11 +1133,86 @@ fn image(
                 }
             }
         }
-        if differs {
+        // Like a page background, or not: its edge or a clip would draw a shape in the region.
+        let background = square_holds(&through, regions[i].rect)
+            && clip_holds(b, object, depth, regions[i].rect);
+        if differs || (under && !background) {
             report.found(Place::RegionImage, None);
         }
     }
     unsafe { b.FPDFBitmap_Destroy(bitmap) };
+}
+
+/// Whether the square of an image drawn with `m` holds the box `r` (every corner of `r` in it).
+/// The verifier takes the region less a point; this takes all of it.
+fn square_holds(m: &Matrix, r: [f32; 4]) -> bool {
+    let [a, b, c, d, e, f] = m.0.map(f64::from);
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return false;
+    }
+    let eps = 1e-6;
+    [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])]
+        .iter()
+        .all(|&(x, y)| {
+            let (x, y) = (f64::from(x) - e, f64::from(y) - f);
+            let u = (d * x - c * y) / det;
+            let v = (a * y - b * x) / det;
+            (-eps..=1.0 + eps).contains(&u) && (-eps..=1.0 + eps).contains(&v)
+        })
+}
+
+/// Whether the clip of an image object is none, or rectangles along the axes of the page that each
+/// hold the box `r`. The clip of an object inside a form is not placed here: it holds nothing.
+fn clip_holds(
+    b: &dyn PdfiumLibraryBindings,
+    object: FPDF_PAGEOBJECT,
+    depth: usize,
+    r: [f32; 4],
+) -> bool {
+    // SAFETY (the reads below): the object belongs to the open page; the clip is the object's.
+    let clip = unsafe { b.FPDFPageObj_GetClipPath(object) };
+    if clip.is_null() {
+        return true;
+    }
+    let paths = unsafe { b.FPDFClipPath_CountPaths(clip) };
+    if paths <= 0 {
+        return paths == 0 || paths == -1;
+    }
+    if depth > 0 {
+        return false;
+    }
+    (0..paths).all(|p| {
+        let n = unsafe { b.FPDFClipPath_CountPathSegments(clip, p) };
+        if !(4..=64).contains(&n) {
+            return false;
+        }
+        let mut points = Vec::with_capacity(n as usize);
+        for s in 0..n {
+            let segment = unsafe { b.FPDFClipPath_GetPathSegment(clip, p, s) };
+            if segment.is_null() {
+                return false;
+            }
+            let kind = unsafe { b.FPDFPathSegment_GetType(segment) };
+            if kind != 0 && kind != 2 {
+                return false;
+            }
+            let (mut x, mut y) = (0.0f32, 0.0f32);
+            if !b.is_true(unsafe { b.FPDFPathSegment_GetPoint(segment, &mut x, &mut y) }) {
+                return false;
+            }
+            points.push((x, y));
+        }
+        let x0 = points.iter().map(|q| q.0).fold(f32::INFINITY, f32::min);
+        let x1 = points.iter().map(|q| q.0).fold(f32::NEG_INFINITY, f32::max);
+        let y0 = points.iter().map(|q| q.1).fold(f32::INFINITY, f32::min);
+        let y1 = points.iter().map(|q| q.1).fold(f32::NEG_INFINITY, f32::max);
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        points
+            .iter()
+            .all(|(x, y)| (near(*x, x0) || near(*x, x1)) && (near(*y, y0) || near(*y, y1)))
+            && holds([x0, y0, x1, y1], r)
+    })
 }
 
 /// The page drawn as it is (without its annotations, which are checked on their own) must show the
