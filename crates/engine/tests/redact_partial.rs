@@ -604,7 +604,12 @@ fn runs_split_after_objects_that_go_come_back_in_their_own_places() {
     );
     let (p, out) = redact(
         &raw,
-        &[mark(0, [150.0, 265.0, 250.0, 320.0], MarkKind::Partial, false)],
+        &[mark(
+            0,
+            [150.0, 265.0, 250.0, 320.0],
+            MarkKind::Partial,
+            false,
+        )],
         &[],
     );
     let mut k = kinds(&p);
