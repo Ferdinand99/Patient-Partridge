@@ -218,6 +218,16 @@ image-jpx.plain	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:rend
 image-jpx.compressed	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
 image-jbig2.plain	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
 image-jbig2.compressed	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0;rule:rendered pixels inside a redaction region
+image-turned.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-turned.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-edge.plain	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-edge.compressed	corpus	leak	clean	clean	clean	valid	ok	image-sha256#0;rule:the image inside a redaction region is not blank
+image-16bit.plain	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0
+image-16bit.compressed	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0
+image-indexed.plain	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0
+image-indexed.compressed	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0
+image-cmyk.plain	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0
+image-cmyk.compressed	corpus	leak	clean	refuse	clean	valid	ok	image-sha256#0
 image-jpeg-comment.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@not undone: DCTDecode
 annot-rich-text-tags.plain	corpus	leak	clean	clean	clean	valid	ok	text#0@/RC (markup taken out)
 annot-rich-text-tags.compressed	corpus	leak	clean	clean	clean	valid	ok	text#0@/RC (markup taken out)

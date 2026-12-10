@@ -573,6 +573,13 @@ fn places() -> Vec<Place> {
         place!("image-reused", "an image drawn twice on page 1 and once on page 2; only one placement marked", TWO, image_reused),
         place!("image-jpx", "a JPEG 2000 image with a black square", TWO, image_jpx),
         place!("image-jbig2", "a JBIG2 image (generic region, MMR) with a black square", TWO, image_jbig2),
+        // Partial redaction of images (only the samples under a region go): turned pictures, a
+        // region over the edge of one, and the kinds of samples that are written again.
+        place!("image-turned", "an image drawn a quarter turn and one drawn turned 30 degrees, each marked inside", TWO, image_turned),
+        place!("image-edge", "an image whose right part a region covers, running off its edge", TWO, image_edge),
+        place!("image-16bit", "a 16-bit RGB image marked inside", TWO, image_16bit),
+        place!("image-indexed", "an indexed image marked inside", TWO, image_indexed),
+        place!("image-cmyk", "a CMYK image marked inside", TWO, image_cmyk),
         // The places the first self-check did not read (the probes of its review); each also a
         // case for the differential rule (the self-check is never clean where the verifier gives 1).
         place!("image-jpeg-comment", "a JPEG behind Flate whose comment segment holds the name", ONE, image_jpeg_comment),
@@ -2910,6 +2917,104 @@ fn image_jbig2() -> Doc {
         .region(1, [100.0, 408.0, 172.0, 480.0])
         .image(&data);
     d
+}
+
+/// RGB samples of `w` by `h` where each sample tells its place (red its column, green its row).
+fn placed_samples(w: usize, h: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            out.extend_from_slice(&[(x * 7 % 251) as u8, (y * 11 % 251) as u8, 77]);
+        }
+    }
+    out
+}
+
+fn image_turned() -> Doc {
+    let mut d = Doc::new();
+    let samples = placed_samples(30, 24);
+    let im = d.image(30, 24, 3, &samples, "");
+    // A quarter turn: x 100..220, y 300..450. Turned 30 degrees, about (350, 300).
+    d.page(
+        &three_lines(
+            "q 0 150 -120 0 220 300 cm /Im1 Do Q
+q 129.9 75 -60 103.92 350 300 cm /Im1 Do Q
+",
+        ),
+        "",
+        &format!("/XObject << /Im1 {im} 0 R >>"),
+    );
+    d.marks = Marks::default()
+        .region(1, [130.0, 350.0, 190.0, 400.0])
+        .region(1, [360.0, 360.0, 400.0, 390.0])
+        .image(&samples);
+    d
+}
+
+fn image_edge() -> Doc {
+    let mut d = Doc::new();
+    let samples = placed_samples(40, 20);
+    let im = d.image(40, 20, 3, &samples, "");
+    d.page(
+        &three_lines(
+            "q 200 0 0 100 72 400 cm /Im1 Do Q
+",
+        ),
+        "",
+        &format!("/XObject << /Im1 {im} 0 R >>"),
+    );
+    // Over the right part of the placement (72..272) and past it.
+    d.marks = Marks::default()
+        .region(1, [220.0, 420.0, 320.0, 470.0])
+        .image(&samples);
+    d
+}
+
+/// A one-image page with the image (`entries` and `data`) on 128 x 128 points at (72, 380), and a
+/// region inside it.
+fn one_image(entries: &str, w: usize, h: usize, data: &[u8]) -> Doc {
+    let mut d = Doc::new();
+    let im = d.stream(
+        &format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} {entries}"),
+        data,
+    );
+    d.page(
+        &three_lines(
+            "q 128 0 0 128 72 380 cm /Im1 Do Q
+",
+        ),
+        "",
+        &format!("/XObject << /Im1 {im} 0 R >>"),
+    );
+    d.marks = Marks::default()
+        .region(1, [100.0, 408.0, 172.0, 480.0])
+        .image(data);
+    d
+}
+
+fn image_16bit() -> Doc {
+    let data: Vec<u8> = placed_samples(20, 20)
+        .iter()
+        .flat_map(|v| [*v, v.wrapping_mul(3)])
+        .collect();
+    one_image("/ColorSpace /DeviceRGB /BitsPerComponent 16", 20, 20, &data)
+}
+
+fn image_indexed() -> Doc {
+    let data: Vec<u8> = (0..20 * 20).map(|i| (i % 4) as u8).collect();
+    one_image(
+        "/ColorSpace [/Indexed /DeviceRGB 3 <FF000000FF000000FFFFFF00>] /BitsPerComponent 8",
+        20,
+        20,
+        &data,
+    )
+}
+
+fn image_cmyk() -> Doc {
+    let data: Vec<u8> = (0..20 * 20)
+        .flat_map(|i: usize| [(i % 200) as u8, (i * 3 % 256) as u8, 30, (i / 3 % 60) as u8])
+        .collect();
+    one_image("/ColorSpace /DeviceCMYK /BitsPerComponent 8", 20, 20, &data)
 }
 
 /// SHA-256 of `data`, in lowercase hexadecimal (the form of the verifier's image needles).

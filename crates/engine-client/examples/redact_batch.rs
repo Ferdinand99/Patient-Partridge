@@ -50,7 +50,8 @@
 //!   verifier must give exit 0 with the needles and the regions. A file the engine refuses to
 //!   scrub or to make flat is `refused`.
 //! - `redact`: the regions of the case are redacted with marks of kind `Partial` (of a run of text
-//!   the engine can split, only the glyphs a region meets; everything else it meets goes whole),
+//!   the engine can split, only the glyphs a region meets; of an image, only its samples under the
+//!   region; everything else it meets goes whole),
 //!   or with `--kind objects` of kind `Objects` (whatever a region meets goes whole):
 //!   `Redact(Plan)` with every region of the case in user space (and its `redact_regions`), the
 //!   pages it refuses made flat, shared fields emptied and redaction marks of other programs

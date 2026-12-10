@@ -178,6 +178,27 @@ fn requests() -> Vec<(&'static str, Request)> {
             ),
         ),
         (
+            "redact_plan_partial",
+            b(
+                12,
+                RequestBody::Redact(RedactRequest::Plan {
+                    doc: 1,
+                    spec: PlanSpec {
+                        marks: vec![Mark {
+                            page: 0,
+                            rect: [72.0, 400.0, 122.0, 450.0],
+                            kind: MarkKind::Partial,
+                            drawn: false,
+                        }],
+                        fill: [0, 0, 0],
+                        flatten_refused: false,
+                        clear_shared_fields: false,
+                        foreign: partridge_protocol::ForeignRedacts::Keep,
+                    },
+                }),
+            ),
+        ),
+        (
             "redact_apply",
             b(
                 12,
