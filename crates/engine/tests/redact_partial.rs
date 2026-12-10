@@ -550,3 +550,46 @@ fn a_split_that_does_not_apply_stays_the_plan_when_whole_objects_do_not_apply_ei
     assert!(!p.applies());
     assert_eq!(kinds(&p), vec![ItemKind::Glyphs], "{:?}", p.items);
 }
+
+#[test]
+fn past_six_rounds_of_splitting_a_page_has_its_runs_taken_whole() {
+    // Three pages, each with a run that fails its read-back at every level: each page takes
+    // three rounds to reach whole runs, so the third page is past the sixth round and has none of
+    // its runs split any more. Every run goes whole and the plan applies.
+    let content = "BT /F1 18 Tf 20 300 Td (Name: Zebracorn Quillfeather, see below) Tj ET";
+    let page = |n: u32| {
+        (
+            n,
+            v(&format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                n + 1
+            )),
+        )
+    };
+    let raw = file(
+        &[
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R] /Count 3 >>")),
+            (
+                3,
+                v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+            ),
+            page(4),
+            (5, s("", content.as_bytes())),
+            page(6),
+            (7, s("", content.as_bytes())),
+            page(8),
+            (9, s("", content.as_bytes())),
+        ],
+        "",
+        false,
+        &[],
+    );
+    let m = over(&raw, SECRET, MarkKind::Partial);
+    let marks: Vec<Mark> = (0..3).map(|p| Mark { page: p, ..m }).collect();
+    fail_read_back_below_for_tests(3);
+    let (p, out) = redact(&raw, &marks, &[SECRET]);
+    fail_read_back_below_for_tests(0);
+    assert_eq!(kinds(&p), vec![ItemKind::Text; 3], "{:?}", p.items);
+    assert!(!kit::text_in_file(&out, "Zebracorn"));
+}
