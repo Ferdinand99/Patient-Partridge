@@ -1,4 +1,5 @@
-//! Redaction of whole objects (`Redact(Plan)` and `Redact(Apply)`).
+//! Redaction of whole objects, and of the marked glyphs of runs of text (`Redact(Plan)` and
+//! `Redact(Apply)`).
 //!
 //! A plan is worked out in full on a copy of the document, and its result is what `Apply` puts in
 //! place: the plan shows exactly what goes, because the apply does nothing else.
@@ -13,7 +14,10 @@
 //!    (`changecheck`): exactly the objects of the plan may be gone, then exactly the boxes added; and
 //!    it is drawn before and after: nothing may look different outside the regions and the boxes of
 //!    what went. A page PDFium does not write back as it was is refused (`Collateral`), and the
-//!    work starts again on a fresh copy without it.
+//!    work starts again on a fresh copy without it. A run of text that only regions of kind
+//!    partial meet loses only the glyphs they meet, and what stays of it is made again where it
+//!    was (see [`partial_text`]): the new objects must be exactly what was added, read back as they
+//!    were and look as they did, else the run is split more finely, or taken whole, on a fresh copy.
 //! 4. The copy is written out. A reference that named no object in the document must still name
 //!    none: a new object (the new content of a page) that took its number would give it a meaning
 //!    nobody wrote, so the plan fails closed.
@@ -86,7 +90,40 @@ pub struct Outcome {
 /// Works out the plan `spec` on the document in `bytes` (as a save writes it, unencrypted), with
 /// the places `set` of the scrub (see the module). Changes nothing; the result is the file `Apply`
 /// puts in place. Pure but for PDFium: the fuzz target and the tests call it on any bytes.
+///
+/// A plan whose marks of kind partial split runs of text and that does not apply (what stays of
+/// a run is in a font the check cannot read, or holds the text that goes once more, say) is worked
+/// out again with every mark taking whole objects; when that one applies, it is the plan (the
+/// preview then shows the whole runs). Splitting a run never makes a redaction fail that whole
+/// objects would have done.
 pub fn dry_run(
+    pdfium: &Pdfium,
+    bytes: &[u8],
+    spec: &PlanSpec,
+    set: ScrubSet,
+    progress: &mut dyn FnMut(u32),
+) -> Result<Outcome, Failure> {
+    let outcome = plan_marks(pdfium, bytes, spec, set, progress)?;
+    let split = outcome
+        .plan
+        .items
+        .iter()
+        .any(|i| i.kind == ItemKind::Glyphs);
+    if outcome.plan.applies() || !split {
+        return Ok(outcome);
+    }
+    let mut whole = spec.clone();
+    for m in &mut whole.marks {
+        m.kind = MarkKind::Objects;
+    }
+    match plan_marks(pdfium, bytes, &whole, set, progress) {
+        Ok(o) if o.plan.applies() => Ok(o),
+        _ => Ok(outcome),
+    }
+}
+
+/// [`dry_run`] with the marks as they are.
+fn plan_marks(
     pdfium: &Pdfium,
     bytes: &[u8],
     spec: &PlanSpec,

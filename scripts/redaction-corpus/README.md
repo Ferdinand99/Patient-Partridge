@@ -96,10 +96,13 @@ The chain runs in a mode (`redact_batch --mode`), which `run.txt` names:
   (`Marks::flatten_marks`): a page made flat holds nothing of its own, so every file must be clean
   (exit 0), and the texts that must stay in the other modes are not looked for. A file the engine
   refuses to scrub or to make flat is `refuse`. The column `flatten` of the manifest says which.
-- **redact**: the chain sends the marks to the engine before the save. The step that adds the
-  redaction request to the engine (step 7) makes this mode work and adds a second run per system
-  in CI, next to the passthrough run; the check judges each folder by the mode in its `run.txt`.
-  Until then the mode stops at once.
+- **redact**: the regions of the case and the hits of a search for its texts are redacted with marks
+  of kind partial (of a run of text the engine can split, only the glyphs a region meets go; what
+  stays of the run is written again where it was, and the texts a case names to stay are looked
+  for; everything else a region meets goes whole), pages the engine refuses made flat, then the
+  hidden data removed and the file saved with its self-check. A plan that does not apply is
+  `refuse`. CI runs this mode next to the passthrough run; the check judges each folder by the mode
+  in its `run.txt`.
 
 `manifest.tsv` gives for each case and mode one of:
 

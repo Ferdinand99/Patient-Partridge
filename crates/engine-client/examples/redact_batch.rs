@@ -47,10 +47,12 @@
 //!   (`Marks::flatten_marks`). The outputs are held to the column `flatten` of the manifest: the
 //!   verifier must give exit 0 with the needles and the regions. A file the engine refuses to
 //!   scrub or to make flat is `refused`.
-//! - `redact`: the regions of the case are redacted as whole objects (`Redact(Plan)` with every
-//!   region of the case in user space (and its `redact_regions`), the pages it refuses made flat,
-//!   shared fields emptied and redaction marks of other programs applied, then `Redact(Apply)`), the hidden data is removed as in `scrub` when the case marks document
-//!   data, and the file is saved with its self-check against every mark of the case
+//! - `redact`: the regions of the case are redacted with marks of kind `Partial` (of a run of text
+//!   the engine can split, only the glyphs a region meets; everything else it meets goes whole):
+//!   `Redact(Plan)` with every region of the case in user space (and its `redact_regions`), the
+//!   pages it refuses made flat, shared fields emptied and redaction marks of other programs
+//!   applied, then `Redact(Apply)`. The hidden data is removed as in `scrub` when the case marks
+//!   document data, and the file is saved with its self-check against every mark of the case
 //!   (`save_as_checked`). A plan that does not apply is `refused` with its refusals and its
 //!   verdict. The outputs are held to the column `redact` of the manifest. CI runs this mode next
 //!   to the passthrough run.
@@ -192,7 +194,7 @@ fn redact(
                 .map(|r| Mark {
                     page: r.page,
                     rect: r.rect,
-                    kind: MarkKind::Objects,
+                    kind: MarkKind::Partial,
                     drawn: false,
                 })
                 .collect();
@@ -287,7 +289,7 @@ fn drawn_mark(page: u32, rect: [f32; 4]) -> Mark {
     Mark {
         page,
         rect,
-        kind: MarkKind::Objects,
+        kind: MarkKind::Partial,
         drawn: true,
     }
 }

@@ -401,7 +401,8 @@ jobs:
   # inside the canonical profile with nothing of the scrub left) and the mode flatten (after the
   # scrub every page is made flat with the regions of the case burned in, so the verifier must give
   # exit 0 with every needle and region of the case), and the mode redact (the regions of the case
-  # and the hits of a search for its texts are redacted as whole objects, the hidden data removed,
+  # and the hits of a search for its texts are redacted with marks of kind partial: only the marked
+  # glyphs of a run of text the engine can split, the rest whole; the hidden data removed,
   # and the file saved with its self-check: the verifier must give exit 0 with every needle and
   # region of the case, or the chain must decline the file).
   redaction-outputs-make:

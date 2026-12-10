@@ -1105,8 +1105,9 @@ pub enum RedactRequest {
     /// Make pages flat (see [`FlattenSpec`]). Nothing changes when a page cannot be made flat or
     /// the result does not pass its check.
     Flatten { doc: u32, spec: FlattenSpec },
-    /// Work out a redaction of whole objects (see [`PlanSpec`] and [`RedactPlan`]) on a copy of the
-    /// document, and check its result. Changes nothing.
+    /// Work out a redaction (whole objects, or the marked glyphs of text: see [`MarkKind`], and
+    /// [`PlanSpec`] and [`RedactPlan`]) on a copy of the document, and check its result. Changes
+    /// nothing.
     Plan { doc: u32, spec: PlanSpec },
     /// Put the result of the plan `plan` in place of the document. Refused when the document
     /// changed since the plan, when the plan is not the last one made, or when it does not apply.

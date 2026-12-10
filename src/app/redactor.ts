@@ -67,6 +67,8 @@ export class Redactor {
   /** Make refused pages flat; empty shared fields everywhere. */
   flattenRefused = false;
   clearSharedFields = false;
+  /** Take only the marked letters out of a line of text, where the engine can. */
+  partial = true;
   /** The answer to the redaction marks of another program in the document. */
   foreign: ForeignAnswer = "keep";
   /** A line for the bar, or null. */
@@ -198,6 +200,7 @@ export class Redactor {
           fill: BLACK,
           flattenRefused: this.flattenRefused,
           clearSharedFields: this.clearSharedFields,
+          partial: this.partial,
           foreign: this.foreign,
         }),
       );

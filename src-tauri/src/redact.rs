@@ -658,6 +658,14 @@ pub fn plan_spec(
     Ok(spec)
 }
 
+/// Makes every mark of `spec` one of kind partial: of a line of text only the marked letters go,
+/// where the engine can split it (everything else a mark touches still goes whole).
+pub fn partial_marks(spec: &mut PlanSpec) {
+    for m in &mut spec.marks {
+        m.kind = MarkKind::Partial;
+    }
+}
+
 /// Works out what the marked regions of `doc` take out, on a copy of it (nothing changes). The
 /// window gets what goes and what is refused; the needles of the plan stay here.
 #[tauri::command]
@@ -671,8 +679,12 @@ pub async fn redact_plan(
     flatten_refused: bool,
     clear_shared_fields: bool,
     foreign: String,
+    partial: bool,
 ) -> Result<PlanView, CommandError> {
-    let spec = plan_spec(&marks, fill, flatten_refused, clear_shared_fields, &foreign)?;
+    let mut spec = plan_spec(&marks, fill, flatten_refused, clear_shared_fields, &foreign)?;
+    if partial {
+        partial_marks(&mut spec);
+    }
     let pool = engine.0.clone();
     plans.drop_plan(doc);
     let plan = blocking(move || pool.redact_plan(doc, spec)).await?;
@@ -831,6 +843,11 @@ mod tests {
             );
         }
         assert!(plan_spec(&[], [0, 0, 0], false, false, "keep").is_err());
+        // The choice of the marked letters only makes every mark one of kind partial.
+        let mut spec = plan_spec(&mark, [0, 0, 0], false, false, "keep").unwrap();
+        assert_eq!(spec.marks[0].kind, MarkKind::Objects);
+        partial_marks(&mut spec);
+        assert!(spec.marks.iter().all(|m| m.kind == MarkKind::Partial));
     }
 
     #[test]

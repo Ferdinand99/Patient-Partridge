@@ -489,3 +489,26 @@ fn a_run_met_only_by_its_bounds_and_not_by_a_glyph_stays_as_it_is() {
     assert!(p.items.is_empty(), "{:?}", p.items);
     assert!(p.applies());
 }
+
+#[test]
+fn a_split_that_does_not_apply_gives_way_to_the_whole_run() {
+    // The run holds the secret twice, invisibly: split, the second copy stays (nobody sees it, so
+    // the check still looks for the secret and finds it); taken whole, both go.
+    let raw = pdf(
+        "BT 3 Tr /F1 18 Tf 20 300 Td (Quillfeather and Quillfeather) Tj ET BT /F1 12 Tf 20 100 Td (Kept line) Tj ET",
+        &[],
+        "",
+    );
+    let first = {
+        let mut guard = engine();
+        let e = &mut guard.0;
+        let doc = open(e, &raw, None).unwrap();
+        let r = text_box(e, doc, 0, 0, 12);
+        let _ = ask(e, RequestBody::Close { doc });
+        r
+    };
+    let (p, out) = redact(&raw, &[mark(0, first, MarkKind::Partial, true)], &[SECRET]);
+    assert_eq!(kinds(&p), vec![ItemKind::Text], "{:?}", p.items);
+    assert!(!kit::text_in_file(&out, SECRET));
+    assert!(kit::text_in_file(&out, "Kept line"));
+}

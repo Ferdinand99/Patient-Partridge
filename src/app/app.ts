@@ -516,6 +516,10 @@ export class App {
         if (this.redactor) this.redactor.flattenRefused = on;
         this.syncRedactBar();
       },
+      setPartial: (on) => {
+        if (this.redactor) this.redactor.partial = on;
+        this.syncRedactBar();
+      },
       setClearFields: (on) => {
         if (this.redactor) this.redactor.clearSharedFields = on;
         this.syncRedactBar();
@@ -1856,6 +1860,7 @@ export class App {
       offersClear: r?.offersClear ?? false,
       flatten: r?.flattenRefused ?? false,
       clearFields: r?.clearSharedFields ?? false,
+      partial: r?.partial ?? true,
       offersForeign: r?.offersForeign ?? false,
       foreign: r?.foreign ?? "keep",
       alsoOffer: r?.alsoOffer ?? null,

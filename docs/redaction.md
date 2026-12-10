@@ -230,15 +230,41 @@ the redaction corpus in the mode `flatten`: every page of every case is made fla
 of the case burned in, after the scrub, and the verifier must give exit 0 with every needle and
 region of the case.
 
-## Redacting regions (whole objects)
+## Redacting regions
 
 **Redact** in the toolbar turns on the marking of regions: drag over what is to go. Everything a
-region touches is removed whole: a run of text (the whole line or block PDFium keeps as one object,
-not only the words under the mark), an image (a scanned page is one image, so it goes whole with the
-words on it), a drawing, a shading, a group of content (a form object, with everything it draws), and
-every comment, link, attachment and form field whose box meets the region, with its popup and every
-state of its look (also hidden ones, and those without a look, which a reader would draw from their
-text). A filled black box covers each region. **Redact all** in the search bar marks every hit.
+region touches that is not a line of text it can split (see "Only the marked letters" below), and
+every run of text when that choice is off, is removed whole: a run of text (the whole line or block
+PDFium keeps as one object, not only the words under the mark), an image (a scanned page is one
+image, so it goes whole with the words on it), a drawing, a shading, a group of content (a form
+object, with everything it draws), and every comment, link, attachment and form field whose box
+meets the region, with its popup and every state of its look (also hidden ones, and those without a
+look, which a reader would draw from their text). A filled black box covers each region. **Redact
+all** in the search bar marks every hit.
+
+### Only the marked letters
+
+With **Only the marked letters** (on by default), a line of text keeps what the mark does not touch:
+of a run of text the engine can split, only the glyphs whose letters a region meets go (a letter's
+tight or loose box meeting the region grown by a point; a ligature goes whole when one of its letters
+is marked). The preview outlines exactly those glyphs. What stays of the run is made again as new text
+objects at the exact place of its first glyph, with the run's font, size, matrix, render mode and
+colours, its original codes and the place of every other glyph, so kerning, the spacing of letters
+and words, horizontal scaling and rise stay where they were. The new objects carry no marked content.
+
+The engine reads the codes of a run from the content PDFium writes for it, and pairs them with the
+glyphs of the page by what PDFium reads for each code. After the change it reads every new object
+back (the same letters, each glyph within 0.02 point of where it was) and draws the page: nothing may
+look different outside the regions and the glyphs that go. A run that fails is split again by words,
+then glyph by glyph; if that fails too, the run goes whole, as without the choice.
+
+Only runs drawn horizontally on the page itself, not used as a clip, in a simple font that is not
+Type 3 or a composite font with `Identity-H`, and in no script whose letters a reader shapes or puts in
+order (Arabic, Hebrew and the other right-to-left scripts, Thai, Lao, the Indic scripts and others)
+are split. Turned, skewed, mirrored or vertical text, Type 3 fonts, text inside a group of content
+(a form object), clipping text, those scripts and fonts whose codes cannot be read go whole. A
+region of whole objects that overlaps one of only the marked letters makes the joined region one of
+whole objects.
 
 **Preview** shows, before anything changes, what goes beyond the marks (outlined on the pages), and
 what cannot be done:

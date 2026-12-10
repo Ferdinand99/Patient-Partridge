@@ -1,5 +1,6 @@
-// The commands of the redaction of whole objects in the app process (src-tauri/src/redact.rs). The
-// window names pages and boxes; what is taken out never comes back to it.
+// The commands of the redaction (whole objects, or the marked letters of text) in the app process
+// (src-tauri/src/redact.rs). The window names pages and boxes; what is taken out never comes back
+// to it.
 
 import { invoke } from "@tauri-apps/api/core";
 import type { AppliedView, PlanView, RedactApi } from "./redact";
@@ -12,6 +13,7 @@ export const redactApi: RedactApi = {
       fill: options.fill,
       flattenRefused: options.flattenRefused,
       clearSharedFields: options.clearSharedFields,
+      partial: options.partial,
       foreign: options.foreign,
     });
   },

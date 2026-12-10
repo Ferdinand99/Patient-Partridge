@@ -595,7 +595,163 @@ fn places() -> Vec<Place> {
         place!("filter-parms-by-reference", "XMP whose /DecodeParms (a PNG predictor) is a reference", ONE, filter_parms_by_reference),
         place!("text-compatibility", "the name in full-width letters and a phrase in mathematical letters in the document data", TWO, text_compatibility),
         place!("doc-launch-attachment", "a Launch action and a file attachment annotation, the document data scrubbed", ONE, doc_launch_attachment),
+        // The partial redaction of text: words taken out of their runs, the rest of each run
+        // kept where it was (the word redactions of the verifier's review sets, made by the engine).
+        place!("text-partial-words", "five lines, each with a word taken out of the middle of its run by a region of the word's box; the words before and after stay", TWO, text_partial_words),
+        place!("text-partial-words-wide", "the five lines, each region a point larger than its word", TWO, text_partial_words_wide),
+        place!("text-partial-backgrounds", "a word taken out of a run over a white page, a rule through the row, a shaded cell and a grid below", TWO, text_partial_backgrounds),
+        place!("text-partial-spacing", "a word taken out of runs with kerning, character spacing, word spacing, horizontal scaling and rise", TWO, text_partial_spacing),
     ]
+}
+
+// --- The partial redaction of text ---------------------------------------------------------------
+
+/// The lines of the word redactions (before, the word, after) and the needle of each word.
+const PARTIAL_LINES: [(&str, &str, &str, &str); 5] = [
+    ("Contact: Ola ", "Nordmann,", " Storgata 1", "Nordmann"),
+    ("Mail til ", "Nordmann", " i dag", "Nordmann"),
+    ("Navn: ", "Kari", " og mer", "Kari"),
+    ("Konto 1234 ", "5678", " 90", "5678"),
+    ("Til ", "Kari Nordmann", ", Oslo", "Kari Nordmann"),
+];
+
+/// The five lines of [`PARTIAL_LINES`] (Helvetica 11, from y 600 down), each word marked by its
+/// box grown by `margin` points, the words before and after kept.
+fn partial_words(margin: f64) -> Doc {
+    let size = 11.0;
+    let mut content = String::new();
+    let mut marks = Marks::default();
+    for (i, (before, word, after, needle)) in PARTIAL_LINES.iter().enumerate() {
+        let y = 600.0 - 40.0 * i as f64;
+        content.push_str(&line(72.0, y, size, &format!("{before}{word}{after}")));
+        let x = 72.0 + helvetica_width(before, size);
+        let r = [
+            x - margin,
+            y - 0.21 * size - margin,
+            x + helvetica_width(word, size) + margin,
+            y + 0.72 * size + margin,
+        ];
+        if !marks.text.iter().any(|t| t == needle) {
+            marks = marks.text(needle);
+        }
+        marks = marks
+            .region(1, r)
+            .keep(1, before.trim())
+            .keep(1, after.trim_start_matches([',', ' ']).trim());
+    }
+    let mut d = Doc::new();
+    d.page(&content, "", "");
+    d.marks = marks;
+    d
+}
+
+fn text_partial_words() -> Doc {
+    partial_words(0.0)
+}
+
+fn text_partial_words_wide() -> Doc {
+    partial_words(1.0)
+}
+
+fn text_partial_backgrounds() -> Doc {
+    let size = 11.0;
+    let (before, word, after) = ("Contact: Ola ", "Nordmann", " Storgata 1");
+    let text = format!("{before}{word}{after}");
+    // A background drawn before the text of each line (y of the baseline).
+    let backgrounds: [fn(f64) -> String; 5] = [
+        |_| String::new(),
+        |y| format!("1 g 60 {} 440 30 re f 0 g\n", num(y - 10.0)),
+        |y| format!("0.5 w 0 G 60 {} m 500 {} l S\n", num(y + 4.0), num(y + 4.0)),
+        |y| format!("0.9 g 60 {} 440 28 re f 0 g\n", num(y - 9.0)),
+        |y| {
+            format!(
+                "0.5 w 0 G 60 {a} m 500 {a} l S 60 {b} m 500 {b} l S\n",
+                a = num(y - 6.0),
+                b = num(y - 14.0)
+            )
+        },
+    ];
+    let mut content = String::new();
+    let mut marks = Marks::default().text(word);
+    for (i, bg) in backgrounds.iter().enumerate() {
+        let y = 600.0 - 50.0 * i as f64;
+        content.push_str(&bg(y));
+        content.push_str(&line(72.0, y, size, &text));
+        let x = 72.0 + helvetica_width(before, size);
+        marks = marks.region(
+            1,
+            [
+                x,
+                y - 0.21 * size,
+                x + helvetica_width(word, size),
+                y + 0.72 * size,
+            ],
+        );
+    }
+    let mut d = Doc::new();
+    d.page(&content, "", "");
+    d.marks = marks.keep(1, "Contact: Ola").keep(1, "Storgata 1");
+    d
+}
+
+fn text_partial_spacing() -> Doc {
+    let size = 11.0;
+    let (before, word, after) = ("Contact: Ola ", "Nordmann", " Storgata 1");
+    // Where the word starts and ends on a line of `before`, `word` and `after` drawn from 72 with
+    // character spacing `tc`, word spacing `tw` and horizontal scaling `tz` (percent), and a kern
+    // of `kern` thousandths before the word and none inside it.
+    let span = |tc: f64, tw: f64, tz: f64, kern: f64| -> (f64, f64) {
+        let width = |s: &str| -> f64 {
+            s.chars()
+                .map(|c| {
+                    helvetica_width(&c.to_string(), size) + tc + if c == ' ' { tw } else { 0.0 }
+                })
+                .sum::<f64>()
+                * tz
+                / 100.0
+        };
+        let x = 72.0 + width(before) - kern * size / 1000.0 * tz / 100.0;
+        (x, x + width(word))
+    };
+    let lines: [(String, (f64, f64), f64); 5] = [
+        (
+            "BT /F1 11 Tf 72 600 Td [(Contact: Ola ) -150 (Nord) 0 (mann) 90 ( Storgata 1)] TJ ET\n"
+                .to_string(),
+            span(0.0, 0.0, 100.0, -150.0),
+            0.0,
+        ),
+        (
+            format!("BT /F1 11 Tf 72 550 Td 0 Tw 100 Tz 0 Ts 1.5 Tc ({before}{word}{after}) Tj ET\n"),
+            span(1.5, 0.0, 100.0, 0.0),
+            0.0,
+        ),
+        (
+            format!("BT /F1 11 Tf 72 500 Td 0 Tc 100 Tz 0 Ts 8 Tw ({before}{word}{after}) Tj ET\n"),
+            span(0.0, 8.0, 100.0, 0.0),
+            0.0,
+        ),
+        (
+            format!("BT /F1 11 Tf 72 450 Td 0 Tc 0 Tw 0 Ts 130 Tz ({before}{word}{after}) Tj ET\n"),
+            span(0.0, 0.0, 130.0, 0.0),
+            0.0,
+        ),
+        (
+            format!("BT /F1 11 Tf 72 400 Td 0 Tc 0 Tw 100 Tz 4 Ts ({before}{word}{after}) Tj ET\n"),
+            span(0.0, 0.0, 100.0, 0.0),
+            4.0,
+        ),
+    ];
+    let mut content = String::new();
+    let mut marks = Marks::default().text(word);
+    for (i, (text, (x0, x1), rise)) in lines.iter().enumerate() {
+        content.push_str(text);
+        let y = 600.0 - 50.0 * i as f64 + rise;
+        marks = marks.region(1, [*x0, y - 0.21 * size, *x1, y + 0.72 * size]);
+    }
+    let mut d = Doc::new();
+    d.page(&content, "", "");
+    d.marks = marks.keep(1, "Contact: Ola").keep(1, "Storgata 1");
+    d
 }
 
 // --- The documents -------------------------------------------------------------------------------
