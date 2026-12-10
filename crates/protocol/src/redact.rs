@@ -801,9 +801,12 @@ pub enum MarkKind {
     Objects = 1,
     /// Only what lies under the region where the engine can take part of an object: of a run of
     /// text drawn horizontally, only the glyphs whose characters the region meets (what stays of
-    /// the run is written again where it was). Everything else the region meets goes whole, as
-    /// with [`MarkKind::Objects`]. Where two regions of different kinds overlap, the joined region
-    /// is of kind `Objects`.
+    /// the run is written again where it was); of an image drawn on the page, only the pixels
+    /// under the region (the rest of the picture stays). Everything else the region meets goes
+    /// whole, as with [`MarkKind::Objects`], and so does a run or an image the engine cannot
+    /// change in part (for an image: a stencil mask, an inline image, one inside a form or a
+    /// pattern, one in a layer or drawn with transparency or a clip of its own). Where two
+    /// regions of different kinds overlap, the joined region is of kind `Objects`.
     Partial = 2,
 }
 

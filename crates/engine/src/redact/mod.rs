@@ -47,9 +47,10 @@
 pub mod marks;
 pub mod objects;
 pub mod partial_text;
+pub mod pixels;
 pub mod reused;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use partridge_protocol::{
     Applied, CheckRegion, CheckSpec, ErrorCode, FlattenSpec, ForeignRedacts, ItemKind, Mark,
@@ -302,6 +303,7 @@ fn plan_marks(
             &by_page,
             &refusals,
             spec.fill,
+            &f.images,
             &mut regions,
             codes,
             &split,
@@ -734,6 +736,7 @@ fn objects_on(
     by_page: &BTreeMap<u32, Vec<Mark>>,
     refusals: &BTreeMap<u32, Refusal>,
     fill: [u8; 3],
+    images: &HashMap<[u8; 32], facts::ImageFacts>,
     regions: &mut BTreeMap<u32, Vec<[f32; 4]>>,
     codes: &BTreeMap<u32, partial_text::PageCodes>,
     split: &Split,
@@ -769,26 +772,25 @@ fn objects_on(
         };
         // Regions that overlap become one: the box of one would otherwise lie across the other. A
         // joined region is of kind partial only when all of its marks are.
-        let rs = marks::merged(placed.iter().map(|(r, _)| *r).collect());
-        let kinds: Vec<bool> = rs
-            .iter()
-            .map(|z| {
-                placed
-                    .iter()
-                    .filter(|(r, _)| marks::meets(*r, *z))
-                    .all(|(_, k)| *k)
-            })
-            .collect();
+        let kinds = marks::merged_kinds(placed);
+        let rs: Vec<[f32; 4]> = kinds.iter().map(|(r, _)| *r).collect();
+        let partial_of: Vec<bool> = kinds.iter().map(|(_, k)| *k).collect();
         regions.insert(p, rs.clone());
         if refusals.contains_key(&p) {
             continue;
         }
         let partial = objects::Partial {
-            kinds: &kinds,
+            kinds: &partial_of,
             codes: codes.get(&p),
             levels: &split.levels,
         };
-        let found = objects::find(&raw, p, &rs, Some(&partial));
+        let mut found = objects::find(&raw, p, &rs, Some(&partial));
+        // The images of the page that only partial regions meet keep what lies outside them.
+        let mut works = if found.unreadable {
+            Vec::new()
+        } else {
+            partial_images(&raw, copy, &mut found, &kinds, fill, images)
+        };
         drop(raw);
         if found.unreadable {
             return refuse(Refusal::Unreadable);
@@ -827,10 +829,11 @@ fn objects_on(
         let Some(before) = describe(copy) else {
             return refuse(Refusal::Collateral);
         };
-        // The objects go. The parts of the runs of text that are split are made first: a new
-        // object holds the font of its run, which goes with the run.
+        // The objects go, and the images that keep a part are replaced by what they keep. The parts
+        // of the runs of text that are split are made first: a new object holds the font of its
+        // run, which goes with the run.
         let mut made = None;
-        if !found.remove.is_empty() {
+        if !found.remove.is_empty() || !works.is_empty() {
             let raw = RawPage::load(copy, p)?;
             if !found.rebuild.is_empty() {
                 let Some(document) = crate::annots::raw_document(copy) else {
@@ -845,7 +848,12 @@ fn objects_on(
                     }
                 }
             }
-            if objects::remove(&raw, &found.remove).is_err() {
+            let changed = if works.is_empty() {
+                objects::remove(&raw, &found.remove)
+            } else {
+                pixels::change(&raw, &found.remove, &mut works)
+            };
+            if changed.is_err() {
                 return give_up(Refusal::Collateral);
             }
         }
@@ -857,9 +865,28 @@ fn objects_on(
             .iter()
             .map(|&index| Item::Object { page: p, index })
             .collect();
-        if !changecheck::diff(&before, &after, &Expect::Removed(gone)).is_empty() {
+        let mut expect = vec![Expect::Removed(gone)];
+        for w in &works {
+            if let pixels::Work::Partial { index, pieces, .. } = w {
+                expect.push(Expect::Split {
+                    item: Item::Object {
+                        page: p,
+                        index: *index,
+                    },
+                    into: *pieces as u32,
+                });
+            }
+        }
+        if !changecheck::diff(&before, &after, &Expect::All(expect)).is_empty() {
             return give_up(Refusal::Collateral);
         }
+        // Each place of the page before the change, and how many objects stand in it after: none
+        // for an object that goes, the new ones for an image that keeps a part.
+        let mut moved: Vec<(u32, usize)> = found.remove.iter().map(|&i| (i, 0)).collect();
+        moved.extend(works.iter().filter_map(|w| match w {
+            pixels::Work::Partial { index, pieces, .. } => Some((*index, *pieces)),
+            pixels::Work::Whole => None,
+        }));
         // What stays of the runs that are split comes back where each run was: taking the new
         // objects out again must give the page as it was without the runs.
         let mut placed: Vec<(u32, Vec<u32>)> = Vec::new();
@@ -867,7 +894,7 @@ fn objects_on(
         if let Some(mut m) = made {
             {
                 let raw = RawPage::load(copy, p)?;
-                match partial_text::insert(&raw, &mut m, &found.remove) {
+                match partial_text::insert(&raw, &mut m, &moved) {
                     Ok(at) => placed = at,
                     Err(_) => return Ok(all_runs()),
                 }
@@ -886,13 +913,33 @@ fn objects_on(
             parted = Some(now);
         }
         let after = parted.unwrap_or(after);
+        // The places of the blanked images now, after the parts of the runs came back: a run in
+        // front of one stands there as its parts.
+        for (index, at) in &placed {
+            if let Some(m) = moved.iter_mut().find(|m| m.0 == *index) {
+                m.1 = at.len();
+            }
+        }
+        let blanked: Vec<u32> = works
+            .iter()
+            .filter_map(|w| match w {
+                pixels::Work::Partial {
+                    index,
+                    blanked: true,
+                    ..
+                } => Some(pixels::place_after(*index, &moved)),
+                _ => None,
+            })
+            .collect();
         // The x-ray: with the objects that meet the regions gone and before the boxes come, the
         // page must show nothing inside a region. What it still draws there belongs to an object
         // whose bounds do not hold what it draws (a Type 3 glyph that paints outside the box it
         // declares, say), which no test by bounds finds; a box would only cover it. The parts of
         // the runs that are split are drawn too: none of their glyphs may reach a region (the
-        // stroke of a kept glyph may; then the runs go whole in the end, see `give_up`).
-        if !nothing_drawn_inside(copy, p, &rs)? {
+        // stroke of a kept glyph may; then the runs go whole in the end, see `give_up`). A blanked
+        // image is set aside: under the regions it holds the fill colour and nothing else, which
+        // the check of its samples holds it to.
+        if !nothing_drawn_inside(copy, p, &rs, &blanked)? {
             return give_up(Refusal::InkUnderMark);
         }
         // The boxes come. The parts of the runs that are split are written again with them: PDFium
@@ -921,6 +968,11 @@ fn objects_on(
         let frame = RawPage::load(copy, p)?.frame;
         let mut skips: Vec<[f32; 4]> = rs.iter().map(|r| frame.drawn_rect(*r)).collect();
         skips.extend(found.items.iter().map(|i| i.rect));
+        for w in &works {
+            if let pixels::Work::Partial { area, .. } = w {
+                skips.push(frame.drawn_rect(*area));
+            }
+        }
         let Ok(now) = guard::look_content(copy, p) else {
             return give_up(Refusal::Collateral);
         };
@@ -964,6 +1016,58 @@ fn objects_on(
     Ok(Ok(out))
 }
 
+/// Sorts out the images of the page that partial regions meet and whole-object regions do not
+/// (see [`pixels`]): those that keep a part leave `found.remove`, their item gets the box of what
+/// they lose, and their work is given back; the others stay in `found.remove` and go whole. An
+/// image is one of the page (not of a form), so its place is its own.
+fn partial_images<'b>(
+    raw: &RawPage<'b>,
+    copy: &PdfDocument<'_>,
+    found: &mut objects::Found,
+    kinds: &[([f32; 4], bool)],
+    fill: [u8; 3],
+    images: &HashMap<[u8; 32], facts::ImageFacts>,
+) -> Vec<pixels::Work<'b>> {
+    let partial: Vec<[f32; 4]> = kinds.iter().filter(|(_, k)| *k).map(|(r, _)| *r).collect();
+    if partial.is_empty() {
+        return Vec::new();
+    }
+    let Some(doc) = crate::annots::raw_document(copy) else {
+        return Vec::new();
+    };
+    let whole: Vec<[f32; 4]> = kinds
+        .iter()
+        .filter(|(_, k)| !*k)
+        .map(|(r, _)| marks::grown(*r, marks::GROW))
+        .collect();
+    let mut works = Vec::new();
+    let candidates: Vec<u32> = found.remove.iter().copied().collect();
+    for index in candidates {
+        let Some(o) = raw.object(index) else {
+            continue;
+        };
+        if objects::kind(raw, o) != objects::OBJ_IMAGE {
+            continue;
+        }
+        let Some(b) = objects::bounds(raw, o) else {
+            continue;
+        };
+        if whole.iter().any(|z| marks::meets(b, *z)) {
+            continue;
+        }
+        let facts = objects::image_hash(raw, o).and_then(|h| images.get(&h));
+        let work = pixels::work(raw, doc, index, &partial, fill, facts);
+        if let pixels::Work::Partial { gone, .. } = &work {
+            found.remove.remove(&index);
+            if let Some(k) = found.item_places.iter().position(|i| *i == index) {
+                found.items[k].rect = raw.frame.drawn_rect(*gone);
+            }
+            works.push(work);
+        }
+    }
+    works
+}
+
 /// Test builds only: on this thread, every Type 3 glyph is trusted (the rule that refuses pages
 /// drawing with glyphs that paint outside their boxes is off), so that a test reaches the x-ray.
 #[cfg(debug_assertions)]
@@ -998,8 +1102,22 @@ fn nothing_drawn_inside(
     copy: &PdfDocument<'_>,
     p: u32,
     regions: &[[f32; 4]],
+    aside: &[u32],
 ) -> Result<bool, Failure> {
     let raw = RawPage::load(copy, p)?;
+    // The objects set aside are not drawn (in memory only: the page is not written from here).
+    for &i in aside {
+        let Some(o) = raw.object(i) else {
+            return Ok(false);
+        };
+        // SAFETY: the object belongs to the loaded page.
+        if !raw
+            .b
+            .is_true(unsafe { raw.b.FPDFPageObj_SetIsActive(o, 0) })
+        {
+            return Ok(false);
+        }
+    }
     if !tiles::neutralise(raw.b, raw.page) {
         return Ok(false);
     }

@@ -920,6 +920,8 @@ fn marks_past_the_cap_or_not_boxes_and_unknown_kinds_are_refused() {
     let kind_at = 1 + 4 + 4 + 4 + 4 + 16;
     for (at, value) in [
         (kind_at, 9u8),
+        (kind_at, 3),
+        (kind_at, 0),
         (kind_at + 1, 2),
         (good.len() - 1, 12),
         (good.len() - 1, 16),

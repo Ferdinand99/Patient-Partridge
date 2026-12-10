@@ -23,7 +23,7 @@ use crate::Failure;
 // `FPDF_PAGEOBJ_*`.
 const OBJ_TEXT: c_int = 1;
 const OBJ_PATH: c_int = 2;
-const OBJ_IMAGE: c_int = 3;
+pub(crate) const OBJ_IMAGE: c_int = 3;
 const OBJ_SHADING: c_int = 4;
 const OBJ_FORM: c_int = 5;
 
@@ -70,6 +70,9 @@ pub(crate) struct Found {
     /// The runs of text that regions of kind partial split: each is in `remove`, and its parts
     /// are made again (see [`super::partial_text`]).
     pub rebuild: Vec<Rebuild>,
+    /// The place in the list of the page's objects of each of `items` (the run's, for the
+    /// stretches of glyphs of a run that is split).
+    pub item_places: Vec<u32>,
 }
 
 /// What a page needs for the partial redaction of text: for each region, whether it is of kind
@@ -117,7 +120,7 @@ fn kind_of(t: c_int) -> ItemKind {
     }
 }
 
-fn bounds(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Option<[f32; 4]> {
+pub(crate) fn bounds(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Option<[f32; 4]> {
     let (mut l, mut b, mut r, mut t) = (0f32, 0f32, 0f32, 0f32);
     // SAFETY: the object belongs to the loaded page; four floats receive the answer.
     let ok = unsafe {
@@ -137,13 +140,13 @@ fn mcid(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Option<i64> {
     (m >= 0).then_some(i64::from(m))
 }
 
-fn kind(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> c_int {
+pub(crate) fn kind(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> c_int {
     // SAFETY: the object belongs to the loaded page.
     unsafe { raw.b.FPDFPageObj_GetType(o) }
 }
 
 /// The data of an image as it is stored, hashed (SHA-256). `None` when it cannot be read.
-fn image_hash(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Option<[u8; 32]> {
+pub(crate) fn image_hash(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Option<[u8; 32]> {
     // SAFETY: a null buffer asks for the length.
     let len = unsafe {
         raw.b
@@ -165,6 +168,44 @@ fn image_hash(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Option<[u8; 32]> {
         out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &data).as_ref());
         out
     })
+}
+
+/// The data of an image with its filters undone as far as PDFium undoes them (not those of a
+/// picture: a JPEG stays a JPEG), hashed (SHA-256): the samples of an image stored with Flate,
+/// which the self-check and the verifier hash too, wherever they are stored again. `None` when it
+/// cannot be read or is the stored data itself.
+fn decoded_hash(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Option<[u8; 32]> {
+    // SAFETY: a null buffer asks for the length.
+    let len = unsafe {
+        raw.b
+            .FPDFImageObj_GetImageDataDecoded(o, std::ptr::null_mut(), 0)
+    } as usize;
+    if len == 0 || len > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut data = vec![0u8; len];
+    // SAFETY: the buffer is `len` bytes long.
+    let got = unsafe {
+        raw.b
+            .FPDFImageObj_GetImageDataDecoded(o, data.as_mut_ptr() as *mut c_void, len as c_ulong)
+    } as usize;
+    (got == len).then(|| {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &data).as_ref());
+        out
+    })
+}
+
+/// The needles of an image: the hash of its data as stored and of its decoded data (when that
+/// differs).
+fn image_needles(raw: &RawPage<'_>, o: FPDF_PAGEOBJECT) -> Vec<[u8; 32]> {
+    let mut out: Vec<[u8; 32]> = image_hash(raw, o).into_iter().collect();
+    if let Some(d) = decoded_hash(raw, o) {
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
 }
 
 /// Every object of the page at every depth of its forms, with the place of the object of the page
@@ -482,8 +523,9 @@ pub(crate) fn find(
         found.remove.insert(*top);
         if kind(raw, *o) == OBJ_IMAGE {
             // An image whose data cannot be read goes all the same; the region rule of the check
-            // looks at what is left under the region.
-            if let Some(h) = image_hash(raw, *o) {
+            // looks at what is left under the region. Its samples are a needle too: stored again
+            // with another filter, they would still be the picture.
+            for h in image_needles(raw, *o) {
                 found.needles.push(Needle {
                     kind: NeedleKind::ImageSha256,
                     bytes: h.to_vec(),
@@ -671,6 +713,7 @@ pub(crate) fn find(
                     kind: ItemKind::Glyphs,
                     rect: raw.frame.drawn_rect(*g),
                 });
+                found.item_places.push(i);
             }
             continue;
         }
@@ -685,6 +728,7 @@ pub(crate) fn find(
             kind: kind_of(t),
             rect: raw.frame.drawn_rect(b),
         });
+        found.item_places.push(i);
     }
     found
 }
@@ -706,18 +750,23 @@ fn mostly_over(a: [f32; 4], b: [f32; 4]) -> bool {
     area(shared) >= 0.5 * least
 }
 
-/// The hash of the stored data of every image of a page, at every depth of its forms, with the
-/// image object and the bounds (in user space) of the object of the page that places it (the
-/// image, or the form object it is drawn in).
-pub(crate) fn image_placements(raw: &RawPage<'_>) -> Vec<([u8; 32], FPDF_PAGEOBJECT, [f32; 4])> {
+/// The hashes of the stored and the decoded data of every image of a page (see
+/// [`image_needles`]), at every depth of its forms, with the image object and the bounds (in user
+/// space) of the object of the page that places it (the image, or the form object it is drawn in).
+pub(crate) fn image_placements(
+    raw: &RawPage<'_>,
+) -> Vec<(Vec<[u8; 32]>, FPDF_PAGEOBJECT, [f32; 4])> {
     all_objects(raw)
         .unwrap_or_default()
         .into_iter()
         .filter(|(o, _, _)| kind(raw, *o) == OBJ_IMAGE)
         .filter_map(|(o, top, _)| {
-            let hash = image_hash(raw, o)?;
+            let hashes = image_needles(raw, o);
+            if hashes.is_empty() {
+                return None;
+            }
             let placed = bounds(raw, raw.object(top)?)?;
-            Some((hash, o, placed))
+            Some((hashes, o, placed))
         })
         .collect()
 }
@@ -725,15 +774,7 @@ pub(crate) fn image_placements(raw: &RawPage<'_>) -> Vec<([u8; 32], FPDF_PAGEOBJ
 /// Takes the objects at `remove` (places in the list of the page's objects) off the page and writes
 /// it again.
 pub(crate) fn remove(raw: &RawPage<'_>, remove: &BTreeSet<u32>) -> Result<(), Failure> {
-    // What marked content said of what goes is taken out of the properties the objects that stay
-    // share (see `Found::described`).
-    if let Some(objects) = all_objects(raw) {
-        for (o, top, _) in objects {
-            if remove.contains(&top) {
-                describing_marks(raw, o, true);
-            }
-        }
-    }
+    strip_describing(raw, remove);
     for &i in remove.iter().rev() {
         let Some(o) = raw.object(i) else {
             return Err(super::refused("an object to take out is not on the page"));
@@ -749,6 +790,19 @@ pub(crate) fn remove(raw: &RawPage<'_>, remove: &BTreeSet<u32>) -> Result<(), Fa
         }
     }
     raw.regenerate()
+}
+
+/// Takes what marked content says (`/Alt`, `/ActualText`, `/E`) of the objects at `places` of
+/// the page (at every depth of their forms) out of the properties the objects that stay share
+/// (see `Found::described`).
+pub(crate) fn strip_describing(raw: &RawPage<'_>, places: &BTreeSet<u32>) {
+    if let Some(objects) = all_objects(raw) {
+        for (o, top, _) in objects {
+            if places.contains(&top) {
+                describing_marks(raw, o, true);
+            }
+        }
+    }
 }
 
 /// Draws a box filled with `fill` over each region (in the page's default user space), on top of

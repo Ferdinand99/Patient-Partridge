@@ -983,13 +983,15 @@ fn a_plan_holds_as_many_different_needles_as_a_check_looks_for_and_no_more() {
     use partridge_protocol::MAX_NEEDLES;
     let mut guard = engine();
     let e = &mut guard.0;
-    for (n, refused) in [(MAX_NEEDLES as u32, false), (MAX_NEEDLES as u32 + 1, true)] {
+    // Each image gives two needles: the hash of its data as stored and of its samples.
+    let most = MAX_NEEDLES as u32 / 2;
+    for (n, refused) in [(most, false), (most + 1, true)] {
         let doc = open(e, &images_page(n), None).unwrap();
         let p = plan(e, doc, spec(vec![user(0, [0.0, 0.0, 400.0, 400.0])]));
         match p {
             Ok(p) => {
                 assert!(!refused, "{n}");
-                assert_eq!(p.spec.needles.len(), n as usize);
+                assert_eq!(p.spec.needles.len(), 2 * n as usize);
                 assert!(p.applies(), "{:?}", p.refusals);
             }
             Err(code) => assert!(refused && code == ErrorCode::RedactRefused, "{n} {code:?}"),
@@ -1095,14 +1097,17 @@ fn a_big_image_under_a_mark_is_a_needle_by_its_hash() {
         &[(20, image)],
     );
     let (p, _) = redact(&raw, |_, _| vec![user(0, [60.0, 60.0, 90.0, 90.0])], &[]);
-    assert_eq!(
-        p.spec
-            .needles
-            .iter()
-            .filter(|n| n.kind == NeedleKind::ImageSha256)
-            .count(),
-        1
-    );
+    // The hash of its data as stored, and of its samples.
+    let hashes: Vec<&[u8]> = p
+        .spec
+        .needles
+        .iter()
+        .filter(|n| n.kind == NeedleKind::ImageSha256)
+        .map(|n| n.bytes.as_slice())
+        .collect();
+    assert_eq!(hashes.len(), 2);
+    let decoded = ring::digest::digest(&ring::digest::SHA256, &samples);
+    assert!(hashes.contains(&decoded.as_ref()));
 }
 
 #[test]
@@ -1146,8 +1151,13 @@ fn the_needle_of_an_image_is_the_hash_of_its_data() {
         .filter(|n| n.kind == NeedleKind::ImageSha256)
         .collect();
     // Each hash is the one the self-check finds the image by, in the document as a save writes it
-    // (a hash in another form would find nothing).
-    assert_eq!(hashes.len(), 2);
+    // (a hash in another form would find nothing): of the data as stored and of the samples, for
+    // each image.
+    assert_eq!(hashes.len(), 4);
+    for want in [samples.as_slice(), [50, 60, 70, 80].as_slice()] {
+        let d = ring::digest::digest(&ring::digest::SHA256, want);
+        assert!(hashes.iter().any(|n| n.bytes == d.as_ref()));
+    }
     let _ = ask(e, RequestBody::Close { doc });
     for n in hashes {
         let one = CheckSpec {

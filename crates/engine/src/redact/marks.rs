@@ -66,6 +66,23 @@ pub fn merged(mut rs: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
     }
 }
 
+/// As [`merged`], for regions that each say whether they are partial (see
+/// `MarkKind::Partial`): a merged region is partial only when every region in it is (taking whole
+/// objects is the stricter of the two).
+pub fn merged_kinds(rs: Vec<([f32; 4], bool)>) -> Vec<([f32; 4], bool)> {
+    let boxes = merged(rs.iter().map(|(r, _)| *r).collect());
+    boxes
+        .into_iter()
+        .map(|m| {
+            let partial = rs
+                .iter()
+                .filter(|(r, _)| meets(*r, m))
+                .all(|(_, partial)| *partial);
+            (m, partial)
+        })
+        .collect()
+}
+
 /// Whether two boxes share some area (or one edge: a box drawn over one would touch the other).
 fn overlap(a: [f32; 4], b: [f32; 4]) -> bool {
     meets(a, b)

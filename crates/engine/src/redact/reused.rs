@@ -155,12 +155,13 @@ pub(crate) fn shown(document: &PdfDocument<'_>, needles: &[Needle]) -> Shown {
         }
         // Images.
         if wants_images {
-            for (hash, image, bounds) in super::objects::image_placements(&raw) {
+            for (hashes, image, bounds) in super::objects::image_placements(&raw) {
                 let ks: Vec<usize> = needles
                     .iter()
                     .enumerate()
                     .filter(|(_, n)| {
-                        n.kind == NeedleKind::ImageSha256 && n.bytes.as_slice() == hash.as_slice()
+                        n.kind == NeedleKind::ImageSha256
+                            && hashes.iter().any(|h| n.bytes.as_slice() == h.as_slice())
                     })
                     .map(|(k, _)| k)
                     .collect();

@@ -36,7 +36,7 @@
 //! parts fail is split again by words, then glyph by glyph ([`Level`]); if that fails too, the run
 //! goes whole. Nothing that fails the check is written.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::os::raw::{c_double, c_float, c_int, c_uint};
 
 use pdfium_render::prelude::*;
@@ -873,12 +873,13 @@ fn make_run(
 }
 
 /// Puts the new objects of `made` on the page where their runs were (each run's parts in its place,
-/// in order), after the objects at `removed` (places before the removal, the runs among them) went,
-/// and writes the page again. Answers the places of the new objects, by run.
+/// in order), after the change `moved` (places before it, each with how many objects stand there
+/// after it: none for an object that went, the runs among them; see [`super::pixels::place_after`])
+/// was made, and writes the page again. Answers the places of the new objects, by run.
 pub(crate) fn insert(
     raw: &RawPage<'_>,
     made: &mut Made<'_>,
-    removed: &BTreeSet<u32>,
+    moved: &[(u32, usize)],
 ) -> Result<Vec<(u32, Vec<u32>)>, crate::Failure> {
     let mut runs = std::mem::take(&mut made.runs);
     runs.sort_by_key(|(i, _)| *i);
@@ -886,8 +887,7 @@ pub(crate) fn insert(
     let mut added = 0usize;
     let mut failure = None;
     for (k, (index, objects)) in runs.iter_mut().enumerate() {
-        let before = removed.iter().filter(|r| **r < *index).count();
-        let at = *index as usize - before + added;
+        let at = super::pixels::place_after(*index, moved) as usize + added;
         let mut places = Vec::new();
         for (j, o) in std::mem::take(objects).into_iter().enumerate() {
             // SAFETY: the object is ours and on no page; once inserted it belongs to the page.

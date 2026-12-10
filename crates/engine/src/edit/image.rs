@@ -464,7 +464,7 @@ impl RawPage<'_> {
 
     /// True when the object is marked as part of an optional content layer (`/OC`): such a picture
     /// can be hidden by the reader, and a new picture in its place would not be.
-    fn in_layer(&self, object: FPDF_PAGEOBJECT) -> bool {
+    pub(crate) fn in_layer(&self, object: FPDF_PAGEOBJECT) -> bool {
         // SAFETY (the reads below): the object belongs to the loaded page.
         let count = unsafe { self.b.FPDFPageObj_CountMarks(object) };
         for i in 0..count.clamp(0, 256) {

@@ -90,6 +90,22 @@ pub struct Facts {
     /// redaction marks other programs left (`/Redact`); and the redaction marks written in place
     /// ([`AnnotFacts::in_place`]).
     pub all: Vec<(u32, AnnotFacts)>,
+    /// Every image stream of the document, by the SHA-256 of its data as stored (as PDFium hands
+    /// it out): what a redaction of pixels must know of the image that PDFium does not say.
+    pub images: HashMap<[u8; 32], ImageFacts>,
+}
+
+/// What the dictionary of an image stream says, as far as a redaction of its pixels needs it.
+/// Images whose data is the same are one entry, with every flag that any of them has.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImageFacts {
+    /// A stencil mask (`/ImageMask true`): it paints the colour of the moment through its shape.
+    pub stencil: bool,
+    /// It has a mask: `/SMask`, `/Mask` (a stencil or a colour key) or `/SMaskInData`.
+    pub masked: bool,
+    /// It belongs to optional content (`/OC`), has alternates (`/Alternates`) or a `/Decode`
+    /// array: what it draws is more than its samples say.
+    pub special: bool,
 }
 
 /// The most annotations of a whole document that are read (see [`Facts::all`]); a document with
@@ -122,6 +138,7 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
                 .is_some_and(|t| t.name() != Some("Page"))
         }),
         dangling: dangling_in(&g),
+        images: images_in(&src, &g),
         ..Facts::default()
     };
     let decode = |n: u32| -> Option<Vec<u8>> {
@@ -179,6 +196,38 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
         }
     }
     Ok(out)
+}
+
+/// The image streams of the document (see [`Facts::images`]).
+fn images_in(src: &read::Source<'_>, g: &Graph) -> HashMap<[u8; 32], ImageFacts> {
+    let mut out: HashMap<[u8; 32], ImageFacts> = HashMap::new();
+    for l in g.objs.values() {
+        let Some(range) = l.data.clone() else {
+            continue;
+        };
+        let d = &l.value;
+        if g.get(d, "Subtype").name() != Some("Image") {
+            continue;
+        }
+        let Some(data) = src.bytes.get(range) else {
+            continue;
+        };
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
+        let present = |k: &str| !matches!(g.get(d, k), Obj::Null);
+        let soft_in_data = matches!(g.get(d, "SMaskInData"), Obj::Int(v) if *v != 0)
+            || matches!(g.get(d, "SMaskInData"), Obj::Real(v) if *v != 0.0);
+        let found = ImageFacts {
+            stencil: !matches!(g.get(d, "ImageMask"), Obj::Bool(false) | Obj::Null),
+            masked: present("SMask") || present("Mask") || soft_in_data,
+            special: present("OC") || present("Alternates") || present("Decode"),
+        };
+        let e = out.entry(hash).or_default();
+        e.stencil |= found.stencil;
+        e.masked |= found.masked;
+        e.special |= found.special;
+    }
+    out
 }
 
 /// The marked pages (from 0, of `pages`) of the document in `bytes` that can draw with a Type 3

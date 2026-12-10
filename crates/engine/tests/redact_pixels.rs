@@ -1,0 +1,888 @@
+//! Partial redaction of images (marks of kind `Partial`): only the samples under a mark go, through
+//! the image's matrix whatever its turn or mirror; an image a region only partly covers, or one with
+//! a mask, is cut so that no image lies under the region; what cannot be changed in part goes
+//! whole. Each plan is worked out on the document as a save writes it (`redact::dry_run`), and its
+//! result is read back here sample by sample with PDFium, and held to the self-check.
+
+use std::os::raw::{c_int, c_uint};
+use std::ptr;
+use std::sync::OnceLock;
+
+use partridge_engine::redact::{dry_run, Outcome};
+use partridge_engine::selfcheck::scan;
+use partridge_protocol::{
+    CheckSpec, ForeignRedacts, ItemKind, Mark, MarkKind, NeedleKind, PlanSpec, ScrubSet, Verdict,
+};
+use partridge_testkit as kit;
+use partridge_testkit::scrub::{file, s, v, O};
+use pdfium_render::prelude::*;
+
+fn pdfium() -> &'static Pdfium {
+    static P: OnceLock<usize> = OnceLock::new();
+    let at = *P.get_or_init(|| {
+        let lib = Pdfium::pdfium_platform_library_name_at_path(&kit::pdfium_dir());
+        let p: &'static Pdfium = Box::leak(Box::new(Pdfium::new(
+            Pdfium::bind_to_library(&lib).expect("PDFium"),
+        )));
+        p as *const Pdfium as usize
+    });
+    // SAFETY: leaked above, alive for the process; the tests of this file run one at a time.
+    unsafe { &*(at as *const Pdfium) }
+}
+
+/// One test at a time: PDFium is not to be used from two threads.
+fn lock() -> std::sync::MutexGuard<'static, ()> {
+    static L: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// A one-page document (612 x 792) with `content`, the resources `resources`, and `extra` objects
+/// (numbers from 10).
+fn doc(content: &str, resources: &str, extra: Vec<(u32, O)>) -> Vec<u8> {
+    let mut objs = vec![
+        (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+        (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+        (
+            3,
+            v(&format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << {resources} >> /Contents 4 0 R >>"
+            )),
+        ),
+        (4, s("", content.as_bytes())),
+    ];
+    objs.extend(extra);
+    file(&objs, "", false, &[])
+}
+
+/// An image stream of `w` by `h` samples with these dictionary entries (`/ColorSpace ...`).
+fn image(w: u32, h: u32, entries: &str, data: &[u8]) -> O {
+    s(
+        &format!("/Type /XObject /Subtype /Image /Width {w} /Height {h} {entries}"),
+        data,
+    )
+}
+
+/// RGB samples where each sample tells its place: red its column, green its row, blue 77.
+fn placed_rgb(w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    for y in 0..h {
+        for x in 0..w {
+            out.extend_from_slice(&[(x * 7 % 251) as u8, (y * 11 % 251) as u8, 77]);
+        }
+    }
+    out
+}
+
+fn partial(rect: [f32; 4]) -> Mark {
+    Mark {
+        page: 0,
+        rect,
+        kind: MarkKind::Partial,
+        drawn: false,
+    }
+}
+
+fn objects(rect: [f32; 4]) -> Mark {
+    Mark {
+        page: 0,
+        rect,
+        kind: MarkKind::Objects,
+        drawn: false,
+    }
+}
+
+/// The plan of `marks` on `bytes` as a save writes them.
+fn plan(bytes: &[u8], marks: Vec<Mark>) -> Outcome {
+    plan_filled(bytes, marks, [0, 0, 0])
+}
+
+fn plan_filled(bytes: &[u8], marks: Vec<Mark>, fill: [u8; 3]) -> Outcome {
+    let p = pdfium();
+    let d = p
+        .load_pdf_from_byte_slice(bytes, None)
+        .expect("the input loads");
+    let written = partridge_engine::save::serialise_clean_in_engine(p, &d, None, &mut |_| {})
+        .expect("the input is written");
+    drop(d);
+    let spec = PlanSpec {
+        marks,
+        fill,
+        flatten_refused: false,
+        clear_shared_fields: false,
+        foreign: ForeignRedacts::Keep,
+    };
+    dry_run(p, &written, &spec, ScrubSet::NONE, &mut |_| {}).expect("a plan")
+}
+
+/// One image of a page as PDFium reads it.
+#[derive(Debug, Clone)]
+struct Img {
+    /// `[a, b, c, d, e, f]`.
+    m: [f64; 6],
+    w: u32,
+    h: u32,
+    rgb: Vec<u8>,
+    /// The SHA-256 of its stored data.
+    data: [u8; 32],
+    filters: Vec<String>,
+}
+
+/// The images on page `page` (of the page itself, not inside forms).
+fn images(bytes: &[u8], page: u16) -> Vec<Img> {
+    let p = pdfium();
+    let b = p.bindings();
+    let d = p.load_pdf_from_byte_slice(bytes, None).expect("loads");
+    let h = partridge_engine::annots::raw_document(&d).expect("handle");
+    let mut out = Vec::new();
+    // SAFETY (the calls below): the document is alive; the page is closed at the end; every
+    // bitmap is destroyed.
+    unsafe {
+        let pg = b.FPDF_LoadPage(h, c_int::from(page));
+        assert!(!pg.is_null());
+        for i in 0..b.FPDFPage_CountObjects(pg) {
+            let o = b.FPDFPage_GetObject(pg, i);
+            if b.FPDFPageObj_GetType(o) != 3 {
+                continue;
+            }
+            let mut m = FS_MATRIX {
+                a: 0.0,
+                b: 0.0,
+                c: 0.0,
+                d: 0.0,
+                e: 0.0,
+                f: 0.0,
+            };
+            b.FPDFPageObj_GetMatrix(o, &mut m);
+            let bm = b.FPDFImageObj_GetBitmap(o);
+            assert!(!bm.is_null());
+            let (w, hh, stride, format) = (
+                b.FPDFBitmap_GetWidth(bm) as usize,
+                b.FPDFBitmap_GetHeight(bm) as usize,
+                b.FPDFBitmap_GetStride(bm) as usize,
+                b.FPDFBitmap_GetFormat(bm),
+            );
+            let bpp = match format {
+                1 => 1,
+                2 => 3,
+                _ => 4,
+            };
+            let buf =
+                std::slice::from_raw_parts(b.FPDFBitmap_GetBuffer(bm).cast::<u8>(), stride * hh);
+            let mut rgb = Vec::new();
+            for y in 0..hh {
+                for x in 0..w {
+                    let px = &buf[y * stride + x * bpp..];
+                    if bpp == 1 {
+                        rgb.extend_from_slice(&[px[0]; 3]);
+                    } else {
+                        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                    }
+                }
+            }
+            b.FPDFBitmap_Destroy(bm);
+            let len = b.FPDFImageObj_GetImageDataRaw(o, ptr::null_mut(), 0) as usize;
+            let mut raw = vec![0u8; len];
+            b.FPDFImageObj_GetImageDataRaw(o, raw.as_mut_ptr().cast(), len as _);
+            let mut data = [0u8; 32];
+            data.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &raw).as_ref());
+            let mut filters = Vec::new();
+            for k in 0..b.FPDFImageObj_GetImageFilterCount(o) {
+                let mut name = vec![0u8; 64];
+                let got =
+                    b.FPDFImageObj_GetImageFilter(o, k, name.as_mut_ptr().cast(), 64) as usize;
+                name.truncate(got.saturating_sub(1));
+                filters.push(String::from_utf8_lossy(&name).into_owned());
+            }
+            let (mut pw, mut ph) = (0 as c_uint, 0 as c_uint);
+            b.FPDFImageObj_GetImagePixelSize(o, &mut pw, &mut ph);
+            assert_eq!((pw as usize, ph as usize), (w, hh));
+            out.push(Img {
+                m: [m.a, m.b, m.c, m.d, m.e, m.f].map(f64::from),
+                w: w as u32,
+                h: hh as u32,
+                rgb,
+                data,
+                filters,
+            });
+        }
+        b.FPDF_ClosePage(pg);
+    }
+    out
+}
+
+fn apply(m: &[f64; 6], x: f64, y: f64) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+/// The bounds on the page of sample `(x, y)` (row 0 the top) of an image drawn with `m`.
+fn square(m: &[f64; 6], w: u32, h: u32, x: u32, y: u32) -> [f64; 4] {
+    let (wf, hf) = (f64::from(w), f64::from(h));
+    let (u0, u1) = (f64::from(x) / wf, f64::from(x + 1) / wf);
+    let (v0, v1) = (1.0 - f64::from(y + 1) / hf, 1.0 - f64::from(y) / hf);
+    let p = [
+        apply(m, u0, v0),
+        apply(m, u1, v0),
+        apply(m, u0, v1),
+        apply(m, u1, v1),
+    ];
+    [
+        p.iter().map(|q| q.0).fold(f64::INFINITY, f64::min),
+        p.iter().map(|q| q.1).fold(f64::INFINITY, f64::min),
+        p.iter().map(|q| q.0).fold(f64::NEG_INFINITY, f64::max),
+        p.iter().map(|q| q.1).fold(f64::NEG_INFINITY, f64::max),
+    ]
+}
+
+fn meets(a: [f64; 4], r: [f32; 4], grow: f64) -> bool {
+    let r = [
+        f64::from(r[0]) - grow,
+        f64::from(r[1]) - grow,
+        f64::from(r[2]) + grow,
+        f64::from(r[3]) + grow,
+    ];
+    a[0] <= r[2] && r[0] <= a[2] && a[1] <= r[3] && r[1] <= a[3]
+}
+
+/// The blanked image `after` is `before` with every sample whose square meets a region grown by a
+/// point in the fill colour, and every other sample as it was; at least one sample went.
+fn assert_blanked(before: &Img, after: &Img, regions: &[[f32; 4]], fill: [u8; 3]) {
+    assert_eq!((before.w, before.h), (after.w, after.h));
+    for k in 0..6 {
+        assert!((before.m[k] - after.m[k]).abs() < 0.01, "same matrix");
+    }
+    let mut went = 0;
+    for y in 0..before.h {
+        for x in 0..before.w {
+            let i = ((y * before.w + x) * 3) as usize;
+            let sq = square(&before.m, before.w, before.h, x, y);
+            let got = &after.rgb[i..i + 3];
+            if regions.iter().any(|r| meets(sq, *r, 1.0)) {
+                assert_eq!(got, fill.as_slice(), "sample {x},{y} under the mark");
+                went += 1;
+            } else {
+                assert_eq!(
+                    got,
+                    &before.rgb[i..i + 3],
+                    "sample {x},{y} outside the mark"
+                );
+            }
+        }
+    }
+    assert!(went > 0, "some samples went");
+}
+
+fn verdict(o: &Outcome) -> &Verdict {
+    &o.plan.verdict
+}
+
+fn result(o: &Outcome) -> &[u8] {
+    o.result.as_deref().unwrap_or_else(|| {
+        panic!(
+            "the plan applies: {:?} {:?}",
+            o.plan.refusals, o.plan.verdict
+        )
+    })
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// An upright RGB picture of 40 x 20 samples on 200 x 100 points at (100, 500).
+fn upright() -> Vec<u8> {
+    doc(
+        "q 200 0 0 100 100 500 cm /Im1 Do Q",
+        "/XObject << /Im1 10 0 R >>",
+        vec![(
+            10,
+            image(
+                40,
+                20,
+                "/ColorSpace /DeviceRGB /BitsPerComponent 8",
+                &placed_rgb(40, 20),
+            ),
+        )],
+    )
+}
+
+#[test]
+fn a_partial_mark_blanks_only_the_samples_under_it_and_the_rest_of_the_picture_stays() {
+    let _l = lock();
+    let input = upright();
+    let before = images(&input, 0);
+    let region = [140.0, 530.0, 180.0, 560.0];
+    let o = plan(&input, vec![partial(region)]);
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    let out = result(&o);
+    let after = images(out, 0);
+    assert_eq!(after.len(), 1, "one picture still");
+    assert_blanked(&before[0], &after[0], &[region], [0, 0, 0]);
+    // The plan names one picture, and the part of it that goes (not the whole picture).
+    assert_eq!(o.plan.items.len(), 1);
+    assert_eq!(o.plan.items[0].kind, ItemKind::Image);
+    let r = o.plan.items[0].rect;
+    assert!(r[2] - r[0] < 60.0 && r[3] - r[1] < 50.0, "{r:?}");
+    // The needles: the stored data and the decoded samples of the old picture; neither is in the
+    // result, and the self-check of the result says clean with them.
+    let hashes: Vec<&[u8]> = o
+        .plan
+        .spec
+        .needles
+        .iter()
+        .filter(|n| n.kind == NeedleKind::ImageSha256)
+        .map(|n| n.bytes.as_slice())
+        .collect();
+    let samples = ring::digest::digest(&ring::digest::SHA256, &placed_rgb(40, 20));
+    assert!(
+        hashes.contains(&samples.as_ref()),
+        "the samples are a needle"
+    );
+    assert!(hashes.contains(&before[0].data.as_slice()));
+    assert!(!contains(out, &placed_rgb(40, 20)[..120]));
+    assert_eq!(scan(out, &o.plan.spec), Verdict::Clean);
+}
+
+/// A picture of samples that tell their place, drawn with `m` (a, b, c, d, e, f).
+fn drawn_with(m: [f32; 6]) -> Vec<u8> {
+    doc(
+        &format!(
+            "q {} {} {} {} {} {} cm /Im1 Do Q",
+            m[0], m[1], m[2], m[3], m[4], m[5]
+        ),
+        "/XObject << /Im1 10 0 R >>",
+        vec![(
+            10,
+            image(
+                30,
+                24,
+                "/ColorSpace /DeviceRGB /BitsPerComponent 8",
+                &placed_rgb(30, 24),
+            ),
+        )],
+    )
+}
+
+#[test]
+fn mirrored_and_turned_pictures_lose_exactly_the_samples_the_mark_covers() {
+    let _l = lock();
+    // Upright, mirrored left to right, upside down, both, a quarter turn each way, and 30 degrees.
+    let (c, s30) = (0.866_025_4_f32 * 150.0, 0.5_f32 * 150.0);
+    let cases: [([f32; 6], [f32; 4]); 7] = [
+        (
+            [150.0, 0.0, 0.0, 120.0, 100.0, 400.0],
+            [110.0, 490.0, 150.0, 510.0],
+        ),
+        (
+            [-150.0, 0.0, 0.0, 120.0, 250.0, 400.0],
+            [110.0, 490.0, 150.0, 510.0],
+        ),
+        (
+            [150.0, 0.0, 0.0, -120.0, 100.0, 520.0],
+            [110.0, 490.0, 150.0, 510.0],
+        ),
+        (
+            [-150.0, 0.0, 0.0, -120.0, 250.0, 520.0],
+            [110.0, 490.0, 150.0, 510.0],
+        ),
+        (
+            [0.0, 150.0, -120.0, 0.0, 220.0, 400.0],
+            [110.0, 520.0, 140.0, 540.0],
+        ),
+        (
+            [0.0, -150.0, 120.0, 0.0, 100.0, 550.0],
+            [110.0, 520.0, 140.0, 540.0],
+        ),
+        (
+            [c, s30, -s30 * 0.8, c * 0.8, 200.0, 300.0],
+            [230.0, 360.0, 260.0, 380.0],
+        ),
+    ];
+    for (m, region) in cases {
+        let input = drawn_with(m);
+        let before = images(&input, 0);
+        let o = plan(&input, vec![partial(region)]);
+        assert!(verdict(&o).is_clean(), "{m:?}: {:?}", o.plan.verdict);
+        let out = result(&o);
+        let after = images(out, 0);
+        assert_eq!(after.len(), 1, "{m:?}: blanked, not cut");
+        assert_blanked(&before[0], &after[0], &[region], [0, 0, 0]);
+        assert_eq!(scan(out, &o.plan.spec), Verdict::Clean, "{m:?}");
+    }
+}
+
+#[test]
+fn a_picture_the_mark_runs_off_is_cut_so_that_no_picture_lies_under_it() {
+    let _l = lock();
+    let input = upright();
+    let before = images(&input, 0);
+    // Over the right edge of the picture (100..300), and over its middle across its height.
+    for region in [[260.0, 530.0, 340.0, 560.0], [180.0, 480.0, 220.0, 620.0]] {
+        let o = plan(&input, vec![partial(region)]);
+        assert!(
+            verdict(&o).is_clean(),
+            "{region:?}: {:?} {:?}",
+            o.plan.verdict,
+            o.plan.refusals
+        );
+        let out = result(&o);
+        let after = images(out, 0);
+        assert!(!after.is_empty() && after.len() <= 4, "{}", after.len());
+        // No piece meets the region (grown by a point); every sample of every piece is the sample
+        // of the old picture drawn at the same place.
+        let inv = invert(&before[0].m);
+        for piece in &after {
+            for y in 0..piece.h {
+                for x in 0..piece.w {
+                    let sq = square(&piece.m, piece.w, piece.h, x, y);
+                    assert!(
+                        !meets(sq, region, 1.0),
+                        "{region:?}: a piece under the mark"
+                    );
+                    let (cx, cy) = ((sq[0] + sq[2]) / 2.0, (sq[1] + sq[3]) / 2.0);
+                    let (u, v) = apply(&inv, cx, cy);
+                    let ox = (u * f64::from(before[0].w)).floor() as u32;
+                    let oy = ((1.0 - v) * f64::from(before[0].h)).floor() as u32;
+                    let i = ((y * piece.w + x) * 3) as usize;
+                    let j = ((oy * before[0].w + ox) * 3) as usize;
+                    assert_eq!(&piece.rgb[i..i + 3], &before[0].rgb[j..j + 3]);
+                }
+            }
+        }
+        assert_eq!(scan(out, &o.plan.spec), Verdict::Clean);
+    }
+}
+
+fn invert(m: &[f64; 6]) -> [f64; 6] {
+    let [a, b, c, d, e, f] = *m;
+    let det = a * d - b * c;
+    [
+        d / det,
+        -b / det,
+        -c / det,
+        a / det,
+        (c * f - d * e) / det,
+        (b * e - a * f) / det,
+    ]
+}
+
+/// The corpus case `name` (the plain variant) and its regions in user space.
+fn case(name: &str) -> (Vec<u8>, Vec<[f32; 4]>) {
+    let c = kit::redact::corpus_cases()
+        .into_iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("{name}"));
+    let regions = c
+        .marks
+        .regions
+        .iter()
+        .map(|r| r.rect.map(|v| v as f32))
+        .collect();
+    (c.pdf, regions)
+}
+
+#[test]
+fn a_secret_in_a_soft_mask_goes_with_the_samples_it_shapes() {
+    let _l = lock();
+    // A flat image whose soft mask draws a cross: the mark covers the middle of it.
+    let (input, regions) = case("image-soft-mask.plain");
+    let mask = kit::redact::corpus_cases()
+        .into_iter()
+        .find(|c| c.name == "image-soft-mask.plain")
+        .unwrap()
+        .marks
+        .image_sha256;
+    let o = plan(&input, regions.iter().map(|r| partial(*r)).collect());
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    let out = result(&o);
+    // Cut: no picture under the region, and the pieces keep their own alpha (a soft mask each,
+    // or none where they are opaque).
+    for piece in images(out, 0) {
+        for y in 0..piece.h {
+            for x in 0..piece.w {
+                for r in &regions {
+                    assert!(!meets(square(&piece.m, piece.w, piece.h, x, y), *r, 1.0));
+                }
+            }
+        }
+    }
+    // The old soft mask (its samples) is nowhere in the file, as the corpus needle says.
+    let spec = CheckSpec {
+        needles: mask
+            .iter()
+            .map(|h| partridge_protocol::Needle {
+                kind: NeedleKind::ImageSha256,
+                bytes: (0..32)
+                    .map(|i| u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap())
+                    .collect(),
+            })
+            .collect(),
+        ..o.plan.spec.clone()
+    };
+    assert_eq!(scan(out, &spec), Verdict::Clean);
+}
+
+#[test]
+fn pictures_of_every_kind_are_blanked_and_stored_without_loss_as_flate() {
+    let _l = lock();
+    // JPEG (gray), JPEG 2000, JBIG2, CCITT: the corpus; 16-bit RGB, indexed and CMYK: made here.
+    let mut inputs: Vec<(String, Vec<u8>, Vec<[f32; 4]>)> = Vec::new();
+    for name in [
+        "image-jpeg.plain",
+        "image-jpx.plain",
+        "image-jbig2.plain",
+        "image-ccitt.plain",
+        "image-two-colours.plain",
+    ] {
+        let (pdf, regions) = case(name);
+        inputs.push((name.to_string(), pdf, regions));
+    }
+    let wide: Vec<u8> = placed_rgb(20, 20)
+        .iter()
+        .flat_map(|v| [*v, v.wrapping_mul(3)])
+        .collect();
+    let cmyk: Vec<u8> = (0..20 * 20)
+        .flat_map(|i: u32| [(i % 200) as u8, (i * 3 % 256) as u8, 30, (i / 3 % 60) as u8])
+        .collect();
+    let indexed: Vec<u8> = (0..20 * 20).map(|i: u32| (i % 4) as u8).collect();
+    for (name, entries, data) in [
+        (
+            "rgb16",
+            "/ColorSpace /DeviceRGB /BitsPerComponent 16".to_string(),
+            wide,
+        ),
+        (
+            "cmyk",
+            "/ColorSpace /DeviceCMYK /BitsPerComponent 8".to_string(),
+            cmyk,
+        ),
+        (
+            "indexed",
+            "/ColorSpace [/Indexed /DeviceRGB 3 <FF000000FF000000FFFFFF00>] /BitsPerComponent 8"
+                .to_string(),
+            indexed,
+        ),
+    ] {
+        let pdf = doc(
+            "q 100 0 0 100 100 500 cm /Im1 Do Q",
+            "/XObject << /Im1 10 0 R >>",
+            vec![(10, image(20, 20, &entries, &data))],
+        );
+        inputs.push((name.to_string(), pdf, vec![[130.0, 530.0, 160.0, 560.0]]));
+    }
+    for (name, input, regions) in inputs {
+        let before = images(&input, 0);
+        assert_eq!(before.len(), 1, "{name}");
+        let o = plan(&input, regions.iter().map(|r| partial(*r)).collect());
+        assert!(verdict(&o).is_clean(), "{name}: {:?}", o.plan.verdict);
+        let out = result(&o);
+        let after = images(out, 0);
+        assert_eq!(after.len(), 1, "{name}: blanked");
+        assert_eq!(after[0].filters, ["FlateDecode"], "{name}");
+        assert_blanked(&before[0], &after[0], &regions, [0, 0, 0]);
+        assert!(
+            !contains(out, b"DCTDecode")
+                && !contains(out, b"JPXDecode")
+                && !contains(out, b"JBIG2"),
+            "{name}: the old picture is gone"
+        );
+        assert_ne!(before[0].data, after[0].data);
+        assert_eq!(scan(out, &o.plan.spec), Verdict::Clean, "{name}");
+    }
+}
+
+#[test]
+fn a_fill_that_is_not_gray_turns_a_gray_picture_into_colour() {
+    let _l = lock();
+    let (input, regions) = case("image-jpeg.plain");
+    let before = images(&input, 0);
+    let o = plan_filled(
+        &input,
+        regions.iter().map(|r| partial(*r)).collect(),
+        [200, 30, 40],
+    );
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    let after = images(result(&o), 0);
+    assert_blanked(&before[0], &after[0], &regions, [200, 30, 40]);
+}
+
+#[test]
+fn what_cannot_be_changed_in_part_goes_whole() {
+    let _l = lock();
+    let rgb = placed_rgb(40, 20);
+    let region = [140.0, 530.0, 180.0, 560.0];
+    let picture = |entries: &str| {
+        image(
+            40,
+            20,
+            &format!("/ColorSpace /DeviceRGB /BitsPerComponent 8{entries}"),
+            &rgb,
+        )
+    };
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        // In a layer (optional content on the image), and with a /Decode array.
+        (
+            "optional content",
+            doc(
+                "q 200 0 0 100 100 500 cm /Im1 Do Q",
+                "/XObject << /Im1 10 0 R >>",
+                vec![
+                    (10, picture(" /OC 11 0 R")),
+                    (11, v("<< /Type /OCG /Name (Layer) >>")),
+                ],
+            ),
+        ),
+        (
+            "decode",
+            doc(
+                "q 200 0 0 100 100 500 cm /Im1 Do Q",
+                "/XObject << /Im1 10 0 R >>",
+                vec![(10, picture(" /Decode [1 0 1 0 1 0]"))],
+            ),
+        ),
+        // Drawn half transparent: a new picture would be drawn opaque.
+        (
+            "transparency",
+            doc(
+                "q /G1 gs 200 0 0 100 100 500 cm /Im1 Do Q",
+                "/XObject << /Im1 10 0 R >> /ExtGState << /G1 << /ca 0.5 /CA 0.5 >> >>",
+                vec![(10, picture(""))],
+            ),
+        ),
+        // Clipped by a circle-ish shape: a new picture has no clip.
+        (
+            "clip",
+            doc(
+                "q 120 520 m 280 520 l 200 590 l h W n 200 0 0 100 100 500 cm /Im1 Do Q",
+                "/XObject << /Im1 10 0 R >>",
+                vec![(10, picture(""))],
+            ),
+        ),
+        // An inline image, a stencil mask, an image in a form.
+        ("inline", case("image-inline.plain").0),
+        ("stencil", case("image-stencil.plain").0),
+        ("in a form", case("image-in-form.plain").0),
+    ];
+    for (name, input) in cases {
+        let regions = if ["inline", "stencil", "in a form"].contains(&name) {
+            case(&format!(
+                "image-{}.plain",
+                if name == "in a form" { "in-form" } else { name }
+            ))
+            .1
+        } else {
+            vec![region]
+        };
+        let o = plan(&input, regions.iter().map(|r| partial(*r)).collect());
+        assert!(verdict(&o).is_clean(), "{name}: {:?}", o.plan.verdict);
+        let out = result(&o);
+        // Nothing of a picture is left on the page (the one inside a form went with the form).
+        assert!(images(out, 0).is_empty(), "{name}: the picture went whole");
+    }
+}
+
+#[test]
+fn a_whole_object_mark_over_a_picture_takes_it_whole_even_beside_a_partial_one() {
+    let _l = lock();
+    let input = upright();
+    let o = plan(
+        &input,
+        vec![
+            partial([140.0, 530.0, 160.0, 550.0]),
+            objects([250.0, 530.0, 270.0, 550.0]),
+        ],
+    );
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    assert!(images(result(&o), 0).is_empty());
+    // Two marks that overlap, one of each kind, are one region of whole objects.
+    let o = plan(
+        &input,
+        vec![
+            partial([140.0, 530.0, 160.0, 550.0]),
+            objects([150.0, 540.0, 170.0, 560.0]),
+        ],
+    );
+    assert!(images(result(&o), 0).is_empty());
+}
+
+#[test]
+fn a_picture_drawn_twice_keeps_its_other_placement_and_the_plan_names_it() {
+    let _l = lock();
+    let (input, regions) = case("image-reused.plain");
+    let before = images(&input, 0);
+    let o = plan(&input, regions.iter().map(|r| partial(*r)).collect());
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    let out = result(&o);
+    let after = images(out, 0);
+    // The marked placement is blanked, the other one on the page is the old picture.
+    assert_eq!(after.len(), 2);
+    assert!(after
+        .iter()
+        .any(|a| a.rgb == before[1].rgb && (a.m[4] - before[1].m[4]).abs() < 0.01));
+    assert_blanked(&before[0], &after[0], &regions, [0, 0, 0]);
+    // The pages that still show it are named, and its samples are no needle of the result (the
+    // hash of the data the copy stored may stay: the rewrite stores it again with Flate alone, so
+    // nothing has it).
+    assert_eq!(o.plan.also_on, vec![0, 1]);
+    let samples = ring::digest::digest(&ring::digest::SHA256, &before[1].rgb);
+    let gray: Vec<u8> = before[1].rgb.chunks(3).map(|p| p[0]).collect();
+    let gray = ring::digest::digest(&ring::digest::SHA256, &gray);
+    assert!(o
+        .plan
+        .spec
+        .needles
+        .iter()
+        .all(|n| n.bytes != samples.as_ref() && n.bytes != gray.as_ref()));
+    assert_eq!(scan(out, &o.plan.spec), Verdict::Clean);
+}
+
+#[test]
+fn text_over_a_scanned_page_goes_and_the_scan_keeps_all_but_the_mark() {
+    let _l = lock();
+    let (input, regions) = case("text-ocr-invisible.plain");
+    let before = images(&input, 0);
+    let o = plan(&input, regions.iter().map(|r| partial(*r)).collect());
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    let after = images(result(&o), 0);
+    assert_eq!(after.len(), 1, "the scan stays, blanked");
+    assert_blanked(&before[0], &after[0], &regions, [0, 0, 0]);
+    assert!(o.plan.items.iter().any(|i| i.kind == ItemKind::Text));
+}
+
+#[test]
+fn a_picture_that_does_not_read_back_as_it_was_written_goes_whole() {
+    let _l = lock();
+    let input = upright();
+    partridge_engine::redact::pixels::spoil_next_read_back_for_tests();
+    let o = plan(&input, vec![partial([140.0, 530.0, 180.0, 560.0])]);
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    assert!(images(result(&o), 0).is_empty(), "the picture went whole");
+    // The plan names the whole picture.
+    let r = o.plan.items[0].rect;
+    assert!((r[2] - r[0] - 200.0).abs() < 0.5, "{r:?}");
+}
+
+/// The check of the result of a plan, against regions of the test's own.
+fn check_regions(out: &[u8], regions: &[[f32; 4]]) -> Verdict {
+    let spec = CheckSpec {
+        scrub: ScrubSet::NONE,
+        needles: Vec::new(),
+        regions: regions
+            .iter()
+            .map(|r| partridge_protocol::CheckRegion {
+                page: 0,
+                rect: *r,
+                fill: [0, 0, 0],
+            })
+            .collect(),
+    };
+    partridge_engine::selfcheck::check(pdfium(), out, &spec, &mut |_| {})
+}
+
+fn found_image(v: &Verdict) -> bool {
+    matches!(v, Verdict::Found(f) if f.iter().any(|f| f.place == partridge_protocol::Place::RegionImage))
+}
+
+#[test]
+fn the_check_finds_samples_blanked_in_the_wrong_rows_or_columns() {
+    let _l = lock();
+    // A mirrored, upside-down picture blanked under one region: held to that region it is clean;
+    // held to the same region one row of samples off (as blanking the rows of an upright picture
+    // would leave it), or to its mirror image, it is not.
+    let input = drawn_with([-150.0, 0.0, 0.0, -120.0, 250.0, 520.0]);
+    let region = [110.0, 450.0, 150.0, 470.0];
+    let o = plan(&input, vec![partial(region)]);
+    let out = result(&o).to_vec();
+    assert_eq!(check_regions(&out, &[region]), Verdict::Clean);
+    for wrong in [
+        [110.0, 440.0, 150.0, 460.0],
+        [110.0, 460.0, 150.0, 480.0],
+        [200.0, 450.0, 240.0, 470.0],
+        [110.0, 450.0, 150.0, 470.0].map(|v: f32| v + 6.0),
+    ] {
+        assert!(found_image(&check_regions(&out, &[wrong])), "{wrong:?}");
+    }
+}
+
+#[test]
+fn the_check_holds_a_picture_under_a_region_to_hold_all_of_it_with_no_clip() {
+    let _l = lock();
+    // Pictures all of the fill colour, so that only where they lie can be wrong. Each document is
+    // first written by a plan of a mark far from them, so that it is in the shape the check reads.
+    let black = vec![0u8; 10 * 10 * 3];
+    let make = |content: &str| {
+        let input = doc(
+            content,
+            "/XObject << /Im1 10 0 R >>",
+            vec![(
+                10,
+                image(10, 10, "/ColorSpace /DeviceRGB /BitsPerComponent 8", &black),
+            )],
+        );
+        let o = plan(&input, vec![objects([500.0, 20.0, 520.0, 40.0])]);
+        result(&o).to_vec()
+    };
+    let whole = make("q 100 0 0 100 100 500 cm /Im1 Do Q");
+    // Inside the picture: like a page background.
+    assert_eq!(
+        check_regions(&whole, &[[120.0, 520.0, 180.0, 580.0]]),
+        Verdict::Clean
+    );
+    // Over its edge (the edge is a shape in the region), and over a corner.
+    assert!(found_image(&check_regions(
+        &whole,
+        &[[150.0, 520.0, 250.0, 580.0]]
+    )));
+    assert!(found_image(&check_regions(
+        &whole,
+        &[[150.0, 550.0, 250.0, 650.0]]
+    )));
+    // Clipped into the region: the clip is a shape there.
+    let clipped = make("q 100 500 70 100 re W n 100 0 0 100 100 500 cm /Im1 Do Q");
+    assert!(found_image(&check_regions(
+        &clipped,
+        &[[120.0, 520.0, 180.0, 580.0]]
+    )));
+    // Clipped by a box that holds the region: no shape in it.
+    let wide = make("q 90 490 120 120 re W n 100 0 0 100 100 500 cm /Im1 Do Q");
+    assert_eq!(
+        check_regions(&wide, &[[120.0, 520.0, 180.0, 580.0]]),
+        Verdict::Clean
+    );
+}
