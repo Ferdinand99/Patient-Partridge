@@ -1555,3 +1555,64 @@ fn a_page_whose_split_text_fails_takes_its_runs_whole_and_leaves_the_other_pages
     kinds.sort_by_key(|k| k.0);
     assert_eq!(kinds, vec![(0, ItemKind::Text), (1, ItemKind::Pixels)]);
 }
+
+#[test]
+fn only_the_picture_whose_rest_looks_different_goes_whole() {
+    let _l = lock();
+    // Two pictures on one page, each with a mark inside: the first drawn through a transfer
+    // function that inverts it (its rest would look different), the second plain. The look check
+    // finds the difference in the first one's bounds only: that one goes whole, the second keeps its
+    // rest.
+    let input = doc(
+        "q /GS1 gs 200 0 0 100 100 500 cm /A Do Q q 200 0 0 100 100 200 cm /B Do Q",
+        "/XObject << /A 10 0 R /B 11 0 R >> /ExtGState << /GS1 << /TR 21 0 R >> >>",
+        vec![
+            (
+                10,
+                image(
+                    40,
+                    20,
+                    "/ColorSpace /DeviceRGB /BitsPerComponent 8",
+                    &placed_rgb(40, 20),
+                ),
+            ),
+            (
+                11,
+                image(
+                    40,
+                    20,
+                    "/ColorSpace /DeviceRGB /BitsPerComponent 8",
+                    &placed_rgb(40, 20),
+                ),
+            ),
+            (
+                21,
+                v("<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>"),
+            ),
+        ],
+    );
+    let o = plan(
+        &input,
+        vec![partial(INSIDE), partial([200.0, 230.0, 240.0, 270.0])],
+    );
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    let mut kinds: Vec<(i32, ItemKind)> = o
+        .plan
+        .items
+        .iter()
+        .map(|i| (i.rect[1].round() as i32, i.kind))
+        .collect();
+    kinds.sort_by_key(|k| k.0);
+    // Drawn space: the first picture (y 500..600) is at the top.
+    assert_eq!(
+        kinds.iter().map(|k| k.1).collect::<Vec<_>>(),
+        vec![ItemKind::Image, ItemKind::Pixels],
+        "{:?}",
+        o.plan.items
+    );
+}
