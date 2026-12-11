@@ -256,15 +256,26 @@ The engine reads the codes of a run from the content PDFium writes for it, and p
 glyphs of the page by what PDFium reads for each code. After the change it reads every new object
 back (the same letters, each glyph within 0.02 point of where it was) and draws the page: nothing may
 look different outside the regions and the glyphs that go. A run that fails is split again by words,
-then glyph by glyph; if that fails too, the run goes whole, as without the choice.
+then glyph by glyph; if that fails too, the run goes whole, as without the choice. Any other check of
+the page that fails once runs of it are split (the page drawn inside the regions after the change
+shows ink of a kept glyph, say a thick outline) takes the split runs of the page whole too, and a
+plan with such marks that still does not apply is worked out again with whole objects: a page is
+refused, or made flat, only when whole objects fail as well.
+
+The kept part after a cut starts exactly where it was, so the width of the letters that went, with
+any kerning inside them, stays in the file, and a short or known name may be guessed from it (see
+the known limits). Letter-spaced text reads letter by letter in other readers after a split.
 
 Only runs drawn horizontally on the page itself, not used as a clip, in a simple font that is not
 Type 3 or a composite font with `Identity-H`, and in no script whose letters a reader shapes or puts in
 order (Arabic, Hebrew and the other right-to-left scripts, Thai, Lao, the Indic scripts and others)
-are split. Turned, skewed, mirrored or vertical text, Type 3 fonts, text inside a group of content
-(a form object), clipping text, those scripts and fonts whose codes cannot be read go whole. A
-region of whole objects that overlaps one of only the marked letters makes the joined region one of
-whole objects.
+are split, with their fill and stroke colours in DeviceGray or DeviceRGB (the new objects are written
+in RGB, so text in a spot colour, DeviceN, CMYK, an ICC-based or indexed colour space or a pattern
+goes whole). Turned, skewed, mirrored or vertical text, Type 3 fonts, text inside a group of content
+(a form object), clipping text, those scripts and fonts whose codes cannot be read go whole, and so
+do two runs drawn over each other (fake bold, a shadow) when one of them goes whole. A region of
+whole objects that overlaps one of only the marked letters makes the joined region one of whole
+objects.
 
 **Preview** shows, before anything changes, what goes beyond the marks (outlined on the pages), and
 what cannot be done:
