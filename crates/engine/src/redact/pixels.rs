@@ -548,6 +548,14 @@ pub fn spoil_next_read_back_for_tests() {
     SPOIL.with(|c| c.set(true));
 }
 
+/// Test builds only: on this thread, the next new image reads back as it was written again (see
+/// [`spoil_next_read_back_for_tests`]).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn unspoil_read_back_for_tests() {
+    SPOIL.with(|c| c.set(false));
+}
+
 /// Test builds only: whether the samples of the image object at `index` of page `page` can be read
 /// as those of a masked image (`samples_of` with a mask): `None` when the colours PDFium draws are
 /// not the decoded ones wherever the image is not fully transparent (a soft mask with `/Matte`,
