@@ -317,9 +317,10 @@ fn plan_marks(
                     return Err(refused("a refused page was worked on again"));
                 }
             }
-            // Each round splits a run more finely (or takes it whole), so these rounds come to an
-            // end too; past a number of them a page that asks for more has no run split any more.
-            Err(Retry::Split(runs)) => split.again(&runs)?,
+            // Each round splits a run more finely (or takes it whole), or takes a picture whole, so
+            // these rounds come to an end too; past a number of them a page that asks for more has
+            // nothing split any more.
+            Err(Retry::Split(finer)) => split.again(&finer)?,
         }
     };
     let mut needles: Vec<Needle> = Vec::new();
@@ -658,39 +659,61 @@ fn gone_met(a: &facts::AnnotFacts, zones: &[[f32; 4]]) -> bool {
 enum Retry {
     /// The page is refused, for this reason.
     Refuse(u32, Refusal),
-    /// These runs of text (page, place among the objects of the page) did not pass the damage check
-    /// of the partial redaction: they are split more finely the next time.
-    Split(Vec<(u32, u32)>),
+    /// These runs of text and pictures did not pass a check of the partial redaction: the runs are
+    /// split more finely the next time, the pictures go whole.
+    Split(Finer),
+}
+
+/// What the next round of the work on the copy takes more of (see [`Retry::Split`]): runs of text
+/// and pictures, each by its page and its place among the objects of the page.
+#[derive(Debug, Default)]
+struct Finer {
+    runs: Vec<(u32, u32)>,
+    pictures: Vec<(u32, u32)>,
+}
+
+impl Finer {
+    fn runs(runs: Vec<(u32, u32)>) -> Finer {
+        Finer {
+            runs,
+            pictures: Vec::new(),
+        }
+    }
 }
 
 /// The pages worked on, or why the work starts again (see [`objects_on`]).
 type PageWork = Result<BTreeMap<u32, Worked>, Retry>;
 
 /// After this many rounds of splitting more finely, a page that asks for one more has no run of
-/// text split any more (every run its regions meet goes whole): the rounds come to an end however
-/// many runs a page has.
+/// text split and no picture changed in part any more (everything its regions meet goes whole): the
+/// rounds come to an end however many runs and pictures a page has.
 const MAX_SPLIT_ROUNDS: usize = 6;
 
-/// How finely the runs of text are split, as the rounds of the work on the copy found it.
+/// How finely the runs of text are split, and which pictures go whole, as the rounds of the work
+/// on the copy found it.
 #[derive(Debug, Default)]
 struct Split {
     levels: partial_text::Levels,
-    /// Pages none of whose runs is split any more.
+    /// Pictures (page, place among the objects of the page) that go whole although only partial
+    /// regions meet them: what was left of them did not pass a check.
+    whole_pictures: BTreeSet<(u32, u32)>,
+    /// Pages none of whose runs is split, and none of whose pictures is changed in part, any more.
     whole_pages: BTreeSet<u32>,
     rounds: usize,
 }
 
 impl Split {
-    /// Splits `runs` more finely (see [`Retry::Split`]).
-    fn again(&mut self, runs: &[(u32, u32)]) -> Result<(), Failure> {
-        if runs.is_empty() {
+    /// Splits the runs of `finer` more finely and takes its pictures whole (see [`Retry::Split`]).
+    fn again(&mut self, finer: &Finer) -> Result<(), Failure> {
+        let Finer { runs, pictures } = finer;
+        if runs.is_empty() && pictures.is_empty() {
             return Err(refused(
-                "a run of text failed its check and could not be named",
+                "a run of text or a picture failed its check and could not be named",
             ));
         }
         self.rounds += 1;
         if self.rounds > MAX_SPLIT_ROUNDS {
-            let pages: BTreeSet<u32> = runs.iter().map(|(p, _)| *p).collect();
+            let pages: BTreeSet<u32> = runs.iter().chain(pictures).map(|(p, _)| *p).collect();
             for page in pages {
                 if !self.whole_pages.insert(page) {
                     return Err(refused(
@@ -709,6 +732,11 @@ impl Split {
                 return Err(refused("a run of text taken whole was split again"));
             }
             *level = level.next();
+        }
+        for picture in pictures {
+            if !self.whole_pictures.insert(*picture) {
+                return Err(refused("a picture taken whole was changed in part again"));
+            }
         }
         Ok(())
     }
@@ -799,11 +827,22 @@ fn objects_on(
             levels: &split.levels,
         };
         let mut found = objects::find(&raw, p, &rs, Some(&partial));
-        // The images of the page that only partial regions meet keep what lies outside them.
+        // The images of the page that only partial regions meet keep what lies outside them,
+        // unless what was left of them failed a check before.
         let mut works = if found.unreadable {
             Vec::new()
         } else {
-            partial_images(&raw, copy, &mut found, &kinds, &shown_kinds, fill, images)
+            let whole = |i: u32| split.whole_pictures.contains(&(p, i));
+            partial_images(
+                &raw,
+                copy,
+                &mut found,
+                &kinds,
+                &shown_kinds,
+                fill,
+                images,
+                &whole,
+            )
         };
         drop(raw);
         if found.unreadable {
@@ -819,18 +858,30 @@ fn objects_on(
         }
         // The runs of text split on this page, to split more finely when they fail a check.
         let all_runs = || -> PageWork {
-            Err(Retry::Split(
+            Err(Retry::Split(Finer::runs(
                 found.rebuild.iter().map(|r| (p, r.index)).collect(),
-            ))
+            )))
         };
-        // A check of the page that fails once runs of it are split: those runs are split more
-        // finely, and in the end taken whole, before the page is refused (a page is refused only
-        // when the objects it would lose whole fail too).
+        // The pictures of this page that keep a part.
+        let pictures: Vec<(u32, u32)> = works
+            .iter()
+            .filter_map(|w| match w {
+                pixels::Work::Partial { index, .. } => Some((p, *index)),
+                pixels::Work::Whole => None,
+            })
+            .collect();
+        // A check of the page that fails once runs of it are split or pictures of it keep a part:
+        // those runs are split more finely, and in the end taken whole, and those pictures go
+        // whole, before the page is refused (a page is refused only when the objects it would lose
+        // whole fail too).
         let give_up = |why: Refusal| -> Result<PageWork, Failure> {
-            if found.rebuild.is_empty() {
+            if found.rebuild.is_empty() && pictures.is_empty() {
                 refuse(why)
             } else {
-                Ok(all_runs())
+                Ok(Err(Retry::Split(Finer {
+                    runs: found.rebuild.iter().map(|r| (p, r.index)).collect(),
+                    pictures: pictures.clone(),
+                })))
             }
         };
         let scope = Scope::everything(Pages::These(vec![p]));
@@ -856,9 +907,9 @@ fn objects_on(
                 match partial_text::make(&raw, document, &found.rebuild) {
                     Ok(m) => made = Some(m),
                     Err(runs) => {
-                        return Ok(Err(Retry::Split(
+                        return Ok(Err(Retry::Split(Finer::runs(
                             runs.into_iter().map(|i| (p, i)).collect(),
-                        )))
+                        ))))
                     }
                 }
             }
@@ -978,32 +1029,67 @@ fn objects_on(
             return give_up(Refusal::Collateral);
         }
         // Nothing looks different outside the regions and what went (of a run that is split, only
-        // its glyphs that go): a run whose parts look different is split more finely.
+        // its glyphs that go; of a picture that keeps a part, only its samples that go, and a pixel
+        // and a half along the edges of the pieces of a cut one): a run whose parts look different
+        // is split more finely, a picture whose rest looks different goes whole.
         let frame = RawPage::load(copy, p)?.frame;
         let mut skips: Vec<[f32; 4]> = shown.iter().map(|r| frame.drawn_rect(*r)).collect();
         skips.extend(found.items.iter().map(|i| i.rect));
+        let mut seams: Vec<[f32; 4]> = Vec::new();
+        let mut shifted: Vec<[f32; 4]> = Vec::new();
         for w in &works {
-            if let pixels::Work::Partial { area, .. } = w {
-                skips.push(frame.drawn_rect(*area));
+            if let pixels::Work::Partial {
+                gone,
+                seams: s,
+                bounds,
+                blanked,
+                ..
+            } = w
+            {
+                skips.push(frame.drawn_rect(*gone));
+                if !*blanked {
+                    shifted.push(frame.drawn_rect(*bounds));
+                }
+                for l in s {
+                    let a = frame.drawn(l[0], l[1]);
+                    let b = frame.drawn(l[2], l[3]);
+                    seams.push([a[0] as f32, a[1] as f32, b[0] as f32, b[1] as f32]);
+                }
             }
         }
         let Ok(now) = guard::look_content(copy, p) else {
             return give_up(Refusal::Collateral);
         };
-        let differing = guard::differing_outside(&look, &now, &skips);
+        let differ = |skips: &[[f32; 4]]| {
+            guard::differing_outside_lines(&look, &now, skips, &seams, pixels::SEAM_REACH, &shifted)
+        };
+        let differing = differ(&skips);
         if differing != 0 {
-            let failed: Vec<(u32, u32)> = found
-                .rebuild
-                .iter()
-                .filter(|r| {
-                    let mut more = skips.clone();
-                    more.push(frame.drawn_rect(r.bounds));
-                    guard::differing_outside(&look, &now, &more) < differing
-                })
-                .map(|r| (p, r.index))
-                .collect();
-            if !failed.is_empty() {
-                return Ok(Err(Retry::Split(failed)));
+            // The runs and the pictures whose own bounds hold some of the difference.
+            let explains = |b: [f32; 4]| {
+                let mut more = skips.clone();
+                more.push(frame.drawn_rect(b));
+                differ(&more) < differing
+            };
+            let finer = Finer {
+                runs: found
+                    .rebuild
+                    .iter()
+                    .filter(|r| explains(r.bounds))
+                    .map(|r| (p, r.index))
+                    .collect(),
+                pictures: works
+                    .iter()
+                    .filter_map(|w| match w {
+                        pixels::Work::Partial { index, bounds, .. } if explains(*bounds) => {
+                            Some((p, *index))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            };
+            if !finer.runs.is_empty() || !finer.pictures.is_empty() {
+                return Ok(Err(Retry::Split(finer)));
             }
             return give_up(Refusal::Collateral);
         }
@@ -1013,7 +1099,9 @@ fn objects_on(
             let raw = RawPage::load(copy, p)?;
             let bad = partial_text::read_back(&raw, &found.rebuild, &placed);
             if !bad.is_empty() {
-                return Ok(Err(Retry::Split(bad.into_iter().map(|i| (p, i)).collect())));
+                return Ok(Err(Retry::Split(Finer::runs(
+                    bad.into_iter().map(|i| (p, i)).collect(),
+                ))));
             }
         }
         out.insert(
@@ -1032,7 +1120,8 @@ fn objects_on(
 
 /// Sorts out the images of the page that partial regions meet and whole-object regions do not
 /// (see [`pixels`]): those that keep a part leave `found.remove`, their item gets the box of what
-/// they lose, and their work is given back; the others stay in `found.remove` and go whole. An
+/// they lose, and their work is given back; the others stay in `found.remove` and go whole, and so
+/// do those `taken_whole` names (by their place: what was left of them failed a check before). An
 /// image is one of the page (not of a form), so its place is its own. `kinds` are the regions
 /// whole, `shown` their parts on the page, each with whether it is partial.
 #[allow(clippy::too_many_arguments)]
@@ -1044,6 +1133,7 @@ fn partial_images<'b>(
     shown: &[([f32; 4], bool)],
     fill: [u8; 3],
     images: &HashMap<[u8; 32], facts::ImageFacts>,
+    taken_whole: &dyn Fn(u32) -> bool,
 ) -> Vec<pixels::Work<'b>> {
     let partial: Vec<[f32; 4]> = shown.iter().filter(|(_, k)| *k).map(|(r, _)| *r).collect();
     if partial.is_empty() {
@@ -1063,7 +1153,7 @@ fn partial_images<'b>(
         let Some(o) = raw.object(index) else {
             continue;
         };
-        if objects::kind(raw, o) != objects::OBJ_IMAGE {
+        if objects::kind(raw, o) != objects::OBJ_IMAGE || taken_whole(index) {
             continue;
         }
         let Some(b) = objects::bounds(raw, o) else {

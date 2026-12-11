@@ -94,6 +94,37 @@ fn pixels_of(look: &Look, rect: [f32; 4]) -> [usize; 4] {
 /// How many pixels differ between two drawings outside the given boxes (`[left, top, right,
 /// bottom]` on the drawn page, in points). Drawings of different sizes differ in every pixel.
 pub(crate) fn differing_outside(a: &Look, b: &Look, skips: &[[f32; 4]]) -> usize {
+    differing_outside_lines(a, b, skips, &[], 0.0, &[])
+}
+
+/// The distance of the point `(x, y)` from the line from `(x0, y0)` to `(x1, y1)` (`l`).
+fn distance(l: [f32; 4], x: f32, y: f32) -> f32 {
+    let (dx, dy) = (l[2] - l[0], l[3] - l[1]);
+    let long = dx * dx + dy * dy;
+    let t = if long > 0.0 {
+        (((x - l[0]) * dx + (y - l[1]) * dy) / long).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (px, py) = (l[0] + t * dx - x, l[1] + t * dy - y);
+    (px * px + py * py).sqrt()
+}
+
+/// As [`differing_outside`], and a pixel whose middle lies within `reach` pixels of one of the
+/// lines `lines` (`[x0, y0, x1, y1]` on the drawn page, in points) is let through too, and so is a
+/// pixel inside one of the boxes `shifted` (as the boxes of `skips`, with no padding) whose colour
+/// in `b` lies, channel by channel, between the darkest and the lightest of the pixel and the
+/// pixels next to it in `a` (within the tolerance): there the drawing may have moved by up to a
+/// pixel, or blend two pixels next to each other, and nothing else (a picture drawn again in
+/// pieces, each placed on the pixels by itself, resamples its samples a little differently).
+pub(crate) fn differing_outside_lines(
+    a: &Look,
+    b: &Look,
+    skips: &[[f32; 4]],
+    lines: &[[f32; 4]],
+    reach: f32,
+    shifted: &[[f32; 4]],
+) -> usize {
     if (a.width, a.height) != (b.width, b.height)
         || a.rgba.len() != b.rgba.len()
         || a.rgba.len() != a.width * a.height * 4
@@ -101,6 +132,43 @@ pub(crate) fn differing_outside(a: &Look, b: &Look, skips: &[[f32; 4]]) -> usize
         return usize::MAX;
     }
     let skips: Vec<[usize; 4]> = skips.iter().map(|r| pixels_of(a, *r)).collect();
+    let sx = a.width as f32 / a.page[0];
+    let sy = a.height as f32 / a.page[1];
+    let lines: Vec<[f32; 4]> = lines
+        .iter()
+        .map(|l| [l[0] * sx, l[1] * sy, l[2] * sx, l[3] * sy])
+        .collect();
+    let shifted: Vec<[usize; 4]> = shifted
+        .iter()
+        .map(|r| {
+            let low = |v: f32, max: usize| (v.max(0.0).floor() as usize).min(max);
+            let high = |v: f32, max: usize| (v.max(0.0).ceil() as usize).min(max);
+            [
+                low(r[0] * sx, a.width),
+                low(r[1] * sy, a.height),
+                high(r[2] * sx, a.width),
+                high(r[3] * sy, a.height),
+            ]
+        })
+        .collect();
+    // Whether `b` draws the pixel (x, y) within the colours `a` draws it and the pixels next to it
+    // in, channel by channel (with the tolerance).
+    let near = |x: usize, y: usize| {
+        let q = &b.rgba[(y * a.width + x) * 4..(y * a.width + x) * 4 + 4];
+        let (mut low, mut high) = ([u8::MAX; 4], [0u8; 4]);
+        for ny in y.saturating_sub(1)..(y + 2).min(a.height) {
+            for nx in x.saturating_sub(1)..(x + 2).min(a.width) {
+                let p = &a.rgba[(ny * a.width + nx) * 4..(ny * a.width + nx) * 4 + 4];
+                for i in 0..4 {
+                    low[i] = low[i].min(p[i]);
+                    high[i] = high[i].max(p[i]);
+                }
+            }
+        }
+        (0..4).all(|i| {
+            q[i] >= low[i].saturating_sub(TOLERANCE) && q[i] <= high[i].saturating_add(TOLERANCE)
+        })
+    };
     let mut count = 0usize;
     for y in 0..a.height {
         let row = y * a.width * 4..(y + 1) * a.width * 4;
@@ -116,7 +184,15 @@ pub(crate) fn differing_outside(a: &Look, b: &Look, skips: &[[f32; 4]]) -> usize
                 continue;
             }
             let (p, q) = (&ra[x * 4..x * 4 + 4], &rb[x * 4..x * 4 + 4]);
-            if (0..4).any(|i| p[i].abs_diff(q[i]) > TOLERANCE) {
+            if (0..4).any(|i| p[i].abs_diff(q[i]) > TOLERANCE)
+                && !lines
+                    .iter()
+                    .any(|l| distance(*l, x as f32 + 0.5, y as f32 + 0.5) <= reach)
+                && !(shifted
+                    .iter()
+                    .any(|s| x >= s[0] && x < s[2] && y >= s[1] && y < s[3])
+                    && near(x, y))
+            {
                 count += 1;
             }
         }
@@ -127,6 +203,17 @@ pub(crate) fn differing_outside(a: &Look, b: &Look, skips: &[[f32; 4]]) -> usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Look {
+        fn clone_for_tests(&self) -> Look {
+            Look {
+                width: self.width,
+                height: self.height,
+                page: self.page,
+                rgba: self.rgba.clone(),
+            }
+        }
+    }
 
     fn blank(width: usize, height: usize) -> Look {
         Look {
@@ -140,6 +227,84 @@ mod tests {
     fn paint(look: &mut Look, x: usize, y: usize, value: u8) {
         let at = (y * look.width + x) * 4;
         look.rgba[at..at + 3].fill(value);
+    }
+
+    #[test]
+    fn a_pixel_next_to_a_line_is_let_through_and_one_farther_off_is_not() {
+        let a = blank(100, 100);
+        // A line across the drawing at a slant, from (10, 10) to (90, 50).
+        let line = [[10.0, 10.0, 90.0, 50.0]];
+        for (x, y, near) in [
+            // On the line: (50, 30) lies on it (its middle 0.5 off along x and y).
+            (50, 30, true),
+            // A pixel below: the middle (50.5, 31.5) is 1.12 off.
+            (50, 31, true),
+            // Two pixels below: 2.01 off.
+            (50, 32, false),
+            // Past the end of the line: (92, 50) is 2.5 off its end.
+            (92, 50, false),
+            (90, 50, true),
+        ] {
+            let mut b = blank(100, 100);
+            paint(&mut b, x, y, 0);
+            let n = differing_outside_lines(&a, &b, &[], &line, 1.5, &[]);
+            assert_eq!(n == 0, near, "({x}, {y})");
+            // Without the line, every one of them counts.
+            assert_eq!(differing_outside(&a, &b, &[]), 1);
+        }
+        // The line is given in points: a drawing of half the page's size halves it.
+        let mut half = blank(50, 50);
+        half.page = [100.0, 100.0];
+        let mut b = blank(50, 50);
+        b.page = [100.0, 100.0];
+        paint(&mut b, 25, 15, 0);
+        assert_eq!(differing_outside_lines(&half, &b, &[], &line, 1.5, &[]), 0);
+        assert_eq!(
+            differing_outside_lines(&half, &b, &[], &[[10.0, 80.0, 90.0, 90.0]], 1.5, &[]),
+            1
+        );
+    }
+
+    #[test]
+    fn inside_a_shifted_box_a_pixel_moved_by_one_is_let_through_and_a_new_colour_is_not() {
+        // A dark column at x 20 before; after, it stands at x 21.
+        let mut a = blank(60, 40);
+        let mut b = blank(60, 40);
+        for y in 0..40 {
+            paint(&mut a, 20, y, 0);
+            paint(&mut b, 21, y, 0);
+        }
+        let area = [[10.0, 10.0, 40.0, 30.0]];
+        assert_eq!(differing_outside(&a, &b, &[]), 80);
+        // Inside the box (rows 10..30) the move is let through; above and below it is not.
+        assert_eq!(differing_outside_lines(&a, &b, &[], &[], 0.0, &area), 40);
+        // Moved by two: not let through.
+        let mut c = blank(60, 40);
+        for y in 0..40 {
+            paint(&mut c, 22, y, 0);
+        }
+        // Moved by two: only the side where it was is let through.
+        assert_eq!(differing_outside_lines(&a, &c, &[], &[], 0.0, &area), 60);
+        // A colour that is next to nothing like it: not let through.
+        let mut d = a.clone_for_tests();
+        paint(&mut d, 30, 20, 100);
+        assert_eq!(differing_outside_lines(&a, &d, &[], &[], 0.0, &area), 1);
+        // The same colour as a neighbour, or one between two neighbours: let through.
+        paint(&mut d, 30, 20, 255);
+        paint(&mut d, 21, 20, 0);
+        paint(&mut d, 19, 21, 128);
+        assert_eq!(differing_outside_lines(&a, &d, &[], &[], 0.0, &area), 0);
+        // A colour past the lightest of the neighbours by more than the tolerance: not let through.
+        let mut e = blank(60, 40);
+        for y in 0..40 {
+            for x in 0..60 {
+                paint(&mut e, x, y, 100);
+            }
+        }
+        let mut f = e.clone_for_tests();
+        paint(&mut f, 30, 20, 100 + TOLERANCE);
+        paint(&mut f, 31, 20, 100 + TOLERANCE + 1);
+        assert_eq!(differing_outside_lines(&e, &f, &[], &[], 0.0, &area), 1);
     }
 
     #[test]

@@ -1102,3 +1102,180 @@ fn a_picture_the_mark_takes_all_of_or_that_would_not_change_goes_whole() {
     );
     assert!(images(result(&o), 0).is_empty());
 }
+
+/// The picture of `upright` drawn under a graphics state of its own (`gs`, the resources of which
+/// are `ext`), with these entries in its dictionary and these objects more.
+fn upright_drawn(gs: &str, ext: &str, entries: &str, extra: Vec<(u32, O)>) -> Vec<u8> {
+    let mut objs = vec![(
+        10,
+        image(
+            40,
+            20,
+            &format!("/ColorSpace /DeviceRGB /BitsPerComponent 8 {entries}"),
+            &placed_rgb(40, 20),
+        ),
+    )];
+    objs.extend(extra);
+    doc(
+        &format!("q {gs} 200 0 0 100 100 500 cm /Im1 Do Q"),
+        &format!("/XObject << /Im1 10 0 R >> {ext}"),
+        objs,
+    )
+}
+
+/// Inside the picture (blanked) and over its right edge (cut).
+const INSIDE: [f32; 4] = [200.0, 530.0, 240.0, 570.0];
+const OFF_EDGE: [f32; 4] = [260.0, 530.0, 340.0, 570.0];
+
+#[test]
+fn a_picture_whose_rest_would_draw_differently_goes_whole() {
+    let _l = lock();
+    // A transfer function that inverts the picture, `/Interpolate`, and a stencil mask finer than
+    // the picture: the new pictures carry none of them, so what is left of the picture would look
+    // different. The drawing of the page outside the regions holds it, cut or blanked: the picture
+    // goes whole (its item is its whole box) and the plan applies.
+    let tr = (
+        21,
+        v("<< /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>"),
+    );
+    let mut fine = Vec::new();
+    for y in 0..32u32 {
+        for x in 0..8u32 {
+            fine.push(if (x + y) % 2 == 0 { 0xAA } else { 0x55 });
+        }
+    }
+    let stencil = (
+        22,
+        image(64, 32, "/ImageMask true /BitsPerComponent 1", &fine),
+    );
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "transfer",
+            upright_drawn(
+                "/GS1 gs",
+                "/ExtGState << /GS1 << /TR 21 0 R >> >>",
+                "",
+                vec![tr],
+            ),
+        ),
+        (
+            "interpolate",
+            upright_drawn("", "", "/Interpolate true", vec![]),
+        ),
+        (
+            "fine stencil",
+            upright_drawn("", "", "/Mask 22 0 R", vec![stencil]),
+        ),
+    ];
+    for (what, input) in cases {
+        for region in [INSIDE, OFF_EDGE] {
+            if what != "transfer" && region == INSIDE {
+                // Blanking keeps the place and the samples of the picture: `/Interpolate` draws
+                // them alike, and a masked picture is never blanked.
+                continue;
+            }
+            let o = plan(&input, vec![partial(region)]);
+            assert!(
+                verdict(&o).is_clean(),
+                "{what} {region:?}: {:?} {:?}",
+                o.plan.verdict,
+                o.plan.refusals
+            );
+            let rects: Vec<[i32; 4]> = o
+                .plan
+                .items
+                .iter()
+                .map(|i| i.rect.map(|v| v.round() as i32))
+                .collect();
+            assert_eq!(
+                rects,
+                vec![[100, 192, 300, 292]],
+                "{what} {region:?}: the whole picture goes"
+            );
+            assert!(images(result(&o), 0).is_empty(), "{what} {region:?}");
+        }
+    }
+}
+
+#[test]
+fn cut_pictures_keep_their_rest_when_it_draws_as_before_whatever_their_turn() {
+    let _l = lock();
+    // Upright, turned 30 degrees, slanted, and mirrored and turned, each with a region over its
+    // edge: PDFium places each piece on the pixels by itself, so the drawing differs a little
+    // along the edges of the pieces and between samples, and nothing more; the picture is cut.
+    let (c, s30) = (0.866_025_4_f32, 0.5_f32);
+    let cases: Vec<([f32; 6], [f32; 4])> = vec![
+        ([200.0, 0.0, 0.0, 100.0, 100.0, 500.0], OFF_EDGE),
+        (
+            [
+                150.0 * c,
+                150.0 * s30,
+                -120.0 * s30,
+                120.0 * c,
+                200.0,
+                300.0,
+            ],
+            [250.0, 330.0, 420.0, 360.0],
+        ),
+        (
+            [150.0, 0.0, 60.0, 120.0, 100.0, 400.0],
+            [260.0, 440.0, 330.0, 470.0],
+        ),
+        (
+            [0.0, -150.0, -120.0, 0.0, 300.0, 550.0],
+            [150.0, 380.0, 230.0, 420.0],
+        ),
+    ];
+    for (m, region) in cases {
+        let input = drawn_with(m);
+        let o = plan(&input, vec![partial(region)]);
+        assert!(verdict(&o).is_clean(), "{m:?}: {:?}", o.plan.verdict);
+        let pieces = images(result(&o), 0);
+        assert!(
+            (1..=4).contains(&pieces.len()),
+            "{m:?}: cut into {} pieces",
+            pieces.len()
+        );
+    }
+}
+
+#[test]
+fn a_masked_picture_is_read_only_when_it_draws_as_its_samples_say() {
+    let _l = lock();
+    // The alpha of a masked picture comes from its drawing at one pixel a sample; its colours must
+    // then be the decoded ones wherever it is not fully transparent. A soft mask with `/Matte`
+    // (colours blended with the matte before) draws other colours: no samples, and the picture goes
+    // whole; a plain soft mask gives its samples with their alpha.
+    let alpha: Vec<u8> = (0..40 * 20)
+        .map(|i| if i % 3 == 0 { 128 } else { 255 })
+        .collect();
+    for (matte, readable) in [("/Matte [1 1 1]", false), ("", true)] {
+        let input = upright_drawn(
+            "",
+            "",
+            "/SMask 12 0 R",
+            vec![(
+                12,
+                image(
+                    40,
+                    20,
+                    &format!("/ColorSpace /DeviceGray /BitsPerComponent 8 {matte}"),
+                    &alpha,
+                ),
+            )],
+        );
+        let d = pdfium()
+            .load_pdf_from_byte_slice(&input, None)
+            .expect("the input loads");
+        let got = partridge_engine::redact::pixels::masked_samples_for_tests(&d, 0, 0);
+        assert_eq!(got, readable.then_some(true), "{matte:?}");
+        drop(d);
+        let o = plan(&input, vec![partial(INSIDE)]);
+        assert!(verdict(&o).is_clean(), "{matte:?}: {:?}", o.plan.verdict);
+        assert_eq!(
+            images(result(&o), 0).is_empty(),
+            !readable,
+            "{matte:?}: whole when it cannot be read, cut when it can"
+        );
+    }
+}

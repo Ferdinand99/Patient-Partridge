@@ -26,7 +26,15 @@
 //!
 //! The new images are made and read back before the page is touched: every sample that stays must
 //! read back as it was (colour, and alpha for a masked image) and every sample that goes must read
-//! back as the fill colour; anything else and the image goes whole instead. The old image object
+//! back as the fill colour; anything else and the image goes whole instead. After the change the
+//! page is drawn as before it (see `objects_on`): outside the regions and the samples that go,
+//! nothing may look different, but for what PDFium does when it places each piece of a cut image
+//! on the pixels by itself: a pixel and a half on either side of the edges of a piece
+//! ([`SEAM_REACH`]), and inside the bounds of the image a pixel whose colour lies between those of
+//! the pixel and its neighbours before (a sample's edge moved by up to a pixel, or two samples
+//! blended). An image whose rest looks different (drawn through a transfer function, with
+//! `/Interpolate`, with a mask finer than its samples, ...) goes whole on the next round of the
+//! work instead. The old image object
 //! leaves the page, so its data (with its filters, masks, alternates and thumbnails) stays in the
 //! file only when another placement still draws it, which the plan names as it names any image
 //! drawn elsewhere (see [`super::reused`]).
@@ -540,6 +548,19 @@ pub fn spoil_next_read_back_for_tests() {
     SPOIL.with(|c| c.set(true));
 }
 
+/// Test builds only: whether the samples of the image object at `index` of page `page` can be read
+/// as those of a masked image (`samples_of` with a mask): `None` when the colours PDFium draws are
+/// not the decoded ones wherever the image is not fully transparent (a soft mask with `/Matte`,
+/// say), `Some(has_alpha)` otherwise.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn masked_samples_for_tests(document: &PdfDocument<'_>, page: u32, index: u32) -> Option<bool> {
+    let doc = crate::annots::raw_document(document)?;
+    let raw = RawPage::load(document, page).ok()?;
+    let o = raw.object(index)?;
+    samples_of(raw.b, doc, raw.page, o, true).map(|s| s.alpha.is_some())
+}
+
 /// What becomes of one image of the page.
 pub(crate) enum Work<'b> {
     /// It goes whole.
@@ -552,11 +573,13 @@ pub(crate) enum Work<'b> {
         /// How many new objects take its place.
         pieces: usize,
         gone: [f32; 4],
-        /// Where the drawing of the page may differ (user space): what goes of a blanked image;
-        /// the whole of a cut one (PDFium draws the pieces of a picture with samples of their own,
-        /// and at their edges it may take a sample a part of a device pixel off from where the
-        /// whole picture took it; the pieces are held to the old samples one by one instead).
-        area: [f32; 4],
+        /// The bounds of the image on the page (user space).
+        bounds: [f32; 4],
+        /// The edges of the pieces of a cut image (user space, each from one corner to the next),
+        /// none for a blanked one: along them the drawing of the page may differ by a pixel or so
+        /// (PDFium draws each piece with samples of its own, and blends its edge with what lies
+        /// behind it), so the check of the look lets [`SEAM_REACH`] pixels on either side through.
+        seams: Vec<[f64; 4]>,
         /// The new object is the image blanked under the regions (it still lies under them).
         blanked: bool,
     },
@@ -700,6 +723,7 @@ pub(crate) fn work<'b>(
         b,
         objects: Vec::new(),
     };
+    let mut seams = Vec::new();
     if blank {
         // An image the regions take all of carries nothing that stays: it goes whole, as the box
         // covers it.
@@ -728,10 +752,12 @@ pub(crate) fn work<'b>(
         }
     } else {
         for p in pieces(w, h, cut) {
-            match new_image(b, doc, &s.part(p), &piece_matrix(&m, w, h, p)) {
+            let pm = piece_matrix(&m, w, h, p);
+            match new_image(b, doc, &s.part(p), &pm) {
                 Some(n) => fresh.objects.push(n),
                 None => return Work::Whole,
             }
+            seams.extend(edges(&pm));
         }
     }
     drop(flags);
@@ -741,9 +767,27 @@ pub(crate) fn work<'b>(
         fresh,
         pieces,
         gone,
-        area: if blank { gone } else { [l, bo, r, t] },
+        bounds: [l, bo, r, t],
+        seams,
         blanked: blank,
     }
+}
+
+/// How far from an edge of a piece of a cut image (in pixels of the drawing the look check
+/// compares) the drawings of the page may differ: a pixel and a half, which holds the edge a pixel
+/// shares between two pieces, or between a piece and the page, whatever the turn of the image.
+pub(crate) const SEAM_REACH: f32 = 1.5;
+
+/// The edges of the square of an image drawn with `m` (user space), each `[x0, y0, x1, y1]`.
+fn edges(m: &M) -> [[f64; 4]; 4] {
+    let p = [
+        m.apply(0.0, 0.0),
+        m.apply(1.0, 0.0),
+        m.apply(1.0, 1.0),
+        m.apply(0.0, 1.0),
+    ];
+    let e = |a: (f64, f64), b: (f64, f64)| [a.0, a.1, b.0, b.1];
+    [e(p[0], p[1]), e(p[1], p[2]), e(p[2], p[3]), e(p[3], p[0])]
 }
 
 /// The square, in the image's unit square, of the samples of `[x0, y0, x1, y1)` of its grid.
@@ -962,6 +1006,23 @@ mod tests {
         assert_eq!(place_after(3, &[(0, 0), (3, 1)]), 2);
         // A run of text in front, written again as two parts.
         assert_eq!(place_after(4, &[(1, 2), (4, 1)]), 5);
+    }
+
+    #[test]
+    fn the_edges_of_a_piece_run_round_its_square() {
+        let m = M([2.0, 0.0, 0.0, 3.0, 10.0, 20.0]);
+        assert_eq!(
+            edges(&m),
+            [
+                [10.0, 20.0, 12.0, 20.0],
+                [12.0, 20.0, 12.0, 23.0],
+                [12.0, 23.0, 10.0, 23.0],
+                [10.0, 23.0, 10.0, 20.0],
+            ]
+        );
+        // Turned a quarter: the first edge runs up the page.
+        let t = M([0.0, 2.0, -3.0, 0.0, 10.0, 20.0]);
+        assert_eq!(edges(&t)[0], [10.0, 20.0, 10.0, 22.0]);
     }
 
     #[test]
