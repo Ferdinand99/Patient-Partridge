@@ -132,7 +132,7 @@ fn has(file: &[u8], what: &[u8]) -> bool {
 
 enum Run {
     Refused(String),
-    Saved(RedactPlan, Vec<u8>),
+    Saved(Box<RedactPlan>, Vec<u8>),
 }
 
 /// Plans, applies when it applies, saves; the saved file is checked with the plan's own spec.
@@ -171,7 +171,7 @@ fn run(name: &str, raw: &[u8], marks: Vec<Mark>, extra_text: &[&str]) -> Run {
     );
     keep(name, &out, &p.spec, extra_text);
     keep(&format!("{name}.input"), raw, &p.spec, extra_text);
-    Run::Saved(p, out)
+    Run::Saved(Box::new(p), out)
 }
 
 // ---- the verifier's spec (as the K2/K3 harness writes it) --------------------------------------
@@ -362,7 +362,7 @@ fn a2_widths_two_readers_read_differently_move_kept_glyphs_into_the_region() {
         );
         let m = over(&raw, "Nordmann", MarkKind::Partial);
         println!("PROBE {name}: mark {:?}", m.rect);
-        if let Run::Saved(_, out) = run(name, &raw, vec![m.clone()], &[]) {
+        if let Run::Saved(_, out) = run(name, &raw, vec![m], &[]) {
             moved(&raw, &out, "Lab");
         }
         run(
@@ -395,12 +395,7 @@ fn a3_kept_line_with_tall_declared_ascent_next_to_a_mark() {
     );
     let m = over(&raw, "Nordmann", MarkKind::Partial);
     println!("PROBE a3: mark {:?}", m.rect);
-    run(
-        "a3-tall-ascent-partial",
-        &raw,
-        vec![m.clone()],
-        &["Nordmann"],
-    );
+    run("a3-tall-ascent-partial", &raw, vec![m], &["Nordmann"]);
     run(
         "a3-tall-ascent-objects",
         &raw,
