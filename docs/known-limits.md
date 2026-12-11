@@ -211,7 +211,9 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
   scripts of the Philippines, Limbu, the Tai scripts, Lepcha, Vedic signs, Hangul jamo and more),
   with its fill and stroke colours in DeviceGray or DeviceRGB (a run in a spot colour, DeviceN,
   CMYK, an ICC-based or indexed colour space or a pattern goes whole: its rewritten parts would be
-  written in RGB). Every other run a region touches goes whole, and so does a run drawn over most of
+  written in RGB), and drawn with no blend mode other than Normal, no soft mask and on a page whose
+  graphics states set no overprint (the rewritten parts would draw without them). Every other run a
+  region touches goes whole, and so does a run drawn over most of
   another (fake bold, a shadow) when either goes whole, a run whose rewritten parts do not read back
   or look exactly as they did (a run under a clip that hides some of it, say), and a run whose kept
   parts fail any other check of the page (a thick outline of a kept letter that reaches into the
@@ -244,10 +246,15 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
   grows (a scan of one bit a pixel by up to eight times before compression; a CMYK picture is
   stored in the RGB colours PDFium shows it in). A picture with a mask, or one that a region runs
   off, is cut into up to four pictures around what goes: the pixels just outside a region, up to
-  one point and the rest of the pixels the region's edge passes through, go with it. PDFium draws
-  the pieces with samples of their own, so at their seams a pixel of a drawing may differ by a
-  shade from the picture drawn whole (the check of what changed outside the marks does not look
-  inside a picture that is cut; the pieces are held to the old pixels one by one instead).
+  one point and the rest of the pixels the region's edge passes through, go with it. Two marks on
+  one picture that must be cut take the box of both, and everything between them. PDFium places
+  each piece on the pixels by itself, so along the edges of the pieces, and along the edges of
+  their samples, a drawing may differ from the picture drawn whole by a pixel moved; the check of
+  what changed outside the marks lets that through and nothing more. A picture whose rest would
+  look different goes whole instead: one drawn through a transfer function, with `/Interpolate`,
+  with a stencil mask finer than its samples, or with a soft mask with `/Matte`. The pieces of a
+  picture without a mask overlap by a row, so a turned picture shows no seam; a turned picture with
+  a mask can show a faint line where its pieces meet.
 - A picture that keeps the rest loses what the new picture cannot carry: its tags (marked content
   and its structure element) and its name. Pictures that would lose more (a layer, transparency, a
   clip, alternates, a `/Decode` array) go whole instead. Pictures inside forms and patterns,
@@ -257,8 +264,14 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
   outside the shape the engine writes): the redaction is then refused, and the pages can be made
   flat instead.
 - The hashes of a picture that goes are needles of every later save: of its data as stored and of
-  its samples. A page of many small pictures under one mark therefore reaches the limit of 256
-  needles at 128 pictures (the plan is then refused; mark fewer at once, or make the page flat).
+  its samples, and the same of its soft mask and its stencil mask. A mask that another picture
+  shares stays in the file with that picture, and the preview names its page, as for a picture
+  drawn twice. A page of many small pictures under one mark therefore reaches the limit of 256
+  needles at 128 pictures or fewer: the page is then refused, and can be made flat.
+- A mark less than about a point across is refused as too small to look under (nothing could be
+  seen there either way); a page with no media box of four numbers with an area, or with a crop box
+  that does not meet it, is refused, as other readers show it each their own way. Neither can be
+  made flat with the mark burned in where it is.
 - Text under a region of fewer than three letters is not looked for by the check of later saves
   (it would be found in almost every file); what lies in the region itself is still checked. All
   the letters a region meets are also looked for joined, in the order of the text, so letters drawn
