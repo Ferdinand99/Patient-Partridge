@@ -92,6 +92,14 @@ describe("plans in words", () => {
     ).toBe("Removes 1 image, whole, and the marked letters of text in 2 places");
   });
 
+  it("says where only the marked part of a picture goes", () => {
+    const item = (kind: string) => ({ page: 1, kind, rect: [0, 0, 1, 1] as [number, number, number, number] });
+    expect(itemsSummary(plan({ items: [item("pixels")] }))).toBe("Removes the marked part of a picture");
+    expect(itemsSummary(plan({ items: [item("pixels"), item("pixels"), item("glyphs"), item("path")] }))).toBe(
+      "Removes 1 drawing, whole, and the marked letters of text in 1 place, and the marked part of 2 pictures",
+    );
+  });
+
   it("names refused pages, pages made flat and pages that still show what goes", () => {
     const p = plan({
       applies: false,

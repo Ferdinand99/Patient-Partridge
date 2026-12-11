@@ -905,10 +905,13 @@ pub enum ItemKind {
     /// Glyphs taken out of a run of text that otherwise stays (a mark of kind
     /// [`MarkKind::Partial`]): the box of one stretch of glyphs that go.
     Glyphs = 9,
+    /// Samples taken out of an image that otherwise stays (a mark of kind [`MarkKind::Partial`]):
+    /// the box of the samples that go.
+    Pixels = 10,
 }
 
 impl ItemKind {
-    pub const ALL: [ItemKind; 9] = [
+    pub const ALL: [ItemKind; 10] = [
         ItemKind::Text,
         ItemKind::Image,
         ItemKind::Path,
@@ -918,6 +921,7 @@ impl ItemKind {
         ItemKind::Link,
         ItemKind::Widget,
         ItemKind::Glyphs,
+        ItemKind::Pixels,
     ];
 
     pub fn from_u8(v: u8) -> Result<ItemKind, ProtocolError> {
@@ -938,6 +942,7 @@ impl ItemKind {
             ItemKind::Link => "link",
             ItemKind::Widget => "widget",
             ItemKind::Glyphs => "glyphs",
+            ItemKind::Pixels => "pixels",
         }
     }
 }

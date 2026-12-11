@@ -969,10 +969,11 @@ fn marks_past_the_cap_or_not_boxes_and_unknown_kinds_are_refused() {
         Err(ProtocolError::UnknownValue(3))
     ));
     assert!(matches!(
-        ItemKind::from_u8(10),
-        Err(ProtocolError::UnknownValue(10))
+        ItemKind::from_u8(11),
+        Err(ProtocolError::UnknownValue(11))
     ));
     assert_eq!(ItemKind::Glyphs.name(), "glyphs");
+    assert_eq!(ItemKind::Pixels.name(), "pixels");
     // A plan of partial marks goes there and back as it was.
     let partial = plan_spec(3);
     assert_eq!(partial.marks[2].kind, MarkKind::Partial);

@@ -15,7 +15,7 @@ export interface RedactMark {
 /** One thing a plan takes out. Pages from 1. */
 export interface PlanItemView {
   page: number;
-  kind: "text" | "image" | "path" | "shading" | "form" | "annotation" | "link" | "widget" | "glyphs" | string;
+  kind: "text" | "image" | "path" | "shading" | "form" | "annotation" | "link" | "widget" | "glyphs" | "pixels" | string;
   rect: Rect;
 }
 
@@ -152,14 +152,17 @@ function pagesWord(pages: number[]): string {
   return pages.length === 1 ? `page ${pages[0]}` : `pages ${pages.join(", ")}`;
 }
 
-/** What a plan takes out, counted by kind, in words: what goes whole, and where only the marked
- * letters of a run of text go (the rest of the run stays). */
+/** What a plan takes out, counted by kind, in words: what goes whole, where only the marked
+ * letters of a run of text go (the rest of the run stays), and where only the marked part of a
+ * picture goes (the rest of the picture stays). */
 export function itemsSummary(plan: PlanView): string {
   const counts = new Map<string, number>();
   for (const i of plan.items) counts.set(i.kind, (counts.get(i.kind) ?? 0) + 1);
   if (counts.size === 0) return "Nothing on the pages meets the marks";
   const letters = counts.get("glyphs") ?? 0;
   counts.delete("glyphs");
+  const pixels = counts.get("pixels") ?? 0;
+  counts.delete("pixels");
   const parts = [...counts].map(([kind, n]) => {
     const [one, many] = KIND_WORDS[kind] ?? ["object", "objects"];
     return `${n} ${n === 1 ? one : many}`;
@@ -167,6 +170,7 @@ export function itemsSummary(plan: PlanView): string {
   const said: string[] = [];
   if (parts.length > 0) said.push(`${parts.join(", ")}, whole`);
   if (letters > 0) said.push(`the marked letters of text in ${letters} ${letters === 1 ? "place" : "places"}`);
+  if (pixels > 0) said.push(`the marked part of ${pixels === 1 ? "a picture" : `${pixels} pictures`}`);
   return `Removes ${said.join(", and ")}`;
 }
 

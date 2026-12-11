@@ -326,7 +326,7 @@ fn a_partial_mark_blanks_only_the_samples_under_it_and_the_rest_of_the_picture_s
     assert_blanked(&before[0], &after[0], &[region], [0, 0, 0]);
     // The plan names one picture, and the part of it that goes (not the whole picture).
     assert_eq!(o.plan.items.len(), 1);
-    assert_eq!(o.plan.items[0].kind, ItemKind::Image);
+    assert_eq!(o.plan.items[0].kind, ItemKind::Pixels);
     let r = o.plan.items[0].rect;
     assert!(r[2] - r[0] < 60.0 && r[3] - r[1] < 50.0, "{r:?}");
     // The needles: the stored data and the decoded samples of the old picture; neither is in the
@@ -1192,6 +1192,7 @@ fn a_picture_whose_rest_would_draw_differently_goes_whole() {
                 vec![[100, 192, 300, 292]],
                 "{what} {region:?}: the whole picture goes"
             );
+            assert_eq!(o.plan.items[0].kind, ItemKind::Image, "{what} {region:?}");
             assert!(images(result(&o), 0).is_empty(), "{what} {region:?}");
         }
     }
@@ -1235,6 +1236,11 @@ fn cut_pictures_keep_their_rest_when_it_draws_as_before_whatever_their_turn() {
             (1..=4).contains(&pieces.len()),
             "{m:?}: cut into {} pieces",
             pieces.len()
+        );
+        // The plan names the part that goes, not a whole picture.
+        assert_eq!(
+            o.plan.items.iter().map(|i| i.kind).collect::<Vec<_>>(),
+            vec![ItemKind::Pixels]
         );
     }
 }

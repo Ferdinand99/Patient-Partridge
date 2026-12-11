@@ -1178,9 +1178,9 @@ fn objects_on(
 }
 
 /// Sorts out the images of the page that partial regions meet and whole-object regions do not
-/// (see [`pixels`]): those that keep a part leave `found.remove`, their item gets the box of what
-/// they lose, and their work is given back; the others stay in `found.remove` and go whole, and so
-/// do those `taken_whole` names (by their place: what was left of them failed a check before). An
+/// (see [`pixels`]): those that keep a part leave `found.remove`, their item is one of
+/// [`ItemKind::Pixels`] with the box of what they lose, and their work is given back; the others
+/// stay in `found.remove` and go whole, and so do those `taken_whole` names (by their place: what was left of them failed a check before). An
 /// image is one of the page (not of a form), so its place is its own. `kinds` are the regions
 /// whole, `shown` their parts on the page, each with whether it is partial.
 #[allow(clippy::too_many_arguments)]
@@ -1226,6 +1226,7 @@ fn partial_images<'b>(
         if let pixels::Work::Partial { gone, .. } = &work {
             found.remove.remove(&index);
             if let Some(k) = found.item_places.iter().position(|i| *i == index) {
+                found.items[k].kind = ItemKind::Pixels;
                 found.items[k].rect = raw.frame.drawn_rect(*gone);
             }
             works.push(work);
