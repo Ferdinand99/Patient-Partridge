@@ -508,6 +508,37 @@ fn a_run_drawn_with_a_blend_mode_overprint_or_a_soft_mask_goes_whole() {
 }
 
 #[test]
+fn a_mark_that_runs_off_the_page_splits_a_run_and_counts_for_its_part_on_the_page() {
+    // The last word of a line at the right edge of the page (400 wide), a mark from it past the
+    // edge: the word's glyphs go, the rest of the line stays, and the region the box, the check and
+    // the verifier hold is the part on the page.
+    let raw = pdf(
+        "BT /F1 18 Tf 200 300 Td (Kept words Quillfeather) Tj ET",
+        &[],
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let (start, len) = find(e, doc, 0, SECRET);
+    let r = text_box(e, doc, 0, start, len);
+    let _ = ask(e, RequestBody::Close { doc });
+    drop(guard);
+    // In user space (y up): the word's box, run past the right edge of the page.
+    let m = mark(0, [r[0] - 1.0, 400.0 - r[3] - 1.0, 480.0, 400.0 - r[1] + 1.0], MarkKind::Partial, false);
+    let (p, out) = redact(&raw, &[m], &[SECRET]);
+    assert_eq!(kinds(&p), vec![ItemKind::Glyphs], "{:?}", p.items);
+    assert!(
+        p.spec.regions.iter().all(|g| g.rect[2] <= 400.0),
+        "{:?}",
+        p.spec.regions
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    kept_in_place(e, &raw, &out, &["Kept words"]);
+}
+
+#[test]
 fn a_run_met_only_by_its_bounds_and_not_by_a_glyph_stays_as_it_is() {
     // A kerning of five ems inside one run leaves a gap of 100 points between its words: the
     // region in the gap meets the bounds of the run and no glyph of it.
