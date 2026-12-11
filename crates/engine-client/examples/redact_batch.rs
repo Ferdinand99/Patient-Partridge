@@ -5,10 +5,12 @@
 //! them on Linux (`scripts/redaction-corpus/check.py`).
 //!
 //! ```text
-//! redact_batch --mode passthrough|scrub|flatten|redact --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]
+//! redact_batch --mode passthrough|scrub|flatten|redact [--kind partial|objects] --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]
 //! ```
 //!
 //! - `--mode`: what the chain does between opening and saving (below).
+//! - `--kind`: in the mode `redact`, the kind of the marks: `partial` (the default) or `objects`
+//!   (whole objects, as the window marks with "Only the marked letters" off). `run.txt` names it.
 //! - `--engine`: the engine program (`target/debug/partridge-engine`, built first).
 //! - `--pdfium-dir`: the folder with the PDFium library (`vendor/pdfium/<platform>`).
 //! - `--out`: where the results go: `<name>.pdf` (the saved file), `<name>.json` (the spec),
@@ -48,14 +50,15 @@
 //!   verifier must give exit 0 with the needles and the regions. A file the engine refuses to
 //!   scrub or to make flat is `refused`.
 //! - `redact`: the regions of the case are redacted with marks of kind `Partial` (of a run of text
-//!   the engine can split, only the glyphs a region meets; everything else it meets goes whole):
+//!   the engine can split, only the glyphs a region meets; everything else it meets goes whole),
+//!   or with `--kind objects` of kind `Objects` (whatever a region meets goes whole):
 //!   `Redact(Plan)` with every region of the case in user space (and its `redact_regions`), the
 //!   pages it refuses made flat, shared fields emptied and redaction marks of other programs
 //!   applied, then `Redact(Apply)`. The hidden data is removed as in `scrub` when the case marks
 //!   document data, and the file is saved with its self-check against every mark of the case
 //!   (`save_as_checked`). A plan that does not apply is `refused` with its refusals and its
-//!   verdict. The outputs are held to the column `redact` of the manifest. CI runs this mode next
-//!   to the passthrough run.
+//!   verdict. The outputs are held to the column `redact` of the manifest. CI runs this mode with
+//!   each kind of mark next to the passthrough run.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -93,7 +96,8 @@ enum Mode {
     Passthrough,
     Scrub,
     Flatten,
-    Redact,
+    /// With the kind of the marks.
+    Redact(MarkKind),
 }
 
 impl Mode {
@@ -102,7 +106,7 @@ impl Mode {
             Mode::Passthrough => "passthrough",
             Mode::Scrub => "scrub",
             Mode::Flatten => "flatten",
-            Mode::Redact => "redact",
+            Mode::Redact(_) => "redact",
         }
     }
 
@@ -112,7 +116,7 @@ impl Mode {
             Mode::Scrub => case.marks.scrub_marks(),
             Mode::Flatten => case.marks.flatten_marks(),
             Mode::Passthrough => case.marks.clone(),
-            Mode::Redact => case.marks.redact_marks(),
+            Mode::Redact(_) => case.marks.redact_marks(),
         }
     }
 }
@@ -184,7 +188,7 @@ fn redact(
                 .map(|_| ())
                 .map_err(|e| refused("scrub", e))
         }
-        Mode::Redact => {
+        Mode::Redact(kind) => {
             let spec = marks.check_spec();
             // The regions of the case, and every hit of a search for its texts on every page (as
             // "Redact all hits" marks them in the window).
@@ -194,12 +198,12 @@ fn redact(
                 .map(|r| Mark {
                     page: r.page,
                     rect: r.rect,
-                    kind: MarkKind::Partial,
+                    kind,
                     drawn: false,
                 })
                 .collect();
             for page in 0..pages as u32 {
-                all.extend(hits(pool, handle, page, &marks.text));
+                all.extend(hits(pool, handle, page, &marks.text, kind));
             }
             if !all.is_empty() {
                 let plan = PlanSpec {
@@ -244,7 +248,7 @@ fn redact(
 
 /// The boxes (on the page as it is drawn) of every hit of a search for `texts` on `page`: one box
 /// a line of each hit.
-fn hits(pool: &EnginePool, handle: u64, page: u32, texts: &[String]) -> Vec<Mark> {
+fn hits(pool: &EnginePool, handle: u64, page: u32, texts: &[String], kind: MarkKind) -> Vec<Mark> {
     let mut out = Vec::new();
     let Ok(text) = pool.page_text(handle, page) else {
         return out;
@@ -270,14 +274,14 @@ fn hits(pool: &EnginePool, handle: u64, page: u32, texts: &[String]) -> Vec<Mark
                         l[3].max(r[3]),
                     ]),
                     Some(l) => {
-                        out.push(drawn_mark(page, l));
+                        out.push(drawn_mark(page, l, kind));
                         Some(r)
                     }
                     None => Some(r),
                 };
             }
             if let Some(l) = line {
-                out.push(drawn_mark(page, l));
+                out.push(drawn_mark(page, l, kind));
             }
         }
     }
@@ -285,11 +289,11 @@ fn hits(pool: &EnginePool, handle: u64, page: u32, texts: &[String]) -> Vec<Mark
     out
 }
 
-fn drawn_mark(page: u32, rect: [f32; 4]) -> Mark {
+fn drawn_mark(page: u32, rect: [f32; 4], kind: MarkKind) -> Mark {
     Mark {
         page,
         rect,
-        kind: MarkKind::Partial,
+        kind,
         drawn: true,
     }
 }
@@ -308,6 +312,7 @@ fn args() -> Result<Args, String> {
     let mut pdfium = None;
     let mut out = None;
     let mut only = None;
+    let mut kind = None;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         let mut value = || it.next().ok_or_else(|| format!("{a} needs a value"));
@@ -316,20 +321,33 @@ fn args() -> Result<Args, String> {
             "--pdfium-dir" => pdfium = Some(PathBuf::from(value()?)),
             "--out" => out = Some(PathBuf::from(value()?)),
             "--only" => only = Some(value()?),
+            "--kind" => {
+                kind = Some(match value()?.as_str() {
+                    "partial" => MarkKind::Partial,
+                    "objects" => MarkKind::Objects,
+                    other => return Err(format!("unknown kind {other}")),
+                })
+            }
             "--mode" => {
                 mode = Some(match value()?.as_str() {
                     "passthrough" => Mode::Passthrough,
                     "scrub" => Mode::Scrub,
                     "flatten" => Mode::Flatten,
-                    "redact" => Mode::Redact,
+                    "redact" => Mode::Redact(MarkKind::Partial),
                     other => return Err(format!("unknown mode {other}")),
                 })
             }
             other => return Err(format!("unknown argument {other}")),
         }
     }
+    let mode = match (mode, kind) {
+        (None, _) => return Err("--mode is needed (passthrough, scrub, flatten or redact)".into()),
+        (Some(Mode::Redact(_)), Some(k)) => Mode::Redact(k),
+        (Some(_), Some(_)) => return Err("--kind is for the mode redact only".into()),
+        (Some(m), None) => m,
+    };
     Ok(Args {
-        mode: mode.ok_or("--mode is needed (passthrough, scrub, flatten or redact)")?,
+        mode,
         engine: engine.ok_or("--engine is needed")?,
         pdfium: pdfium.ok_or("--pdfium-dir is needed")?,
         out: out.ok_or("--out is needed")?,
@@ -371,7 +389,7 @@ fn run_case(
         // After a scrub the app saves with the self-check of the scrub; passthrough saves as it
         // is (the self-check would rightly refuse what the hiding places still hold).
         let saved = match mode {
-            Mode::Scrub | Mode::Flatten | Mode::Redact => {
+            Mode::Scrub | Mode::Flatten | Mode::Redact(_) => {
                 pool.save_as_checked(handle, output, options, &marks.check_spec())
             }
             Mode::Passthrough => pool.save_as(handle, output, options),
@@ -381,7 +399,7 @@ fn run_case(
             // (nothing is written), which is what it must do for a hiding place no mark reaches.
             partridge_engine_client::ClientError::Save(
                 partridge_engine_client::SaveError::RedactionLeft(found),
-            ) if mode == Mode::Redact => Outcome::Refused(format!(
+            ) if matches!(mode, Mode::Redact(_)) => Outcome::Refused(format!(
                 "redaction_left: the self-check of the save found {}",
                 describe_findings(&found)
             )),
@@ -398,7 +416,7 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("redact_batch: {e}");
             eprintln!(
-                "usage: redact_batch --mode passthrough|scrub|flatten|redact --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]"
+                "usage: redact_batch --mode passthrough|scrub|flatten|redact [--kind partial|objects] --engine PATH --pdfium-dir DIR --out DIR [--only TEXT]"
             );
             return ExitCode::from(2);
         }
@@ -475,8 +493,13 @@ fn main() -> ExitCode {
         );
         ran += 1;
     }
+    let kind = match args.mode {
+        Mode::Redact(MarkKind::Objects) => "kind\tobjects\n",
+        Mode::Redact(_) => "kind\tpartial\n",
+        _ => "",
+    };
     let run = format!(
-        "platform\t{}-{}\nmode\t{}\nsandbox\t{}\ncases\t{ran}\n",
+        "platform\t{}-{}\nmode\t{}\n{kind}sandbox\t{}\ncases\t{ran}\n",
         std::env::consts::OS,
         std::env::consts::ARCH,
         args.mode.name(),
