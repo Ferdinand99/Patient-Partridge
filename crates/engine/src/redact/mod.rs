@@ -18,6 +18,9 @@
 //!    partial meet loses only the glyphs they meet, and what stays of it is made again where it
 //!    was (see [`partial_text`]): the new objects must be exactly what was added, read back as they
 //!    were and look as they did, else the run is split more finely, or taken whole, on a fresh copy.
+//!    Any other check of a page with runs that are split (the x-ray, the descriptions, the look)
+//!    that fails does the same to all of them before the page is refused: a page is refused only
+//!    when it fails with its runs taken whole too.
 //! 4. The copy is written out. A reference that named no object in the document must still name
 //!    none: a new object (the new content of a page) that took its number would give it a meaning
 //!    nobody wrote, so the plan fails closed.
@@ -91,11 +94,13 @@ pub struct Outcome {
 /// the places `set` of the scrub (see the module). Changes nothing; the result is the file `Apply`
 /// puts in place. Pure but for PDFium: the fuzz target and the tests call it on any bytes.
 ///
-/// A plan whose marks of kind partial split runs of text and that does not apply (what stays of
-/// a run is in a font the check cannot read, or holds the text that goes once more, say) is worked
-/// out again with every mark taking whole objects; when that one applies, it is the plan (the
-/// preview then shows the whole runs). Splitting a run never makes a redaction fail that whole
-/// objects would have done.
+/// A plan with marks of kind partial that does not apply (what stays of a run is in a font the
+/// check cannot read, or holds the text that goes once more, a page was refused, or the plan
+/// failed, say), or that makes pages flat, is worked out again with every mark taking whole
+/// objects; when that one applies (making no page flat that the first did not, and fewer of them),
+/// it is the plan (the preview then shows the whole runs). Splitting a run never makes a redaction
+/// fail, or a page flat, that whole objects would have done: only when the plan of whole objects
+/// fails too are the pages refused (and offered to be made flat).
 pub fn dry_run(
     pdfium: &Pdfium,
     bytes: &[u8],
@@ -103,22 +108,38 @@ pub fn dry_run(
     set: ScrubSet,
     progress: &mut dyn FnMut(u32),
 ) -> Result<Outcome, Failure> {
-    let outcome = plan_marks(pdfium, bytes, spec, set, progress)?;
-    let split = outcome
-        .plan
-        .items
-        .iter()
-        .any(|i| i.kind == ItemKind::Glyphs);
-    if outcome.plan.applies() || !split {
-        return Ok(outcome);
+    let outcome = plan_marks(pdfium, bytes, spec, set, progress);
+    if !spec.marks.iter().any(|m| m.kind == MarkKind::Partial) {
+        return outcome;
+    }
+    if let Ok(o) = &outcome {
+        if o.plan.applies() && o.plan.flattened.is_empty() {
+            return outcome;
+        }
     }
     let mut whole = spec.clone();
     for m in &mut whole.marks {
         m.kind = MarkKind::Objects;
     }
     match plan_marks(pdfium, bytes, &whole, set, progress) {
-        Ok(o) if o.plan.applies() => Ok(o),
-        _ => Ok(outcome),
+        Ok(w) if w.plan.applies() && better(&w.plan, outcome.as_ref().ok().map(|o| &o.plan)) => {
+            Ok(w)
+        }
+        _ => outcome,
+    }
+}
+
+/// Whether the plan `whole` (of whole objects, which applies) is to be taken instead of `partial`
+/// (the same marks of kind partial; `None` when that plan failed): `partial` does not apply, or
+/// `whole` makes fewer pages flat, each of them one that `partial` makes flat too.
+fn better(whole: &RedactPlan, partial: Option<&RedactPlan>) -> bool {
+    match partial {
+        None => true,
+        Some(p) if !p.applies() => true,
+        Some(p) => {
+            whole.flattened.len() < p.flattened.len()
+                && whole.flattened.iter().all(|f| p.flattened.contains(f))
+        }
     }
 }
 
@@ -786,6 +807,16 @@ fn objects_on(
                 found.rebuild.iter().map(|r| (p, r.index)).collect(),
             ))
         };
+        // A check of the page that fails once runs of it are split: those runs are split more
+        // finely, and in the end taken whole, before the page is refused (a page is refused only
+        // when the objects it would lose whole fail too).
+        let give_up = |why: Refusal| -> Result<PageWork, Failure> {
+            if found.rebuild.is_empty() {
+                refuse(why)
+            } else {
+                Ok(all_runs())
+            }
+        };
         let scope = Scope::everything(Pages::These(vec![p]));
         let describe = |d: &PdfDocument<'_>| changecheck::snapshot(d, &scope).ok();
         // The content of the page alone is drawn: drawing its annotations would make PDFium write
@@ -815,11 +846,11 @@ fn objects_on(
                 }
             }
             if objects::remove(&raw, &found.remove).is_err() {
-                return refuse(Refusal::Collateral);
+                return give_up(Refusal::Collateral);
             }
         }
         let Some(after) = describe(copy) else {
-            return refuse(Refusal::Collateral);
+            return give_up(Refusal::Collateral);
         };
         let gone: BTreeSet<Item> = found
             .remove
@@ -827,7 +858,7 @@ fn objects_on(
             .map(|&index| Item::Object { page: p, index })
             .collect();
         if !changecheck::diff(&before, &after, &Expect::Removed(gone)).is_empty() {
-            return refuse(Refusal::Collateral);
+            return give_up(Refusal::Collateral);
         }
         // What stays of the runs that are split comes back where each run was: taking the new
         // objects out again must give the page as it was without the runs.
@@ -859,9 +890,10 @@ fn objects_on(
         // page must show nothing inside a region. What it still draws there belongs to an object
         // whose bounds do not hold what it draws (a Type 3 glyph that paints outside the box it
         // declares, say), which no test by bounds finds; a box would only cover it. The parts of
-        // the runs that are split are drawn too: none of their glyphs may reach a region.
+        // the runs that are split are drawn too: none of their glyphs may reach a region (the
+        // stroke of a kept glyph may; then the runs go whole in the end, see `give_up`).
         if !nothing_drawn_inside(copy, p, &rs)? {
-            return refuse(Refusal::InkUnderMark);
+            return give_up(Refusal::InkUnderMark);
         }
         // The boxes come. The parts of the runs that are split are written again with them: PDFium
         // keeps the resources (a font, a graphics state) of the objects it writes, and would drop
@@ -870,11 +902,11 @@ fn objects_on(
             let raw = RawPage::load(copy, p)?;
             partial_text::touch(&raw, &placed);
             if objects::boxes(&raw, &rs, fill).is_err() {
-                return refuse(Refusal::Collateral);
+                return give_up(Refusal::Collateral);
             }
         }
         let Some(boxed) = describe(copy) else {
-            return refuse(Refusal::Collateral);
+            return give_up(Refusal::Collateral);
         };
         let added = Expect::Added {
             page: p,
@@ -882,7 +914,7 @@ fn objects_on(
             annots: 0,
         };
         if !changecheck::diff(&after, &boxed, &added).is_empty() {
-            return refuse(Refusal::Collateral);
+            return give_up(Refusal::Collateral);
         }
         // Nothing looks different outside the regions and what went (of a run that is split, only
         // its glyphs that go): a run whose parts look different is split more finely.
@@ -890,7 +922,7 @@ fn objects_on(
         let mut skips: Vec<[f32; 4]> = rs.iter().map(|r| frame.drawn_rect(*r)).collect();
         skips.extend(found.items.iter().map(|i| i.rect));
         let Ok(now) = guard::look_content(copy, p) else {
-            return refuse(Refusal::Collateral);
+            return give_up(Refusal::Collateral);
         };
         let differing = guard::differing_outside(&look, &now, &skips);
         if differing != 0 {
@@ -907,7 +939,7 @@ fn objects_on(
             if !failed.is_empty() {
                 return Ok(Err(Retry::Split(failed)));
             }
-            return refuse(Refusal::Collateral);
+            return give_up(Refusal::Collateral);
         }
         // The parts read back from the page as PDFium wrote it: the same characters, each glyph
         // where it was.
@@ -1114,4 +1146,50 @@ pub(crate) fn apply(
     Ok(ResponseBody::Redact(RedactResponse::Applied(
         stored.applied,
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(flattened: &[u32], applies: bool) -> RedactPlan {
+        RedactPlan {
+            id: 0,
+            items: Vec::new(),
+            flattened: flattened.to_vec(),
+            refusals: if applies {
+                Vec::new()
+            } else {
+                vec![PageRefusal {
+                    page: 0,
+                    why: Refusal::Collateral,
+                }]
+            },
+            also_on: Vec::new(),
+            also_marks: Vec::new(),
+            structure: false,
+            verdict: Verdict::Clean,
+            spec: CheckSpec {
+                scrub: ScrubSet::default(),
+                needles: Vec::new(),
+                regions: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn whole_objects_are_taken_when_the_split_fails_or_makes_more_pages_flat() {
+        let whole = plan(&[], true);
+        // The split plan failed, or does not apply.
+        assert!(better(&whole, None));
+        assert!(better(&whole, Some(&plan(&[], false))));
+        // It applies with no page flat: it stays.
+        assert!(!better(&whole, Some(&plan(&[], true))));
+        // It makes a page flat that whole objects do not.
+        assert!(better(&whole, Some(&plan(&[2], true))));
+        assert!(better(&plan(&[2], true), Some(&plan(&[1, 2], true))));
+        // Whole objects make as many pages flat, or another one.
+        assert!(!better(&plan(&[2], true), Some(&plan(&[2], true))));
+        assert!(!better(&plan(&[3], true), Some(&plan(&[1, 2], true))));
+    }
 }
