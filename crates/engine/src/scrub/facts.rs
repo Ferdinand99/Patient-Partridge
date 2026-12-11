@@ -273,6 +273,35 @@ fn stream_hashes(src: &read::Source<'_>, g: &Graph, n: u32) -> Vec<[u8; 32]> {
     out
 }
 
+/// The pages (of `pages`, from 0) of the document in `bytes` whose resources name a graphics state
+/// that sets overprint (`/OP` or `/op` true): PDFium neither tells it of an object nor writes it
+/// for a new one, so a run of text on such a page is not split (it goes whole).
+pub fn overprint_pages(bytes: &[u8], pages: &[u32]) -> Result<BTreeSet<u32>, ScrubError> {
+    let src = read::read(bytes)?;
+    let g = Graph::load(&src)?;
+    let all = g.pages();
+    let mut out = BTreeSet::new();
+    for &p in pages {
+        let Some(&n) = all.get(p as usize) else {
+            continue;
+        };
+        let res = inherited(&g, n, "Resources");
+        let Obj::Dict(states) = g.get(res, "ExtGState") else {
+            continue;
+        };
+        let sets = states.iter().any(|(_, s)| {
+            let s = g.resolve(s);
+            ["OP", "op"]
+                .iter()
+                .any(|k| matches!(g.get(s, k), Obj::Bool(true)))
+        });
+        if sets {
+            out.insert(p);
+        }
+    }
+    Ok(out)
+}
+
 /// The hashes of the masks of every image stream of the document in `bytes`, by the SHA-256 of
 /// the image's data as stored (see [`ImageFacts::masks`]); images without a mask are left out.
 pub fn image_masks(bytes: &[u8]) -> Result<HashMap<[u8; 32], Vec<[u8; 32]>>, ScrubError> {
@@ -1067,6 +1096,34 @@ mod tests {
         let f = facts(&file(&objs, "", false, &[]), &[], 10).unwrap();
         assert_eq!(f.images.len(), 1);
         assert!(f.images.values().all(|i| i.special && !i.masked));
+    }
+
+    #[test]
+    fn pages_whose_graphics_states_set_overprint_are_known() {
+        let page = |res: &str| {
+            v(&format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources {res} >>"
+            ))
+        };
+        let objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (
+                2,
+                v("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R] /Count 5 >>"),
+            ),
+            (3, page("<< /ExtGState << /A << /OP true >> >> >>")),
+            (
+                4,
+                page("<< /ExtGState << /A << /OP false /op false /ca 0.5 >> >> >>"),
+            ),
+            (5, page("<< /ExtGState << /A 20 0 R >> >>")),
+            (6, page("<< >>")),
+            (7, page("20 0 R")),
+            (20, v("<< /op true >>")),
+        ];
+        let bytes = file(&objs, "", false, &[]);
+        let got = overprint_pages(&bytes, &[0, 1, 2, 3, 4, 9]).unwrap();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), vec![0, 2]);
     }
 
     #[test]
