@@ -285,6 +285,9 @@ fn plan_marks(
         .map(|(p, _)| *p)
         .collect();
     let mut codes: Option<BTreeMap<u32, partial_text::PageCodes>> = None;
+    // The marked pages whose box readers show each their own way: refused, as the self-check and
+    // the verifier could not check a region on them.
+    let unboxed = facts::unboxed_pages(bytes, &marked);
     let mut split = Split::default();
     let (copy, worked) = loop {
         let copy = pdfium
@@ -304,6 +307,7 @@ fn plan_marks(
             &refusals,
             spec.fill,
             &f.images,
+            &unboxed,
             &mut regions,
             codes,
             &split,
@@ -768,6 +772,7 @@ fn objects_on(
     refusals: &BTreeMap<u32, Refusal>,
     fill: [u8; 3],
     images: &HashMap<[u8; 32], facts::ImageFacts>,
+    unboxed: &BTreeSet<u32>,
     regions: &mut BTreeMap<u32, Vec<[f32; 4]>>,
     codes: &BTreeMap<u32, partial_text::PageCodes>,
     split: &Split,
@@ -808,8 +813,11 @@ fn objects_on(
         let partial_of: Vec<bool> = kinds.iter().map(|(_, k)| *k).collect();
         // What a reader shows of each region: the part on the page (its crop box within its media
         // box). The boxes, the regions of the check and a flatten's burn are those parts; the
-        // objects a region meets go whole wherever they are, also off the page.
-        let Some(page_box) = marks::page_box(raw.b, raw.page) else {
+        // objects a region meets go whole wherever they are, also off the page. A page whose box
+        // readers show each their own way has no place for a region: it is refused, and cannot be
+        // made flat either.
+        let Some(page_box) = marks::page_box(raw.b, raw.page).filter(|_| !unboxed.contains(&p))
+        else {
             if unplaced {
                 return refuse(Refusal::Unreadable);
             }

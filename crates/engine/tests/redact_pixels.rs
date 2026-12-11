@@ -1349,3 +1349,77 @@ fn the_mask_of_a_picture_that_goes_is_a_needle_and_a_picture_sharing_it_is_named
         assert!(matches!(scan(result(&o), &more), Verdict::Found(_)));
     }
 }
+
+#[test]
+fn a_page_whose_box_readers_show_their_own_way_is_refused_and_cannot_be_checked() {
+    let _l = lock();
+    // No media box, an empty one, and a crop box apart from it: PDFium shows such a page as US
+    // Letter or not at all, the verifier cannot check a region on it. The redaction refuses the
+    // page (it has no place for a region, so it cannot be made flat either), and the self-check
+    // given a region there cannot check it.
+    let data = placed_rgb(40, 20);
+    let with = |boxes: &str, content: &[u8]| {
+        let objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v(&format!(
+                    "<< /Type /Page /Parent 2 0 R {boxes} /Resources << /XObject << /Im1 10 0 R >> >> /Contents 4 0 R >>"
+                )),
+            ),
+            (4, s("", content)),
+            (
+                10,
+                image(40, 20, "/ColorSpace /DeviceRGB /BitsPerComponent 8", &data),
+            ),
+        ];
+        file(&objs, "", false, &[])
+    };
+    let spec = CheckSpec {
+        scrub: ScrubSet::NONE,
+        needles: Vec::new(),
+        regions: vec![partridge_protocol::CheckRegion {
+            page: 0,
+            rect: INSIDE,
+            fill: [0, 0, 0],
+        }],
+    };
+    // A page as a redaction leaves it (a black box over the region, nothing under it): clean on a
+    // page with a box of its own.
+    let boxed = b"0 0 0 rg 200 530 40 40 re f";
+    assert_eq!(
+        partridge_engine::selfcheck::check(
+            pdfium(),
+            &with("/MediaBox [0 0 612 792]", boxed),
+            &spec,
+            &mut |_| {}
+        ),
+        Verdict::Clean
+    );
+    for (what, boxes) in [
+        ("no media box", ""),
+        ("an empty media box", "/MediaBox [0 0 0 0]"),
+        (
+            "a crop box apart",
+            "/MediaBox [0 0 612 792] /CropBox [700 800 900 900]",
+        ),
+    ] {
+        let input = with(boxes, b"q 200 0 0 100 100 500 cm /Im1 Do Q");
+        for mark in [partial(INSIDE), objects(INSIDE)] {
+            let o = plan(&input, vec![mark]);
+            assert!(!o.plan.applies(), "{what}");
+            assert_eq!(
+                o.plan.refusals.iter().map(|r| r.why).collect::<Vec<_>>(),
+                vec![partridge_protocol::Refusal::Unreadable],
+                "{what}"
+            );
+            assert!(o.plan.spec.regions.is_empty(), "{what}: nothing to burn in");
+        }
+        assert_eq!(
+            partridge_engine::selfcheck::check(pdfium(), &with(boxes, boxed), &spec, &mut |_| {}),
+            Verdict::CouldNotCheck(partridge_protocol::Unchecked::Region),
+            "{what}"
+        );
+    }
+}

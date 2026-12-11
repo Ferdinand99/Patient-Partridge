@@ -381,7 +381,10 @@ shadings, comments and everything else a region touches still go whole.
   that it is found stored again in another way.
 - A mark that runs off the page counts for the part on the page as a reader shows it (the crop box
   within the media box): the box is drawn there, the check looks there, and a page made flat burns
-  it there. What the whole mark meets still goes, also off the page.
+  it there. What the whole mark meets still goes, also off the page. A page with no media box of
+  four numbers with an area, or with a crop box that does not meet it, is refused (readers show it
+  each their own way, so a mark has no one place there), and the check and the verifier cannot
+  check a region on it.
 - The check of the result holds a picture under a region to what the independent verifier holds it
   to: every pixel under the region has the colour of the box, and the picture lies there only as a
   page background does (it holds the whole region, with no clip that cuts into it), or not at all.

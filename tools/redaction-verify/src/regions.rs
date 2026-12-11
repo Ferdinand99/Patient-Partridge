@@ -61,12 +61,15 @@ use crate::content::apply;
 use crate::layers::Ctx;
 use crate::pdfobj::{Doc, Entry, Obj};
 use crate::profile::exact_numbers;
+// The box of a page as a reader shows it (its crop box within its media box), read as the redaction
+// and the self-check read it: `None` for a page whose box readers show each their own way.
 use crate::tools;
 use crate::walk::{
     bounds, invert, matrix_of, overlaps, union, Budget, Marks, Placement, Source, Target, Walker, M,
 };
 use crate::xray;
 use crate::{Hit, Layer, Region, Report, Result, Subject, RENDER_DPI, RENDER_MARGIN, XRAY_MARGIN};
+use partridge_pdftext::canon::page_box;
 
 /// The most device pixels one render may have.
 const MAX_RENDER_PIXELS: usize = 80_000_000;
@@ -1195,25 +1198,6 @@ fn render_page(ctx: &Ctx, path: &Path, page: usize) -> std::result::Result<Rende
     parse_ppm(&bytes).ok_or_else(|| "the image that pdftoppm wrote cannot be read".to_owned())
 }
 
-/// The box of a page as a reader shows it, in its default user space: its crop box within its media
-/// box (the media box when it has no crop box, or one that does not meet it), as PDFium and Poppler
-/// take it. `None` without a media box of four numbers.
-fn page_box(doc: &Doc, page: &Entry) -> Option<[f64; 4]> {
-    let media = normalised(
-        exact_numbers(inherited(doc, page, "MediaBox"), doc, 4)
-            .map(|m| [m[0], m[1], m[2], m[3]])?,
-    );
-    let Some(crop) = exact_numbers(inherited(doc, page, "CropBox"), doc, 4) else {
-        return Some(media);
-    };
-    let cut = on_page(normalised([crop[0], crop[1], crop[2], crop[3]]), media);
-    Some(if cut[0] < cut[2] && cut[1] < cut[3] {
-        cut
-    } else {
-        media
-    })
-}
-
 /// The part of the box `r` inside the box `page` (both `[x0, y0, x1, y1]` in order); empty (`x0 >=
 /// x1` or `y0 >= y1`) when they do not overlap.
 pub(crate) fn on_page(r: [f64; 4], page: [f64; 4]) -> [f64; 4] {
@@ -1541,17 +1525,24 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
     // Each region cut to the box of its page (the crop box within the media box, as a reader shows
     // the page): what lies outside it is shown by no reader, and an image that fills the page holds
     // the part of a region on it. A region with nothing on the page stays as it is, and is "could
-    // not check" as before (no pixel of it is left to look at).
+    // not check" as before (no pixel of it is left to look at). A region on a page whose box readers
+    // show each their own way cannot be checked (the redaction refuses such a page).
     let regions: Vec<Region> = ctx
         .spec
         .regions
         .iter()
-        .map(|r| {
-            let shown = r
-                .page
-                .checked_sub(1)
-                .and_then(|i| pages.get(i))
-                .and_then(|(page, _)| page_box(&doc, page))
+        .enumerate()
+        .map(|(ri, r)| {
+            let page = r.page.checked_sub(1).and_then(|i| pages.get(i));
+            let boxed = page.and_then(|(page, _)| page_box(&doc, page));
+            if page.is_some() && boxed.is_none() {
+                rep.problems.push(format!(
+                    "images: region {} is on page {}, which has no media box of four numbers with an area or a crop box that meets it (readers show such a page each their own way), so it was not checked",
+                    ri + 1,
+                    r.page
+                ));
+            }
+            let shown = boxed
                 .map(|b| on_page(normalised(r.rect), b))
                 .filter(|c| c[0] < c[2] && c[1] < c[3])
                 .unwrap_or(r.rect);

@@ -302,6 +302,23 @@ pub fn overprint_pages(bytes: &[u8], pages: &[u32]) -> Result<BTreeSet<u32>, Scr
     Ok(out)
 }
 
+/// The pages (of `pages`, from 0) of the document in `bytes` that have no box a reader shows one way
+/// (see `partridge_pdftext::canon::page_box`: no media box of four numbers with an area, or a crop
+/// box apart from it), or that the page tree read from the bytes does not hold. The redaction
+/// refuses them, and the self-check cannot check a region on them, as the verifier cannot.
+pub fn unboxed_pages(bytes: &[u8], pages: &[u32]) -> BTreeSet<u32> {
+    let doc = partridge_pdftext::pdfobj::Doc::scan(bytes);
+    let all = doc.pages();
+    pages
+        .iter()
+        .copied()
+        .filter(|p| {
+            all.get(*p as usize)
+                .is_none_or(|(page, _)| partridge_pdftext::canon::page_box(&doc, page).is_none())
+        })
+        .collect()
+}
+
 /// The hashes of the masks of every image stream of the document in `bytes`, by the SHA-256 of
 /// the image's data as stored (see [`ImageFacts::masks`]); images without a mask are left out.
 pub fn image_masks(bytes: &[u8]) -> Result<HashMap<[u8; 32], Vec<[u8; 32]>>, ScrubError> {
