@@ -56,8 +56,9 @@ export interface PlanOptions {
   flattenRefused: boolean;
   /** Empty a marked field everywhere when it has widgets elsewhere. */
   clearSharedFields: boolean;
-  /** Take only the marked letters out of a line of text (the rest of the line stays where it
-   * was), where the engine can; everything else a mark touches goes whole. */
+  /** Take out only what lies under the marks, where the engine can: the marked letters of a line
+   * of text (the rest of the line stays where it was) and the pixels of a picture under a mark (the
+   * rest of the picture stays); everything else a mark touches goes whole. */
   partial: boolean;
   /** The redaction marks another program left in the document and never applied: keep them (the
    * plan is refused while there are any), apply them as marks, or remove them. */

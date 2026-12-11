@@ -1,5 +1,5 @@
 // The bar of redaction: the button that turns the marking on and off, the choice of taking out only
-// the marked letters of text, the two answers to what a preview refused (make those pages flat,
+// what lies under the marks (the marked letters of text, the pixels of pictures under them), the two answers to what a preview refused (make those pages flat,
 // empty a shared field everywhere), and Preview, Redact and Clear marks. A line says what the last
 // preview or redaction did.
 
@@ -28,7 +28,8 @@ export interface RedactBarState {
   offersClear: boolean;
   flatten: boolean;
   clearFields: boolean;
-  /** Only the marked letters of text are taken out (where the engine can). */
+  /** Only what lies under the marks is taken out (the marked letters of text, the pixels of
+   * pictures under them), where the engine can. */
   partial: boolean;
   /** The last preview was refused for redaction marks of another program. */
   offersForeign: boolean;
@@ -108,7 +109,7 @@ export class RedactBar {
     this.noteLine.textContent =
       s.note ??
       (s.partial
-        ? "Drag over what to remove. Only the marked letters of a line of text are removed; everything else a region touches is removed whole."
+        ? "Drag over what to remove. Of a line of text only the marked letters are removed, of a picture only its pixels under a region; everything else a region touches is removed whole."
         : "Drag over what to remove. Everything a region touches is removed whole.");
   }
 

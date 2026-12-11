@@ -67,7 +67,8 @@ export class Redactor {
   /** Make refused pages flat; empty shared fields everywhere. */
   flattenRefused = false;
   clearSharedFields = false;
-  /** Take only the marked letters out of a line of text, where the engine can. */
+  /** Take out only what lies under the marks (the marked letters of a line of text, the pixels of
+   * a picture under them), where the engine can. */
   partial = true;
   /** The answer to the redaction marks of another program in the document. */
   foreign: ForeignAnswer = "keep";

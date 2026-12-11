@@ -659,7 +659,8 @@ pub fn plan_spec(
 }
 
 /// Makes every mark of `spec` one of kind partial: of a line of text only the marked letters go,
-/// where the engine can split it (everything else a mark touches still goes whole).
+/// of a picture only its pixels under the mark, where the engine can take part of them (everything
+/// else a mark touches still goes whole).
 pub fn partial_marks(spec: &mut PlanSpec) {
     for m in &mut spec.marks {
         m.kind = MarkKind::Partial;
@@ -843,7 +844,7 @@ mod tests {
             );
         }
         assert!(plan_spec(&[], [0, 0, 0], false, false, "keep").is_err());
-        // The choice of the marked letters only makes every mark one of kind partial.
+        // The choice of only what lies under the marks makes every mark one of kind partial.
         let mut spec = plan_spec(&mark, [0, 0, 0], false, false, "keep").unwrap();
         assert_eq!(spec.marks[0].kind, MarkKind::Objects);
         partial_marks(&mut spec);
