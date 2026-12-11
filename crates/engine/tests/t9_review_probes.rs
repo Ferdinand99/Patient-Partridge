@@ -211,7 +211,7 @@ fn items_of(p: &RedactPlan) -> Vec<[f32; 4]> {
 
 enum Run {
     Refused,
-    Saved(RedactPlan, Vec<u8>),
+    Saved(Box<RedactPlan>, Vec<u8>),
 }
 
 /// What each probe comes to: the kinds of the items of its plan, or why it is refused.
@@ -338,7 +338,7 @@ fn run(name: &str, raw: &[u8], marks: Vec<Mark>, extra: &[[u8; 32]]) -> Run {
         // The mask stays for the other picture, which the plan names.
         assert_eq!(p.also_on, vec![0]);
     }
-    Run::Saved(p, out)
+    Run::Saved(Box::new(p), out)
 }
 
 // ---- the verifier's spec (as the K2/K3 harness writes it) --------------------------------------
@@ -828,7 +828,8 @@ fn c1_turned_skewed_and_mirrored_pictures_over_their_edges() {
     let alpha: Vec<u8> = (0..30 * 24)
         .map(|i| if i % 5 == 0 { 120 } else { 255 })
         .collect();
-    let cases: Vec<(&str, [f32; 6], &str, Vec<(u32, O)>, [f32; 4])> = vec![
+    type Case<'a> = (&'a str, [f32; 6], &'a str, Vec<(u32, O)>, [f32; 4]);
+    let cases: Vec<Case> = vec![
         (
             "c1-turned-cut",
             turned,
@@ -919,7 +920,10 @@ fn c5_two_marks_on_one_picture_cut_what_lies_between() {
 /// sample): the picture goes whole.
 #[test]
 fn c6_a_mark_in_the_empty_corner_of_a_turned_picture() {
-    let (c, s45) = (0.707_106_8_f32 * 100.0, 0.707_106_8_f32 * 100.0);
+    let (c, s45) = (
+        std::f32::consts::FRAC_1_SQRT_2 * 100.0,
+        std::f32::consts::FRAC_1_SQRT_2 * 100.0,
+    );
     let input = drawn_with([c, s45, -s45, c, 300.0, 300.0], "", vec![]);
     // Bounds x 229..371, y 300..441; the corner at the bottom left is empty.
     run(
