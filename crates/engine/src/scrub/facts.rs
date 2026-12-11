@@ -1019,17 +1019,27 @@ mod tests {
             q 1 0 0 rg 0 0 0 RG /CS0 CS BT /F1 12 Tf [<48>] TJ ET Q \
             q 0 0 0 RG 1 0 0 rg BT /F1 12 Tf [<49>] TJ ET Q \
             q 0 0 0 0 k 0 0 0 RG 1 0 0 rg BT /F1 12 Tf [<4A>] TJ ET Q \
-            q 1 0 0 rg 0 0 0 RG BT /F1 12 Tf [<4B>] TJ ET BT /F1 12 Tf [<4C>] TJ ET Q";
+            q 1 0 0 rg 0 0 0 RG BT /F1 12 Tf [<4B>] TJ ET BT /F1 12 Tf [<4C>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT 0 0 1 rg /F1 12 Tf [<4D>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT 0 0 1 RG /F1 12 Tf [<4E>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT /F1 12 Tf [<>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT /F2 12 Tf [<01410142>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT /F2 12 Tf [<004100>] TJ ET Q \
+            1 0 0 rg 0 0 0 RG q BT /F1 12 Tf [<4F>] TJ ET Q";
         let bytes = file(
             &[
                 (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
                 (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
                 (
                     3,
-                    v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"),
+                    v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 5 0 R >>"),
                 ),
                 (4, v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")),
                 (5, partridge_testkit::scrub::s("", content.as_bytes())),
+                (
+                    6,
+                    v("<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H >>"),
+                ),
             ],
             "",
             false,
@@ -1053,6 +1063,15 @@ mod tests {
                 Some(vec![0x4A]),
                 // The second text object has no colours of its own after the first one ended.
                 Some(vec![0x4B]),
+                None,
+                // A fill or a stroke colour set inside the text object, even in RGB.
+                None,
+                None,
+                // Nothing shown, and two-byte codes: whole, or not (a byte left over).
+                None,
+                Some(vec![0x141, 0x142]),
+                None,
+                // Colours set before the `q` of the object are not its own.
                 None,
             ]
         );
