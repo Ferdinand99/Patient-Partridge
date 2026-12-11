@@ -788,9 +788,9 @@ fn objects_on(
         };
         let scope = Scope::everything(Pages::These(vec![p]));
         let describe = |d: &PdfDocument<'_>| changecheck::snapshot(d, &scope).ok();
-        // Drawn first: drawing a page may write appearances of its annotations (a widget without
-        // one), which the description must already see.
-        let Ok(look) = guard::look(copy, p) else {
+        // The content of the page alone is drawn: drawing its annotations would make PDFium write
+        // an appearance for each that has none into the copy, and so into the result.
+        let Ok(look) = guard::look_content(copy, p) else {
             return refuse(Refusal::Collateral);
         };
         let Some(before) = describe(copy) else {
@@ -889,7 +889,7 @@ fn objects_on(
         let frame = RawPage::load(copy, p)?.frame;
         let mut skips: Vec<[f32; 4]> = rs.iter().map(|r| frame.drawn_rect(*r)).collect();
         skips.extend(found.items.iter().map(|i| i.rect));
-        let Ok(now) = guard::look(copy, p) else {
+        let Ok(now) = guard::look_content(copy, p) else {
             return refuse(Refusal::Collateral);
         };
         let differing = guard::differing_outside(&look, &now, &skips);
