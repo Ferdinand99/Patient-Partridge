@@ -227,6 +227,24 @@ pub(crate) fn check(
             continue;
         }
         doc.page = page;
+        // Each region cut to what a reader shows of the page (its crop box within its media box),
+        // as the redaction and the verifier cut it; one with nothing on the page is no region.
+        let shown: Vec<CheckRegion> = match crate::redact::marks::page_box(b, page) {
+            Some(pb) => regions
+                .iter()
+                .filter_map(|r| {
+                    crate::redact::marks::on_page(r.rect, pb)
+                        .map(|rect| CheckRegion { rect, ..**r })
+                })
+                .collect(),
+            None => {
+                if !regions.is_empty() {
+                    report.stop(Unchecked::Region);
+                }
+                regions.iter().map(|r| **r).collect()
+            }
+        };
+        let regions: Vec<&CheckRegion> = shown.iter().collect();
         // SAFETY: the page is open; `doc` closes the text page.
         let text = unsafe { b.FPDFText_LoadPage(page) };
         doc.text = text;

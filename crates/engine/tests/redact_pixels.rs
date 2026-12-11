@@ -562,7 +562,16 @@ fn pictures_of_every_kind_are_blanked_and_stored_without_loss_as_flate() {
         .flat_map(|i: u32| [(i % 200) as u8, (i * 3 % 256) as u8, 30, (i / 3 % 60) as u8])
         .collect();
     let indexed: Vec<u8> = (0..20 * 20).map(|i: u32| (i % 4) as u8).collect();
+    // Red and green the same in every sample, blue not: a colour picture, not a gray one.
+    let red_green: Vec<u8> = (0..20 * 20)
+        .flat_map(|i: u32| [(i % 200) as u8, (i % 200) as u8, (i % 200) as u8 ^ 0x55])
+        .collect();
     for (name, entries, data) in [
+        (
+            "red-green",
+            "/ColorSpace /DeviceRGB /BitsPerComponent 8".to_string(),
+            red_green,
+        ),
         (
             "rgb16",
             "/ColorSpace /DeviceRGB /BitsPerComponent 16".to_string(),
@@ -943,4 +952,100 @@ fn the_check_holds_a_picture_under_a_region_to_hold_all_of_it_with_no_clip() {
         &in_form,
         &[[120.0, 520.0, 180.0, 580.0]]
     )));
+}
+
+#[test]
+fn a_clip_that_holds_the_whole_picture_is_no_reason_to_take_it_whole() {
+    let _l = lock();
+    let rgb = placed_rgb(40, 20);
+    let region = [140.0, 530.0, 180.0, 560.0];
+    let with_clip = |clip: &str| {
+        doc(
+            &format!("q {clip} re W n 200 0 0 100 100 500 cm /Im1 Do Q"),
+            "/XObject << /Im1 10 0 R >>",
+            vec![(
+                10,
+                image(40, 20, "/ColorSpace /DeviceRGB /BitsPerComponent 8", &rgb),
+            )],
+        )
+    };
+    // A box round the whole picture: blanked as if there were no clip.
+    let input = with_clip("90 490 220 120");
+    let before = images(&input, 0);
+    let o = plan(&input, vec![partial(region)]);
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    let after = images(result(&o), 0);
+    assert_eq!(after.len(), 1, "blanked");
+    assert_blanked(&before[0], &after[0], &[region], [0, 0, 0]);
+    // A box that cuts the picture: a new picture has no clip, so it would show more; it goes
+    // whole.
+    let input = with_clip("120 510 150 80");
+    let o = plan(&input, vec![partial(region)]);
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    assert!(images(result(&o), 0).is_empty(), "taken whole");
+}
+
+#[test]
+fn a_mark_that_runs_off_the_page_is_held_to_the_part_on_it() {
+    let _l = lock();
+    // A scan that fills the page, and a mark over its left edge and 20 points past it.
+    let rgb = placed_rgb(61, 79);
+    let input = doc(
+        "q 612 0 0 792 0 0 cm /Im1 Do Q",
+        "/XObject << /Im1 10 0 R >>",
+        vec![(
+            10,
+            image(61, 79, "/ColorSpace /DeviceRGB /BitsPerComponent 8", &rgb),
+        )],
+    );
+    let mark = [-20.0, 400.0, 30.0, 450.0];
+    let o = plan(&input, vec![partial(mark)]);
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    // The region of the check is the part on the page; the scan holds it and is blanked there.
+    let regions: Vec<[f32; 4]> = o.plan.spec.regions.iter().map(|r| r.rect).collect();
+    assert_eq!(regions, vec![[0.0, 400.0, 30.0, 450.0]]);
+    let after = images(result(&o), 0);
+    assert_eq!(after.len(), 1, "blanked, not cut");
+    assert_blanked(&images(&input, 0)[0], &after[0], &regions, [0, 0, 0]);
+    // A page that is made flat instead (it fills with a pattern that draws an image): the flat
+    // image holds the part of the mark on the page, and the result is clean.
+    let (input, _) = case("image-in-pattern.plain");
+    let p = pdfium();
+    let d = p.load_pdf_from_byte_slice(&input, None).unwrap();
+    let written =
+        partridge_engine::save::serialise_clean_in_engine(p, &d, None, &mut |_| {}).unwrap();
+    drop(d);
+    let spec = PlanSpec {
+        marks: vec![partial(mark)],
+        fill: [0, 0, 0],
+        flatten_refused: true,
+        clear_shared_fields: false,
+        foreign: ForeignRedacts::Keep,
+    };
+    let o = dry_run(p, &written, &spec, ScrubSet::NONE, &mut |_| {}).unwrap();
+    assert_eq!(o.plan.flattened, vec![0]);
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    // Nothing of a mark on the page: no region to check, no box.
+    let o = plan(&upright(), vec![partial([-80.0, 400.0, -10.0, 450.0])]);
+    assert!(o.plan.spec.regions.is_empty());
 }

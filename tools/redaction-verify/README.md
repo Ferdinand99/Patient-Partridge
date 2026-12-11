@@ -194,7 +194,10 @@ A region (`{"page": 1, "rect": [x0, y0, x1, y1], "fill": "#000000"}`) is a recta
 in its default user space, that was redacted. Its numbers are units of that space, as the content
 of the page has them, also on a page with a `/UserUnit` other than 1 (which only says how large a
 unit is); a render or text positions that a tool gives at the size in points are placed by that
-size.
+size. A region is checked where it lies on the page as a reader shows it: it is cut to the crop
+box within the media box (the media box when there is no crop box or the two do not meet), as the
+redaction engine and its own check cut it, and a region with nothing on the page is not looked at.
+A page-sized image (a scan, or a page made flat) then holds the part of a region on the page.
 
 **The contract.** Once the box that redacts is taken away, neither renderer draws anything inside
 the region: not with the colours, clips, masks, transparency, render modes, optional content and

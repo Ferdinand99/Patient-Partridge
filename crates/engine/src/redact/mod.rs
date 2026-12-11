@@ -775,7 +775,21 @@ fn objects_on(
         let kinds = marks::merged_kinds(placed);
         let rs: Vec<[f32; 4]> = kinds.iter().map(|(r, _)| *r).collect();
         let partial_of: Vec<bool> = kinds.iter().map(|(_, k)| *k).collect();
-        regions.insert(p, rs.clone());
+        // What a reader shows of each region: the part on the page (its crop box within its media
+        // box). The boxes, the regions of the check and a flatten's burn are those parts; the
+        // objects a region meets go whole wherever they are, also off the page.
+        let Some(page_box) = marks::page_box(raw.b, raw.page) else {
+            if unplaced {
+                return refuse(Refusal::Unreadable);
+            }
+            continue;
+        };
+        let shown_kinds: Vec<([f32; 4], bool)> = kinds
+            .iter()
+            .filter_map(|(r, k)| marks::on_page(*r, page_box).map(|c| (c, *k)))
+            .collect();
+        let shown: Vec<[f32; 4]> = shown_kinds.iter().map(|(r, _)| *r).collect();
+        regions.insert(p, shown.clone());
         if refusals.contains_key(&p) {
             continue;
         }
@@ -789,7 +803,7 @@ fn objects_on(
         let mut works = if found.unreadable {
             Vec::new()
         } else {
-            partial_images(&raw, copy, &mut found, &kinds, fill, images)
+            partial_images(&raw, copy, &mut found, &kinds, &shown_kinds, fill, images)
         };
         drop(raw);
         if found.unreadable {
@@ -939,7 +953,7 @@ fn objects_on(
         // stroke of a kept glyph may; then the runs go whole in the end, see `give_up`). A blanked
         // image is set aside: under the regions it holds the fill colour and nothing else, which
         // the check of its samples holds it to.
-        if !nothing_drawn_inside(copy, p, &rs, &blanked)? {
+        if !nothing_drawn_inside(copy, p, &shown, &blanked)? {
             return give_up(Refusal::InkUnderMark);
         }
         // The boxes come. The parts of the runs that are split are written again with them: PDFium
@@ -948,7 +962,7 @@ fn objects_on(
         {
             let raw = RawPage::load(copy, p)?;
             partial_text::touch(&raw, &placed);
-            if objects::boxes(&raw, &rs, fill).is_err() {
+            if objects::boxes(&raw, &shown, fill).is_err() {
                 return give_up(Refusal::Collateral);
             }
         }
@@ -957,7 +971,7 @@ fn objects_on(
         };
         let added = Expect::Added {
             page: p,
-            objects: rs.len() as u32,
+            objects: shown.len() as u32,
             annots: 0,
         };
         if !changecheck::diff(&after, &boxed, &added).is_empty() {
@@ -966,7 +980,7 @@ fn objects_on(
         // Nothing looks different outside the regions and what went (of a run that is split, only
         // its glyphs that go): a run whose parts look different is split more finely.
         let frame = RawPage::load(copy, p)?.frame;
-        let mut skips: Vec<[f32; 4]> = rs.iter().map(|r| frame.drawn_rect(*r)).collect();
+        let mut skips: Vec<[f32; 4]> = shown.iter().map(|r| frame.drawn_rect(*r)).collect();
         skips.extend(found.items.iter().map(|i| i.rect));
         for w in &works {
             if let pixels::Work::Partial { area, .. } = w {
@@ -1019,16 +1033,19 @@ fn objects_on(
 /// Sorts out the images of the page that partial regions meet and whole-object regions do not
 /// (see [`pixels`]): those that keep a part leave `found.remove`, their item gets the box of what
 /// they lose, and their work is given back; the others stay in `found.remove` and go whole. An
-/// image is one of the page (not of a form), so its place is its own.
+/// image is one of the page (not of a form), so its place is its own. `kinds` are the regions
+/// whole, `shown` their parts on the page, each with whether it is partial.
+#[allow(clippy::too_many_arguments)]
 fn partial_images<'b>(
     raw: &RawPage<'b>,
     copy: &PdfDocument<'_>,
     found: &mut objects::Found,
     kinds: &[([f32; 4], bool)],
+    shown: &[([f32; 4], bool)],
     fill: [u8; 3],
     images: &HashMap<[u8; 32], facts::ImageFacts>,
 ) -> Vec<pixels::Work<'b>> {
-    let partial: Vec<[f32; 4]> = kinds.iter().filter(|(_, k)| *k).map(|(r, _)| *r).collect();
+    let partial: Vec<[f32; 4]> = shown.iter().filter(|(_, k)| *k).map(|(r, _)| *r).collect();
     if partial.is_empty() {
         return Vec::new();
     }

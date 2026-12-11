@@ -9,6 +9,7 @@
 //! it meets are compared in the same units.
 
 use partridge_protocol::Mark;
+use pdfium_render::prelude::*;
 
 use crate::edit::image::Frame;
 
@@ -25,6 +26,35 @@ pub(crate) fn user_rect(frame: &Frame, mark: &Mark) -> Option<[f32; 4]> {
         mark.rect
     };
     (r.iter().all(|v| v.is_finite()) && r[0] < r[2] && r[1] < r[3]).then_some(r)
+}
+
+/// The box of the page `page` as a reader shows it, in its default user space: its crop box within
+/// its media box (PDFium's bounding box of the page). `None` when PDFium gives none.
+pub(crate) fn page_box(b: &dyn PdfiumLibraryBindings, page: FPDF_PAGE) -> Option<[f32; 4]> {
+    let mut r = FS_RECTF {
+        left: 0.0,
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+    };
+    // SAFETY: the page is loaded; `r` is written by the call.
+    if !b.is_true(unsafe { b.FPDF_GetPageBoundingBox(page, &mut r) }) {
+        return None;
+    }
+    ordered([r.left, r.bottom, r.right, r.top]).filter(|p| p[0] < p[2] && p[1] < p[3])
+}
+
+/// The part of the region `r` on the page whose box is `page` (both `[x0, y0, x1, y1]`): a region
+/// is cut to what a reader shows of the page, in the engine, the self-check and the verifier
+/// alike. `None` when nothing of it is on the page.
+pub fn on_page(r: [f32; 4], page: [f32; 4]) -> Option<[f32; 4]> {
+    let c = [
+        r[0].max(page[0]),
+        r[1].max(page[1]),
+        r[2].min(page[2]),
+        r[3].min(page[3]),
+    ];
+    (c[0] < c[2] && c[1] < c[3]).then_some(c)
 }
 
 /// `r` grown by `by` on every side.

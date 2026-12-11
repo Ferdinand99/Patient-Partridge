@@ -54,10 +54,6 @@ const BITMAP_BGR: c_int = 2;
 const BITMAP_BGRX: c_int = 3;
 const BITMAP_BGRA: c_int = 4;
 
-/// How far inside an image a region must lie for the image to hold it (points): the self-check and
-/// the verifier hold an image under a region to a looser rule (the region's corners in its square,
-/// and less one point), so an image the engine blanks always passes theirs.
-pub(crate) const HOLD_MARGIN: f32 = 0.05;
 /// The most samples of one image that are changed in part (as many as a drawing of a page may
 /// have); a bigger image goes whole.
 const MAX_SAMPLES: u64 = MAX_RENDER_PIXELS;
@@ -134,13 +130,16 @@ pub(crate) fn sample_square(w: u32, h: u32, x: u32, y: u32) -> [f64; 4] {
     ]
 }
 
-/// Whether the square of the image drawn with `m` holds the box `r` (user space) with
-/// [`HOLD_MARGIN`] to spare on every side.
+/// Whether the square of the image drawn with `m` holds the box `r` (user space): every corner of
+/// `r` in the unit square of the image, edges included (a region cut at the edge of a page that a
+/// scan fills lies on its edge). The self-check takes the same corners with a millionth of the
+/// square to spare, and the verifier the region less a point, so an image the engine blanks always
+/// passes theirs.
 pub(crate) fn holds(m: &M, r: [f32; 4]) -> bool {
     let Some(inv) = m.invert() else {
         return false;
     };
-    let g = grown(r, HOLD_MARGIN).map(f64::from);
+    let g = r.map(f64::from);
     [(g[0], g[1]), (g[2], g[1]), (g[0], g[3]), (g[2], g[3])]
         .iter()
         .all(|&(x, y)| {
@@ -926,13 +925,14 @@ mod tests {
     }
 
     #[test]
-    fn an_image_holds_a_region_only_with_room_to_spare() {
+    fn an_image_holds_a_region_up_to_its_edges_and_no_further() {
         let m = M([40.0, 0.0, 0.0, 20.0, 100.0, 100.0]);
         assert!(holds(&m, [101.0, 101.0, 139.0, 119.0]));
-        assert!(!holds(&m, [100.0, 101.0, 139.0, 119.0]));
-        assert!(!holds(&m, [101.0, 101.0, 139.0, 120.0]));
-        assert!(!holds(&m, [101.0, 101.0, 141.0, 119.0]));
-        assert!(holds(&m, [100.06, 100.06, 139.94, 119.94]));
+        assert!(holds(&m, [100.0, 100.0, 140.0, 120.0]));
+        assert!(!holds(&m, [99.99, 101.0, 139.0, 119.0]));
+        assert!(!holds(&m, [101.0, 99.99, 139.0, 119.0]));
+        assert!(!holds(&m, [101.0, 101.0, 139.0, 120.01]));
+        assert!(!holds(&m, [101.0, 101.0, 140.01, 119.0]));
         // Turned: the image covers x 80..100, y 100..140.
         let t = M([0.0, 40.0, -20.0, 0.0, 100.0, 100.0]);
         assert!(holds(&t, [81.0, 101.0, 99.0, 139.0]));

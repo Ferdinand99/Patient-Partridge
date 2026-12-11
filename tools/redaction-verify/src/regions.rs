@@ -1195,6 +1195,36 @@ fn render_page(ctx: &Ctx, path: &Path, page: usize) -> std::result::Result<Rende
     parse_ppm(&bytes).ok_or_else(|| "the image that pdftoppm wrote cannot be read".to_owned())
 }
 
+/// The box of a page as a reader shows it, in its default user space: its crop box within its media
+/// box (the media box when it has no crop box, or one that does not meet it), as PDFium and Poppler
+/// take it. `None` without a media box of four numbers.
+fn page_box(doc: &Doc, page: &Entry) -> Option<[f64; 4]> {
+    let media = normalised(
+        exact_numbers(inherited(doc, page, "MediaBox"), doc, 4)
+            .map(|m| [m[0], m[1], m[2], m[3]])?,
+    );
+    let Some(crop) = exact_numbers(inherited(doc, page, "CropBox"), doc, 4) else {
+        return Some(media);
+    };
+    let cut = on_page(normalised([crop[0], crop[1], crop[2], crop[3]]), media);
+    Some(if cut[0] < cut[2] && cut[1] < cut[3] {
+        cut
+    } else {
+        media
+    })
+}
+
+/// The part of the box `r` inside the box `page` (both `[x0, y0, x1, y1]` in order); empty (`x0 >=
+/// x1` or `y0 >= y1`) when they do not overlap.
+pub(crate) fn on_page(r: [f64; 4], page: [f64; 4]) -> [f64; 4] {
+    [
+        r[0].max(page[0]),
+        r[1].max(page[1]),
+        r[2].min(page[2]),
+        r[3].min(page[3]),
+    ]
+}
+
 /// The value of an inheritable page attribute.
 fn inherited<'d>(doc: &'d Doc, page: &'d Entry, key: &str) -> &'d Obj {
     let mut cur = &page.value;
@@ -1508,9 +1538,30 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
     let mut cache: Cache = HashMap::new();
     let mut budget = Budget::new(ctx.opts.walk_steps, ctx.opts.walk_budget);
     let acro = acroform(&doc);
+    // Each region cut to the box of its page (the crop box within the media box, as a reader shows
+    // the page): what lies outside it is shown by no reader, and an image that fills the page holds
+    // the part of a region on it. A region with nothing on the page is no region to look at.
+    let regions: Vec<Region> = ctx
+        .spec
+        .regions
+        .iter()
+        .map(|r| {
+            let shown = r
+                .page
+                .checked_sub(1)
+                .and_then(|i| pages.get(i))
+                .and_then(|(page, _)| page_box(&doc, page))
+                .map_or(r.rect, |b| on_page(normalised(r.rect), b));
+            Region {
+                rect: shown,
+                ..r.clone()
+            }
+        })
+        .collect();
+    let regions = &regions;
     // The regions of each page, in the order of the spec: a page is walked once.
     let mut by_page: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (ri, region) in ctx.spec.regions.iter().enumerate() {
+    for (ri, region) in regions.iter().enumerate() {
         if region
             .page
             .checked_sub(1)
@@ -1523,6 +1574,11 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
                 region.page,
                 pages.len()
             ));
+            continue;
+        }
+        let r = region.rect;
+        if !(r[0] < r[2] && r[1] < r[3]) {
+            // Wholly off the page: nothing of it is shown.
             continue;
         }
         by_page.entry(region.page).or_default().push(ri);
@@ -1554,7 +1610,7 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
         let targets: Vec<Target> = ris
             .iter()
             .map(|ri| {
-                let r = &ctx.spec.regions[*ri];
+                let r = &regions[*ri];
                 Target {
                     rect: normalised(r.rect),
                     fill: r.fill,
@@ -1587,7 +1643,7 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
             rep.problems.push(format!("images: page {page_no}: {p}"));
         }
         for ri in ris {
-            let region = &ctx.spec.regions[*ri];
+            let region = &regions[*ri];
             let rect = normalised(region.rect);
             let mut zones: Vec<Zone> = Vec::new();
             for pl in &w.out {
@@ -1687,7 +1743,7 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
         marks: &marks,
         appearances: &appearances,
     };
-    xray_check(ctx, &doc, &by_page, &plan, rep);
+    xray_check(ctx, regions, &doc, &by_page, &plan, rep);
     Ok(())
 }
 
@@ -1768,6 +1824,7 @@ fn ink(
 /// every pixel inside a region that is not the colour of the page. Both renders must be clean.
 fn xray_check(
     ctx: &Ctx,
+    regions: &[Region],
     doc: &Doc,
     by_page: &BTreeMap<usize, Vec<usize>>,
     plan: &xray::Plan,
@@ -1813,8 +1870,8 @@ fn xray_check(
         // The text that a reader can copy, wherever it is drawn and whether it draws ink or not:
         // in the x-ray copy, and in the file as it is (Poppler's reading of it, which no parser
         // of the check stands between).
-        let seen = text_in_regions(ctx, &path, page_no, &geo, ris, rep);
-        let original = text_in_regions(ctx, ctx.path, page_no, &geo, ris, rep);
+        let seen = text_in_regions(ctx, regions, &path, page_no, &geo, ris, rep);
+        let original = text_in_regions(ctx, regions, ctx.path, page_no, &geo, ris, rep);
         if let (Some(seen), Some(original)) = (seen, original) {
             same_page(&seen, &original, page_no, rep);
         }
@@ -1861,7 +1918,7 @@ fn xray_check(
             }
         };
         for ri in ris {
-            let region = &ctx.spec.regions[*ri];
+            let region = &regions[*ri];
             let rect = normalised(region.rect);
             let c = bounds(&[
                 map(rect[0], rect[1]),
@@ -1990,6 +2047,7 @@ fn same_page(xray: &Words, file: &Words, page_no: usize, rep: &mut Report) {
 /// read the page, or gives no position, it is "could not check". Returns the words, in points.
 fn text_in_regions(
     ctx: &Ctx,
+    regions: &[Region],
     path: &Path,
     page_no: usize,
     geo: &Geometry,
@@ -2094,7 +2152,7 @@ fn text_in_regions(
     };
     let edge = XRAY_MARGIN as f64;
     for ri in ris {
-        let rect = normalised(ctx.spec.regions[*ri].rect);
+        let rect = normalised(regions[*ri].rect);
         let c = bounds(&[
             map(rect[0], rect[1]),
             map(rect[2], rect[1]),
