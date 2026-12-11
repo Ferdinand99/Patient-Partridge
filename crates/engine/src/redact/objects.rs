@@ -73,6 +73,10 @@ pub(crate) struct Found {
     /// The place in the list of the page's objects of each of `items` (the run's, for the
     /// stretches of glyphs of a run that is split).
     pub item_places: Vec<u32>,
+    /// The SHA-256 of the data as stored of every image whose needles are in `needles`: the
+    /// needles of its masks are added by what the file says of them (see
+    /// `scrub::facts::ImageFacts::masks`).
+    pub image_hashes: Vec<[u8; 32]>,
 }
 
 /// What a page needs for the partial redaction of text: for each region, whether it is of kind
@@ -531,6 +535,7 @@ pub(crate) fn find(
                     bytes: h.to_vec(),
                 });
             }
+            found.image_hashes.extend(image_hash(raw, *o));
         }
     }
     // The characters: by their tight and their loose boxes.
@@ -751,17 +756,22 @@ fn mostly_over(a: [f32; 4], b: [f32; 4]) -> bool {
 }
 
 /// The hashes of the stored and the decoded data of every image of a page (see
-/// [`image_needles`]), at every depth of its forms, with the image object and the bounds (in user
-/// space) of the object of the page that places it (the image, or the form object it is drawn in).
+/// [`image_needles`]) and of its masks (`masks`, by the hash of the image's stored data), at every
+/// depth of its forms, with the image object and the bounds (in user space) of the object of the
+/// page that places it (the image, or the form object it is drawn in).
 pub(crate) fn image_placements(
     raw: &RawPage<'_>,
+    masks: &HashMap<[u8; 32], Vec<[u8; 32]>>,
 ) -> Vec<(Vec<[u8; 32]>, FPDF_PAGEOBJECT, [f32; 4])> {
     all_objects(raw)
         .unwrap_or_default()
         .into_iter()
         .filter(|(o, _, _)| kind(raw, *o) == OBJ_IMAGE)
         .filter_map(|(o, top, _)| {
-            let hashes = image_needles(raw, o);
+            let mut hashes = image_needles(raw, o);
+            if let Some(m) = image_hash(raw, o).and_then(|h| masks.get(&h)) {
+                hashes.extend(m.iter().copied());
+            }
             if hashes.is_empty() {
                 return None;
             }

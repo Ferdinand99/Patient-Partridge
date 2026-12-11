@@ -97,7 +97,7 @@ pub struct Facts {
 
 /// What the dictionary of an image stream says, as far as a redaction of its pixels needs it.
 /// Images whose data is the same are one entry, with every flag that any of them has.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageFacts {
     /// A stencil mask (`/ImageMask true`): it paints the colour of the moment through its shape.
     pub stencil: bool,
@@ -106,6 +106,11 @@ pub struct ImageFacts {
     /// It belongs to optional content (`/OC`), has alternates (`/Alternates`) or a `/Decode`
     /// array: what it draws is more than its samples say.
     pub special: bool,
+    /// The SHA-256 of the data of its `/SMask` and `/Mask` streams, each as stored and with its
+    /// filters undone (as far as the check undoes them: up to a picture codec): a mask is part of
+    /// the picture, and the needles of a picture that goes hold these too (see
+    /// `redact::objects::Found::image_hashes`).
+    pub masks: Vec<[u8; 32]>,
 }
 
 /// The most annotations of a whole document that are read (see [`Facts::all`]); a document with
@@ -217,17 +222,67 @@ fn images_in(src: &read::Source<'_>, g: &Graph) -> HashMap<[u8; 32], ImageFacts>
         let present = |k: &str| !matches!(g.get(d, k), Obj::Null);
         let soft_in_data = matches!(g.get(d, "SMaskInData"), Obj::Int(v) if *v != 0)
             || matches!(g.get(d, "SMaskInData"), Obj::Real(v) if *v != 0.0);
+        let mut masks = Vec::new();
+        for key in ["SMask", "Mask"] {
+            if let Some(Obj::Ref(n)) = d.get(key) {
+                masks.extend(stream_hashes(src, g, *n));
+            }
+        }
         let found = ImageFacts {
             stencil: !matches!(g.get(d, "ImageMask"), Obj::Bool(false) | Obj::Null),
             masked: present("SMask") || present("Mask") || soft_in_data,
             special: present("OC") || present("Alternates") || present("Decode"),
+            masks,
         };
         let e = out.entry(hash).or_default();
         e.stencil |= found.stencil;
         e.masked |= found.masked;
         e.special |= found.special;
+        for m in found.masks {
+            if !e.masks.contains(&m) {
+                e.masks.push(m);
+            }
+        }
     }
     out
+}
+
+/// The SHA-256 of the data of the stream `n`, as stored and with its filters undone up to a
+/// picture codec (when that differs); none when `n` is no stream.
+fn stream_hashes(src: &read::Source<'_>, g: &Graph, n: u32) -> Vec<[u8; 32]> {
+    let sha = |data: &[u8]| {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
+        out
+    };
+    let Some(stored) = g
+        .objs
+        .get(&n)
+        .and_then(|l| l.data.clone())
+        .and_then(|r| src.bytes.get(r))
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![sha(stored)];
+    if let Ok((data, _)) = super::write::decoded(src, g, n) {
+        let d = sha(&data);
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// The hashes of the masks of every image stream of the document in `bytes`, by the SHA-256 of
+/// the image's data as stored (see [`ImageFacts::masks`]); images without a mask are left out.
+pub fn image_masks(bytes: &[u8]) -> Result<HashMap<[u8; 32], Vec<[u8; 32]>>, ScrubError> {
+    let src = read::read(bytes)?;
+    let g = Graph::load(&src)?;
+    Ok(images_in(&src, &g)
+        .into_iter()
+        .filter(|(_, f)| !f.masks.is_empty())
+        .map(|(h, f)| (h, f.masks))
+        .collect())
 }
 
 /// The marked pages (from 0, of `pages`) of the document in `bytes` that can draw with a Type 3
@@ -904,12 +959,19 @@ mod tests {
     fn what_the_dictionary_of_each_image_says_is_known_by_its_data() {
         use partridge_testkit::scrub::s;
         let base = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8";
+        let sha = |data: &[u8]| {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
+            out
+        };
         let kinds: [(&str, ImageFacts); 10] = [
             ("/ColorSpace /DeviceGray", ImageFacts::default()),
             (
                 "/ColorSpace /DeviceGray /SMask 30 0 R",
                 ImageFacts {
                     masked: true,
+                    // The mask's data is stored without a filter: one hash.
+                    masks: vec![sha(&[200])],
                     ..ImageFacts::default()
                 },
             ),
@@ -1005,6 +1067,56 @@ mod tests {
         let f = facts(&file(&objs, "", false, &[]), &[], 10).unwrap();
         assert_eq!(f.images.len(), 1);
         assert!(f.images.values().all(|i| i.special && !i.masked));
+    }
+
+    #[test]
+    fn the_masks_of_an_image_are_known_by_their_data_as_stored_and_decoded() {
+        use partridge_testkit::scrub::{s, zlib};
+        let sha = |data: &[u8]| {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
+            out
+        };
+        let base = "/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8";
+        let soft = [10u8, 250];
+        let packed = zlib(&soft);
+        let objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /XObject << /A 10 0 R /B 11 0 R /C 12 0 R >> >> >>"),
+            ),
+            // A soft mask stored with Flate, a stencil mask stored as it is, and a colour key.
+            (10, s(&format!("{base} /ColorSpace /DeviceGray /SMask 20 0 R"), &[1, 2])),
+            (11, s(&format!("{base} /ColorSpace /DeviceGray /Mask 21 0 R"), &[3, 4])),
+            (12, s(&format!("{base} /ColorSpace /DeviceGray /Mask [0 10]"), &[5, 6])),
+            (
+                20,
+                s(
+                    &format!("{base} /ColorSpace /DeviceGray /Filter /FlateDecode"),
+                    &packed,
+                ),
+            ),
+            (
+                21,
+                s(
+                    "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true",
+                    &[0xA5],
+                ),
+            ),
+        ];
+        let bytes = file(&objs, "", false, &[]);
+        let f = facts(&bytes, &[], 10).unwrap();
+        assert_eq!(
+            f.images[&sha(&[1, 2])].masks,
+            vec![sha(&packed), sha(&soft)]
+        );
+        assert_eq!(f.images[&sha(&[3, 4])].masks, vec![sha(&[0xA5])]);
+        assert!(f.images[&sha(&[5, 6])].masks.is_empty());
+        let masks = image_masks(&bytes).unwrap();
+        assert_eq!(masks.len(), 2);
+        assert_eq!(masks[&sha(&[1, 2])], vec![sha(&packed), sha(&soft)]);
     }
 
     /// The boxes of a `/Redact` annotation with these keys, read as a redaction reads them.

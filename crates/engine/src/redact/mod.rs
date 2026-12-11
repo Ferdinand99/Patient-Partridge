@@ -608,7 +608,10 @@ fn plan_marks(
         let doc = pdfium
             .load_pdf_from_byte_slice(&out, None)
             .map_err(|_| refused("the result could not be read back"))?;
-        let shown = reused::shown(&doc, &plan.spec.needles);
+        // The masks of the images of the result, by the data of each image: a mask drawn with
+        // another picture shows that picture's page too.
+        let masks = facts::image_masks(&out).map_err(unreadable)?;
+        let shown = reused::shown(&doc, &plan.spec.needles, &masks);
         plan.also_on = shown.pages;
         plan.also_marks = shown.places;
         let mut k = 0;
@@ -827,6 +830,23 @@ fn objects_on(
             levels: &split.levels,
         };
         let mut found = objects::find(&raw, p, &rs, Some(&partial));
+        // The masks of every picture that goes, whole or in part, are needles too: a mask the
+        // file keeps for another picture still holds the shape of this one under the region.
+        for h in std::mem::take(&mut found.image_hashes) {
+            for m in images
+                .get(&h)
+                .map(|f| f.masks.as_slice())
+                .unwrap_or_default()
+            {
+                let n = Needle {
+                    kind: NeedleKind::ImageSha256,
+                    bytes: m.to_vec(),
+                };
+                if !found.needles.contains(&n) {
+                    found.needles.push(n);
+                }
+            }
+        }
         // The images of the page that only partial regions meet keep what lies outside them,
         // unless what was left of them failed a check before.
         let mut works = if found.unreadable {

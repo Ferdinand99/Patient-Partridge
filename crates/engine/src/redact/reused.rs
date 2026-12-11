@@ -18,7 +18,7 @@
 //! barely stands out from what lies behind it: a pixel counts only when the copy changes its
 //! luminance by at least 15 % of the range (a grey of 0.96 on white, 4 %, is not seen).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::os::raw::{c_double, c_int};
 
 use partridge_protocol::{
@@ -77,9 +77,14 @@ struct Char {
 ///   text object that is not invisible (render mode 3 or 7) and seen: the page drawn without the
 ///   text objects of the run differs from the page drawn with them inside the box of every
 ///   character of the run.
-/// - An image needle: an image with that hash whose placement is seen the same way (the page drawn
-///   without the image differs inside its placement).
-pub(crate) fn shown(document: &PdfDocument<'_>, needles: &[Needle]) -> Shown {
+/// - An image needle: an image with that hash (of its data, or of the data of one of its masks:
+///   `masks` gives those by the hash of the image's stored data) whose placement is seen the same
+///   way (the page drawn without the image differs inside its placement).
+pub(crate) fn shown(
+    document: &PdfDocument<'_>,
+    needles: &[Needle],
+    masks: &HashMap<[u8; 32], Vec<[u8; 32]>>,
+) -> Shown {
     let texts: Vec<Option<Vec<char>>> = needles
         .iter()
         .map(|n| {
@@ -155,7 +160,7 @@ pub(crate) fn shown(document: &PdfDocument<'_>, needles: &[Needle]) -> Shown {
         }
         // Images.
         if wants_images {
-            for (hashes, image, bounds) in super::objects::image_placements(&raw) {
+            for (hashes, image, bounds) in super::objects::image_placements(&raw, masks) {
                 let ks: Vec<usize> = needles
                     .iter()
                     .enumerate()

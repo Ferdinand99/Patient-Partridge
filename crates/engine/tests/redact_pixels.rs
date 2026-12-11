@@ -1279,3 +1279,73 @@ fn a_masked_picture_is_read_only_when_it_draws_as_its_samples_say() {
         );
     }
 }
+
+#[test]
+fn the_mask_of_a_picture_that_goes_is_a_needle_and_a_picture_sharing_it_is_named() {
+    let _l = lock();
+    let sha = |data: &[u8]| {
+        ring::digest::digest(&ring::digest::SHA256, data)
+            .as_ref()
+            .to_vec()
+    };
+    let mut mask = Vec::new();
+    for y in 0..20u32 {
+        for x in 0..40u32 {
+            mask.push(if (x / 3 + y / 2) % 2 == 0 { 255 } else { 60 });
+        }
+    }
+    let mask_stream = || image(40, 20, "/ColorSpace /DeviceGray /BitsPerComponent 8", &mask);
+    let picture = |data: &[u8]| {
+        image(
+            40,
+            20,
+            "/ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 12 0 R",
+            data,
+        )
+    };
+    // One masked picture: whole (a mark of whole objects) or cut (a partial mark). The mask's data
+    // is a needle of the plan, and the result holds it nowhere.
+    let alone = doc(
+        "q 200 0 0 100 100 500 cm /A Do Q",
+        "/XObject << /A 10 0 R >>",
+        vec![(10, picture(&placed_rgb(40, 20))), (12, mask_stream())],
+    );
+    for mark in [objects(INSIDE), partial(INSIDE)] {
+        let o = plan(&alone, vec![mark]);
+        assert!(verdict(&o).is_clean(), "{:?}", o.plan.verdict);
+        assert!(
+            o.plan
+                .spec
+                .needles
+                .iter()
+                .any(|n| n.kind == NeedleKind::ImageSha256 && n.bytes == sha(&mask)),
+            "{:?}: the mask is a needle",
+            mark.kind
+        );
+        assert!(o.plan.also_on.is_empty());
+    }
+    // Two pictures share the mask; only the first is marked. The second keeps it, so the plan
+    // names its page (as for a picture drawn twice), and the mask is no needle of the result; the
+    // check given the mask's hash finds it, as the verifier would.
+    let shared = doc(
+        "q 200 0 0 100 100 500 cm /A Do Q q 200 0 0 100 100 150 cm /B Do Q",
+        "/XObject << /A 10 0 R /B 11 0 R >>",
+        vec![
+            (10, picture(&placed_rgb(40, 20))),
+            (11, picture(&[200u8; 40 * 20 * 3])),
+            (12, mask_stream()),
+        ],
+    );
+    for mark in [objects(INSIDE), partial(INSIDE)] {
+        let o = plan(&shared, vec![mark]);
+        assert!(verdict(&o).is_clean(), "{:?}", o.plan.verdict);
+        assert_eq!(o.plan.also_on, vec![0], "{:?}", mark.kind);
+        assert!(!o.plan.spec.needles.iter().any(|n| n.bytes == sha(&mask)));
+        let mut more = o.plan.spec.clone();
+        more.needles.push(partridge_protocol::Needle {
+            kind: NeedleKind::ImageSha256,
+            bytes: sha(&mask),
+        });
+        assert!(matches!(scan(result(&o), &more), Verdict::Found(_)));
+    }
+}
