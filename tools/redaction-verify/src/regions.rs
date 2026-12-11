@@ -1540,7 +1540,8 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
     let acro = acroform(&doc);
     // Each region cut to the box of its page (the crop box within the media box, as a reader shows
     // the page): what lies outside it is shown by no reader, and an image that fills the page holds
-    // the part of a region on it. A region with nothing on the page is no region to look at.
+    // the part of a region on it. A region with nothing on the page stays as it is, and is "could
+    // not check" as before (no pixel of it is left to look at).
     let regions: Vec<Region> = ctx
         .spec
         .regions
@@ -1551,7 +1552,9 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
                 .checked_sub(1)
                 .and_then(|i| pages.get(i))
                 .and_then(|(page, _)| page_box(&doc, page))
-                .map_or(r.rect, |b| on_page(normalised(r.rect), b));
+                .map(|b| on_page(normalised(r.rect), b))
+                .filter(|c| c[0] < c[2] && c[1] < c[3])
+                .unwrap_or(r.rect);
             Region {
                 rect: shown,
                 ..r.clone()
@@ -1574,11 +1577,6 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
                 region.page,
                 pages.len()
             ));
-            continue;
-        }
-        let r = region.rect;
-        if !(r[0] < r[2] && r[1] < r[3]) {
-            // Wholly off the page: nothing of it is shown.
             continue;
         }
         by_page.entry(region.page).or_default().push(ri);

@@ -196,7 +196,8 @@ of the page has them, also on a page with a `/UserUnit` other than 1 (which only
 unit is); a render or text positions that a tool gives at the size in points are placed by that
 size. A region is checked where it lies on the page as a reader shows it: it is cut to the crop
 box within the media box (the media box when there is no crop box or the two do not meet), as the
-redaction engine and its own check cut it, and a region with nothing on the page is not looked at.
+redaction engine and its own check cut it; a region with nothing on the page stays as it is (and
+is "could not check", as no pixel of it is left to look at).
 A page-sized image (a scan, or a page made flat) then holds the part of a region on the page.
 
 **The contract.** Once the box that redacts is taken away, neither renderer draws anything inside

@@ -228,13 +228,14 @@ pub(crate) fn check(
         }
         doc.page = page;
         // Each region cut to what a reader shows of the page (its crop box within its media box),
-        // as the redaction and the verifier cut it; one with nothing on the page is no region.
+        // as the redaction and the verifier cut it; one with nothing on the page stays as it is
+        // (and has nothing to look at: "could not check").
         let shown: Vec<CheckRegion> = match crate::redact::marks::page_box(b, page) {
             Some(pb) => regions
                 .iter()
-                .filter_map(|r| {
-                    crate::redact::marks::on_page(r.rect, pb)
-                        .map(|rect| CheckRegion { rect, ..**r })
+                .map(|r| CheckRegion {
+                    rect: crate::redact::marks::on_page(r.rect, pb).unwrap_or(r.rect),
+                    ..**r
                 })
                 .collect(),
             None => {
