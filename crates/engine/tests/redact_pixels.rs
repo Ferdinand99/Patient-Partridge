@@ -1049,3 +1049,56 @@ fn a_mark_that_runs_off_the_page_is_held_to_the_part_on_it() {
     let o = plan(&upright(), vec![partial([-80.0, 400.0, -10.0, 450.0])]);
     assert!(o.plan.spec.regions.is_empty());
 }
+
+#[test]
+fn a_picture_the_mark_takes_all_of_or_that_would_not_change_goes_whole() {
+    let _l = lock();
+    // A picture exactly under the mark, and a black one under it in the same place (the box of
+    // the redaction would be its twin): both go whole, so neither is left with the data the check
+    // looks for.
+    let rgb = placed_rgb(16, 16);
+    let input = doc(
+        "q 50 0 0 50 72 400 cm /ImS Do Q q 50 0 0 50 72 400 cm /ImB Do Q",
+        "/XObject << /ImS 10 0 R /ImB 11 0 R >>",
+        vec![
+            (
+                10,
+                image(16, 16, "/ColorSpace /DeviceRGB /BitsPerComponent 8", &rgb),
+            ),
+            (
+                11,
+                image(1, 1, "/ColorSpace /DeviceGray /BitsPerComponent 8", &[0]),
+            ),
+        ],
+    );
+    let o = plan(&input, vec![partial([72.0, 400.0, 122.0, 450.0])]);
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    assert!(images(result(&o), 0).is_empty());
+    // A black picture whose part under the mark is black already: blanking would change nothing.
+    let black = doc(
+        "q 200 0 0 100 100 500 cm /Im1 Do Q",
+        "/XObject << /Im1 10 0 R >>",
+        vec![(
+            10,
+            image(
+                40,
+                20,
+                "/ColorSpace /DeviceRGB /BitsPerComponent 8",
+                &[0; 40 * 20 * 3],
+            ),
+        )],
+    );
+    let o = plan(&black, vec![partial([140.0, 530.0, 180.0, 560.0])]);
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    assert!(images(result(&o), 0).is_empty());
+}

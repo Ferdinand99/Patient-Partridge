@@ -701,15 +701,26 @@ pub(crate) fn work<'b>(
         objects: Vec::new(),
     };
     if blank {
+        // An image the regions take all of carries nothing that stays: it goes whole, as the box
+        // covers it.
+        if flags.iter().all(|f| *f) {
+            return Work::Whole;
+        }
         // The samples that go take the fill colour; a gray image stays gray only when the fill is
         // a gray.
         if s.gray && !(fill[0] == fill[1] && fill[1] == fill[2]) {
             s.gray = false;
         }
+        let before = s.rgb.clone();
         for (i, met) in flags.iter().enumerate() {
             if *met {
                 s.rgb[i * 3..i * 3 + 3].copy_from_slice(&fill);
             }
+        }
+        // Samples that were the fill colour already: the new image would be the old one, whose
+        // data is a needle of the check. It goes whole instead.
+        if s.rgb == before {
+            return Work::Whole;
         }
         match new_image(b, doc, &s, &m) {
             Some(n) => fresh.objects.push(n),
