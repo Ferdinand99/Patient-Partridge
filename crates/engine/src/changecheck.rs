@@ -181,6 +181,9 @@ pub enum Expect {
     Removed(BTreeSet<Item>),
     /// This item may be anything now; it is still in its place.
     Replaced(Item),
+    /// This page object is gone, and `into` new ones (anything) stand in its place, in its turn
+    /// of the list (`into` 0 is a removal; 1 is a replacement).
+    Split { item: Item, into: u32 },
     /// New page objects and annotations at the end of the lists of a page.
     Added {
         page: u32,
@@ -249,6 +252,8 @@ struct Allowed {
     fields: Vec<Vec<u16>>,
     removed: BTreeSet<Item>,
     replaced: BTreeSet<Item>,
+    /// Page objects that are gone with new ones in their place, and how many.
+    split: BTreeMap<Item, u32>,
     /// Page: new objects and new annotations.
     added: BTreeMap<u32, (u32, u32)>,
 }
@@ -264,6 +269,9 @@ fn gather(expect: &Expect, into: &mut Allowed) {
         Expect::Removed(items) => into.removed.extend(items.iter().copied()),
         Expect::Replaced(item) => {
             into.replaced.insert(*item);
+        }
+        Expect::Split { item, into: n } => {
+            into.split.insert(*item, *n);
         }
         Expect::Added {
             page,
@@ -285,18 +293,32 @@ pub fn diff(before: &Snapshot, after: &Snapshot, expect: &Expect) -> Vec<Deviati
     gather(expect, &mut allowed);
     let mut out = Vec::new();
     let deviation = |page: Option<u32>, kind| Deviation { page, kind };
-    // An item that is both removed and replaced is a wrong expectation.
+    // An item that is both removed and replaced (or split) is a wrong expectation; so is a split
+    // of an annotation.
     if allowed
         .removed
         .intersection(&allowed.replaced)
         .next()
         .is_some()
+        || allowed
+            .split
+            .keys()
+            .any(|i| allowed.removed.contains(i) || allowed.replaced.contains(i))
+        || allowed
+            .split
+            .keys()
+            .any(|i| matches!(i, Item::Annot { .. }))
     {
         out.push(deviation(None, DeviationKind::Expectation));
     }
     // Everything the expectation names must be in the snapshot before the change.
     let page_of = |index: u32| before.pages.iter().find(|p| p.index == index);
-    for item in allowed.removed.iter().chain(allowed.replaced.iter()) {
+    for item in allowed
+        .removed
+        .iter()
+        .chain(allowed.replaced.iter())
+        .chain(allowed.split.keys())
+    {
         let named = match *item {
             Item::Object { page, index } => page_of(page)
                 .and_then(|p| p.objects.as_ref())
@@ -336,11 +358,20 @@ pub fn diff(before: &Snapshot, after: &Snapshot, expect: &Expect) -> Vec<Deviati
         if let (Some(bo), Some(ao)) = (&b.objects, &a.objects) {
             let removed = indices(&allowed.removed, page, true);
             let replaced = indices(&allowed.replaced, page, true);
+            let split: BTreeMap<usize, u32> = allowed
+                .split
+                .iter()
+                .filter_map(|(i, n)| match *i {
+                    Item::Object { page: p, index } if p == page => Some((index as usize, *n)),
+                    _ => None,
+                })
+                .collect();
             align(
                 bo,
                 ao,
                 &removed,
                 &replaced,
+                &split,
                 added_objects,
                 |x, y| x == y,
                 &mut |kind| out.push(deviation(Some(page), kind)),
@@ -352,6 +383,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot, expect: &Expect) -> Vec<Deviati
                 .removed
                 .iter()
                 .chain(&allowed.replaced)
+                .chain(allowed.split.keys())
                 .any(|i| matches!(i, Item::Object { page: p, .. } if *p == page))
         {
             // Objects were expected to change on a page whose objects were not described.
@@ -364,6 +396,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot, expect: &Expect) -> Vec<Deviati
             &a.annots,
             &removed,
             &replaced,
+            &BTreeMap::new(),
             added_annots,
             |x, y| same_annot(x, y, &allowed.fields),
             &mut |kind| out.push(deviation(Some(page), kind)),
@@ -418,31 +451,44 @@ fn indices(set: &BTreeSet<Item>, page: u32, objects: bool) -> BTreeSet<usize> {
         .collect()
 }
 
-/// Lines up the list after a change with the list before it: the removed items are gone, the
-/// others are in the same order (a replaced one may be anything), and `added` new ones follow.
+/// Lines up the list after a change with the list before it: the removed items are gone, a split
+/// one has as many new ones (anything) in its place as it says, the others are in the same order
+/// (a replaced one may be anything), and `added` new ones follow.
 #[allow(clippy::too_many_arguments)]
 fn align<T>(
     before: &[T],
     after: &[T],
     removed: &BTreeSet<usize>,
     replaced: &BTreeSet<usize>,
+    split: &BTreeMap<usize, u32>,
     added: u32,
     same: impl Fn(&T, &T) -> bool,
     report: &mut dyn FnMut(DeviationKind),
     count: DeviationKind,
     item: fn(u32) -> DeviationKind,
 ) {
-    let kept: Vec<usize> = (0..before.len()).filter(|i| !removed.contains(i)).collect();
-    if after.len() != kept.len() + added as usize {
+    // Each place of the list after the change: the item before it that must be there, or `None`
+    // for a new one.
+    let mut expected: Vec<Option<usize>> = Vec::with_capacity(before.len());
+    for i in 0..before.len() {
+        if removed.contains(&i) {
+            continue;
+        }
+        match split.get(&i) {
+            Some(n) => expected.extend(std::iter::repeat_n(None, *n as usize)),
+            None if replaced.contains(&i) => expected.push(None),
+            None => expected.push(Some(i)),
+        }
+    }
+    if after.len() != expected.len() + added as usize {
         report(count);
         return;
     }
-    for (j, &i) in kept.iter().enumerate() {
-        if replaced.contains(&i) {
-            continue;
-        }
-        if !same(&before[i], &after[j]) {
-            report(item(i as u32));
+    for (j, want) in expected.iter().enumerate() {
+        if let Some(i) = want {
+            if !same(&before[*i], &after[j]) {
+                report(item(*i as u32));
+            }
         }
     }
 }
@@ -1261,6 +1307,85 @@ mod tests {
             kinds(&diff(&before, &gone, &expect)),
             [(Some(0), DeviationKind::ObjectCount)]
         );
+    }
+
+    #[test]
+    fn a_split_item_has_as_many_new_ones_in_its_place_as_it_says() {
+        let before = base();
+        let item = Item::Object { page: 0, index: 1 };
+        let n = before.pages[0].objects.as_ref().unwrap().len();
+        // Object 1 becomes three new ones, in its turn of the list.
+        let mut after = base();
+        let list = after.pages[0].objects.as_mut().unwrap();
+        list.remove(1);
+        for k in 0..3 {
+            list.insert(1 + k, object(3, 80 + k as i64, 9));
+        }
+        assert!(diff(&before, &after, &Expect::Split { item, into: 3 }).is_empty());
+        // Two or four is another count; three after the others is another order.
+        assert_eq!(
+            kinds(&diff(&before, &after, &Expect::Split { item, into: 2 })),
+            [(Some(0), DeviationKind::ObjectCount)]
+        );
+        let mut late = base();
+        let list = late.pages[0].objects.as_mut().unwrap();
+        let moved = list.remove(1);
+        let _ = moved;
+        for k in 0..3 {
+            list.push(object(3, 80 + k as i64, 9));
+        }
+        assert!(!diff(&before, &late, &Expect::Split { item, into: 3 }).is_empty());
+        // Into none is a removal; into one a replacement.
+        let mut gone = base();
+        gone.pages[0].objects.as_mut().unwrap().remove(1);
+        assert!(diff(&before, &gone, &Expect::Split { item, into: 0 }).is_empty());
+        let mut one = base();
+        one.pages[0].objects.as_mut().unwrap()[1] = object(3, 99, 7);
+        assert!(diff(&before, &one, &Expect::Split { item, into: 1 }).is_empty());
+        assert_eq!(n, before.pages[0].objects.as_ref().unwrap().len());
+        // A split names one page: the same place on another page stays as it was.
+        let other = Item::Object { page: 2, index: 0 };
+        let mut there = base();
+        let list = there.pages[1].objects.as_mut().unwrap();
+        list.remove(0);
+        list.insert(0, object(3, 81, 9));
+        list.insert(0, object(3, 80, 9));
+        assert!(diff(
+            &before,
+            &there,
+            &Expect::Split {
+                item: other,
+                into: 2
+            }
+        )
+        .is_empty());
+        // A split item that is also removed or replaced, or an annotation split, is a wrong
+        // expectation.
+        for expect in [
+            Expect::All(vec![
+                Expect::Split { item, into: 1 },
+                Expect::Removed(BTreeSet::from([item])),
+            ]),
+            Expect::All(vec![
+                Expect::Split { item, into: 1 },
+                Expect::Replaced(item),
+            ]),
+            Expect::Split {
+                item: Item::Annot { page: 0, index: 0 },
+                into: 1,
+            },
+            Expect::Split {
+                item: Item::Object { page: 0, index: 40 },
+                into: 1,
+            },
+        ] {
+            assert!(
+                diff(&before, &one, &expect)
+                    .iter()
+                    .any(|d| d.kind == DeviationKind::Expectation),
+                "{expect:?}"
+            );
+        }
     }
 
     #[test]

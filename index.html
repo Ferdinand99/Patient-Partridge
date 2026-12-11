@@ -296,7 +296,7 @@
           <span class="muted" id="redact-count">0 regions marked</span>
           <span class="annotbar-note muted" id="redact-note"></span>
           <span class="grow"></span>
-          <label class="redact-choice" title="Take only the marked letters out of a line of text; the rest of the line stays where it was. Everything else a region touches is removed whole."><input type="checkbox" id="redact-partial" checked> Only the marked letters</label>
+          <label class="redact-choice" title="Take out only what lies under a region where that can be done: the marked letters of a line of text (the rest of the line stays where it was) and the pixels of a picture under it (the rest of the picture stays). Everything else a region touches is removed whole."><input type="checkbox" id="redact-partial" checked> Only what lies under the marks</label>
           <label class="redact-choice" hidden><input type="checkbox" id="redact-flatten"> Turn pages that cannot be redacted into images</label>
           <label class="redact-choice" hidden><input type="checkbox" id="redact-clear-fields"> Empty shared form fields everywhere</label>
           <label class="redact-choice" hidden>Redaction marks of another program <select id="redact-foreign"><option value="keep">Keep (nothing is redacted)</option><option value="apply">Apply them as marks</option><option value="remove">Remove them</option></select></label>

@@ -457,6 +457,93 @@ fn invisible_and_coloured_text_keeps_its_look() {
 }
 
 #[test]
+fn a_run_drawn_with_a_blend_mode_overprint_or_a_soft_mask_goes_whole() {
+    // The new objects of a split run carry none of these: the kept words would draw otherwise (a
+    // blend over a bar that goes, say). A fill alpha alone is kept (see above).
+    let mask = (
+        21,
+        s(
+            "/Type /XObject /Subtype /Form /BBox [0 0 400 400] /Group << /S /Transparency /CS /DeviceGray >>",
+            b"0.5 g 0 0 400 400 re f",
+        ),
+    );
+    for (what, state) in [
+        ("blend", "<< /Type /ExtGState /BM /Difference >>"),
+        (
+            "overprint",
+            "<< /Type /ExtGState /OP true /op true /OPM 1 >>",
+        ),
+        (
+            "soft mask",
+            "<< /Type /ExtGState /SMask << /Type /Mask /S /Luminosity /G 21 0 R >> >>",
+        ),
+        (
+            "soft mask and a fill alpha",
+            "<< /Type /ExtGState /ca 0.5 /SMask << /Type /Mask /S /Luminosity /G 21 0 R >> >>",
+        ),
+        (
+            "blend and a fill alpha",
+            "<< /Type /ExtGState /ca 0.5 /BM /Multiply >>",
+        ),
+    ] {
+        let content = "0 1 0 rg 10 290 380 30 re f /G gs 1 0 0 rg BT /F1 18 Tf 20 300 Td (Name: Zebracorn Quillfeather, see below) Tj ET";
+        let raw = pdf(
+            content,
+            &[(20, v(state)), mask.clone()],
+            " /ExtGState << /G 20 0 R >>",
+        );
+        let m = over(&raw, SECRET, MarkKind::Partial);
+        let mut guard = engine();
+        let e = &mut guard.0;
+        let doc = open(e, &raw, None).unwrap();
+        let p = plan(e, doc, spec(vec![m])).unwrap();
+        let _ = ask(e, RequestBody::Close { doc });
+        assert!(
+            !kinds(&p).contains(&ItemKind::Glyphs),
+            "{what}: {:?}",
+            p.items
+        );
+        assert!(kinds(&p).contains(&ItemKind::Text), "{what}: {:?}", p.items);
+    }
+}
+
+#[test]
+fn a_mark_that_runs_off_the_page_splits_a_run_and_counts_for_its_part_on_the_page() {
+    // The last word of a line at the right edge of the page (400 wide), a mark from it past the
+    // edge: the word's glyphs go, the rest of the line stays, and the region the box, the check and
+    // the verifier hold is the part on the page.
+    let raw = pdf(
+        "BT /F1 18 Tf 200 300 Td (Kept words Quillfeather) Tj ET",
+        &[],
+        "",
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    let doc = open(e, &raw, None).unwrap();
+    let (start, len) = find(e, doc, 0, SECRET);
+    let r = text_box(e, doc, 0, start, len);
+    let _ = ask(e, RequestBody::Close { doc });
+    drop(guard);
+    // In user space (y up): the word's box, run past the right edge of the page.
+    let m = mark(
+        0,
+        [r[0] - 1.0, 400.0 - r[3] - 1.0, 480.0, 400.0 - r[1] + 1.0],
+        MarkKind::Partial,
+        false,
+    );
+    let (p, out) = redact(&raw, &[m], &[SECRET]);
+    assert_eq!(kinds(&p), vec![ItemKind::Glyphs], "{:?}", p.items);
+    assert!(
+        p.spec.regions.iter().all(|g| g.rect[2] <= 400.0),
+        "{:?}",
+        p.spec.regions
+    );
+    let mut guard = engine();
+    let e = &mut guard.0;
+    kept_in_place(e, &raw, &out, &["Kept words"]);
+}
+
+#[test]
 fn a_run_met_only_by_its_bounds_and_not_by_a_glyph_stays_as_it_is() {
     // A kerning of five ems inside one run leaves a gap of 100 points between its words: the
     // region in the gap meets the bounds of the run and no glyph of it.

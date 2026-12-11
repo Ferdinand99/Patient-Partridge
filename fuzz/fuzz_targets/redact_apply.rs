@@ -8,7 +8,9 @@
 //! changed, the end cut off, a window overwritten). The rest is a script of up to twelve steps: plan
 //! a redaction of one to four marks (in user space or on the page as it is drawn, made up or over
 //! the case's own regions, with or without flattening what is refused and emptying shared fields),
-//! apply the last plan (or a made-up one), list, delete or move a picture, and save and open again.
+//! apply the last plan (or a made-up one), list, delete or move a picture, save and open again, and
+//! (in builds with debug assertions, as cargo fuzz builds) make the next new picture of a partial
+//! redaction read back one sample off, so that the picture goes whole.
 //!
 //! What is checked:
 //!
@@ -205,6 +207,9 @@ impl State {
     }
 
     fn run(&mut self, data: &[u8]) {
+        // A read-back spoiled by an earlier input and not used is not carried into this one.
+        #[cfg(debug_assertions)]
+        partridge_engine::redact::pixels::unspoil_read_back_for_tests();
         let mut u = Unstructured::new(data);
         let pick = u.int_in_range(0..=self.cases.len() - 1).unwrap_or(0);
         let (mut bytes, regions) = self.cases[pick].clone();
@@ -218,7 +223,7 @@ impl State {
             if u.is_empty() {
                 break;
             }
-            match u.int_in_range(0..=5u8).unwrap_or(0) {
+            match u.int_in_range(0..=6u8).unwrap_or(0) {
                 0 | 1 => {
                     let n = u.int_in_range(1..=4usize).unwrap_or(1);
                     let mut marks = Vec::with_capacity(n);
@@ -355,8 +360,14 @@ impl State {
                         }
                     }
                 }
-                _ => {
+                5 => {
                     let _ = self.ask(RequestBody::Redact(RedactRequest::Survey { doc }));
+                }
+                _ => {
+                    // The next new picture reads back as another one than was written: the
+                    // picture goes whole (the read-back that holds every new picture).
+                    #[cfg(debug_assertions)]
+                    partridge_engine::redact::pixels::spoil_next_read_back_for_tests();
                 }
             }
         }

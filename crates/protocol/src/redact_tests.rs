@@ -920,6 +920,8 @@ fn marks_past_the_cap_or_not_boxes_and_unknown_kinds_are_refused() {
     let kind_at = 1 + 4 + 4 + 4 + 4 + 16;
     for (at, value) in [
         (kind_at, 9u8),
+        (kind_at, 3),
+        (kind_at, 0),
         (kind_at + 1, 2),
         (good.len() - 1, 12),
         (good.len() - 1, 16),
@@ -940,8 +942,8 @@ fn marks_past_the_cap_or_not_boxes_and_unknown_kinds_are_refused() {
         Err(ProtocolError::UnknownValue(0))
     ));
     assert!(matches!(
-        Refusal::from_u8(13),
-        Err(ProtocolError::UnknownValue(13))
+        Refusal::from_u8(15),
+        Err(ProtocolError::UnknownValue(15))
     ));
     // The answers to the redaction marks of another program, each with its own flags.
     for foreign in [
@@ -967,10 +969,11 @@ fn marks_past_the_cap_or_not_boxes_and_unknown_kinds_are_refused() {
         Err(ProtocolError::UnknownValue(3))
     ));
     assert!(matches!(
-        ItemKind::from_u8(10),
-        Err(ProtocolError::UnknownValue(10))
+        ItemKind::from_u8(11),
+        Err(ProtocolError::UnknownValue(11))
     ));
     assert_eq!(ItemKind::Glyphs.name(), "glyphs");
+    assert_eq!(ItemKind::Pixels.name(), "pixels");
     // A plan of partial marks goes there and back as it was.
     let partial = plan_spec(3);
     assert_eq!(partial.marks[2].kind, MarkKind::Partial);

@@ -271,6 +271,74 @@ fn the_page_geometry_is_followed() {
     );
 }
 
+/// A region that runs off the page is held to its part on the page (the crop box within the media
+/// box, as a reader shows it): a page-sized image blanked there is like a page background.
+#[test]
+fn a_region_that_runs_off_the_page_is_held_to_its_part_on_the_page() {
+    let orig = original();
+    // 8 x 8 samples over 612 x 792 points: the part [0, 400, 30, 450] of the region is in row 3
+    // (y 396 to 495) and column 0 (x 0 to 76.5).
+    let full = b"q 612 0 0 792 0 0 cm /Im1 Do Q\n";
+    let spec = region([-20.0, 400.0, 30.0, 450.0], Some("[0,0,0]"));
+    check(
+        "off the page, blanked on it",
+        &plain_page(full, &[(16, rgb8(&blanked(&orig, 3..4, 0..1)))]),
+        &spec,
+        Clean,
+    );
+    check(
+        "off the page, not blanked",
+        &plain_page(full, &[(16, rgb8(&orig))]),
+        &spec,
+        Leak(&[IMAGE_MESSAGE], &[]),
+    );
+    // A crop box: the part of the region outside it is not shown either.
+    let cropped = page(
+        full,
+        "[0 0 612 792] /CropBox [10 0 612 792]",
+        0,
+        &[(16, rgb8(&blanked(&orig, 3..4, 0..1)))],
+    );
+    check(
+        "off the crop box, blanked on it",
+        &cropped,
+        &region([-20.0, 400.0, 30.0, 450.0], Some("[0,0,0]")),
+        Clean,
+    );
+}
+
+#[test]
+fn a_region_on_a_page_whose_box_readers_show_their_own_way_is_could_not_check() {
+    let orig = original();
+    let full = b"q 612 0 0 792 0 0 cm /Im1 Do Q\n";
+    let spec = region([100.0, 400.0, 200.0, 450.0], Some("[0,0,0]"));
+    // A crop box apart from the media box, an empty media box: PDFium shows such a page in a size
+    // of its own (an empty box, US Letter), so the region has no one place; the redaction refuses
+    // such a page, and the self-check cannot check it either.
+    for (what, media) in [
+        (
+            "a crop box apart",
+            "[0 0 612 792] /CropBox [700 800 900 900]",
+        ),
+        (
+            "a crop box on an edge",
+            "[0 0 612 792] /CropBox [612 0 700 792]",
+        ),
+        ("an empty media box", "[0 0 0 0]"),
+    ] {
+        let bytes = page(full, media, 0, &[(16, rgb8(&blanked(&orig, 3..5, 1..3)))]);
+        let r = cli(&bytes, Some(&spec), &[], &[]);
+        assert_eq!(r.code, 2, "{what}\n{}", r.out);
+        assert!(
+            r.problems()
+                .iter()
+                .any(|p| p.contains("no media box of four numbers with an area")),
+            "{what}\n{}",
+            r.out
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Masks.
 

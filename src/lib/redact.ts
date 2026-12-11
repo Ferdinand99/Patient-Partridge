@@ -15,7 +15,7 @@ export interface RedactMark {
 /** One thing a plan takes out. Pages from 1. */
 export interface PlanItemView {
   page: number;
-  kind: "text" | "image" | "path" | "shading" | "form" | "annotation" | "link" | "widget" | "glyphs" | string;
+  kind: "text" | "image" | "path" | "shading" | "form" | "annotation" | "link" | "widget" | "glyphs" | "pixels" | string;
   rect: Rect;
 }
 
@@ -56,8 +56,9 @@ export interface PlanOptions {
   flattenRefused: boolean;
   /** Empty a marked field everywhere when it has widgets elsewhere. */
   clearSharedFields: boolean;
-  /** Take only the marked letters out of a line of text (the rest of the line stays where it
-   * was), where the engine can; everything else a mark touches goes whole. */
+  /** Take out only what lies under the marks, where the engine can: the marked letters of a line
+   * of text (the rest of the line stays where it was) and the pixels of a picture under a mark (the
+   * rest of the picture stays); everything else a mark touches goes whole. */
   partial: boolean;
   /** The redaction marks another program left in the document and never applied: keep them (the
    * plan is refused while there are any), apply them as marks, or remove them. */
@@ -127,7 +128,9 @@ export const REFUSAL_WORDS: Record<string, string> = {
   shared_field: "a marked form field is also shown elsewhere",
   collateral: "removing objects would change what is drawn outside the marks",
   unchecked: "the result could not be checked",
-  ink_under_mark: "something is drawn under a mark that cannot be taken out object by object, or a mark is too thin to look under, so a box would only cover it",
+  ink_under_mark: "something is drawn under a mark that cannot be taken out object by object, so a box would only cover it",
+  too_small: "a mark is too small to look under (less than about a point across); make it larger",
+  too_many_needles: "the marks take more different texts and pictures than one check can look for; mark fewer at once",
   too_many_glyphs: "it has more characters than a check can place",
   foreign_redact: "another program marked text on it for redaction and never applied the marks",
   scattered_text: "the marked text is made of pieces drawn over each other, out of order or turned different ways, which other readers may join differently",
@@ -149,14 +152,17 @@ function pagesWord(pages: number[]): string {
   return pages.length === 1 ? `page ${pages[0]}` : `pages ${pages.join(", ")}`;
 }
 
-/** What a plan takes out, counted by kind, in words: what goes whole, and where only the marked
- * letters of a run of text go (the rest of the run stays). */
+/** What a plan takes out, counted by kind, in words: what goes whole, where only the marked
+ * letters of a run of text go (the rest of the run stays), and where only the marked part of a
+ * picture goes (the rest of the picture stays). */
 export function itemsSummary(plan: PlanView): string {
   const counts = new Map<string, number>();
   for (const i of plan.items) counts.set(i.kind, (counts.get(i.kind) ?? 0) + 1);
   if (counts.size === 0) return "Nothing on the pages meets the marks";
   const letters = counts.get("glyphs") ?? 0;
   counts.delete("glyphs");
+  const pixels = counts.get("pixels") ?? 0;
+  counts.delete("pixels");
   const parts = [...counts].map(([kind, n]) => {
     const [one, many] = KIND_WORDS[kind] ?? ["object", "objects"];
     return `${n} ${n === 1 ? one : many}`;
@@ -164,6 +170,7 @@ export function itemsSummary(plan: PlanView): string {
   const said: string[] = [];
   if (parts.length > 0) said.push(`${parts.join(", ")}, whole`);
   if (letters > 0) said.push(`the marked letters of text in ${letters} ${letters === 1 ? "place" : "places"}`);
+  if (pixels > 0) said.push(`the marked part of ${pixels === 1 ? "a picture" : `${pixels} pictures`}`);
   return `Removes ${said.join(", and ")}`;
 }
 

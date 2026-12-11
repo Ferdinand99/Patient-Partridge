@@ -71,7 +71,7 @@ test("a dragged region is previewed and redacted after a yes", async ({ page }) 
   await expect(page.locator("#redact-note")).toContainText("Save it as a new file");
 });
 
-test("only the marked letters of text are asked for until that choice is taken off", async ({ page }) => {
+test("only what lies under the marks is asked for until that choice is taken off", async ({ page }) => {
   await openRedaction(page);
   await expect(page.locator("#redact-partial")).toBeChecked();
   await drag(page, 0, [0.2, 0.2], [0.5, 0.3]);

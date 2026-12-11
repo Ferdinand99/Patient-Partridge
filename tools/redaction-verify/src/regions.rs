@@ -61,12 +61,15 @@ use crate::content::apply;
 use crate::layers::Ctx;
 use crate::pdfobj::{Doc, Entry, Obj};
 use crate::profile::exact_numbers;
+// The box of a page as a reader shows it (its crop box within its media box), read as the redaction
+// and the self-check read it: `None` for a page whose box readers show each their own way.
 use crate::tools;
 use crate::walk::{
     bounds, invert, matrix_of, overlaps, union, Budget, Marks, Placement, Source, Target, Walker, M,
 };
 use crate::xray;
 use crate::{Hit, Layer, Region, Report, Result, Subject, RENDER_DPI, RENDER_MARGIN, XRAY_MARGIN};
+use partridge_pdftext::canon::page_box;
 
 /// The most device pixels one render may have.
 const MAX_RENDER_PIXELS: usize = 80_000_000;
@@ -1195,6 +1198,17 @@ fn render_page(ctx: &Ctx, path: &Path, page: usize) -> std::result::Result<Rende
     parse_ppm(&bytes).ok_or_else(|| "the image that pdftoppm wrote cannot be read".to_owned())
 }
 
+/// The part of the box `r` inside the box `page` (both `[x0, y0, x1, y1]` in order); empty (`x0 >=
+/// x1` or `y0 >= y1`) when they do not overlap.
+pub(crate) fn on_page(r: [f64; 4], page: [f64; 4]) -> [f64; 4] {
+    [
+        r[0].max(page[0]),
+        r[1].max(page[1]),
+        r[2].min(page[2]),
+        r[3].min(page[3]),
+    ]
+}
+
 /// The value of an inheritable page attribute.
 fn inherited<'d>(doc: &'d Doc, page: &'d Entry, key: &str) -> &'d Obj {
     let mut cur = &page.value;
@@ -1508,9 +1522,40 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
     let mut cache: Cache = HashMap::new();
     let mut budget = Budget::new(ctx.opts.walk_steps, ctx.opts.walk_budget);
     let acro = acroform(&doc);
+    // Each region cut to the box of its page (the crop box within the media box, as a reader shows
+    // the page): what lies outside it is shown by no reader, and an image that fills the page holds
+    // the part of a region on it. A region with nothing on the page stays as it is, and is "could
+    // not check" as before (no pixel of it is left to look at). A region on a page whose box readers
+    // show each their own way cannot be checked (the redaction refuses such a page).
+    let regions: Vec<Region> = ctx
+        .spec
+        .regions
+        .iter()
+        .enumerate()
+        .map(|(ri, r)| {
+            let page = r.page.checked_sub(1).and_then(|i| pages.get(i));
+            let boxed = page.and_then(|(page, _)| page_box(&doc, page));
+            if page.is_some() && boxed.is_none() {
+                rep.problems.push(format!(
+                    "images: region {} is on page {}, which has no media box of four numbers with an area or a crop box that meets it (readers show such a page each their own way), so it was not checked",
+                    ri + 1,
+                    r.page
+                ));
+            }
+            let shown = boxed
+                .map(|b| on_page(normalised(r.rect), b))
+                .filter(|c| c[0] < c[2] && c[1] < c[3])
+                .unwrap_or(r.rect);
+            Region {
+                rect: shown,
+                ..r.clone()
+            }
+        })
+        .collect();
+    let regions = &regions;
     // The regions of each page, in the order of the spec: a page is walked once.
     let mut by_page: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (ri, region) in ctx.spec.regions.iter().enumerate() {
+    for (ri, region) in regions.iter().enumerate() {
         if region
             .page
             .checked_sub(1)
@@ -1554,7 +1599,7 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
         let targets: Vec<Target> = ris
             .iter()
             .map(|ri| {
-                let r = &ctx.spec.regions[*ri];
+                let r = &regions[*ri];
                 Target {
                     rect: normalised(r.rect),
                     fill: r.fill,
@@ -1587,7 +1632,7 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
             rep.problems.push(format!("images: page {page_no}: {p}"));
         }
         for ri in ris {
-            let region = &ctx.spec.regions[*ri];
+            let region = &regions[*ri];
             let rect = normalised(region.rect);
             let mut zones: Vec<Zone> = Vec::new();
             for pl in &w.out {
@@ -1687,7 +1732,7 @@ pub fn check(ctx: &Ctx, bytes: &[u8], rep: &mut Report) -> Result<()> {
         marks: &marks,
         appearances: &appearances,
     };
-    xray_check(ctx, &doc, &by_page, &plan, rep);
+    xray_check(ctx, regions, &doc, &by_page, &plan, rep);
     Ok(())
 }
 
@@ -1768,6 +1813,7 @@ fn ink(
 /// every pixel inside a region that is not the colour of the page. Both renders must be clean.
 fn xray_check(
     ctx: &Ctx,
+    regions: &[Region],
     doc: &Doc,
     by_page: &BTreeMap<usize, Vec<usize>>,
     plan: &xray::Plan,
@@ -1813,8 +1859,8 @@ fn xray_check(
         // The text that a reader can copy, wherever it is drawn and whether it draws ink or not:
         // in the x-ray copy, and in the file as it is (Poppler's reading of it, which no parser
         // of the check stands between).
-        let seen = text_in_regions(ctx, &path, page_no, &geo, ris, rep);
-        let original = text_in_regions(ctx, ctx.path, page_no, &geo, ris, rep);
+        let seen = text_in_regions(ctx, regions, &path, page_no, &geo, ris, rep);
+        let original = text_in_regions(ctx, regions, ctx.path, page_no, &geo, ris, rep);
         if let (Some(seen), Some(original)) = (seen, original) {
             same_page(&seen, &original, page_no, rep);
         }
@@ -1861,7 +1907,7 @@ fn xray_check(
             }
         };
         for ri in ris {
-            let region = &ctx.spec.regions[*ri];
+            let region = &regions[*ri];
             let rect = normalised(region.rect);
             let c = bounds(&[
                 map(rect[0], rect[1]),
@@ -1990,6 +2036,7 @@ fn same_page(xray: &Words, file: &Words, page_no: usize, rep: &mut Report) {
 /// read the page, or gives no position, it is "could not check". Returns the words, in points.
 fn text_in_regions(
     ctx: &Ctx,
+    regions: &[Region],
     path: &Path,
     page_no: usize,
     geo: &Geometry,
@@ -2094,7 +2141,7 @@ fn text_in_regions(
     };
     let edge = XRAY_MARGIN as f64;
     for ri in ris {
-        let rect = normalised(ctx.spec.regions[*ri].rect);
+        let rect = normalised(regions[*ri].rect);
         let c = bounds(&[
             map(rect[0], rect[1]),
             map(rect[2], rect[1]),

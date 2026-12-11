@@ -92,6 +92,14 @@ describe("plans in words", () => {
     ).toBe("Removes 1 image, whole, and the marked letters of text in 2 places");
   });
 
+  it("says where only the marked part of a picture goes", () => {
+    const item = (kind: string) => ({ page: 1, kind, rect: [0, 0, 1, 1] as [number, number, number, number] });
+    expect(itemsSummary(plan({ items: [item("pixels")] }))).toBe("Removes the marked part of a picture");
+    expect(itemsSummary(plan({ items: [item("pixels"), item("pixels"), item("glyphs"), item("path")] }))).toBe(
+      "Removes 1 drawing, whole, and the marked letters of text in 1 place, and the marked part of 2 pictures",
+    );
+  });
+
   it("names refused pages, pages made flat and pages that still show what goes", () => {
     const p = plan({
       applies: false,
@@ -157,7 +165,7 @@ describe("plans in words", () => {
     );
     expect(foreignHelps(plan())).toBe(false);
     // The new refusals of the engine have words, and making the page flat answers them.
-    for (const why of ["ink_under_mark", "too_many_glyphs", "scattered_text", "type3_unmeasured"]) {
+    for (const why of ["ink_under_mark", "too_many_glyphs", "scattered_text", "type3_unmeasured", "too_small", "too_many_needles"]) {
       const q = plan({ applies: false, refusals: [{ page: 2, why }] });
       expect(planLines(q).some((l) => l.startsWith("Page 2 cannot be redacted object by object: ") && !l.endsWith(`${why}.`))).toBe(true);
       expect(flattenHelps(q)).toBe(true);

@@ -178,6 +178,27 @@ fn requests() -> Vec<(&'static str, Request)> {
             ),
         ),
         (
+            "redact_plan_partial",
+            b(
+                12,
+                RequestBody::Redact(RedactRequest::Plan {
+                    doc: 1,
+                    spec: PlanSpec {
+                        marks: vec![Mark {
+                            page: 0,
+                            rect: [72.0, 400.0, 122.0, 450.0],
+                            kind: MarkKind::Partial,
+                            drawn: false,
+                        }],
+                        fill: [0, 0, 0],
+                        flatten_refused: false,
+                        clear_shared_fields: false,
+                        foreign: partridge_protocol::ForeignRedacts::Keep,
+                    },
+                }),
+            ),
+        ),
+        (
             "redact_apply",
             b(
                 12,
@@ -1287,6 +1308,49 @@ fn main() {
             &format!("partial_{}", case.name),
             &script,
         );
+    }
+
+    // The redaction of the pixels of pictures: a plan of kind partial over the case's own regions
+    // for each path a picture takes (blanked inside, cut where a region runs off it, cut with a
+    // soft mask, whole: a stencil mask and an inline image), then apply, save, open again and the
+    // same plan; and one whose new picture reads back spoiled (step 6 first), so that it goes whole.
+    for (name, spoiled) in [
+        ("image-turned.plain", false),
+        ("image-16bit.plain", false),
+        ("image-edge.plain", false),
+        ("image-soft-mask.plain", false),
+        ("image-stencil.plain", false),
+        ("image-inline.plain", false),
+        ("image-16bit.plain", true),
+    ] {
+        let Some(i) = cases.iter().position(|c| c.name == name) else {
+            panic!("no case {name}");
+        };
+        let regions = cases[i].marks.check_spec().regions.len();
+        assert!((1..=256).contains(&regions), "{name}");
+        let n = regions.min(4);
+        let mut plan = vec![0, (n - 1) as u8];
+        for k in 0..n {
+            plan.push(1);
+            if regions > 1 {
+                plan.push(k as u8);
+            }
+            plan.push(1);
+        }
+        plan.extend([0, 0, 0]);
+        let mut script = vec![i as u8, 0];
+        if spoiled {
+            script.push(6);
+        }
+        script.extend(&plan);
+        script.extend([2, 0, 4]);
+        script.extend(&plan);
+        let path = if spoiled {
+            "read-back".to_string()
+        } else {
+            name.trim_end_matches(".plain").to_string()
+        };
+        write(&dir, "redact_apply", &format!("pixels_{path}"), &script);
     }
 
     // Decoders: one valid message of every kind.

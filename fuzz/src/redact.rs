@@ -145,7 +145,11 @@ pub fn arb_plan_spec(u: &mut Unstructured) -> Result<PlanSpec> {
         marks.push(Mark {
             page: u.int_in_range(0..=3)?,
             rect: [x, y, x + w, y + h],
-            kind: MarkKind::Objects,
+            kind: if u.arbitrary()? {
+                MarkKind::Partial
+            } else {
+                MarkKind::Objects
+            },
             drawn: u.arbitrary()?,
         });
     }

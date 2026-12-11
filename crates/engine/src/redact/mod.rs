@@ -47,9 +47,10 @@
 pub mod marks;
 pub mod objects;
 pub mod partial_text;
+pub mod pixels;
 pub mod reused;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use partridge_protocol::{
     Applied, CheckRegion, CheckSpec, ErrorCode, FlattenSpec, ForeignRedacts, ItemKind, Mark,
@@ -284,6 +285,9 @@ fn plan_marks(
         .map(|(p, _)| *p)
         .collect();
     let mut codes: Option<BTreeMap<u32, partial_text::PageCodes>> = None;
+    // The marked pages whose box readers show each their own way: refused, as the self-check and
+    // the verifier could not check a region on them.
+    let unboxed = facts::unboxed_pages(bytes, &marked);
     let mut split = Split::default();
     let (copy, worked) = loop {
         let copy = pdfium
@@ -302,12 +306,23 @@ fn plan_marks(
             &by_page,
             &refusals,
             spec.fill,
+            &f.images,
+            &unboxed,
             &mut regions,
             codes,
             &split,
             progress,
         )? {
-            Ok(worked) => break (copy, worked),
+            Ok(worked) => match crowded(&worked) {
+                // More different needles than one check looks for: the page that brings the most
+                // is refused (it can be made flat), and the work starts again without it.
+                Some(page) => {
+                    if refusals.insert(page, Refusal::TooManyNeedles).is_some() {
+                        return Err(refused("a refused page was worked on again"));
+                    }
+                }
+                None => break (copy, worked),
+            },
             // Each round refuses one more page, so the rounds come to an end; a page that is refused
             // already is never named again.
             Err(Retry::Refuse(page, why)) => {
@@ -315,9 +330,10 @@ fn plan_marks(
                     return Err(refused("a refused page was worked on again"));
                 }
             }
-            // Each round splits a run more finely (or takes it whole), so these rounds come to an
-            // end too; past a number of them a page that asks for more has no run split any more.
-            Err(Retry::Split(runs)) => split.again(&runs)?,
+            // Each round splits a run more finely (or takes it whole), or takes a picture whole, so
+            // these rounds come to an end too; past a number of them a page that asks for more has
+            // nothing split any more.
+            Err(Retry::Split(finer)) => split.again(&finer)?,
         }
     };
     let mut needles: Vec<Needle> = Vec::new();
@@ -605,7 +621,10 @@ fn plan_marks(
         let doc = pdfium
             .load_pdf_from_byte_slice(&out, None)
             .map_err(|_| refused("the result could not be read back"))?;
-        let shown = reused::shown(&doc, &plan.spec.needles);
+        // The masks of the images of the result, by the data of each image: a mask drawn with
+        // another picture shows that picture's page too.
+        let masks = facts::image_masks(&out).map_err(unreadable)?;
+        let shown = reused::shown(&doc, &plan.spec.needles, &masks);
         plan.also_on = shown.pages;
         plan.also_marks = shown.places;
         let mut k = 0;
@@ -645,6 +664,22 @@ fn plan_marks(
     })
 }
 
+/// The page of `worked` that brings the most needles, when the pages together bring more different
+/// needles than one check looks for ([`MAX_NEEDLES`]); `None` when they fit.
+fn crowded(worked: &BTreeMap<u32, Worked>) -> Option<u32> {
+    let mut unique: BTreeSet<(NeedleKind, &[u8])> = BTreeSet::new();
+    for w in worked.values() {
+        unique.extend(w.needles.iter().map(|n| (n.kind, n.bytes.as_slice())));
+    }
+    if unique.len() <= MAX_NEEDLES {
+        return None;
+    }
+    worked
+        .iter()
+        .max_by_key(|(p, w)| (w.needles.len(), std::cmp::Reverse(**p)))
+        .map(|(p, _)| *p)
+}
+
 /// Whether an annotation of the page goes with the regions (its box meets one of them, grown).
 fn gone_met(a: &facts::AnnotFacts, zones: &[[f32; 4]]) -> bool {
     a.rect
@@ -656,39 +691,61 @@ fn gone_met(a: &facts::AnnotFacts, zones: &[[f32; 4]]) -> bool {
 enum Retry {
     /// The page is refused, for this reason.
     Refuse(u32, Refusal),
-    /// These runs of text (page, place among the objects of the page) did not pass the damage check
-    /// of the partial redaction: they are split more finely the next time.
-    Split(Vec<(u32, u32)>),
+    /// These runs of text and pictures did not pass a check of the partial redaction: the runs are
+    /// split more finely the next time, the pictures go whole.
+    Split(Finer),
+}
+
+/// What the next round of the work on the copy takes more of (see [`Retry::Split`]): runs of text
+/// and pictures, each by its page and its place among the objects of the page.
+#[derive(Debug, Default)]
+struct Finer {
+    runs: Vec<(u32, u32)>,
+    pictures: Vec<(u32, u32)>,
+}
+
+impl Finer {
+    fn runs(runs: Vec<(u32, u32)>) -> Finer {
+        Finer {
+            runs,
+            pictures: Vec::new(),
+        }
+    }
 }
 
 /// The pages worked on, or why the work starts again (see [`objects_on`]).
 type PageWork = Result<BTreeMap<u32, Worked>, Retry>;
 
 /// After this many rounds of splitting more finely, a page that asks for one more has no run of
-/// text split any more (every run its regions meet goes whole): the rounds come to an end however
-/// many runs a page has.
+/// text split and no picture changed in part any more (everything its regions meet goes whole): the
+/// rounds come to an end however many runs and pictures a page has.
 const MAX_SPLIT_ROUNDS: usize = 6;
 
-/// How finely the runs of text are split, as the rounds of the work on the copy found it.
+/// How finely the runs of text are split, and which pictures go whole, as the rounds of the work
+/// on the copy found it.
 #[derive(Debug, Default)]
 struct Split {
     levels: partial_text::Levels,
-    /// Pages none of whose runs is split any more.
+    /// Pictures (page, place among the objects of the page) that go whole although only partial
+    /// regions meet them: what was left of them did not pass a check.
+    whole_pictures: BTreeSet<(u32, u32)>,
+    /// Pages none of whose runs is split, and none of whose pictures is changed in part, any more.
     whole_pages: BTreeSet<u32>,
     rounds: usize,
 }
 
 impl Split {
-    /// Splits `runs` more finely (see [`Retry::Split`]).
-    fn again(&mut self, runs: &[(u32, u32)]) -> Result<(), Failure> {
-        if runs.is_empty() {
+    /// Splits the runs of `finer` more finely and takes its pictures whole (see [`Retry::Split`]).
+    fn again(&mut self, finer: &Finer) -> Result<(), Failure> {
+        let Finer { runs, pictures } = finer;
+        if runs.is_empty() && pictures.is_empty() {
             return Err(refused(
-                "a run of text failed its check and could not be named",
+                "a run of text or a picture failed its check and could not be named",
             ));
         }
         self.rounds += 1;
         if self.rounds > MAX_SPLIT_ROUNDS {
-            let pages: BTreeSet<u32> = runs.iter().map(|(p, _)| *p).collect();
+            let pages: BTreeSet<u32> = runs.iter().chain(pictures).map(|(p, _)| *p).collect();
             for page in pages {
                 if !self.whole_pages.insert(page) {
                     return Err(refused(
@@ -707,6 +764,11 @@ impl Split {
                 return Err(refused("a run of text taken whole was split again"));
             }
             *level = level.next();
+        }
+        for picture in pictures {
+            if !self.whole_pictures.insert(*picture) {
+                return Err(refused("a picture taken whole was changed in part again"));
+            }
         }
         Ok(())
     }
@@ -734,6 +796,8 @@ fn objects_on(
     by_page: &BTreeMap<u32, Vec<Mark>>,
     refusals: &BTreeMap<u32, Refusal>,
     fill: [u8; 3],
+    images: &HashMap<[u8; 32], facts::ImageFacts>,
+    unboxed: &BTreeSet<u32>,
     regions: &mut BTreeMap<u32, Vec<[f32; 4]>>,
     codes: &BTreeMap<u32, partial_text::PageCodes>,
     split: &Split,
@@ -769,26 +833,76 @@ fn objects_on(
         };
         // Regions that overlap become one: the box of one would otherwise lie across the other. A
         // joined region is of kind partial only when all of its marks are.
-        let rs = marks::merged(placed.iter().map(|(r, _)| *r).collect());
-        let kinds: Vec<bool> = rs
+        let kinds = marks::merged_kinds(placed);
+        let rs: Vec<[f32; 4]> = kinds.iter().map(|(r, _)| *r).collect();
+        let partial_of: Vec<bool> = kinds.iter().map(|(_, k)| *k).collect();
+        // What a reader shows of each region: the part on the page (its crop box within its media
+        // box). The boxes, the regions of the check and a flatten's burn are those parts; the
+        // objects a region meets go whole wherever they are, also off the page. A page whose box
+        // readers show each their own way has no place for a region: it is refused, and cannot be
+        // made flat either.
+        let Some(page_box) = marks::page_box(raw.b, raw.page).filter(|_| !unboxed.contains(&p))
+        else {
+            if unplaced {
+                return refuse(Refusal::Unreadable);
+            }
+            continue;
+        };
+        let shown_kinds: Vec<([f32; 4], bool)> = kinds
             .iter()
-            .map(|z| {
-                placed
-                    .iter()
-                    .filter(|(r, _)| marks::meets(*r, *z))
-                    .all(|(_, k)| *k)
-            })
+            .filter_map(|(r, k)| marks::on_page(*r, page_box).map(|c| (c, *k)))
             .collect();
-        regions.insert(p, rs.clone());
+        let shown: Vec<[f32; 4]> = shown_kinds.iter().map(|(r, _)| *r).collect();
+        regions.insert(p, shown.clone());
         if refusals.contains_key(&p) {
             continue;
         }
+        // A region too small to look under: the x-ray leaves out [`XRAY_EDGE`] and a pixel at each
+        // side, and draws at most [`tiles::FINE_MAX`] pixels a point; less than
+        // [`tiles::MIN_SIDE`] pixels left across or up, and there is nothing to look at.
+        if shown.iter().any(|r| too_small(*r)) {
+            return refuse(Refusal::TooSmall);
+        }
         let partial = objects::Partial {
-            kinds: &kinds,
+            kinds: &partial_of,
             codes: codes.get(&p),
             levels: &split.levels,
         };
-        let found = objects::find(&raw, p, &rs, Some(&partial));
+        let mut found = objects::find(&raw, p, &rs, Some(&partial));
+        // The masks of every picture that goes, whole or in part, are needles too: a mask the
+        // file keeps for another picture still holds the shape of this one under the region.
+        for h in std::mem::take(&mut found.image_hashes) {
+            for m in images
+                .get(&h)
+                .map(|f| f.masks.as_slice())
+                .unwrap_or_default()
+            {
+                let n = Needle {
+                    kind: NeedleKind::ImageSha256,
+                    bytes: m.to_vec(),
+                };
+                if !found.needles.contains(&n) {
+                    found.needles.push(n);
+                }
+            }
+        }
+        // The images of the page that only partial regions meet keep what lies outside them,
+        // unless what was left of them failed a check before.
+        let mut works = if found.unreadable {
+            Vec::new()
+        } else {
+            let whole = |i: u32| split.whole_pictures.contains(&(p, i));
+            partial_images(
+                &raw,
+                copy,
+                &mut found,
+                &kinds,
+                &shown_kinds,
+                fill,
+                images,
+                &whole,
+            )
+        };
         drop(raw);
         if found.unreadable {
             return refuse(Refusal::Unreadable);
@@ -803,18 +917,30 @@ fn objects_on(
         }
         // The runs of text split on this page, to split more finely when they fail a check.
         let all_runs = || -> PageWork {
-            Err(Retry::Split(
+            Err(Retry::Split(Finer::runs(
                 found.rebuild.iter().map(|r| (p, r.index)).collect(),
-            ))
+            )))
         };
-        // A check of the page that fails once runs of it are split: those runs are split more
-        // finely, and in the end taken whole, before the page is refused (a page is refused only
-        // when the objects it would lose whole fail too).
+        // The pictures of this page that keep a part.
+        let pictures: Vec<(u32, u32)> = works
+            .iter()
+            .filter_map(|w| match w {
+                pixels::Work::Partial { index, .. } => Some((p, *index)),
+                pixels::Work::Whole => None,
+            })
+            .collect();
+        // A check of the page that fails once runs of it are split or pictures of it keep a part:
+        // those runs are split more finely, and in the end taken whole, and those pictures go
+        // whole, before the page is refused (a page is refused only when the objects it would lose
+        // whole fail too).
         let give_up = |why: Refusal| -> Result<PageWork, Failure> {
-            if found.rebuild.is_empty() {
+            if found.rebuild.is_empty() && pictures.is_empty() {
                 refuse(why)
             } else {
-                Ok(all_runs())
+                Ok(Err(Retry::Split(Finer {
+                    runs: found.rebuild.iter().map(|r| (p, r.index)).collect(),
+                    pictures: pictures.clone(),
+                })))
             }
         };
         let scope = Scope::everything(Pages::These(vec![p]));
@@ -827,10 +953,11 @@ fn objects_on(
         let Some(before) = describe(copy) else {
             return refuse(Refusal::Collateral);
         };
-        // The objects go. The parts of the runs of text that are split are made first: a new
-        // object holds the font of its run, which goes with the run.
+        // The objects go, and the images that keep a part are replaced by what they keep. The parts
+        // of the runs of text that are split are made first: a new object holds the font of its
+        // run, which goes with the run.
         let mut made = None;
-        if !found.remove.is_empty() {
+        if !found.remove.is_empty() || !works.is_empty() {
             let raw = RawPage::load(copy, p)?;
             if !found.rebuild.is_empty() {
                 let Some(document) = crate::annots::raw_document(copy) else {
@@ -839,13 +966,18 @@ fn objects_on(
                 match partial_text::make(&raw, document, &found.rebuild) {
                     Ok(m) => made = Some(m),
                     Err(runs) => {
-                        return Ok(Err(Retry::Split(
+                        return Ok(Err(Retry::Split(Finer::runs(
                             runs.into_iter().map(|i| (p, i)).collect(),
-                        )))
+                        ))))
                     }
                 }
             }
-            if objects::remove(&raw, &found.remove).is_err() {
+            let changed = if works.is_empty() {
+                objects::remove(&raw, &found.remove)
+            } else {
+                pixels::change(&raw, &found.remove, &mut works)
+            };
+            if changed.is_err() {
                 return give_up(Refusal::Collateral);
             }
         }
@@ -857,9 +989,28 @@ fn objects_on(
             .iter()
             .map(|&index| Item::Object { page: p, index })
             .collect();
-        if !changecheck::diff(&before, &after, &Expect::Removed(gone)).is_empty() {
+        let mut expect = vec![Expect::Removed(gone)];
+        for w in &works {
+            if let pixels::Work::Partial { index, pieces, .. } = w {
+                expect.push(Expect::Split {
+                    item: Item::Object {
+                        page: p,
+                        index: *index,
+                    },
+                    into: *pieces as u32,
+                });
+            }
+        }
+        if !changecheck::diff(&before, &after, &Expect::All(expect)).is_empty() {
             return give_up(Refusal::Collateral);
         }
+        // Each place of the page before the change, and how many objects stand in it after: none
+        // for an object that goes, the new ones for an image that keeps a part.
+        let mut moved: Vec<(u32, usize)> = found.remove.iter().map(|&i| (i, 0)).collect();
+        moved.extend(works.iter().filter_map(|w| match w {
+            pixels::Work::Partial { index, pieces, .. } => Some((*index, *pieces)),
+            pixels::Work::Whole => None,
+        }));
         // What stays of the runs that are split comes back where each run was: taking the new
         // objects out again must give the page as it was without the runs.
         let mut placed: Vec<(u32, Vec<u32>)> = Vec::new();
@@ -867,7 +1018,7 @@ fn objects_on(
         if let Some(mut m) = made {
             {
                 let raw = RawPage::load(copy, p)?;
-                match partial_text::insert(&raw, &mut m, &found.remove) {
+                match partial_text::insert(&raw, &mut m, &moved) {
                     Ok(at) => placed = at,
                     Err(_) => return Ok(all_runs()),
                 }
@@ -886,13 +1037,33 @@ fn objects_on(
             parted = Some(now);
         }
         let after = parted.unwrap_or(after);
+        // The places of the blanked images now, after the parts of the runs came back: a run in
+        // front of one stands there as its parts.
+        for (index, at) in &placed {
+            if let Some(m) = moved.iter_mut().find(|m| m.0 == *index) {
+                m.1 = at.len();
+            }
+        }
+        let blanked: Vec<u32> = works
+            .iter()
+            .filter_map(|w| match w {
+                pixels::Work::Partial {
+                    index,
+                    blanked: true,
+                    ..
+                } => Some(pixels::place_after(*index, &moved)),
+                _ => None,
+            })
+            .collect();
         // The x-ray: with the objects that meet the regions gone and before the boxes come, the
         // page must show nothing inside a region. What it still draws there belongs to an object
         // whose bounds do not hold what it draws (a Type 3 glyph that paints outside the box it
         // declares, say), which no test by bounds finds; a box would only cover it. The parts of
         // the runs that are split are drawn too: none of their glyphs may reach a region (the
-        // stroke of a kept glyph may; then the runs go whole in the end, see `give_up`).
-        if !nothing_drawn_inside(copy, p, &rs)? {
+        // stroke of a kept glyph may; then the runs go whole in the end, see `give_up`). A blanked
+        // image is set aside: under the regions it holds the fill colour and nothing else, which
+        // the check of its samples holds it to.
+        if !nothing_drawn_inside(copy, p, &shown, &blanked)? {
             return give_up(Refusal::InkUnderMark);
         }
         // The boxes come. The parts of the runs that are split are written again with them: PDFium
@@ -901,7 +1072,7 @@ fn objects_on(
         {
             let raw = RawPage::load(copy, p)?;
             partial_text::touch(&raw, &placed);
-            if objects::boxes(&raw, &rs, fill).is_err() {
+            if objects::boxes(&raw, &shown, fill).is_err() {
                 return give_up(Refusal::Collateral);
             }
         }
@@ -910,34 +1081,74 @@ fn objects_on(
         };
         let added = Expect::Added {
             page: p,
-            objects: rs.len() as u32,
+            objects: shown.len() as u32,
             annots: 0,
         };
         if !changecheck::diff(&after, &boxed, &added).is_empty() {
             return give_up(Refusal::Collateral);
         }
         // Nothing looks different outside the regions and what went (of a run that is split, only
-        // its glyphs that go): a run whose parts look different is split more finely.
+        // its glyphs that go; of a picture that keeps a part, only its samples that go, and a pixel
+        // and a half along the edges of the pieces of a cut one): a run whose parts look different
+        // is split more finely, a picture whose rest looks different goes whole.
         let frame = RawPage::load(copy, p)?.frame;
-        let mut skips: Vec<[f32; 4]> = rs.iter().map(|r| frame.drawn_rect(*r)).collect();
+        let mut skips: Vec<[f32; 4]> = shown.iter().map(|r| frame.drawn_rect(*r)).collect();
         skips.extend(found.items.iter().map(|i| i.rect));
+        let mut seams: Vec<[f32; 4]> = Vec::new();
+        let mut shifted: Vec<[f32; 4]> = Vec::new();
+        for w in &works {
+            if let pixels::Work::Partial {
+                gone,
+                seams: s,
+                bounds,
+                blanked,
+                ..
+            } = w
+            {
+                skips.push(frame.drawn_rect(*gone));
+                if !*blanked {
+                    shifted.push(frame.drawn_rect(*bounds));
+                }
+                for l in s {
+                    let a = frame.drawn(l[0], l[1]);
+                    let b = frame.drawn(l[2], l[3]);
+                    seams.push([a[0] as f32, a[1] as f32, b[0] as f32, b[1] as f32]);
+                }
+            }
+        }
         let Ok(now) = guard::look_content(copy, p) else {
             return give_up(Refusal::Collateral);
         };
-        let differing = guard::differing_outside(&look, &now, &skips);
+        let differ = |skips: &[[f32; 4]]| {
+            guard::differing_outside_lines(&look, &now, skips, &seams, pixels::SEAM_REACH, &shifted)
+        };
+        let differing = differ(&skips);
         if differing != 0 {
-            let failed: Vec<(u32, u32)> = found
-                .rebuild
-                .iter()
-                .filter(|r| {
-                    let mut more = skips.clone();
-                    more.push(frame.drawn_rect(r.bounds));
-                    guard::differing_outside(&look, &now, &more) < differing
-                })
-                .map(|r| (p, r.index))
-                .collect();
-            if !failed.is_empty() {
-                return Ok(Err(Retry::Split(failed)));
+            // The runs and the pictures whose own bounds hold some of the difference.
+            let explains = |b: [f32; 4]| {
+                let mut more = skips.clone();
+                more.push(frame.drawn_rect(b));
+                differ(&more) < differing
+            };
+            let finer = Finer {
+                runs: found
+                    .rebuild
+                    .iter()
+                    .filter(|r| explains(r.bounds))
+                    .map(|r| (p, r.index))
+                    .collect(),
+                pictures: works
+                    .iter()
+                    .filter_map(|w| match w {
+                        pixels::Work::Partial { index, bounds, .. } if explains(*bounds) => {
+                            Some((p, *index))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            };
+            if !finer.runs.is_empty() || !finer.pictures.is_empty() {
+                return Ok(Err(Retry::Split(finer)));
             }
             return give_up(Refusal::Collateral);
         }
@@ -947,7 +1158,9 @@ fn objects_on(
             let raw = RawPage::load(copy, p)?;
             let bad = partial_text::read_back(&raw, &found.rebuild, &placed);
             if !bad.is_empty() {
-                return Ok(Err(Retry::Split(bad.into_iter().map(|i| (p, i)).collect())));
+                return Ok(Err(Retry::Split(Finer::runs(
+                    bad.into_iter().map(|i| (p, i)).collect(),
+                ))));
             }
         }
         out.insert(
@@ -962,6 +1175,64 @@ fn objects_on(
         );
     }
     Ok(Ok(out))
+}
+
+/// Sorts out the images of the page that partial regions meet and whole-object regions do not
+/// (see [`pixels`]): those that keep a part leave `found.remove`, their item is one of
+/// [`ItemKind::Pixels`] with the box of what they lose, and their work is given back; the others
+/// stay in `found.remove` and go whole, and so do those `taken_whole` names (by their place: what was left of them failed a check before). An
+/// image is one of the page (not of a form), so its place is its own. `kinds` are the regions
+/// whole, `shown` their parts on the page, each with whether it is partial.
+#[allow(clippy::too_many_arguments)]
+fn partial_images<'b>(
+    raw: &RawPage<'b>,
+    copy: &PdfDocument<'_>,
+    found: &mut objects::Found,
+    kinds: &[([f32; 4], bool)],
+    shown: &[([f32; 4], bool)],
+    fill: [u8; 3],
+    images: &HashMap<[u8; 32], facts::ImageFacts>,
+    taken_whole: &dyn Fn(u32) -> bool,
+) -> Vec<pixels::Work<'b>> {
+    let partial: Vec<[f32; 4]> = shown.iter().filter(|(_, k)| *k).map(|(r, _)| *r).collect();
+    if partial.is_empty() {
+        return Vec::new();
+    }
+    let Some(doc) = crate::annots::raw_document(copy) else {
+        return Vec::new();
+    };
+    let whole: Vec<[f32; 4]> = kinds
+        .iter()
+        .filter(|(_, k)| !*k)
+        .map(|(r, _)| marks::grown(*r, marks::GROW))
+        .collect();
+    let mut works = Vec::new();
+    let candidates: Vec<u32> = found.remove.iter().copied().collect();
+    for index in candidates {
+        let Some(o) = raw.object(index) else {
+            continue;
+        };
+        if objects::kind(raw, o) != objects::OBJ_IMAGE || taken_whole(index) {
+            continue;
+        }
+        let Some(b) = objects::bounds(raw, o) else {
+            continue;
+        };
+        if whole.iter().any(|z| marks::meets(b, *z)) {
+            continue;
+        }
+        let facts = objects::image_hash(raw, o).and_then(|h| images.get(&h));
+        let work = pixels::work(raw, doc, index, &partial, fill, facts);
+        if let pixels::Work::Partial { gone, .. } = &work {
+            found.remove.remove(&index);
+            if let Some(k) = found.item_places.iter().position(|i| *i == index) {
+                found.items[k].kind = ItemKind::Pixels;
+                found.items[k].rect = raw.frame.drawn_rect(*gone);
+            }
+            works.push(work);
+        }
+    }
+    works
 }
 
 /// Test builds only: on this thread, every Type 3 glyph is trusted (the rule that refuses pages
@@ -998,8 +1269,22 @@ fn nothing_drawn_inside(
     copy: &PdfDocument<'_>,
     p: u32,
     regions: &[[f32; 4]],
+    aside: &[u32],
 ) -> Result<bool, Failure> {
     let raw = RawPage::load(copy, p)?;
+    // The objects set aside are not drawn (in memory only: the page is not written from here).
+    for &i in aside {
+        let Some(o) = raw.object(i) else {
+            return Ok(false);
+        };
+        // SAFETY: the object belongs to the loaded page.
+        if !raw
+            .b
+            .is_true(unsafe { raw.b.FPDFPageObj_SetIsActive(o, 0) })
+        {
+            return Ok(false);
+        }
+    }
     if !tiles::neutralise(raw.b, raw.page) {
         return Ok(false);
     }
@@ -1015,6 +1300,14 @@ fn nothing_drawn_inside(
     Ok(tiles::unlike(raw.b, raw.page, &boxes, 1, guard::TOLERANCE)
         .into_iter()
         .all(|n| n == Some(0)))
+}
+
+/// Whether the x-ray has too few pixels inside the region `r` to look at, however finely it draws
+/// (see [`nothing_drawn_inside`]).
+fn too_small(r: [f32; 4]) -> bool {
+    let least = (tiles::MIN_SIDE as f32 + 2.0) / tiles::FINE_MAX;
+    let inner = marks::grown(r, -XRAY_EDGE);
+    !(inner[2] - inner[0] >= least && inner[3] - inner[1] >= least)
 }
 
 /// The images of the pages to make flat, with the regions burned in.
@@ -1175,6 +1468,41 @@ mod tests {
                 regions: Vec::new(),
             },
         }
+    }
+
+    #[test]
+    fn a_picture_goes_whole_once_and_a_page_past_the_rounds_has_nothing_split() {
+        let finer = |runs: Vec<(u32, u32)>, pictures: Vec<(u32, u32)>| Finer { runs, pictures };
+        let mut s = Split::default();
+        s.again(&finer(vec![(0, 3)], vec![(0, 5)])).unwrap();
+        assert!(s.whole_pictures.contains(&(0, 5)));
+        assert_eq!(s.levels[&(0, 3)], partial_text::Level::Words);
+        // The same picture once more, or nothing named: the work cannot go on.
+        assert!(s.again(&finer(Vec::new(), vec![(0, 5)])).is_err());
+        assert!(s.again(&Finer::default()).is_err());
+        // Six rounds take pictures whole one by one; the seventh makes its page whole instead,
+        // and a page that is whole already cannot be named again.
+        let mut t = Split::default();
+        for i in 0..MAX_SPLIT_ROUNDS as u32 {
+            t.again(&finer(Vec::new(), vec![(1, i)])).unwrap();
+            assert!(t.whole_pages.is_empty(), "round {i}");
+        }
+        t.again(&finer(Vec::new(), vec![(1, 99)])).unwrap();
+        assert!(t.whole_pages.contains(&1));
+        assert!(!t.whole_pictures.contains(&(1, 99)));
+        assert!(t.again(&finer(Vec::new(), vec![(1, 100)])).is_err());
+    }
+
+    #[test]
+    fn a_region_of_about_a_point_or_less_across_is_too_small_to_look_under() {
+        // The x-ray leaves out half a point at each side, and a pixel of 1/64 point inside that.
+        let least = 1.0 + 6.0 / 64.0;
+        assert!(too_small([0.0, 0.0, 0.3, 0.3]));
+        assert!(too_small([0.0, 0.0, 40.0, 0.3]));
+        assert!(too_small([0.0, 0.0, 40.0, 1.0]));
+        assert!(too_small([0.0, 0.0, least - 0.01, 40.0]));
+        assert!(!too_small([0.0, 0.0, least + 0.01, 40.0]));
+        assert!(!too_small([10.0, 10.0, 50.0, 50.0]));
     }
 
     #[test]

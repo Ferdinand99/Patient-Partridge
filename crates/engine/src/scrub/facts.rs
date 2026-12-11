@@ -90,6 +90,27 @@ pub struct Facts {
     /// redaction marks other programs left (`/Redact`); and the redaction marks written in place
     /// ([`AnnotFacts::in_place`]).
     pub all: Vec<(u32, AnnotFacts)>,
+    /// Every image stream of the document, by the SHA-256 of its data as stored (as PDFium hands
+    /// it out): what a redaction of pixels must know of the image that PDFium does not say.
+    pub images: HashMap<[u8; 32], ImageFacts>,
+}
+
+/// What the dictionary of an image stream says, as far as a redaction of its pixels needs it.
+/// Images whose data is the same are one entry, with every flag that any of them has.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageFacts {
+    /// A stencil mask (`/ImageMask true`): it paints the colour of the moment through its shape.
+    pub stencil: bool,
+    /// It has a mask: `/SMask`, `/Mask` (a stencil or a colour key) or `/SMaskInData`.
+    pub masked: bool,
+    /// It belongs to optional content (`/OC`), has alternates (`/Alternates`) or a `/Decode`
+    /// array: what it draws is more than its samples say.
+    pub special: bool,
+    /// The SHA-256 of the data of its `/SMask` and `/Mask` streams, each as stored and with its
+    /// filters undone (as far as the check undoes them: up to a picture codec): a mask is part of
+    /// the picture, and the needles of a picture that goes hold these too (see
+    /// `redact::objects::Found::image_hashes`).
+    pub masks: Vec<[u8; 32]>,
 }
 
 /// The most annotations of a whole document that are read (see [`Facts::all`]); a document with
@@ -122,6 +143,7 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
                 .is_some_and(|t| t.name() != Some("Page"))
         }),
         dangling: dangling_in(&g),
+        images: images_in(&src, &g),
         ..Facts::default()
     };
     let decode = |n: u32| -> Option<Vec<u8>> {
@@ -179,6 +201,134 @@ pub fn facts(bytes: &[u8], marked: &[u32], max_annots: usize) -> Result<Facts, S
         }
     }
     Ok(out)
+}
+
+/// The image streams of the document (see [`Facts::images`]).
+fn images_in(src: &read::Source<'_>, g: &Graph) -> HashMap<[u8; 32], ImageFacts> {
+    let mut out: HashMap<[u8; 32], ImageFacts> = HashMap::new();
+    for l in g.objs.values() {
+        let Some(range) = l.data.clone() else {
+            continue;
+        };
+        let d = &l.value;
+        if g.get(d, "Subtype").name() != Some("Image") {
+            continue;
+        }
+        let Some(data) = src.bytes.get(range) else {
+            continue;
+        };
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
+        let present = |k: &str| !matches!(g.get(d, k), Obj::Null);
+        let soft_in_data = matches!(g.get(d, "SMaskInData"), Obj::Int(v) if *v != 0)
+            || matches!(g.get(d, "SMaskInData"), Obj::Real(v) if *v != 0.0);
+        let mut masks = Vec::new();
+        for key in ["SMask", "Mask"] {
+            if let Some(Obj::Ref(n)) = d.get(key) {
+                masks.extend(stream_hashes(src, g, *n));
+            }
+        }
+        let found = ImageFacts {
+            stencil: !matches!(g.get(d, "ImageMask"), Obj::Bool(false) | Obj::Null),
+            masked: present("SMask") || present("Mask") || soft_in_data,
+            special: present("OC") || present("Alternates") || present("Decode"),
+            masks,
+        };
+        let e = out.entry(hash).or_default();
+        e.stencil |= found.stencil;
+        e.masked |= found.masked;
+        e.special |= found.special;
+        for m in found.masks {
+            if !e.masks.contains(&m) {
+                e.masks.push(m);
+            }
+        }
+    }
+    out
+}
+
+/// The SHA-256 of the data of the stream `n`, as stored and with its filters undone up to a
+/// picture codec (when that differs); none when `n` is no stream.
+fn stream_hashes(src: &read::Source<'_>, g: &Graph, n: u32) -> Vec<[u8; 32]> {
+    let sha = |data: &[u8]| {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
+        out
+    };
+    let Some(stored) = g
+        .objs
+        .get(&n)
+        .and_then(|l| l.data.clone())
+        .and_then(|r| src.bytes.get(r))
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![sha(stored)];
+    if let Ok((data, _)) = super::write::decoded(src, g, n) {
+        let d = sha(&data);
+        if !out.contains(&d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// The pages (of `pages`, from 0) of the document in `bytes` whose resources name a graphics state
+/// that sets overprint (`/OP` or `/op` true): PDFium neither tells it of an object nor writes it
+/// for a new one, so a run of text on such a page is not split (it goes whole).
+pub fn overprint_pages(bytes: &[u8], pages: &[u32]) -> Result<BTreeSet<u32>, ScrubError> {
+    let src = read::read(bytes)?;
+    let g = Graph::load(&src)?;
+    let all = g.pages();
+    let mut out = BTreeSet::new();
+    for &p in pages {
+        let Some(&n) = all.get(p as usize) else {
+            continue;
+        };
+        let res = inherited(&g, n, "Resources");
+        let Obj::Dict(states) = g.get(res, "ExtGState") else {
+            continue;
+        };
+        let sets = states.iter().any(|(_, s)| {
+            let s = g.resolve(s);
+            ["OP", "op"]
+                .iter()
+                .any(|k| matches!(g.get(s, k), Obj::Bool(true)))
+        });
+        if sets {
+            out.insert(p);
+        }
+    }
+    Ok(out)
+}
+
+/// The pages (of `pages`, from 0) of the document in `bytes` that have no box a reader shows one way
+/// (see `partridge_pdftext::canon::page_box`: no media box of four numbers with an area, or a crop
+/// box apart from it), or that the page tree read from the bytes does not hold. The redaction
+/// refuses them, and the self-check cannot check a region on them, as the verifier cannot.
+pub fn unboxed_pages(bytes: &[u8], pages: &[u32]) -> BTreeSet<u32> {
+    let doc = partridge_pdftext::pdfobj::Doc::scan(bytes);
+    let all = doc.pages();
+    pages
+        .iter()
+        .copied()
+        .filter(|p| {
+            all.get(*p as usize)
+                .is_none_or(|(page, _)| partridge_pdftext::canon::page_box(&doc, page).is_none())
+        })
+        .collect()
+}
+
+/// The hashes of the masks of every image stream of the document in `bytes`, by the SHA-256 of
+/// the image's data as stored (see [`ImageFacts::masks`]); images without a mask are left out.
+pub fn image_masks(bytes: &[u8]) -> Result<HashMap<[u8; 32], Vec<[u8; 32]>>, ScrubError> {
+    let src = read::read(bytes)?;
+    let g = Graph::load(&src)?;
+    Ok(images_in(&src, &g)
+        .into_iter()
+        .filter(|(_, f)| !f.masks.is_empty())
+        .map(|(h, f)| (h, f.masks))
+        .collect())
 }
 
 /// The marked pages (from 0, of `pages`) of the document in `bytes` that can draw with a Type 3
@@ -849,6 +999,198 @@ mod tests {
 
     fn read(root: &str, more: &[&str]) -> Tree {
         tree(&doc(Some(root), more)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn what_the_dictionary_of_each_image_says_is_known_by_its_data() {
+        use partridge_testkit::scrub::s;
+        let base = "/Type /XObject /Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8";
+        let sha = |data: &[u8]| {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
+            out
+        };
+        let kinds: [(&str, ImageFacts); 10] = [
+            ("/ColorSpace /DeviceGray", ImageFacts::default()),
+            (
+                "/ColorSpace /DeviceGray /SMask 30 0 R",
+                ImageFacts {
+                    masked: true,
+                    // The mask's data is stored without a filter: one hash.
+                    masks: vec![sha(&[200])],
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /Mask [0 10]",
+                ImageFacts {
+                    masked: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /SMaskInData 1",
+                ImageFacts {
+                    masked: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /SMaskInData 0.5",
+                ImageFacts {
+                    masked: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /SMaskInData 0",
+                ImageFacts::default(),
+            ),
+            (
+                "/ImageMask true",
+                ImageFacts {
+                    stencil: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /OC 31 0 R",
+                ImageFacts {
+                    special: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /Alternates []",
+                ImageFacts {
+                    special: true,
+                    ..ImageFacts::default()
+                },
+            ),
+            (
+                "/ColorSpace /DeviceGray /Decode [1 0]",
+                ImageFacts {
+                    special: true,
+                    ..ImageFacts::default()
+                },
+            ),
+        ];
+        let names: String = (0..kinds.len())
+            .map(|i| format!("/I{i} {} 0 R ", 10 + i))
+            .collect();
+        let mut objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v(&format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /XObject << {names}>> >> >>"
+                )),
+            ),
+            (30, s(&format!("{base} /ColorSpace /DeviceGray"), &[200])),
+            (31, v("<< /Type /OCG /Name (L) >>")),
+        ];
+        for (i, (keys, _)) in kinds.iter().enumerate() {
+            objs.push((10 + i as u32, s(&format!("{base} {keys}"), &[i as u8])));
+        }
+        let f = facts(&file(&objs, "", false, &[]), &[], 10).unwrap();
+        for (i, (keys, want)) in kinds.iter().enumerate() {
+            let mut hash = [0u8; 32];
+            hash.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, &[i as u8]).as_ref());
+            assert_eq!(f.images.get(&hash), Some(want), "{keys}");
+        }
+        // Two images with the same data are one entry with the flags of both.
+        let objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /XObject << /A 10 0 R /B 11 0 R >> >> >>"),
+            ),
+            (10, s(&format!("{base} /ColorSpace /DeviceGray"), &[7])),
+            (11, s(&format!("{base} /ColorSpace /DeviceGray /Decode [1 0]"), &[7])),
+        ];
+        let f = facts(&file(&objs, "", false, &[]), &[], 10).unwrap();
+        assert_eq!(f.images.len(), 1);
+        assert!(f.images.values().all(|i| i.special && !i.masked));
+    }
+
+    #[test]
+    fn pages_whose_graphics_states_set_overprint_are_known() {
+        let page = |res: &str| {
+            v(&format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources {res} >>"
+            ))
+        };
+        let objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (
+                2,
+                v("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R 7 0 R] /Count 5 >>"),
+            ),
+            (3, page("<< /ExtGState << /A << /OP true >> >> >>")),
+            (
+                4,
+                page("<< /ExtGState << /A << /OP false /op false /ca 0.5 >> >> >>"),
+            ),
+            (5, page("<< /ExtGState << /A 20 0 R >> >>")),
+            (6, page("<< >>")),
+            (7, page("20 0 R")),
+            (20, v("<< /op true >>")),
+        ];
+        let bytes = file(&objs, "", false, &[]);
+        let got = overprint_pages(&bytes, &[0, 1, 2, 3, 4, 9]).unwrap();
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), vec![0, 2]);
+    }
+
+    #[test]
+    fn the_masks_of_an_image_are_known_by_their_data_as_stored_and_decoded() {
+        use partridge_testkit::scrub::{s, zlib};
+        let sha = |data: &[u8]| {
+            let mut out = [0u8; 32];
+            out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
+            out
+        };
+        let base = "/Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8";
+        let soft = [10u8, 250];
+        let packed = zlib(&soft);
+        let objs = vec![
+            (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+            (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+            (
+                3,
+                v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /XObject << /A 10 0 R /B 11 0 R /C 12 0 R >> >> >>"),
+            ),
+            // A soft mask stored with Flate, a stencil mask stored as it is, and a colour key.
+            (10, s(&format!("{base} /ColorSpace /DeviceGray /SMask 20 0 R"), &[1, 2])),
+            (11, s(&format!("{base} /ColorSpace /DeviceGray /Mask 21 0 R"), &[3, 4])),
+            (12, s(&format!("{base} /ColorSpace /DeviceGray /Mask [0 10]"), &[5, 6])),
+            (
+                20,
+                s(
+                    &format!("{base} /ColorSpace /DeviceGray /Filter /FlateDecode"),
+                    &packed,
+                ),
+            ),
+            (
+                21,
+                s(
+                    "/Type /XObject /Subtype /Image /Width 8 /Height 1 /ImageMask true",
+                    &[0xA5],
+                ),
+            ),
+        ];
+        let bytes = file(&objs, "", false, &[]);
+        let f = facts(&bytes, &[], 10).unwrap();
+        assert_eq!(
+            f.images[&sha(&[1, 2])].masks,
+            vec![sha(&packed), sha(&soft)]
+        );
+        assert_eq!(f.images[&sha(&[3, 4])].masks, vec![sha(&[0xA5])]);
+        assert!(f.images[&sha(&[5, 6])].masks.is_empty());
+        let masks = image_masks(&bytes).unwrap();
+        assert_eq!(masks.len(), 2);
+        assert_eq!(masks[&sha(&[1, 2])], vec![sha(&packed), sha(&soft)]);
     }
 
     /// The boxes of a `/Redact` annotation with these keys, read as a redaction reads them.

@@ -102,7 +102,7 @@ The chain runs in a mode (`redact_batch --mode`), which `run.txt` names:
   for; everything else a region meets goes whole), pages the engine refuses made flat, then the
   hidden data removed and the file saved with its self-check. A plan that does not apply is
   `refuse`. With `--kind objects` the marks are of whole objects instead (what the window does with
-  "Only the marked letters" off): everything a region meets goes whole, and the texts a case marks
+  "Only what lies under the marks" off): everything a region meets goes whole, and the texts a case marks
   `keep-whole` (they share the run of the secret) are not looked for. CI runs this mode with each
   kind of mark (folders `redact` and `redact-objects`) next to the passthrough run; the check judges
   each folder by the mode and the kind in its `run.txt`.

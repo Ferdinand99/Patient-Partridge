@@ -801,9 +801,12 @@ pub enum MarkKind {
     Objects = 1,
     /// Only what lies under the region where the engine can take part of an object: of a run of
     /// text drawn horizontally, only the glyphs whose characters the region meets (what stays of
-    /// the run is written again where it was). Everything else the region meets goes whole, as
-    /// with [`MarkKind::Objects`]. Where two regions of different kinds overlap, the joined region
-    /// is of kind `Objects`.
+    /// the run is written again where it was); of an image drawn on the page, only the pixels
+    /// under the region (the rest of the picture stays). Everything else the region meets goes
+    /// whole, as with [`MarkKind::Objects`], and so does a run or an image the engine cannot
+    /// change in part (for an image: a stencil mask, an inline image, one inside a form or a
+    /// pattern, one in a layer or drawn with transparency or a clip of its own). Where two
+    /// regions of different kinds overlap, the joined region is of kind `Objects`.
     Partial = 2,
 }
 
@@ -902,10 +905,13 @@ pub enum ItemKind {
     /// Glyphs taken out of a run of text that otherwise stays (a mark of kind
     /// [`MarkKind::Partial`]): the box of one stretch of glyphs that go.
     Glyphs = 9,
+    /// Samples taken out of an image that otherwise stays (a mark of kind [`MarkKind::Partial`]):
+    /// the box of the samples that go.
+    Pixels = 10,
 }
 
 impl ItemKind {
-    pub const ALL: [ItemKind; 9] = [
+    pub const ALL: [ItemKind; 10] = [
         ItemKind::Text,
         ItemKind::Image,
         ItemKind::Path,
@@ -915,6 +921,7 @@ impl ItemKind {
         ItemKind::Link,
         ItemKind::Widget,
         ItemKind::Glyphs,
+        ItemKind::Pixels,
     ];
 
     pub fn from_u8(v: u8) -> Result<ItemKind, ProtocolError> {
@@ -935,6 +942,7 @@ impl ItemKind {
             ItemKind::Link => "link",
             ItemKind::Widget => "widget",
             ItemKind::Glyphs => "glyphs",
+            ItemKind::Pixels => "pixels",
         }
     }
 }
@@ -990,10 +998,18 @@ pub enum Refusal {
     /// cannot be measured: the bounds of its objects cannot be trusted to hold what they draw, so a
     /// box over ink could only cover it.
     Type3Unmeasured = 12,
+    /// A region is too small to look under (less than about a point across, inside the half point
+    /// the look leaves out at its edges): nothing could be seen there either way, so the engine
+    /// cannot vouch that nothing is left under it.
+    TooSmall = 13,
+    /// What the regions of the page take holds more different texts and pictures than one check
+    /// looks for ([`MAX_NEEDLES`], with the other pages of the plan): many small pictures under one
+    /// mark, say.
+    TooManyNeedles = 14,
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 12] = [
+    pub const ALL: [Refusal; 14] = [
         Refusal::Unreadable,
         Refusal::TooManyAnnotations,
         Refusal::HiddenLayer,
@@ -1006,6 +1022,8 @@ impl Refusal {
         Refusal::ForeignRedact,
         Refusal::ScatteredText,
         Refusal::Type3Unmeasured,
+        Refusal::TooSmall,
+        Refusal::TooManyNeedles,
     ];
 
     pub fn from_u8(v: u8) -> Result<Refusal, ProtocolError> {
@@ -1029,6 +1047,8 @@ impl Refusal {
             Refusal::ForeignRedact => "foreign_redact",
             Refusal::ScatteredText => "scattered_text",
             Refusal::Type3Unmeasured => "type3_unmeasured",
+            Refusal::TooSmall => "too_small",
+            Refusal::TooManyNeedles => "too_many_needles",
         }
     }
 }

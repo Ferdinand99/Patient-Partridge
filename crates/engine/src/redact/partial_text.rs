@@ -36,7 +36,7 @@
 //! parts fail is split again by words, then glyph by glyph ([`Level`]); if that fails too, the run
 //! goes whole. Nothing that fails the check is written.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::os::raw::{c_double, c_float, c_int, c_uint};
 
 use pdfium_render::prelude::*;
@@ -131,16 +131,30 @@ pub(crate) fn read_codes(pdfium: &Pdfium, bytes: &[u8], pages: &[u32]) -> BTreeM
         return out;
     };
     drop(saved);
+    // A page whose graphics states set overprint: its runs are not split (the new objects would
+    // not overprint, and PDFium does not say which runs do).
+    let Ok(overprint) = crate::scrub::facts::overprint_pages(bytes, &read) else {
+        return out;
+    };
+    // The objects as the document draws them (PDFium does not write a soft mask again, so the
+    // scratch copy no longer has it).
+    let Ok(original) = pdfium.load_pdf_from_byte_slice(bytes, None) else {
+        return out;
+    };
     for (p, list) in texts {
         let Some(objects) = shown.get(&p) else {
             continue;
         };
-        if objects.len() != list.len() {
+        if objects.len() != list.len() || overprint.contains(&p) {
             continue;
         }
+        let Some(blended) = blended(&original, p, &list) else {
+            continue;
+        };
         let codes: BTreeMap<u32, Vec<u32>> = list
             .iter()
             .zip(objects)
+            .filter(|(i, _)| !blended.contains(i))
             .filter_map(|(i, c)| c.clone().map(|c| (*i, c)))
             .collect();
         if let Some(read) = read_characters(&scratch, p, &codes) {
@@ -148,6 +162,38 @@ pub(crate) fn read_codes(pdfium: &Pdfium, bytes: &[u8], pages: &[u32]) -> BTreeM
         }
     }
     out
+}
+
+/// The runs of text of `list` (places on page `p` of `original`, a copy of the document as it was
+/// read, thrown away after) drawn with a blend mode other than Normal or a soft mask in their
+/// graphics state: the new objects of a split run would draw without them, so such a run goes
+/// whole. PDFium tells it by `FPDFPageObj_HasTransparency`, which also counts a fill alpha below one
+/// (which the new objects keep): that alpha is set to one on the copy first. `None` when the page
+/// cannot be read.
+fn blended(original: &PdfDocument<'_>, p: u32, list: &[u32]) -> Option<Vec<u32>> {
+    let raw = RawPage::load(original, p).ok()?;
+    let b = raw.b;
+    let mut out = Vec::new();
+    for &i in list {
+        let o = raw.object(i)?;
+        let (mut r, mut g, mut bl, mut a) = (0 as c_uint, 0 as c_uint, 0 as c_uint, 0 as c_uint);
+        // SAFETY: the object belongs to the loaded page of the copy, which is thrown away; the
+        // out-parameters are written by the call.
+        unsafe {
+            if !b.is_true(b.FPDFPageObj_GetFillColor(o, &mut r, &mut g, &mut bl, &mut a)) {
+                out.push(i);
+                continue;
+            }
+            if a != 255 && !b.is_true(b.FPDFPageObj_SetFillColor(o, r, g, bl, 255)) {
+                out.push(i);
+                continue;
+            }
+            if b.is_true(b.FPDFPageObj_HasTransparency(o)) {
+                out.push(i);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// The most codes of one page whose characters are read.
@@ -873,12 +919,13 @@ fn make_run(
 }
 
 /// Puts the new objects of `made` on the page where their runs were (each run's parts in its place,
-/// in order), after the objects at `removed` (places before the removal, the runs among them) went,
-/// and writes the page again. Answers the places of the new objects, by run.
+/// in order), after the change `moved` (places before it, each with how many objects stand there
+/// after it: none for an object that went, the runs among them; see [`super::pixels::place_after`])
+/// was made, and writes the page again. Answers the places of the new objects, by run.
 pub(crate) fn insert(
     raw: &RawPage<'_>,
     made: &mut Made<'_>,
-    removed: &BTreeSet<u32>,
+    moved: &[(u32, usize)],
 ) -> Result<Vec<(u32, Vec<u32>)>, crate::Failure> {
     let mut runs = std::mem::take(&mut made.runs);
     runs.sort_by_key(|(i, _)| *i);
@@ -886,8 +933,7 @@ pub(crate) fn insert(
     let mut added = 0usize;
     let mut failure = None;
     for (k, (index, objects)) in runs.iter_mut().enumerate() {
-        let before = removed.iter().filter(|r| **r < *index).count();
-        let at = *index as usize - before + added;
+        let at = super::pixels::place_after(*index, moved) as usize + added;
         let mut places = Vec::new();
         for (j, o) in std::mem::take(objects).into_iter().enumerate() {
             // SAFETY: the object is ours and on no page; once inserted it belongs to the page.

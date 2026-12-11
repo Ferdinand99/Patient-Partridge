@@ -217,6 +217,54 @@ pub fn is_gray_ramp(doc: &Doc, cs: &Obj) -> bool {
             .all(|(i, c)| c.iter().all(|v| usize::from(*v) == i))
 }
 
+/// The value of an inheritable attribute of the page `page` (from it up its `/Parent`s, at most 40
+/// of them), references followed.
+fn inherited<'d>(doc: &'d Doc, page: &'d pdfobj::Entry, key: &str) -> &'d Obj {
+    let mut cur = &page.value;
+    for _ in 0..40 {
+        if let Some(v) = cur.get(key) {
+            return doc.resolve(v);
+        }
+        match cur.get("Parent") {
+            Some(p) => cur = doc.resolve(p),
+            None => break,
+        }
+    }
+    &pdfobj::NULL
+}
+
+/// The box of the page `page` as a reader shows it, in its default user space (`[x0, y0, x1, y1]`
+/// in order): its crop box within its media box, or the media box when it has no crop box of four
+/// numbers. `None` when the page has no media box of four finite numbers with an area, or a crop
+/// box of four numbers that does not meet it: readers show such a page each in a way of their own
+/// (PDFium a US Letter page for a media box that is missing or empty, and an empty one for a crop
+/// box apart from it), so a region on it has no one place. The redaction refuses such a page, and
+/// the self-check and the verifier cannot check a region on it; all three read the box here.
+pub fn page_box(doc: &Doc, page: &pdfobj::Entry) -> Option<[f64; 4]> {
+    let ordered = |b: Vec<f64>| {
+        [
+            b[0].min(b[2]),
+            b[1].min(b[3]),
+            b[0].max(b[2]),
+            b[1].max(b[3]),
+        ]
+    };
+    let media = ordered(exact_numbers(inherited(doc, page, "MediaBox"), doc, 4)?);
+    if !(media[0] < media[2] && media[1] < media[3]) {
+        return None;
+    }
+    let Some(crop) = exact_numbers(inherited(doc, page, "CropBox"), doc, 4).map(ordered) else {
+        return Some(media);
+    };
+    let cut = [
+        crop[0].max(media[0]),
+        crop[1].max(media[1]),
+        crop[2].min(media[2]),
+        crop[3].min(media[3]),
+    ];
+    (cut[0] < cut[2] && cut[1] < cut[3]).then_some(cut)
+}
+
 /// The numbers of an array of exactly `n` entries that are all finite numbers (references
 /// followed), or `None`.
 pub fn exact_numbers(o: &Obj, doc: &Doc, n: usize) -> Option<Vec<f64>> {
@@ -3719,6 +3767,67 @@ fn inline_image(dict: &[u8], data: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_box_of_a_page_is_its_crop_box_within_its_media_box_or_none() {
+        let boxes = |pages: &str, page: &str| -> Option<[f64; 4]> {
+            let p = format!("<</Type/Page/Parent 2 0 R{page}>>");
+            let k = format!("<</Type/Pages/Kids[3 0 R]/Count 1{pages}>>");
+            let objs: Vec<(u32, &[u8])> = vec![
+                (1, b"<</Type/Catalog/Pages 2 0 R>>"),
+                (2, k.as_bytes()),
+                (3, p.as_bytes()),
+                (4, b"[0 0 300 200]"),
+            ];
+            let f = file(&objs, "", b"");
+            let doc = Doc::scan(&f);
+            let pages = doc.pages();
+            page_box(&doc, pages[0].0)
+        };
+        assert_eq!(
+            boxes("", "/MediaBox[0 0 612 792]"),
+            Some([0.0, 0.0, 612.0, 792.0])
+        );
+        // In any order, inherited, and through a reference.
+        assert_eq!(
+            boxes("", "/MediaBox[612 792 0 0]"),
+            Some([0.0, 0.0, 612.0, 792.0])
+        );
+        assert_eq!(
+            boxes("/MediaBox[0 0 100 50]", ""),
+            Some([0.0, 0.0, 100.0, 50.0])
+        );
+        assert_eq!(boxes("", "/MediaBox 4 0 R"), Some([0.0, 0.0, 300.0, 200.0]));
+        // The crop box within the media box; one of other than four numbers counts as none.
+        assert_eq!(
+            boxes("", "/MediaBox[0 0 612 792]/CropBox[-10 100 400 900]"),
+            Some([0.0, 100.0, 400.0, 792.0])
+        );
+        assert_eq!(
+            boxes("", "/MediaBox[0 0 612 792]/CropBox[0 0 400]"),
+            Some([0.0, 0.0, 612.0, 792.0])
+        );
+        // No media box, one that is empty or not of four numbers, a crop box apart from it or
+        // meeting it on an edge only.
+        assert_eq!(boxes("", ""), None);
+        assert_eq!(boxes("", "/MediaBox null"), None);
+        assert_eq!(boxes("", "/MediaBox[0 0 0 0]"), None);
+        assert_eq!(boxes("", "/MediaBox[0 0 612 0]"), None);
+        assert_eq!(boxes("", "/MediaBox[0 0 0 792]"), None);
+        assert_eq!(boxes("", "/MediaBox[0 0 612]"), None);
+        assert_eq!(
+            boxes("", "/MediaBox[0 0 612 792]/CropBox[700 800 900 900]"),
+            None
+        );
+        assert_eq!(
+            boxes("", "/MediaBox[0 0 612 792]/CropBox[612 0 700 792]"),
+            None
+        );
+        assert_eq!(
+            boxes("", "/MediaBox[0 0 612 792]/CropBox[0 792 612 900]"),
+            None
+        );
+    }
 
     fn file(objs: &[(u32, &[u8])], trailer: &str, tail: &[u8]) -> Vec<u8> {
         let mut out = b"%PDF-1.7\r\n%\xA1\xB3\xC5\xD7\r\n".to_vec();

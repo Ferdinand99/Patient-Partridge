@@ -181,9 +181,22 @@ pub fn check(
     let mut report = Report::default();
     if let Some((needles, facts)) = scan_into(file, spec, &mut report, true) {
         type3_regions(file, spec, &mut report);
+        unboxed_regions(file, spec, &mut report);
         objects::check(pdfium, file, &needles, spec, &facts, &mut report, progress);
     }
     report.verdict()
+}
+
+/// A region on a page that has no box a reader shows one way (no media box of four numbers with an
+/// area, or a crop box apart from it: PDFium draws such a page in a size of its own, and the
+/// verifier cannot check a region there): "could not check", as the redaction refuses the page.
+fn unboxed_regions(file: &[u8], spec: &CheckSpec, report: &mut Report) {
+    let mut pages: Vec<u32> = spec.regions.iter().map(|r| r.page).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    if !pages.is_empty() && !crate::scrub::facts::unboxed_pages(file, &pages).is_empty() {
+        report.stop(Unchecked::Region);
+    }
 }
 
 /// A region on a page that can draw with a Type 3 font whose glyphs paint outside the boxes they

@@ -233,8 +233,9 @@ region of the case.
 ## Redacting regions
 
 **Redact** in the toolbar turns on the marking of regions: drag over what is to go. Everything a
-region touches that is not a line of text it can split (see "Only the marked letters" below), and
-every run of text when that choice is off, is removed whole: a run of text (the whole line or block
+region touches that is not a line of text or a picture it can take part of (see "Only the marked
+letters" and "Keeping the rest of pictures" below), and everything a region touches when that
+choice is off, is removed whole: a run of text (the whole line or block
 PDFium keeps as one object, not only the words under the mark), an image (a scanned page is one
 image, so it goes whole with the words on it), a drawing, a shading, a group of content (a form
 object, with everything it draws), and every comment, link, attachment and form field whose box
@@ -244,7 +245,8 @@ all** in the search bar marks every hit.
 
 ### Only the marked letters
 
-With **Only the marked letters** (on by default), a line of text keeps what the mark does not touch:
+With **Only what lies under the marks** (on by default), a line of text keeps what the mark does not
+touch:
 of a run of text the engine can split, only the glyphs whose letters a region meets go (a letter's
 tight or loose box meeting the region grown by a point; a ligature goes whole when one of its letters
 is marked). The preview outlines exactly those glyphs. What stays of the run is made again as new text
@@ -271,7 +273,9 @@ Type 3 or a composite font with `Identity-H`, and in no script whose letters a r
 order (Arabic, Hebrew and the other right-to-left scripts, Thai, Lao, the Indic scripts and others)
 are split, with their fill and stroke colours in DeviceGray or DeviceRGB (the new objects are written
 in RGB, so text in a spot colour, DeviceN, CMYK, an ICC-based or indexed colour space or a pattern
-goes whole). Turned, skewed, mirrored or vertical text, Type 3 fonts, text inside a group of content
+goes whole). Text drawn with a blend mode other than Normal or a soft mask goes whole, and so does
+the text of a page whose graphics states set overprint: the new objects would draw without them.
+Turned, skewed, mirrored or vertical text, Type 3 fonts, text inside a group of content
 (a form object), clipping text, those scripts and fonts whose codes cannot be read go whole, and so
 do two runs drawn over each other (fake bold, a shadow) when one of them goes whole. A region of
 whole objects that overlaps one of only the marked letters makes the joined region one of whole
@@ -347,3 +351,59 @@ clean result can be applied. Every later save of the document is checked the sam
 
 Encrypted documents cannot be redacted; make a flat copy instead (see "Making pages flat").
 
+
+### Keeping the rest of pictures
+
+The same choice, **Only what lies under the marks**, keeps the rest of pictures: a picture drawn on
+the page keeps everything outside the regions, and only its pixels under them go. Drawings,
+shadings, comments and everything else a region touches still go whole.
+
+- A pixel goes when the square it covers on the page, through the picture's own placement (turned,
+  mirrored or slanted, whatever its angle), meets the region grown by one point.
+- A picture that holds the whole region (no edge of it inside) keeps its place: the pixels that go
+  take the colour of the box, and the picture is written again on its own, without loss (8 bits a
+  sample, Flate). Under the box it is then one colour, as a page background is.
+- A picture that a region runs off, or one with a mask (a soft mask, a stencil mask or a colour key
+  mask, which can hold a shape of its own), is cut instead: the pixels that go are the box, in the
+  picture's own grid, of every pixel the regions meet, and what is left becomes up to four new
+  pictures around it, each placed where those pixels were. No picture then lies under the region at
+  all, and the mask goes with the pixels it shaped.
+- The new pictures are read back before the page is touched: every pixel that stays must read back
+  as it was (its colour, and its transparency for a masked picture), every pixel that goes as the
+  colour of the box. Anything else, and the picture goes whole. A masked picture must draw the
+  colours of its samples wherever it is not fully transparent (a soft mask with `/Matte` does not),
+  or it goes whole.
+- The page is drawn before and after: outside the regions and the pixels that go nothing may look
+  different, but for what placing each piece on the pixels by itself does (an edge of a sample or of
+  a piece moved by up to a pixel). A picture whose rest looks different (drawn through a transfer
+  function, with `/Interpolate`, with a stencil mask finer than its samples) goes whole on another
+  round of the work, as a run of text is split more finely; any other check of the page that fails
+  takes the pictures kept in part whole too before the page is refused, and a plan that still does
+  not apply is worked out with whole objects. The pieces of a picture without a mask overlap by a
+  row, so that a turned picture shows no seam where they meet.
+- The preview outlines the box of the pixels that go, and the line under the bar says how many
+  pictures lose a part.
+- A picture goes whole as before when it cannot be changed in part: a stencil mask, an inline
+  image, a picture inside a form object or a pattern, one in a layer, with alternates or a
+  `/Decode` array, one drawn with transparency of its own or through a clip that is not a rectangle
+  holding the whole picture (the new picture has none of those), or one of more than 24 million
+  pixels.
+- A picture also drawn elsewhere keeps its other placements: only the marked one changes, and the
+  preview names the pages that still show the picture, as for whole objects.
+- The old picture leaves the page, and with it its data, filters, masks, alternates and thumbnails,
+  unless another placement still draws it. The check looks for it by the hash of its data as stored
+  and by the hash of its samples (its data with every filter undone that is not a picture codec), so
+  that it is found stored again in another way, and so for its soft mask and its stencil mask. A
+  mask that another picture still draws with stays, and the preview names that picture's page.
+- A region less than about a point across is refused as too small to look under. A page whose
+  regions take more different texts and pictures than one check looks for (256: many small
+  pictures under one mark, say) is refused for that, and can be made flat.
+- A mark that runs off the page counts for the part on the page as a reader shows it (the crop box
+  within the media box): the box is drawn there, the check looks there, and a page made flat burns
+  it there. What the whole mark meets still goes, also off the page. A page with no media box of
+  four numbers with an area, or with a crop box that does not meet it, is refused (readers show it
+  each their own way, so a mark has no one place there), and the check and the verifier cannot
+  check a region on it.
+- The check of the result holds a picture under a region to what the independent verifier holds it
+  to: every pixel under the region has the colour of the box, and the picture lies there only as a
+  page background does (it holds the whole region, with no clip that cuts into it), or not at all.
