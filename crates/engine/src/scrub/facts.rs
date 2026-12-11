@@ -392,7 +392,11 @@ pub type ShownCodes = std::collections::BTreeMap<u32, Vec<Option<Vec<u32>>>>;
 /// of a page that PDFium wrote again with every text object changed, so that each text object is
 /// one `BT` .. `ET` with one showing operator (see `redact::partial_text::read_codes`). An entry is
 /// `None` when its font is not one whose codes are read here: a simple font that is not Type 3
-/// (one byte a code), or a composite font with `Identity-H` (two bytes a code). A page is missing
+/// (one byte a code), or a composite font with `Identity-H` (two bytes a code). It is `None` too
+/// when PDFium wrote no fill colour (`rg`) or no stroke colour (`RG`) of its own for the object (after
+/// its `q`, before its `BT`): PDFium writes the colours of DeviceGray and DeviceRGB that way, and
+/// nothing for any other colour space (a separation, DeviceN, DeviceCMYK, ICC-based, indexed or a
+/// pattern), which a part made again would lose. A page is missing
 /// from the answer when its content cannot be read in full or is not in that shape (a text object
 /// that shows more than once or not at all, an operand a strict reader refuses, a showing
 /// operator outside a text object, an inline image whose end is in doubt).
@@ -450,6 +454,9 @@ pub fn shown_codes(bytes: &[u8], pages: &[u32]) -> Result<ShownCodes, ScrubError
         let mut shown: Option<Vec<u8>> = None;
         let mut shows = 0usize;
         let mut whole = true;
+        // Whether the object being written has a fill and a stroke colour of its own in RGB, and
+        // whether its text object sets no colour inside.
+        let (mut fill, mut stroke, mut plain) = (false, false, false);
         content::for_each_op_while(&data, &mut |op| {
             if op.bad {
                 whole = false;
@@ -460,6 +467,7 @@ pub fn shown_codes(bytes: &[u8], pages: &[u32]) -> Result<ShownCodes, ScrubError
                     inside = true;
                     shows = 0;
                     shown = None;
+                    plain = fill && stroke;
                 }
                 b"ET" if inside => {
                     inside = false;
@@ -467,14 +475,20 @@ pub fn shown_codes(bytes: &[u8], pages: &[u32]) -> Result<ShownCodes, ScrubError
                         whole = false;
                         return false;
                     }
-                    let codes = font.as_deref().and_then(width).and_then(|w| {
-                        let s = shown.take()?;
-                        (!s.is_empty() && s.len() % w == 0).then(|| {
-                            s.chunks(w)
-                                .map(|c| c.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b)))
-                                .collect()
-                        })
-                    });
+                    let rgb = std::mem::replace(&mut plain, false);
+                    (fill, stroke) = (false, false);
+                    let codes = font
+                        .as_deref()
+                        .filter(|_| rgb)
+                        .and_then(width)
+                        .and_then(|w| {
+                            let s = shown.take()?;
+                            (!s.is_empty() && s.len() % w == 0).then(|| {
+                                s.chunks(w)
+                                    .map(|c| c.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b)))
+                                    .collect()
+                            })
+                        });
                     objects.push(codes);
                 }
                 b"BT" | b"ET" => {
@@ -482,6 +496,17 @@ pub fn shown_codes(bytes: &[u8], pages: &[u32]) -> Result<ShownCodes, ScrubError
                     return false;
                 }
                 b"Tf" => font = op.name_arg().map(<[u8]>::to_vec),
+                b"q" | b"Q" => (fill, stroke) = (false, false),
+                b"rg" if !inside => fill = true,
+                b"RG" if !inside => stroke = true,
+                b"g" | b"k" | b"cs" | b"sc" | b"scn" | b"rg" => {
+                    fill = false;
+                    plain = false;
+                }
+                b"G" | b"K" | b"CS" | b"SC" | b"SCN" | b"RG" => {
+                    stroke = false;
+                    plain = false;
+                }
                 _ => {
                     if let Some(items) = content::shown(op) {
                         if !inside {
@@ -980,5 +1005,56 @@ mod tests {
             &["<< /S /P /K [11 0 R 1] /Alt (x) >>"],
         );
         assert!(!t.unsure && t.described.contains(&(None, 1)));
+    }
+
+    #[test]
+    fn the_codes_of_a_text_object_are_read_only_with_colours_of_its_own_in_rgb() {
+        // As PDFium writes the objects of a page again: `q`, the colours it can write, the text.
+        let content = "q .5 .5 .5 rg 0 0 0 RG BT /F1 12 Tf [<4142>] TJ ET Q \
+            q 0 0 0 RG BT /F1 12 Tf [<43>] TJ ET Q \
+            q 1 0 0 rg BT /F1 12 Tf [<44>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT 0 g /F1 12 Tf [<45>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT 0 G /F1 12 Tf [<46>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG /CS0 cs BT /F1 12 Tf [<47>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG /CS0 CS BT /F1 12 Tf [<48>] TJ ET Q \
+            q 0 0 0 RG 1 0 0 rg BT /F1 12 Tf [<49>] TJ ET Q \
+            q 0 0 0 0 k 0 0 0 RG 1 0 0 rg BT /F1 12 Tf [<4A>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT /F1 12 Tf [<4B>] TJ ET BT /F1 12 Tf [<4C>] TJ ET Q";
+        let bytes = file(
+            &[
+                (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+                (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+                (
+                    3,
+                    v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"),
+                ),
+                (4, v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")),
+                (5, partridge_testkit::scrub::s("", content.as_bytes())),
+            ],
+            "",
+            false,
+            &[],
+        );
+        let shown = shown_codes(&bytes, &[0]).unwrap();
+        assert_eq!(
+            shown[&0],
+            vec![
+                Some(vec![0x41, 0x42]),
+                // No fill, or no stroke, of its own; a colour set inside the text object.
+                None,
+                None,
+                None,
+                None,
+                // A colour space other than gray or RGB set after the colours.
+                None,
+                None,
+                // Stroke before fill, and another colour before the RGB one.
+                Some(vec![0x49]),
+                Some(vec![0x4A]),
+                // The second text object has no colours of its own after the first one ended.
+                Some(vec![0x4B]),
+                None,
+            ]
+        );
     }
 }
