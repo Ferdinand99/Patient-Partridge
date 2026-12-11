@@ -82,6 +82,16 @@ describe("plans in words", () => {
     expect(itemsSummary(plan())).toBe("Nothing on the pages meets the marks");
   });
 
+  it("says where only the marked letters of text go, and what goes whole", () => {
+    const glyphs = (n: number) =>
+      Array.from({ length: n }, () => ({ page: 1, kind: "glyphs", rect: [0, 0, 1, 1] as [number, number, number, number] }));
+    expect(itemsSummary(plan({ items: glyphs(1) }))).toBe("Removes the marked letters of text in 1 place");
+    expect(itemsSummary(plan({ items: glyphs(3) }))).toBe("Removes the marked letters of text in 3 places");
+    expect(
+      itemsSummary(plan({ items: [...glyphs(2), { page: 1, kind: "image", rect: [0, 0, 1, 1] }] })),
+    ).toBe("Removes 1 image, whole, and the marked letters of text in 2 places");
+  });
+
   it("names refused pages, pages made flat and pages that still show what goes", () => {
     const p = plan({
       applies: false,

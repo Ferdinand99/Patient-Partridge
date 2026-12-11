@@ -9,13 +9,14 @@
 //! order of the text, and the SHA-256 of the data of every image that meets one (also inside a form
 //! object that goes).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::raw::{c_double, c_int, c_ulong, c_void};
 
 use partridge_protocol::{ItemKind, Needle, NeedleKind, PlanItem, MAX_NEEDLE_LEN};
 use pdfium_render::prelude::*;
 
 use super::marks::{grown, meets, ordered, GROW};
+use super::partial_text::{self, Decision, Levels, PageCodes, Rebuild};
 use crate::edit::image::RawPage;
 use crate::Failure;
 
@@ -66,6 +67,17 @@ pub(crate) struct Found {
     /// `/ActualText`, `/E`): those keys are taken out of the properties (see [`remove`]), which
     /// the objects that stay in the same marked content share, and the structure tree goes.
     pub described: bool,
+    /// The runs of text that regions of kind partial split: each is in `remove`, and its parts
+    /// are made again (see [`super::partial_text`]).
+    pub rebuild: Vec<Rebuild>,
+}
+
+/// What a page needs for the partial redaction of text: for each region, whether it is of kind
+/// partial; the codes of its runs of text; and how finely each run is split this time.
+pub(crate) struct Partial<'a> {
+    pub kinds: &'a [bool],
+    pub codes: Option<&'a PageCodes>,
+    pub levels: &'a Levels,
 }
 
 /// The keys of the properties of marked content that say what the content is.
@@ -428,10 +440,24 @@ fn piece_of(
     }
 }
 
-/// What the regions (each `[x0, y0, x1, y1]` in the page's default user space) of a page take.
-pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found {
+/// What the regions (each `[x0, y0, x1, y1]` in the page's default user space) of a page take. With
+/// `partial` (which of the regions are of kind partial, see [`Partial`]), the runs of text that only
+/// regions of kind partial meet are split instead of taken whole when they can be (see
+/// [`super::partial_text`]).
+pub(crate) fn find(
+    raw: &RawPage<'_>,
+    page: u32,
+    regions: &[[f32; 4]],
+    partial: Option<&Partial<'_>>,
+) -> Found {
     let mut found = Found::default();
     let zones: Vec<[f32; 4]> = regions.iter().map(|r| grown(*r, GROW)).collect();
+    let decisions: BTreeMap<u32, Decision> = match partial {
+        Some(p) if p.kinds.len() == zones.len() => {
+            partial_text::decide(raw, page, &zones, p.kinds, p.codes, p.levels)
+        }
+        _ => BTreeMap::new(),
+    };
     let hit = |b: [f32; 4]| zones.iter().any(|z| meets(b, *z));
     let Some(objects) = all_objects(raw) else {
         found.unreadable = true;
@@ -584,6 +610,41 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
         // SAFETY: loaded above, closed once.
         unsafe { raw.b.FPDFText_ClosePage(text) };
     }
+    // The runs of text the regions of kind partial meet only by their bounds stay as they are;
+    // those they split go, and their parts are made again.
+    for (i, d) in decisions {
+        match d {
+            Decision::Untouched => {
+                found.remove.remove(&i);
+            }
+            Decision::Rebuild(r) => {
+                if found.remove.contains(&i) {
+                    found.rebuild.push(r);
+                }
+            }
+            Decision::Whole => {}
+        }
+    }
+    // A run of text that goes whole over most of a run that is split (the same text drawn twice
+    // for a bolder look or a shadow, one copy of which PDFium's text page leaves out): the split
+    // run goes whole too, so that no copy keeps what the other loses, and the two stay alike.
+    loop {
+        let whole: Vec<[f32; 4]> = found
+            .remove
+            .iter()
+            .filter(|i| !found.rebuild.iter().any(|r| r.index == **i))
+            .filter_map(|&i| raw.object(i))
+            .filter(|o| kind(raw, *o) == OBJ_TEXT)
+            .filter_map(|o| bounds(raw, o))
+            .collect();
+        let before = found.rebuild.len();
+        found
+            .rebuild
+            .retain(|r| !whole.iter().any(|w| mostly_over(*w, r.bounds)));
+        if found.rebuild.len() == before {
+            break;
+        }
+    }
     // What ties the objects that go to the structure tree.
     for (o, top, depth) in &objects {
         if found.remove.contains(top) {
@@ -602,6 +663,17 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
             found.unreadable = true;
             continue;
         };
+        // A run that is split: the stretches of glyphs that go, one box each.
+        if let Some(r) = found.rebuild.iter().find(|r| r.index == i) {
+            for g in &r.gone {
+                found.items.push(PlanItem {
+                    page,
+                    kind: ItemKind::Glyphs,
+                    rect: raw.frame.drawn_rect(*g),
+                });
+            }
+            continue;
+        }
         let t = kind(raw, o);
         let Some(b) = bounds(raw, o) else {
             // A run of text with no bounds that a character of which was met: listed without a box
@@ -615,6 +687,23 @@ pub(crate) fn find(raw: &RawPage<'_>, page: u32, regions: &[[f32; 4]]) -> Found 
         });
     }
     found
+}
+
+/// Whether the boxes `a` and `b` share at least half of the smaller of them (or, when one has no
+/// area, meet at all).
+fn mostly_over(a: [f32; 4], b: [f32; 4]) -> bool {
+    let area = |r: [f32; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    let shared = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    let least = area(a).min(area(b));
+    if least <= 0.0 {
+        return meets(a, b);
+    }
+    area(shared) >= 0.5 * least
 }
 
 /// The hash of the stored data of every image of a page, at every depth of its forms, with the
@@ -700,6 +789,32 @@ pub(crate) fn kind_name(t: c_int) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_box_is_mostly_over_another_when_it_shares_half_of_the_smaller() {
+        // Fake bold: the same line 0.3 pt to the right.
+        assert!(mostly_over(
+            [20.0, 300.0, 100.0, 312.0],
+            [20.3, 300.0, 100.3, 312.0]
+        ));
+        // Half of the smaller box, and a little less.
+        assert!(mostly_over([0.0, 0.0, 10.0, 10.0], [5.0, 0.0, 105.0, 10.0]));
+        assert!(!mostly_over(
+            [0.0, 0.0, 10.0, 10.0],
+            [5.1, 0.0, 105.0, 10.0]
+        ));
+        // The next line, touching.
+        assert!(!mostly_over(
+            [20.0, 300.0, 100.0, 312.0],
+            [20.0, 288.0, 100.0, 300.5]
+        ));
+        // Boxes with no area meet, or not.
+        assert!(mostly_over([5.0, 0.0, 5.0, 10.0], [0.0, 0.0, 10.0, 10.0]));
+        assert!(!mostly_over(
+            [50.0, 0.0, 50.0, 10.0],
+            [0.0, 0.0, 10.0, 10.0]
+        ));
+    }
 
     #[test]
     fn runs_of_text_become_needles_when_they_are_long_enough() {

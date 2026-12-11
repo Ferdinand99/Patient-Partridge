@@ -202,8 +202,40 @@ What it does is in [redaction.md](redaction.md#making-pages-flat). Its edges:
 
 ## Redacting regions
 
-- Whole objects only: a run of text, an image or a drawing that a region touches goes entirely, also
-  the parts outside the region. Removing only the characters or the pixels under a region comes later.
+- Only the marked letters of a line of text go (with **Only the marked letters**, on by default)
+  where the engine can take them out of their run of text: a run of the page itself (not inside a
+  group of content), drawn horizontally (not turned, skewed, mirrored or vertical), not used as a
+  clip, in a simple font that is not Type 3 or a composite font with `Identity-H` (CJK included),
+  and in no script whose letters a reader shapes or puts in order (Arabic, Hebrew and the other
+  right-to-left scripts, Thai, Lao, the Indic scripts, Tibetan, Myanmar, Khmer, Mongolian, the
+  scripts of the Philippines, Limbu, the Tai scripts, Lepcha, Vedic signs, Hangul jamo and more),
+  with its fill and stroke colours in DeviceGray or DeviceRGB (a run in a spot colour, DeviceN,
+  CMYK, an ICC-based or indexed colour space or a pattern goes whole: its rewritten parts would be
+  written in RGB). Every other run a region touches goes whole, and so does a run drawn over most of
+  another (fake bold, a shadow) when either goes whole, a run whose rewritten parts do not read back
+  or look exactly as they did (a run under a clip that hides some of it, say), and a run whose kept
+  parts fail any other check of the page (a thick outline of a kept letter that reaches into the
+  region, say): the preview then shows the whole run. A page is refused (and offered to be made
+  flat) only when taking the whole runs fails too. Everything else (an image, a drawing, a comment) still goes whole. Removing
+  only the pixels of an image under a region comes later.
+- A letter goes when its box (the tight one or the loose one) meets the region grown by a point,
+  so a letter right next to the mark goes too; a ligature (one glyph for several letters) goes
+  whole when one of its letters is marked. A space next to a mark goes with it.
+- What stays of a run is written again as new text objects at the exact place of each glyph (the
+  original codes, the place of every glyph after the first given as an offset), so kerning and the
+  spacing of letters and words are kept as places, not as `Tc`/`Tw`: a reader may then read a space
+  where the letters stand apart, and the new objects carry no marked content (no `/ActualText`, no
+  tags). A glyph is read back within 0.02 point of where it was, or the run goes whole.
+- Letter-spaced text (`Tc`, or wide `TJ` offsets) reads letter by letter after a split: other
+  readers (Poppler's `pdftotext`, say) then read the whole kept part of the line as single letters
+  ("Z e b r"), not only the letters next to the cut, so copying, searching and screen readers suffer
+  on that line.
+- The width of what went stays: the kept part after a cut starts at the exact place it had (to about
+  a hundred-thousandth of a point), so the advance of the removed letters, with any kerning or
+  justification inside them, can be read off the file. A short name, or one of a known list, can be
+  guessed from that width alone (the glyph-position attack on redactions). Whole objects leave a gap
+  too, but only one per run; marked letters leave one per word, and an exact one. Where the width
+  matters, take whole objects (**Only the marked letters** off) or make the page flat.
 - A scanned page is one image: marking a word on it removes the whole scan (the preview shows it).
 - Text under a region of fewer than three letters is not looked for by the check of later saves
   (it would be found in almost every file); what lies in the region itself is still checked. All

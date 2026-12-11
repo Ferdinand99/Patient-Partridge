@@ -1,6 +1,7 @@
 #![no_main]
-//! The redaction of whole objects (`partridge_engine::redact`) through the engine's own request
-//! handler: plan, apply, the picture tools before and after, and a save that is opened again.
+//! The redaction of whole objects and of parts of runs of text (`partridge_engine::redact`, marks of
+//! kind `Objects` or `Partial`) through the engine's own request handler: plan, apply, the picture
+//! tools before and after, and a save that is opened again.
 //!
 //! The first two bytes pick the document: one of the redaction corpus of the test kit (the app's own
 //! files and every hiding place), or a page of pictures, as it is or with bytes spoiled (a byte
@@ -228,7 +229,11 @@ impl State {
                             Mark {
                                 page: r[0] as u32,
                                 rect: [r[1], r[2], r[3], r[4]],
-                                kind: MarkKind::Objects,
+                                kind: if u.arbitrary().unwrap_or(false) {
+                                    MarkKind::Partial
+                                } else {
+                                    MarkKind::Objects
+                                },
                                 drawn: false,
                             }
                         } else {
@@ -239,7 +244,11 @@ impl State {
                             Mark {
                                 page: u.int_in_range(0..=pages.max(1) as u32).unwrap_or(0),
                                 rect: [x, y, x + w, y + h],
-                                kind: MarkKind::Objects,
+                                kind: if u.arbitrary().unwrap_or(false) {
+                                    MarkKind::Partial
+                                } else {
+                                    MarkKind::Objects
+                                },
                                 drawn: u.arbitrary().unwrap_or(false),
                             }
                         };

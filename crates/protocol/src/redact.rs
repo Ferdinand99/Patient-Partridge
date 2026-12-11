@@ -792,20 +792,26 @@ pub struct FlattenReport {
     pub scrub: ScrubReport,
 }
 
-/// What a mark takes out. Whole objects for now: every page object (a run of text, an image, a
-/// path, a shading, a form object with all it draws), annotation and widget whose bounds meet the
-/// region is taken out whole. The partial kinds (only the characters or the pixels under the
-/// region) come later and take the next values.
+/// What a mark takes out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MarkKind {
+    /// Whole objects: every page object (a run of text, an image, a path, a shading, a form object
+    /// with all it draws), annotation and widget whose bounds meet the region is taken out whole.
     Objects = 1,
+    /// Only what lies under the region where the engine can take part of an object: of a run of
+    /// text drawn horizontally, only the glyphs whose characters the region meets (what stays of
+    /// the run is written again where it was). Everything else the region meets goes whole, as
+    /// with [`MarkKind::Objects`]. Where two regions of different kinds overlap, the joined region
+    /// is of kind `Objects`.
+    Partial = 2,
 }
 
 impl MarkKind {
     pub fn from_u8(v: u8) -> Result<MarkKind, ProtocolError> {
         match v {
             1 => Ok(MarkKind::Objects),
+            2 => Ok(MarkKind::Partial),
             other => Err(ProtocolError::UnknownValue(other)),
         }
     }
@@ -893,10 +899,13 @@ pub enum ItemKind {
     Link = 7,
     /// A widget of a form field (with the field when it has no other widget).
     Widget = 8,
+    /// Glyphs taken out of a run of text that otherwise stays (a mark of kind
+    /// [`MarkKind::Partial`]): the box of one stretch of glyphs that go.
+    Glyphs = 9,
 }
 
 impl ItemKind {
-    pub const ALL: [ItemKind; 8] = [
+    pub const ALL: [ItemKind; 9] = [
         ItemKind::Text,
         ItemKind::Image,
         ItemKind::Path,
@@ -905,6 +914,7 @@ impl ItemKind {
         ItemKind::Annotation,
         ItemKind::Link,
         ItemKind::Widget,
+        ItemKind::Glyphs,
     ];
 
     pub fn from_u8(v: u8) -> Result<ItemKind, ProtocolError> {
@@ -924,6 +934,7 @@ impl ItemKind {
             ItemKind::Annotation => "annotation",
             ItemKind::Link => "link",
             ItemKind::Widget => "widget",
+            ItemKind::Glyphs => "glyphs",
         }
     }
 }
@@ -1094,8 +1105,9 @@ pub enum RedactRequest {
     /// Make pages flat (see [`FlattenSpec`]). Nothing changes when a page cannot be made flat or
     /// the result does not pass its check.
     Flatten { doc: u32, spec: FlattenSpec },
-    /// Work out a redaction of whole objects (see [`PlanSpec`] and [`RedactPlan`]) on a copy of the
-    /// document, and check its result. Changes nothing.
+    /// Work out a redaction (whole objects, or the marked glyphs of text: see [`MarkKind`], and
+    /// [`PlanSpec`] and [`RedactPlan`]) on a copy of the document, and check its result. Changes
+    /// nothing.
     Plan { doc: u32, spec: PlanSpec },
     /// Put the result of the plan `plan` in place of the document. Refused when the document
     /// changed since the plan, when the plan is not the last one made, or when it does not apply.

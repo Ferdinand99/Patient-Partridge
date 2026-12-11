@@ -26,7 +26,10 @@ With --require-mode MODE (repeatable), every system among the folders must have 
 mode: CI asks for passthrough, the one run that shows that the verifier sees each hiding place,
 scrub, the run of the removal of hidden data, and flatten, the run in which every page is made flat
 (with the regions of the case burned in). In the mode flatten no text or image must stay: a page
-made flat keeps nothing of its own, so the texts that must stay are not looked for.
+made flat keeps nothing of its own, so the texts that must stay are not looked for. With
+--require-kind KIND (repeatable), every system with a folder of the mode redact must have one whose
+marks are of that kind (`kind` in run.txt: partial or objects); CI asks for both. A folder of the
+mode redact may be named redact-<kind>.
 
 What each verdict means depends on what manifest.tsv expects of the case in the mode the chain ran
 in (run.txt): see README.md. The run fails (exit status 1) when a result is not what the case must
@@ -53,6 +56,8 @@ HERE = Path(__file__).resolve().parent
 # pdftoppm, pdfimages, pdfinfo and pdffonts are run by the verifier, the others by this check too.
 TOOLS = ["qpdf", "pdftotext", "pdftoppm", "pdfimages", "pdfinfo", "pdffonts", "pdf2txt.py"]
 MODES = ("passthrough", "redact", "scrub", "flatten")
+# The kinds of the marks of the mode redact (run.txt; partial when it names none).
+KINDS = ("partial", "objects")
 EXPECTATIONS = ("clean", "leak", "gone", "refuse", "outside")
 # The needle kinds of a spec, and the names the verifier gives them in its findings.
 NEEDLE_KINDS = {"text": "text", "metadata": "metadata", "fields": "field", "bookmarks": "bookmark",
@@ -77,9 +82,9 @@ def parse_finding(text):
     `;`: `<needle>#<i>` (a hit of that needle), `<needle>#<i>@<text>` (a hit whose place contains
     the text), `rule:<text>` (a rule hit whose rule contains the text), `no-needles` (no needle hit
     at all), `problem:<text>` (a problem of the verifier that may be there), `keep` (the case has
-    texts or images that must stay), `keep-whole` (with `keep`: in the mode redact, which takes
-    whole objects, the texts that must stay share the run of the secret and go with it, so they are
-    not looked for there), `-` (nothing)."""
+    texts or images that must stay), `keep-whole` (with `keep`: the texts that must stay share the
+    run of the secret, so marks of whole objects take them with it and they are not looked for in
+    the mode redact with marks of kind objects), `-` (nothing)."""
     out = []
     for token in (t.strip() for t in text.split(";")):
         if token in ("", "-"):
@@ -239,7 +244,7 @@ def missing_findings(out, spec, finding):
     return lacking
 
 
-def check_case(d, name, m, mode, status, detail, selfcheck, verifier, logs):
+def check_case(d, name, m, mode, kind, status, detail, selfcheck, verifier, logs):
     """Returns a row: the facts and the verdict (ok, counted, red) with a note."""
     cls, expect = m["class"], m[mode]
     row = {"name": name, "class": cls, "expect": expect, "status": status, "input": "",
@@ -302,9 +307,8 @@ def check_case(d, name, m, mode, status, detail, selfcheck, verifier, logs):
     keep_path = d / f"{name}.keep.tsv"
     # A page made flat keeps nothing of its own: what must stay in the other modes is not looked for.
     wants_keep = mode != "flatten" and any(k == "keep" for k, _, _ in m["finding"])
-    # The mode redact takes whole objects: texts in the run of the secret go with it.
-    whole = mode == "redact" and any(k == "keep-whole" for k, _, _ in m["finding"])
-    if whole:
+    # Marks of whole objects take the texts in the run of the secret with it.
+    if mode == "redact" and kind == "objects" and any(k == "keep-whole" for k, _, _ in m["finding"]):
         wants_keep = False
         keep_path = d / f"{name}.keep-not-looked-for"
     if wants_keep and not keep_path.is_file():
@@ -415,6 +419,8 @@ def main():
     ap.add_argument("--table", type=Path, help="write the result table (Markdown) here as well")
     ap.add_argument("--require-mode", action="append", default=[], choices=MODES,
                     help="every system among the folders must have a folder of this mode")
+    ap.add_argument("--require-kind", action="append", default=[], choices=KINDS,
+                    help="every system with a folder of the mode redact must have one with marks of this kind")
     a = ap.parse_args()
 
     missing = [t for t in TOOLS if shutil.which(t) is None]
@@ -436,6 +442,12 @@ def main():
         for system in sorted({s for s, _ in have}):
             if (system, mode) not in have:
                 fail(f"no folder of the mode {mode} for {system}: that run must always be there", code=1)
+    kinds = {(r.get("platform", "?").split("-")[0], r.get("kind", "partial")) for r in runs.values()
+             if r.get("mode") == "redact"}
+    for kind in a.require_kind:
+        for system in sorted({s for s, _ in kinds}):
+            if (system, kind) not in kinds:
+                fail(f"no folder of the mode redact with marks of kind {kind} for {system}: that run must always be there", code=1)
 
     lines = ["# Redaction corpus", "",
              "Tools: " + ", ".join(f"{k} {v}" for k, v in versions.items()), ""]
@@ -444,6 +456,9 @@ def main():
         mode, platform = run_txt.get("mode", "?"), run_txt.get("platform", "?")
         if mode not in MODES:
             fail(f"{d}: unknown mode {mode!r}")
+        kind = run_txt.get("kind", "partial") if mode == "redact" else None
+        if mode == "redact" and kind not in KINDS:
+            fail(f"{d}: unknown kind of marks {kind!r}")
         rows = []
         system = platform.split("-")[0]
 
@@ -454,10 +469,13 @@ def main():
 
         # A folder of a system, or a folder of one mode inside it (redaction-outputs-linux/scrub).
         folder = re.fullmatch(r"redaction-outputs-(\w+)", d.name)
-        if d.name in MODES:
+        named, _, named_kind = d.name.partition("-")
+        if named in MODES:
             folder = re.fullmatch(r"redaction-outputs-(\w+)", d.parent.name)
-            if d.name != mode:
-                run_red(f"the folder is of the mode {d.name}, but the run says {mode}")
+            if named != mode:
+                run_red(f"the folder is of the mode {named}, but the run says {mode}")
+            elif named_kind and named_kind != kind:
+                run_red(f"the folder is of marks of kind {named_kind}, but the run says {kind}")
         if folder and folder.group(1) != system:
             run_red(f"the folder is of {folder.group(1)}, but the run says {platform}")
         if "platform" not in run_txt:
@@ -488,8 +506,8 @@ def main():
                                  "verdict": "red", "note": "the chain did not run it"})
                     continue
                 status, detail, selfcheck = results[name]
-                jobs[pool.submit(check_case, d, name, m, mode, status, detail, selfcheck, a.verifier,
-                                 logs)] = name
+                jobs[pool.submit(check_case, d, name, m, mode, kind, status, detail, selfcheck,
+                                 a.verifier, logs)] = name
             for f in concurrent.futures.as_completed(jobs):
                 rows.append(f.result())
         rows.sort(key=lambda r: (r["class"] != "own", r["name"]))
@@ -506,7 +524,8 @@ def main():
                 key = (r["selfcheck"], r["verifier"])
                 matrix[key] = matrix.get(key, 0) + 1
         red_total += len(red)
-        summary = (f"{platform} ({mode}): {len(rows)} cases, {len(red)} failed, {len(counted)} could not be "
+        label = f"{mode}, {kind}" if kind else mode
+        summary = (f"{platform} ({label}): {len(rows)} cases, {len(red)} failed, {len(counted)} could not be "
                    f"checked (counted), {len(chain_failed)} chain failures the manifest allows, verifier exits "
                    + ", ".join(f"{k}: {v}" for k, v in sorted(exits.items())))
         differential = ("self-check against verifier exit: "
@@ -519,7 +538,7 @@ def main():
             print(f"  exit 2 {r['name']}: {r['note']}")
         for r in chain_failed:
             print(f"  chain failed {r['name']}: {r['note']}")
-        lines += [f"## {platform}, mode {mode}", "", summary, "",
+        lines += [f"## {platform}, mode {label}", "", summary, "",
                   "| self-check / verifier exit | 0 | 1 | 2 |", "|---|---|---|---|"]
         for verdict in ("clean", "found", "unchecked"):
             lines.append(f"| {verdict} | " + " | ".join(str(matrix.get((verdict, v), 0)) for v in "012") + " |")

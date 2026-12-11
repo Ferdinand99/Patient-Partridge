@@ -96,10 +96,16 @@ The chain runs in a mode (`redact_batch --mode`), which `run.txt` names:
   (`Marks::flatten_marks`): a page made flat holds nothing of its own, so every file must be clean
   (exit 0), and the texts that must stay in the other modes are not looked for. A file the engine
   refuses to scrub or to make flat is `refuse`. The column `flatten` of the manifest says which.
-- **redact**: the chain sends the marks to the engine before the save. The step that adds the
-  redaction request to the engine (step 7) makes this mode work and adds a second run per system
-  in CI, next to the passthrough run; the check judges each folder by the mode in its `run.txt`.
-  Until then the mode stops at once.
+- **redact**: the regions of the case and the hits of a search for its texts are redacted with marks
+  of kind partial (of a run of text the engine can split, only the glyphs a region meets go; what
+  stays of the run is written again where it was, and the texts a case names to stay are looked
+  for; everything else a region meets goes whole), pages the engine refuses made flat, then the
+  hidden data removed and the file saved with its self-check. A plan that does not apply is
+  `refuse`. With `--kind objects` the marks are of whole objects instead (what the window does with
+  "Only the marked letters" off): everything a region meets goes whole, and the texts a case marks
+  `keep-whole` (they share the run of the secret) are not looked for. CI runs this mode with each
+  kind of mark (folders `redact` and `redact-objects`) next to the passthrough run; the check judges
+  each folder by the mode and the kind in its `run.txt`.
 
 `manifest.tsv` gives for each case and mode one of:
 
@@ -117,7 +123,9 @@ spec, in the place where the case hides it (`text#0@/ActualText`), or the rule o
 can show that the verifier sees each hiding place; once the engine redacts, a verifier that has
 gone blind to one would give a clean verdict. The header of the manifest describes the syntax.
 
-A case marked `keep` must have its keep file, and no keep text may be empty.
+A case marked `keep` must have its keep file, and no keep text may be empty. A case marked
+`keep-whole` too keeps its texts only with marks of kind partial: marks of whole objects take them
+with the run of the secret, so the mode redact with `--kind objects` does not look for them.
 
 For every case: the input must pass `qpdf --check` without a warning, unless the manifest marks it
 damaged (then it must not pass). A failure of the chain fails the run, unless the manifest says
@@ -186,9 +194,9 @@ nothing redacted to compare.
 
 ## Running it
 
-In CI, Linux, Windows and macOS each run the chain in the three modes and keep their outputs as
-artifacts (`redaction-outputs-<system>`, a folder per mode); the Linux job checks all nine in the
-image and uploads the table
+In CI, Linux, Windows and macOS each run the chain in every mode (the mode redact with each kind of
+mark) and keep their outputs as artifacts (`redaction-outputs-<system>`, a folder per run); the
+Linux job checks them all in the image and uploads the table
 and the reports of every file (`redaction-check`). To run it yourself, on Linux or in a container
 of `tools/redaction-verify/Dockerfile`:
 

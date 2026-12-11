@@ -384,6 +384,155 @@ fn dangling_in(g: &Graph) -> BTreeSet<u32> {
         .collect()
 }
 
+/// The codes each text object of a page shows, by page (see [`shown_codes`]).
+pub type ShownCodes = std::collections::BTreeMap<u32, Vec<Option<Vec<u32>>>>;
+
+/// The codes shown by each text object (`BT` .. `ET`, in the order of the content) of each page
+/// of `pages` (from 0) of the document in `bytes`, for the partial redaction of text: the content
+/// of a page that PDFium wrote again with every text object changed, so that each text object is
+/// one `BT` .. `ET` with one showing operator (see `redact::partial_text::read_codes`). An entry is
+/// `None` when its font is not one whose codes are read here: a simple font that is not Type 3
+/// (one byte a code), or a composite font with `Identity-H` (two bytes a code). It is `None` too
+/// when PDFium wrote no fill colour (`rg`) or no stroke colour (`RG`) of its own for the object (after
+/// its `q`, before its `BT`): PDFium writes the colours of DeviceGray and DeviceRGB that way, and
+/// nothing for any other colour space (a separation, DeviceN, DeviceCMYK, ICC-based, indexed or a
+/// pattern), which a part made again would lose. A page is missing
+/// from the answer when its content cannot be read in full or is not in that shape (a text object
+/// that shows more than once or not at all, an operand a strict reader refuses, a showing
+/// operator outside a text object, an inline image whose end is in doubt).
+pub fn shown_codes(bytes: &[u8], pages: &[u32]) -> Result<ShownCodes, ScrubError> {
+    use partridge_pdftext::content::{self, ShownItem};
+    let src = read::read(bytes)?;
+    let g = Graph::load(&src)?;
+    let decode = |n: u32| -> Option<Vec<u8>> {
+        let (data, rest) = super::write::decoded(&src, &g, n).ok()?;
+        rest.is_empty().then_some(data)
+    };
+    let all = g.pages();
+    let mut out = std::collections::BTreeMap::new();
+    'pages: for &p in pages {
+        let Some(&n) = all.get(p as usize) else {
+            continue;
+        };
+        let mut data = Vec::new();
+        match g.objs[&n].value.get("Contents") {
+            None | Some(Obj::Null) => {}
+            Some(Obj::Ref(c)) if g.is_stream(*c) => match decode(*c) {
+                Some(d) => data = d,
+                None => continue,
+            },
+            Some(c) => {
+                let Some(parts) = g.resolve(c).array() else {
+                    continue;
+                };
+                for part in parts {
+                    let Obj::Ref(c) = part else { continue 'pages };
+                    let Some(d) = decode(*c) else { continue 'pages };
+                    data.extend_from_slice(&d);
+                    data.push(b'\n');
+                }
+            }
+        }
+        if content::has_unsure_inline_image(&data) {
+            continue;
+        }
+        let resources = super::type3::page_resources(&g, n);
+        let fonts = g.get(&resources, "Font");
+        // The width of the codes of a font, by its name in the resources (`None`: not read).
+        let width = |name: &[u8]| -> Option<usize> {
+            let name = std::str::from_utf8(name).ok()?;
+            let font = g.get(fonts, name);
+            match g.get(font, "Subtype").name()? {
+                "Type1" | "MMType1" | "TrueType" => Some(1),
+                "Type0" => (g.get(font, "Encoding").name()? == "Identity-H").then_some(2),
+                _ => None,
+            }
+        };
+        let mut objects: Vec<Option<Vec<u32>>> = Vec::new();
+        let mut inside = false;
+        let mut font: Option<Vec<u8>> = None;
+        let mut shown: Option<Vec<u8>> = None;
+        let mut shows = 0usize;
+        let mut whole = true;
+        // Whether the object being written has a fill and a stroke colour of its own in RGB, and
+        // whether its text object sets no colour inside.
+        let (mut fill, mut stroke, mut plain) = (false, false, false);
+        content::for_each_op_while(&data, &mut |op| {
+            if op.bad {
+                whole = false;
+                return false;
+            }
+            match op.name {
+                b"BT" if !inside => {
+                    inside = true;
+                    shows = 0;
+                    shown = None;
+                    plain = fill && stroke;
+                }
+                b"ET" if inside => {
+                    inside = false;
+                    if shows != 1 {
+                        whole = false;
+                        return false;
+                    }
+                    let rgb = std::mem::replace(&mut plain, false);
+                    (fill, stroke) = (false, false);
+                    let codes = font
+                        .as_deref()
+                        .filter(|_| rgb)
+                        .and_then(width)
+                        .and_then(|w| {
+                            let s = shown.take()?;
+                            (!s.is_empty() && s.len() % w == 0).then(|| {
+                                s.chunks(w)
+                                    .map(|c| c.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b)))
+                                    .collect()
+                            })
+                        });
+                    objects.push(codes);
+                }
+                b"BT" | b"ET" => {
+                    whole = false;
+                    return false;
+                }
+                b"Tf" => font = op.name_arg().map(<[u8]>::to_vec),
+                b"q" | b"Q" => (fill, stroke) = (false, false),
+                b"rg" if !inside => fill = true,
+                b"RG" if !inside => stroke = true,
+                b"g" | b"k" | b"cs" | b"sc" | b"scn" | b"rg" => {
+                    fill = false;
+                    plain = false;
+                }
+                b"G" | b"K" | b"CS" | b"SC" | b"SCN" | b"RG" => {
+                    stroke = false;
+                    plain = false;
+                }
+                _ => {
+                    if let Some(items) = content::shown(op) {
+                        if !inside {
+                            whole = false;
+                            return false;
+                        }
+                        shows += 1;
+                        let mut s = Vec::new();
+                        for it in items {
+                            if let ShownItem::Str(b) = it {
+                                s.extend_from_slice(&b);
+                            }
+                        }
+                        shown = Some(s);
+                    }
+                }
+            }
+            true
+        });
+        if whole && !inside {
+            out.insert(p, objects);
+        }
+    }
+    Ok(out)
+}
+
 fn refs(v: &Obj, out: &mut Vec<u32>) {
     match v {
         Obj::Ref(n) => out.push(*n),
@@ -856,5 +1005,75 @@ mod tests {
             &["<< /S /P /K [11 0 R 1] /Alt (x) >>"],
         );
         assert!(!t.unsure && t.described.contains(&(None, 1)));
+    }
+
+    #[test]
+    fn the_codes_of_a_text_object_are_read_only_with_colours_of_its_own_in_rgb() {
+        // As PDFium writes the objects of a page again: `q`, the colours it can write, the text.
+        let content = "q .5 .5 .5 rg 0 0 0 RG BT /F1 12 Tf [<4142>] TJ ET Q \
+            q 0 0 0 RG BT /F1 12 Tf [<43>] TJ ET Q \
+            q 1 0 0 rg BT /F1 12 Tf [<44>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT 0 g /F1 12 Tf [<45>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT 0 G /F1 12 Tf [<46>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG /CS0 cs BT /F1 12 Tf [<47>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG /CS0 CS BT /F1 12 Tf [<48>] TJ ET Q \
+            q 0 0 0 RG 1 0 0 rg BT /F1 12 Tf [<49>] TJ ET Q \
+            q 0 0 0 0 k 0 0 0 RG 1 0 0 rg BT /F1 12 Tf [<4A>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT /F1 12 Tf [<4B>] TJ ET BT /F1 12 Tf [<4C>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT 0 0 1 rg /F1 12 Tf [<4D>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT 0 0 1 RG /F1 12 Tf [<4E>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT /F1 12 Tf [<>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT /F2 12 Tf [<01410142>] TJ ET Q \
+            q 1 0 0 rg 0 0 0 RG BT /F2 12 Tf [<004100>] TJ ET Q \
+            1 0 0 rg 0 0 0 RG q BT /F1 12 Tf [<4F>] TJ ET Q";
+        let bytes = file(
+            &[
+                (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+                (2, v("<< /Type /Pages /Kids [3 0 R] /Count 1 >>")),
+                (
+                    3,
+                    v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /Font << /F1 4 0 R /F2 6 0 R >> >> /Contents 5 0 R >>"),
+                ),
+                (4, v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")),
+                (5, partridge_testkit::scrub::s("", content.as_bytes())),
+                (
+                    6,
+                    v("<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H >>"),
+                ),
+            ],
+            "",
+            false,
+            &[],
+        );
+        let shown = shown_codes(&bytes, &[0]).unwrap();
+        assert_eq!(
+            shown[&0],
+            vec![
+                Some(vec![0x41, 0x42]),
+                // No fill, or no stroke, of its own; a colour set inside the text object.
+                None,
+                None,
+                None,
+                None,
+                // A colour space other than gray or RGB set after the colours.
+                None,
+                None,
+                // Stroke before fill, and another colour before the RGB one.
+                Some(vec![0x49]),
+                Some(vec![0x4A]),
+                // The second text object has no colours of its own after the first one ended.
+                Some(vec![0x4B]),
+                None,
+                // A fill or a stroke colour set inside the text object, even in RGB.
+                None,
+                None,
+                // Nothing shown, and two-byte codes: whole, or not (a byte left over).
+                None,
+                Some(vec![0x141, 0x142]),
+                None,
+                // Colours set before the `q` of the object are not its own.
+                None,
+            ]
+        );
     }
 }

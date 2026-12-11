@@ -35,6 +35,18 @@ pub(crate) struct Look {
 
 /// Draws a page.
 pub(crate) fn look(document: &PdfDocument<'_>, page: u32) -> Result<Look, String> {
+    draw(document, page, true)
+}
+
+/// Draws the content of a page alone: no annotation and no form field is drawn. Drawing those makes
+/// PDFium write an appearance for each that has none (a comment, a highlight, an ink drawing), into
+/// the document it draws from; a redaction draws the page it works on this way, so that what it
+/// writes holds no appearance it did not mean to add.
+pub(crate) fn look_content(document: &PdfDocument<'_>, page: u32) -> Result<Look, String> {
+    draw(document, page, false)
+}
+
+fn draw(document: &PdfDocument<'_>, page: u32, annotations: bool) -> Result<Look, String> {
     let pages = document.pages();
     let page = pages
         .get(i32::try_from(page).map_err(|_| "no such page".to_string())?)
@@ -46,7 +58,10 @@ pub(crate) fn look(document: &PdfDocument<'_>, page: u32) -> Result<Look, String
     let scale = LOOK_SIDE / w.max(h);
     let size = |v: f32| (v * scale).round().clamp(1.0, LOOK_SIDE) as i32;
     let (width, height) = (size(w), size(h));
-    let config = PdfRenderConfig::new().set_target_size(width, height);
+    let config = PdfRenderConfig::new()
+        .set_target_size(width, height)
+        .render_annotations(annotations)
+        .render_form_data(annotations);
     let bitmap = page
         .render_with_config(&config)
         .map_err(|_| "the page could not be drawn".to_string())?;

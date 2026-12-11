@@ -30,7 +30,9 @@
 #  20. a run without the flatten folder fails with --require-mode flatten, and CI runs the chain in
 #      the mode flatten and asks for it; in a folder of the flatten run, a file whose page was not
 #      made flat (the passthrough file, which still holds its text) and a flatten the chain refused
-#      where the manifest wants it saved fail the run.
+#      where the manifest wants it saved fail the run;
+#  21. a run of the mode redact without marks of whole objects fails with --require-kind objects,
+#      and CI runs the mode redact with each kind of mark and asks for both.
 #
 # usage: scripts/redaction-corpus/proofs.sh DIR [SCRUB_DIR [FLATTEN_DIR]]
 #
@@ -102,7 +104,7 @@ set -e
 [ "$rc" -eq 1 ] || fail "a run without passthrough passed --require-mode passthrough (exit $rc): $out"
 grep -q "no folder of the mode passthrough for " <<<"$out" || fail "the missing mode was not named: $out"
 ci="$here/../../.github/workflows/ci.yml"
-grep -q -- "for mode in passthrough scrub" "$ci" || fail "CI does not run the chain in passthrough"
+grep -q -- "for run in passthrough scrub" "$ci" || fail "CI does not run the chain in passthrough"
 grep -q -- "--require-mode passthrough" "$ci" || fail "CI does not ask the check for the passthrough run"
 echo "ok: the passthrough run must be there, and CI runs it and asks for it"
 set +e
@@ -111,9 +113,21 @@ rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "a run without scrub passed --require-mode scrub (exit $rc): $out"
 grep -q "no folder of the mode scrub for " <<<"$out" || fail "the missing mode was not named: $out"
-grep -q -- "for mode in passthrough scrub" "$ci" || fail "CI does not run the chain in the mode scrub"
+grep -q -- "for run in passthrough scrub" "$ci" || fail "CI does not run the chain in the mode scrub"
 grep -q -- "--require-mode scrub" "$ci" || fail "CI does not ask the check for the scrub run"
 echo "ok: the scrub run must be there, and CI runs it and asks for it"
+
+# 21. The mode redact must be there with each kind of mark (the folder above is of the mode redact
+# and names no kind, so its marks are partial), and CI runs and asks for both.
+set +e
+out=$("$python" "$here/check.py" --require-kind objects "$modes" 2>&1)
+rc=$?
+set -e
+[ "$rc" -eq 1 ] || fail "a redact run without marks of whole objects passed --require-kind objects (exit $rc): $out"
+grep -q "no folder of the mode redact with marks of kind objects for " <<<"$out" || fail "the missing kind was not named: $out"
+grep -q -- "for run in passthrough scrub flatten redact redact-objects" "$ci" || fail "CI does not run the mode redact with marks of whole objects"
+grep -q -- "--require-kind partial --require-kind objects" "$ci" || fail "CI does not ask the check for both kinds of marks"
+echo "ok: the mode redact must be there with each kind of mark, and CI runs and asks for both"
 
 # 19. The scrub run: a file that still holds what the scrub removes (the passthrough file of the
 # document information), and a refusal where a saved file is wanted, fail the run.
@@ -146,7 +160,7 @@ rc=$?
 set -e
 [ "$rc" -eq 1 ] || fail "a run without flatten passed --require-mode flatten (exit $rc): $out"
 grep -q "no folder of the mode flatten for " <<<"$out" || fail "the missing mode was not named: $out"
-grep -q -- "for mode in passthrough scrub flatten" "$ci" || fail "CI does not run the chain in the mode flatten"
+grep -q -- "for run in passthrough scrub flatten" "$ci" || fail "CI does not run the chain in the mode flatten"
 grep -q -- "--require-mode flatten" "$ci" || fail "CI does not ask the check for the flatten run"
 echo "ok: the flatten run must be there, and CI runs it and asks for it"
 if [ -n "$flatten_dir" ]; then

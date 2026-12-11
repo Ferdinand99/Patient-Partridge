@@ -1252,6 +1252,43 @@ fn main() {
         write(&dir, "redact_apply", &format!("script_{i}"), &script);
     }
 
+    // The redaction of the marked letters of a line: scripts that plan marks of kind partial over
+    // the words of the cases made for it (each of the case's own regions, up to four), so that a
+    // run of text is split, made again, read back and drawn; then apply, save and open again, and
+    // plan once more over the result. The bytes follow the target: the case (one byte, there are
+    // fewer than 256), the document as it is, a plan of n marks, for each its own region (one
+    // byte when the case has more than one) of kind partial, no flatten, no clearing, foreign
+    // marks kept; then apply, save and open again, and the same plan.
+    let cases = kit::redact::redaction_cases();
+    assert!(cases.len() + 3 <= 256, "the case is no longer one byte");
+    for (i, case) in cases.iter().enumerate() {
+        if !(case.name.starts_with("text-partial") || case.name.starts_with("text-ligature")) {
+            continue;
+        }
+        let regions = case.marks.check_spec().regions.len();
+        assert!((1..=256).contains(&regions), "{}", case.name);
+        let n = regions.min(4);
+        let mut plan = vec![0, (n - 1) as u8];
+        for k in 0..n {
+            plan.push(1);
+            if regions > 1 {
+                plan.push(k as u8);
+            }
+            plan.push(1);
+        }
+        plan.extend([0, 0, 0]);
+        let mut script = vec![i as u8, 0];
+        script.extend(&plan);
+        script.extend([2, 0, 4]);
+        script.extend(&plan);
+        write(
+            &dir,
+            "redact_apply",
+            &format!("partial_{}", case.name),
+            &script,
+        );
+    }
+
     // Decoders: one valid message of every kind.
     for (name, request) in requests().into_iter().chain(author_requests()) {
         write(&dir, "protocol_request_decode", name, &request.encode());

@@ -230,15 +230,52 @@ the redaction corpus in the mode `flatten`: every page of every case is made fla
 of the case burned in, after the scrub, and the verifier must give exit 0 with every needle and
 region of the case.
 
-## Redacting regions (whole objects)
+## Redacting regions
 
 **Redact** in the toolbar turns on the marking of regions: drag over what is to go. Everything a
-region touches is removed whole: a run of text (the whole line or block PDFium keeps as one object,
-not only the words under the mark), an image (a scanned page is one image, so it goes whole with the
-words on it), a drawing, a shading, a group of content (a form object, with everything it draws), and
-every comment, link, attachment and form field whose box meets the region, with its popup and every
-state of its look (also hidden ones, and those without a look, which a reader would draw from their
-text). A filled black box covers each region. **Redact all** in the search bar marks every hit.
+region touches that is not a line of text it can split (see "Only the marked letters" below), and
+every run of text when that choice is off, is removed whole: a run of text (the whole line or block
+PDFium keeps as one object, not only the words under the mark), an image (a scanned page is one
+image, so it goes whole with the words on it), a drawing, a shading, a group of content (a form
+object, with everything it draws), and every comment, link, attachment and form field whose box
+meets the region, with its popup and every state of its look (also hidden ones, and those without a
+look, which a reader would draw from their text). A filled black box covers each region. **Redact
+all** in the search bar marks every hit.
+
+### Only the marked letters
+
+With **Only the marked letters** (on by default), a line of text keeps what the mark does not touch:
+of a run of text the engine can split, only the glyphs whose letters a region meets go (a letter's
+tight or loose box meeting the region grown by a point; a ligature goes whole when one of its letters
+is marked). The preview outlines exactly those glyphs. What stays of the run is made again as new text
+objects at the exact place of its first glyph, with the run's font, size, matrix, render mode and
+colours, its original codes and the place of every other glyph, so kerning, the spacing of letters
+and words, horizontal scaling and rise stay where they were. The new objects carry no marked content.
+
+The engine reads the codes of a run from the content PDFium writes for it, and pairs them with the
+glyphs of the page by what PDFium reads for each code. After the change it reads every new object
+back (the same letters, each glyph within 0.02 point of where it was) and draws the page: nothing may
+look different outside the regions and the glyphs that go. A run that fails is split again by words,
+then glyph by glyph; if that fails too, the run goes whole, as without the choice. Any other check of
+the page that fails once runs of it are split (the page drawn inside the regions after the change
+shows ink of a kept glyph, say a thick outline) takes the split runs of the page whole too, and a
+plan with such marks that still does not apply is worked out again with whole objects: a page is
+refused, or made flat, only when whole objects fail as well.
+
+The kept part after a cut starts exactly where it was, so the width of the letters that went, with
+any kerning inside them, stays in the file, and a short or known name may be guessed from it (see
+the known limits). Letter-spaced text reads letter by letter in other readers after a split.
+
+Only runs drawn horizontally on the page itself, not used as a clip, in a simple font that is not
+Type 3 or a composite font with `Identity-H`, and in no script whose letters a reader shapes or puts in
+order (Arabic, Hebrew and the other right-to-left scripts, Thai, Lao, the Indic scripts and others)
+are split, with their fill and stroke colours in DeviceGray or DeviceRGB (the new objects are written
+in RGB, so text in a spot colour, DeviceN, CMYK, an ICC-based or indexed colour space or a pattern
+goes whole). Turned, skewed, mirrored or vertical text, Type 3 fonts, text inside a group of content
+(a form object), clipping text, those scripts and fonts whose codes cannot be read go whole, and so
+do two runs drawn over each other (fake bold, a shadow) when one of them goes whole. A region of
+whole objects that overlaps one of only the marked letters makes the joined region one of whole
+objects.
 
 **Preview** shows, before anything changes, what goes beyond the marks (outlined on the pages), and
 what cannot be done:

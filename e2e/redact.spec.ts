@@ -63,11 +63,26 @@ test("a dragged region is previewed and redacted after a yes", async ({ page }) 
   expect(marks).toHaveLength(1);
   expect(marks[0].page).toBe(0);
   expect(marks[0].rect[2]).toBeGreaterThan(marks[0].rect[0]);
+  expect(plan.args.partial).toBe(true);
   await page.locator("#redact-apply").click();
   await page.getByRole("button", { name: "Redact", exact: true }).last().click();
   await expect.poll(async () => (await calls(page, "redact_apply")).length).toBe(1);
   await expect(page.locator(".redact-mark")).toHaveCount(0);
   await expect(page.locator("#redact-note")).toContainText("Save it as a new file");
+});
+
+test("only the marked letters of text are asked for until that choice is taken off", async ({ page }) => {
+  await openRedaction(page);
+  await expect(page.locator("#redact-partial")).toBeChecked();
+  await drag(page, 0, [0.2, 0.2], [0.5, 0.3]);
+  await page.locator("#redact-preview").click();
+  await expect.poll(async () => (await calls(page, "redact_plan")).length).toBe(1);
+  await page.locator("#redact-partial").uncheck();
+  await page.locator("#redact-preview").click();
+  await expect.poll(async () => (await calls(page, "redact_plan")).length).toBe(2);
+  const [first, second] = await calls(page, "redact_plan");
+  expect(first.args.partial).toBe(true);
+  expect(second.args.partial).toBe(false);
 });
 
 test("a mark is taken away with its cross, and a new mark drops the preview", async ({ page }) => {
