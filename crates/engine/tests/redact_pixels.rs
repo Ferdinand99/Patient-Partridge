@@ -1491,3 +1491,67 @@ fn many_small_pictures_under_one_mark_refuse_the_page_and_offer_to_make_it_flat(
         assert_eq!(flat.plan.flattened, vec![0]);
     }
 }
+
+#[test]
+fn a_page_whose_split_text_fails_takes_its_runs_whole_and_leaves_the_other_pages_partial() {
+    let _l = lock();
+    // Page 1: "Ola Nordmann" stroked with a 6 pt line (Helvetica 24 at x 20: "Ola" ends at 57.3),
+    // a mark from x 59 over "Nordmann": the kept "a" is not met, but its stroke reaches into the
+    // region, so the x-ray fails and the run is taken whole on the next rounds. Page 2: a picture
+    // with a mark inside it. The plan keeps the rest of the picture: the failure of page 1 is not
+    // answered by taking every mark whole.
+    let objs = vec![
+        (1, v("<< /Type /Catalog /Pages 2 0 R >>")),
+        (2, v("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>")),
+        (
+            3,
+            v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >>"),
+        ),
+        (
+            4,
+            v("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 10 0 R >> >> /Contents 6 0 R >>"),
+        ),
+        (
+            5,
+            s(
+                "",
+                b"BT /F1 24 Tf 2 Tr 6 w 0 0 1 RG 20 300 Td (Ola Nordmann) Tj ET BT /F1 12 Tf 0 Tr 20 100 Td (Kept line) Tj ET",
+            ),
+        ),
+        (6, s("", b"q 200 0 0 100 100 500 cm /Im1 Do Q")),
+        (
+            7,
+            v("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"),
+        ),
+        (
+            10,
+            image(
+                40,
+                20,
+                "/ColorSpace /DeviceRGB /BitsPerComponent 8",
+                &placed_rgb(40, 20),
+            ),
+        ),
+    ];
+    let input = file(&objs, "", false, &[]);
+    let text = Mark {
+        page: 0,
+        rect: [59.0, 292.0, 220.0, 326.0],
+        kind: MarkKind::Partial,
+        drawn: false,
+    };
+    let picture = Mark {
+        page: 1,
+        ..partial(INSIDE)
+    };
+    let o = plan(&input, vec![text, picture]);
+    assert!(
+        verdict(&o).is_clean(),
+        "{:?} {:?}",
+        o.plan.verdict,
+        o.plan.refusals
+    );
+    let mut kinds: Vec<(u32, ItemKind)> = o.plan.items.iter().map(|i| (i.page, i.kind)).collect();
+    kinds.sort_by_key(|k| k.0);
+    assert_eq!(kinds, vec![(0, ItemKind::Text), (1, ItemKind::Pixels)]);
+}

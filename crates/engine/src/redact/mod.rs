@@ -1471,6 +1471,29 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_goes_whole_once_and_a_page_past_the_rounds_has_nothing_split() {
+        let finer = |runs: Vec<(u32, u32)>, pictures: Vec<(u32, u32)>| Finer { runs, pictures };
+        let mut s = Split::default();
+        s.again(&finer(vec![(0, 3)], vec![(0, 5)])).unwrap();
+        assert!(s.whole_pictures.contains(&(0, 5)));
+        assert_eq!(s.levels[&(0, 3)], partial_text::Level::Words);
+        // The same picture once more, or nothing named: the work cannot go on.
+        assert!(s.again(&finer(Vec::new(), vec![(0, 5)])).is_err());
+        assert!(s.again(&Finer::default()).is_err());
+        // Six rounds take pictures whole one by one; the seventh makes its page whole instead,
+        // and a page that is whole already cannot be named again.
+        let mut t = Split::default();
+        for i in 0..MAX_SPLIT_ROUNDS as u32 {
+            t.again(&finer(Vec::new(), vec![(1, i)])).unwrap();
+            assert!(t.whole_pages.is_empty(), "round {i}");
+        }
+        t.again(&finer(Vec::new(), vec![(1, 99)])).unwrap();
+        assert!(t.whole_pages.contains(&1));
+        assert!(!t.whole_pictures.contains(&(1, 99)));
+        assert!(t.again(&finer(Vec::new(), vec![(1, 100)])).is_err());
+    }
+
+    #[test]
     fn a_region_of_about_a_point_or_less_across_is_too_small_to_look_under() {
         // The x-ray leaves out half a point at each side, and a pixel of 1/64 point inside that.
         let least = 1.0 + 6.0 / 64.0;
