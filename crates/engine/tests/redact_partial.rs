@@ -525,7 +525,12 @@ fn a_mark_that_runs_off_the_page_splits_a_run_and_counts_for_its_part_on_the_pag
     let _ = ask(e, RequestBody::Close { doc });
     drop(guard);
     // In user space (y up): the word's box, run past the right edge of the page.
-    let m = mark(0, [r[0] - 1.0, 400.0 - r[3] - 1.0, 480.0, 400.0 - r[1] + 1.0], MarkKind::Partial, false);
+    let m = mark(
+        0,
+        [r[0] - 1.0, 400.0 - r[3] - 1.0, 480.0, 400.0 - r[1] + 1.0],
+        MarkKind::Partial,
+        false,
+    );
     let (p, out) = redact(&raw, &[m], &[SECRET]);
     assert_eq!(kinds(&p), vec![ItemKind::Glyphs], "{:?}", p.items);
     assert!(
