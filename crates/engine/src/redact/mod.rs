@@ -313,7 +313,16 @@ fn plan_marks(
             &split,
             progress,
         )? {
-            Ok(worked) => break (copy, worked),
+            Ok(worked) => match crowded(&worked) {
+                // More different needles than one check looks for: the page that brings the most
+                // is refused (it can be made flat), and the work starts again without it.
+                Some(page) => {
+                    if refusals.insert(page, Refusal::TooManyNeedles).is_some() {
+                        return Err(refused("a refused page was worked on again"));
+                    }
+                }
+                None => break (copy, worked),
+            },
             // Each round refuses one more page, so the rounds come to an end; a page that is refused
             // already is never named again.
             Err(Retry::Refuse(page, why)) => {
@@ -655,6 +664,22 @@ fn plan_marks(
     })
 }
 
+/// The page of `worked` that brings the most needles, when the pages together bring more different
+/// needles than one check looks for ([`MAX_NEEDLES`]); `None` when they fit.
+fn crowded(worked: &BTreeMap<u32, Worked>) -> Option<u32> {
+    let mut unique: BTreeSet<(NeedleKind, &[u8])> = BTreeSet::new();
+    for w in worked.values() {
+        unique.extend(w.needles.iter().map(|n| (n.kind, n.bytes.as_slice())));
+    }
+    if unique.len() <= MAX_NEEDLES {
+        return None;
+    }
+    worked
+        .iter()
+        .max_by_key(|(p, w)| (w.needles.len(), std::cmp::Reverse(**p)))
+        .map(|(p, _)| *p)
+}
+
 /// Whether an annotation of the page goes with the regions (its box meets one of them, grown).
 fn gone_met(a: &facts::AnnotFacts, zones: &[[f32; 4]]) -> bool {
     a.rect
@@ -831,6 +856,12 @@ fn objects_on(
         regions.insert(p, shown.clone());
         if refusals.contains_key(&p) {
             continue;
+        }
+        // A region too small to look under: the x-ray leaves out [`XRAY_EDGE`] and a pixel at each
+        // side, and draws at most [`tiles::FINE_MAX`] pixels a point; less than
+        // [`tiles::MIN_SIDE`] pixels left across or up, and there is nothing to look at.
+        if shown.iter().any(|r| too_small(*r)) {
+            return refuse(Refusal::TooSmall);
         }
         let partial = objects::Partial {
             kinds: &partial_of,
@@ -1270,6 +1301,14 @@ fn nothing_drawn_inside(
         .all(|n| n == Some(0)))
 }
 
+/// Whether the x-ray has too few pixels inside the region `r` to look at, however finely it draws
+/// (see [`nothing_drawn_inside`]).
+fn too_small(r: [f32; 4]) -> bool {
+    let least = (tiles::MIN_SIDE as f32 + 2.0) / tiles::FINE_MAX;
+    let inner = marks::grown(r, -XRAY_EDGE);
+    !(inner[2] - inner[0] >= least && inner[3] - inner[1] >= least)
+}
+
 /// The images of the pages to make flat, with the regions burned in.
 fn flat_images(
     copy: &PdfDocument<'_>,
@@ -1428,6 +1467,18 @@ mod tests {
                 regions: Vec::new(),
             },
         }
+    }
+
+    #[test]
+    fn a_region_of_about_a_point_or_less_across_is_too_small_to_look_under() {
+        // The x-ray leaves out half a point at each side, and a pixel of 1/64 point inside that.
+        let least = 1.0 + 6.0 / 64.0;
+        assert!(too_small([0.0, 0.0, 0.3, 0.3]));
+        assert!(too_small([0.0, 0.0, 40.0, 0.3]));
+        assert!(too_small([0.0, 0.0, 40.0, 1.0]));
+        assert!(too_small([0.0, 0.0, least - 0.01, 40.0]));
+        assert!(!too_small([0.0, 0.0, least + 0.01, 40.0]));
+        assert!(!too_small([10.0, 10.0, 50.0, 50.0]));
     }
 
     #[test]

@@ -1423,3 +1423,65 @@ fn a_page_whose_box_readers_show_their_own_way_is_refused_and_cannot_be_checked(
         );
     }
 }
+
+#[test]
+fn a_region_too_small_to_look_under_is_refused_for_that_and_can_be_made_flat() {
+    let _l = lock();
+    let input = upright();
+    for region in [[150.0, 540.0, 150.3, 540.3], [150.0, 540.0, 190.0, 540.3]] {
+        for mark in [partial(region), objects(region)] {
+            let o = plan(&input, vec![mark]);
+            assert_eq!(
+                o.plan.refusals.iter().map(|r| r.why).collect::<Vec<_>>(),
+                vec![partridge_protocol::Refusal::TooSmall],
+                "{region:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn many_small_pictures_under_one_mark_refuse_the_page_and_offer_to_make_it_flat() {
+    let _l = lock();
+    // 130 pictures of 4 x 4 samples under one mark: two needles each, more than one check takes.
+    let mut content = String::new();
+    let mut names = String::new();
+    let mut objs = Vec::new();
+    for i in 0..130u32 {
+        let (x, y) = (50 + (i % 13) * 20, 300 + (i / 13) * 20);
+        content.push_str(&format!("q 20 0 0 20 {x} {y} cm /T{i} Do Q\n"));
+        names.push_str(&format!("/T{i} {} 0 R ", 10 + i));
+        let data: Vec<u8> = (0..4 * 4 * 3)
+            .map(|k| ((k as u32 * 13 + i * 7) % 251) as u8)
+            .collect();
+        objs.push((
+            10 + i,
+            image(4, 4, "/ColorSpace /DeviceRGB /BitsPerComponent 8", &data),
+        ));
+    }
+    let input = doc(&content, &format!("/XObject << {names}>>"), objs);
+    let region = [55.0, 305.0, 305.0, 495.0];
+    for mark in [partial(region), objects(region)] {
+        let o = plan(&input, vec![mark]);
+        assert_eq!(
+            o.plan.refusals.iter().map(|r| r.why).collect::<Vec<_>>(),
+            vec![partridge_protocol::Refusal::TooManyNeedles]
+        );
+        // Made flat, the page applies.
+        let p = pdfium();
+        let d = p.load_pdf_from_byte_slice(&input, None).unwrap();
+        let written =
+            partridge_engine::save::serialise_clean_in_engine(p, &d, None, &mut |_| {}).unwrap();
+        drop(d);
+        let spec = PlanSpec {
+            marks: vec![mark],
+            fill: [0, 0, 0],
+            flatten_refused: true,
+            clear_shared_fields: false,
+            foreign: ForeignRedacts::Keep,
+        };
+        let flat = dry_run(p, &written, &spec, ScrubSet::NONE, &mut |_| {}).unwrap();
+        assert!(flat.plan.applies(), "{:?}", flat.plan.verdict);
+        assert_eq!(flat.plan.flattened, vec![0]);
+    }
+}

@@ -942,8 +942,8 @@ fn marks_past_the_cap_or_not_boxes_and_unknown_kinds_are_refused() {
         Err(ProtocolError::UnknownValue(0))
     ));
     assert!(matches!(
-        Refusal::from_u8(13),
-        Err(ProtocolError::UnknownValue(13))
+        Refusal::from_u8(15),
+        Err(ProtocolError::UnknownValue(15))
     ));
     // The answers to the redaction marks of another program, each with its own flags.
     for foreign in [

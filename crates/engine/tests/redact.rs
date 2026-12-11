@@ -987,14 +987,17 @@ fn a_plan_holds_as_many_different_needles_as_a_check_looks_for_and_no_more() {
     let most = MAX_NEEDLES as u32 / 2;
     for (n, refused) in [(most, false), (most + 1, true)] {
         let doc = open(e, &images_page(n), None).unwrap();
-        let p = plan(e, doc, spec(vec![user(0, [0.0, 0.0, 400.0, 400.0])]));
-        match p {
-            Ok(p) => {
-                assert!(!refused, "{n}");
-                assert_eq!(p.spec.needles.len(), 2 * n as usize);
-                assert!(p.applies(), "{:?}", p.refusals);
-            }
-            Err(code) => assert!(refused && code == ErrorCode::RedactRefused, "{n} {code:?}"),
+        let p = plan(e, doc, spec(vec![user(0, [0.0, 0.0, 400.0, 400.0])])).unwrap();
+        if refused {
+            // The page is refused for that (and can be made flat).
+            assert_eq!(
+                p.refusals.iter().map(|r| r.why).collect::<Vec<_>>(),
+                vec![Refusal::TooManyNeedles],
+                "{n}"
+            );
+        } else {
+            assert_eq!(p.spec.needles.len(), 2 * n as usize);
+            assert!(p.applies(), "{:?}", p.refusals);
         }
         let _ = ask(e, RequestBody::Close { doc });
     }
@@ -3318,7 +3321,7 @@ fn a_glyph_just_outside_its_box_on_any_side_is_refused_and_just_inside_its_slack
 fn a_thin_region_is_drawn_finer_and_never_passed_for_having_nothing_to_look_at() {
     // The lying glyph (box 40..50, ink 140..190), behind the rule for such glyphs: a mark of 2 or
     // 1.2 points over the ink, across or up, is drawn finer and sees it; one under a point tall has
-    // nothing left inside to look at and is refused too.
+    // nothing left inside to look at and is refused as too small.
     let content = format!("BT /T3 10 Tf 40 40 Td (a) Tj ET BT /F1 12 Tf 40 360 Td ({KEPT}) Tj ET");
     let raw = doc(
         &[(&content, T3_RESOURCES)],
@@ -3339,9 +3342,14 @@ fn a_thin_region_is_drawn_finer_and_never_passed_for_having_nothing_to_look_at()
     ] {
         let p = plan(e, d, spec(vec![user(0, rect)]));
         let p = p.unwrap();
+        let want = if rect[3] - rect[1] < 1.0 {
+            Refusal::TooSmall
+        } else {
+            Refusal::InkUnderMark
+        };
         assert_eq!(
             p.refusals.iter().map(|r| r.why).collect::<Vec<_>>(),
-            vec![Refusal::InkUnderMark],
+            vec![want],
             "{rect:?}"
         );
     }
