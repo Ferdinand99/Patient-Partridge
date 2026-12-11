@@ -3813,6 +3813,7 @@ mod tests {
         assert_eq!(boxes("", "/MediaBox null"), None);
         assert_eq!(boxes("", "/MediaBox[0 0 0 0]"), None);
         assert_eq!(boxes("", "/MediaBox[0 0 612 0]"), None);
+        assert_eq!(boxes("", "/MediaBox[0 0 0 792]"), None);
         assert_eq!(boxes("", "/MediaBox[0 0 612]"), None);
         assert_eq!(
             boxes("", "/MediaBox[0 0 612 792]/CropBox[700 800 900 900]"),
@@ -3820,6 +3821,10 @@ mod tests {
         );
         assert_eq!(
             boxes("", "/MediaBox[0 0 612 792]/CropBox[612 0 700 792]"),
+            None
+        );
+        assert_eq!(
+            boxes("", "/MediaBox[0 0 612 792]/CropBox[0 792 612 900]"),
             None
         );
     }
