@@ -202,14 +202,22 @@ pub(crate) fn met_samples(
 
 /// The parts of an image of `w` by `h` that stay when the box `cut` (`[x0, y0, x1, y1)` in its
 /// grid) goes: the rows above it, the rows below it, and left and right of it in its rows. Each
-/// `[x0, y0, x1, y1)`, none empty.
-pub(crate) fn pieces(w: u32, h: u32, cut: [u32; 4]) -> Vec<[u32; 4]> {
+/// `[x0, y0, x1, y1)`, none empty. With `overlap`, the parts left and right of it take one more row
+/// of the parts above and below it each way: drawn over those, the same samples leave no seam
+/// where two pieces of a turned image meet (the page would show through their blended edges); an
+/// image with a mask is drawn without, as its samples would blend twice.
+pub(crate) fn pieces(w: u32, h: u32, cut: [u32; 4], overlap: bool) -> Vec<[u32; 4]> {
     let [x0, y0, x1, y1] = cut;
+    let (top, bottom) = if overlap {
+        (y0.saturating_sub(1), (y1 + 1).min(h))
+    } else {
+        (y0, y1)
+    };
     [
         [0, 0, w, y0],
         [0, y1, w, h],
-        [0, y0, x0, y1],
-        [x1, y0, w, y1],
+        [0, top, x0, bottom],
+        [x1, top, w, bottom],
     ]
     .into_iter()
     .filter(|p| p[0] < p[2] && p[1] < p[3])
@@ -759,7 +767,7 @@ pub(crate) fn work<'b>(
             None => return Work::Whole,
         }
     } else {
-        for p in pieces(w, h, cut) {
+        for p in pieces(w, h, cut, s.alpha.is_none()) {
             let pm = piece_matrix(&m, w, h, p);
             match new_image(b, doc, &s.part(p), &pm) {
                 Some(n) => fresh.objects.push(n),
@@ -944,13 +952,20 @@ mod tests {
         // One sample alone is a box of one.
         let (_, one) = met_samples(&upright, 4, 2, &[[2.0, 12.0, 8.0, 18.0]]).unwrap();
         assert_eq!(one, [0, 0, 1, 1]);
-        assert_eq!(pieces(4, 2, one), vec![[0, 1, 4, 2], [1, 0, 4, 1]]);
-        assert_eq!(pieces(4, 2, b), vec![[0, 0, 1, 2], [2, 0, 4, 2]]);
+        assert_eq!(pieces(4, 2, one, false), vec![[0, 1, 4, 2], [1, 0, 4, 1]]);
+        // With overlap the piece beside the box takes the row below it too.
+        assert_eq!(pieces(4, 2, one, true), vec![[0, 1, 4, 2], [1, 0, 4, 2]]);
+        assert_eq!(pieces(4, 2, b, false), vec![[0, 0, 1, 2], [2, 0, 4, 2]]);
+        assert_eq!(pieces(4, 2, b, true), vec![[0, 0, 1, 2], [2, 0, 4, 2]]);
         assert_eq!(
-            pieces(10, 10, [3, 4, 6, 7]),
+            pieces(10, 10, [3, 4, 6, 7], false),
             vec![[0, 0, 10, 4], [0, 7, 10, 10], [0, 4, 3, 7], [6, 4, 10, 7]]
         );
-        assert!(pieces(4, 2, [0, 0, 4, 2]).is_empty());
+        assert_eq!(
+            pieces(10, 10, [3, 4, 6, 7], true),
+            vec![[0, 0, 10, 4], [0, 7, 10, 10], [0, 3, 3, 8], [6, 3, 10, 8]]
+        );
+        assert!(pieces(4, 2, [0, 0, 4, 2], true).is_empty());
         // A piece is drawn where the image drew those samples.
         let m = M([-40.0, 0.0, 0.0, 20.0, 40.0, 100.0]);
         let pm = piece_matrix(&m, 4, 2, [2, 1, 4, 2]);
