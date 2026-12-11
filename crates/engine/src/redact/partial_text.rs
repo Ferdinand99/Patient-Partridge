@@ -327,18 +327,26 @@ pub(crate) fn complex(c: char) -> bool {
         | 0x0900..=0x0DFF // the Indic scripts and Sinhala
         | 0x0E00..=0x0FFF // Thai, Lao, Tibetan
         | 0x1000..=0x109F // Myanmar
+        | 0x1100..=0x11FF // Hangul Jamo (joined into syllables by the reader)
+        | 0x1700..=0x177F // Tagalog, Hanunoo, Buhid, Tagbanwa
         | 0x1780..=0x17FF // Khmer
         | 0x1800..=0x18AF // Mongolian
+        | 0x1900..=0x19FF // Limbu, Tai Le, New Tai Lue, Khmer symbols
         | 0x1A00..=0x1AAF // Buginese, Tai Tham
         | 0x1B00..=0x1BFF // Balinese, Sundanese, Batak
+        | 0x1C00..=0x1C4F // Lepcha
+        | 0x1CC0..=0x1CFF // Sundanese supplement, Vedic extensions
         | 0x200C..=0x200F // joiners and direction marks
         | 0x202A..=0x202E // direction embeddings
         | 0x2066..=0x2069 // direction isolates
-        | 0xA800..=0xABFF // more Indic and South-East Asian scripts
+        | 0xA800..=0xABFF // more Indic and South-East Asian scripts, Hangul Jamo extended A
+        | 0xD7B0..=0xD7FF // Hangul Jamo extended B
         | 0xFB1D..=0xFDFF // Hebrew and Arabic presentation forms
         | 0xFE70..=0xFEFF // Arabic presentation forms B
         | 0x10800..=0x10FFF // historic right-to-left scripts
         | 0x11000..=0x11FFF // historic Indic scripts
+        | 0x16100..=0x16FFF // Gurung Khema, Kirat Rai, Pahawh Hmong, Miao and more
+        | 0x1E100..=0x1E5FF // Nyiakeng Puachue Hmong, Toto, Wancho, Nag Mundari, Ol Onal
         | 0x1E800..=0x1EFFF // more right-to-left scripts
     )
 }
@@ -1058,6 +1066,26 @@ mod tests {
     fn scripts_a_reader_shapes_or_orders_are_complex() {
         for c in ['ا', 'ש', 'ก', 'क', '\u{200F}', 'ﻻ', 'ܐ', 'ກ', 'ཀ', 'က', 'ក'] {
             assert!(complex(c), "{c}");
+        }
+        // Tagalog, Hanunoo, Buhid, Tagbanwa, Limbu, Tai Le, New Tai Lue, Lepcha, a Vedic sign,
+        // Hangul Jamo, Gurung Khema, Miao, Wancho.
+        for c in [
+            '\u{1700}',
+            '\u{1720}',
+            '\u{1740}',
+            '\u{1760}',
+            '\u{1900}',
+            '\u{1950}',
+            '\u{1980}',
+            '\u{1C00}',
+            '\u{1CD0}',
+            '\u{1100}',
+            '\u{D7B0}',
+            '\u{16100}',
+            '\u{16F00}',
+            '\u{1E2C0}',
+        ] {
+            assert!(complex(c), "{:X}", c as u32);
         }
         for c in ['a', 'Ø', 'é', 'Ω', 'Ж', '山', 'ア', '한', '1', ' ', '€'] {
             assert!(!complex(c), "{c}");
