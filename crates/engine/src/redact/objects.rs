@@ -625,6 +625,26 @@ pub(crate) fn find(
             Decision::Whole => {}
         }
     }
+    // A run of text that goes whole over most of a run that is split (the same text drawn twice
+    // for a bolder look or a shadow, one copy of which PDFium's text page leaves out): the split
+    // run goes whole too, so that no copy keeps what the other loses, and the two stay alike.
+    loop {
+        let whole: Vec<[f32; 4]> = found
+            .remove
+            .iter()
+            .filter(|i| !found.rebuild.iter().any(|r| r.index == **i))
+            .filter_map(|&i| raw.object(i))
+            .filter(|o| kind(raw, *o) == OBJ_TEXT)
+            .filter_map(|o| bounds(raw, o))
+            .collect();
+        let before = found.rebuild.len();
+        found
+            .rebuild
+            .retain(|r| !whole.iter().any(|w| mostly_over(*w, r.bounds)));
+        if found.rebuild.len() == before {
+            break;
+        }
+    }
     // What ties the objects that go to the structure tree.
     for (o, top, depth) in &objects {
         if found.remove.contains(top) {
@@ -667,6 +687,23 @@ pub(crate) fn find(
         });
     }
     found
+}
+
+/// Whether the boxes `a` and `b` share at least half of the smaller of them (or, when one has no
+/// area, meet at all).
+fn mostly_over(a: [f32; 4], b: [f32; 4]) -> bool {
+    let area = |r: [f32; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    let shared = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
+    let least = area(a).min(area(b));
+    if least <= 0.0 {
+        return meets(a, b);
+    }
+    area(shared) >= 0.5 * least
 }
 
 /// The hash of the stored data of every image of a page, at every depth of its forms, with the
@@ -752,6 +789,32 @@ pub(crate) fn kind_name(t: c_int) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_box_is_mostly_over_another_when_it_shares_half_of_the_smaller() {
+        // Fake bold: the same line 0.3 pt to the right.
+        assert!(mostly_over(
+            [20.0, 300.0, 100.0, 312.0],
+            [20.3, 300.0, 100.3, 312.0]
+        ));
+        // Half of the smaller box, and a little less.
+        assert!(mostly_over([0.0, 0.0, 10.0, 10.0], [5.0, 0.0, 105.0, 10.0]));
+        assert!(!mostly_over(
+            [0.0, 0.0, 10.0, 10.0],
+            [5.1, 0.0, 105.0, 10.0]
+        ));
+        // The next line, touching.
+        assert!(!mostly_over(
+            [20.0, 300.0, 100.0, 312.0],
+            [20.0, 288.0, 100.0, 300.5]
+        ));
+        // Boxes with no area meet, or not.
+        assert!(mostly_over([5.0, 0.0, 5.0, 10.0], [0.0, 0.0, 10.0, 10.0]));
+        assert!(!mostly_over(
+            [50.0, 0.0, 50.0, 10.0],
+            [0.0, 0.0, 10.0, 10.0]
+        ));
+    }
 
     #[test]
     fn runs_of_text_become_needles_when_they_are_long_enough() {
