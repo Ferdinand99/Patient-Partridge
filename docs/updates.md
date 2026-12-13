@@ -153,3 +153,9 @@ If only one build job failed (a flaky runner) and the preflight passed, use "Re-
 ## The release token
 
 `RELEASE_PLEASE_TOKEN` is a fine-grained personal access token for this repository only, with read and write access to contents, pull requests and issues. The release workflow uses it to open the release PR and to refresh the lockfile on it, so the checks on that PR start without a manual approval. It expires after a year. When it does, the Release workflow fails on the release-please step: create a new one with the same rights and replace the secret.
+
+## The Hedgerow catalog
+
+The Hedgerow desktop launcher lists Patient Partridge from a signed catalog at <https://hedgerow.tools/catalog/v1/catalog.json>. The catalog is built from this app's `latest.json`, so it follows each release without a change here. The app keeps its own updates and does not depend on the launcher.
+
+After a release is published, the last job of the Release workflow (`notify-hub`) sends an `app-released` event to the hub repository, so the catalog is rebuilt at once. It needs a secret `HUB_DISPATCH_TOKEN`: a fine-grained personal access token for the repository `Ferdinand99/Ferdinand99.github.io` only, with read and write access to contents (that is what the dispatch API asks for). Without the secret the job does nothing, and the catalog picks the release up with its daily run. A failure of the job never affects the release. When the token expires, replace the secret.
