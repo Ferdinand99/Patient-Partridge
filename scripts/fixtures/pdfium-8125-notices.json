@@ -1,0 +1,20 @@
+[
+  "pdfium-licenses/abseil.txt",
+  "pdfium-licenses/agg23.txt",
+  "pdfium-licenses/dragonbox-Apache2-LLVM.txt",
+  "pdfium-licenses/dragonbox-Boost.txt",
+  "pdfium-licenses/fast_float.txt",
+  "pdfium-licenses/freetype.txt",
+  "pdfium-licenses/harfbuzz.txt",
+  "pdfium-licenses/highway.txt",
+  "pdfium-licenses/icu.txt",
+  "pdfium-licenses/lcms.txt",
+  "pdfium-licenses/libjpeg_turbo.ijg",
+  "pdfium-licenses/libjpeg_turbo.md",
+  "pdfium-licenses/libopenjpeg.txt",
+  "pdfium-licenses/libpng.txt",
+  "pdfium-licenses/llvm-libc.txt",
+  "pdfium-licenses/pdfium.txt",
+  "pdfium-licenses/simdutf.txt",
+  "pdfium-licenses/zlib.txt"
+]
