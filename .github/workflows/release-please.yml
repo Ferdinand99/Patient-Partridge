@@ -337,22 +337,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
-      - name: Verify the exact draft repair payload and updater signatures
-        shell: bash
-        run: |
-          set -euo pipefail
-          directory="$(mktemp -d)"
-          api="repos/$GITHUB_REPOSITORY/releases"
-          gh api "$api/$RELEASE_ID" > "$directory/release.json"
-          jq -e --arg tag "$TAG" '.draft and .tag_name == $tag' "$directory/release.json" > /dev/null
-          jq -r '.assets[].name' "$directory/release.json" > "$directory/assets.txt"
-          asset=hedgerow-repair-windows-x64-v1.hrp
-          for name in "$asset" "$asset.sig"; do
-            id="$(jq -er --arg name "$name" '[.assets[] | select(.name == $name) | .id] | if length == 1 then .[0] else error("expected one draft asset") end' "$directory/release.json")"
-            gh api "$api/assets/$id" -H 'Accept: application/octet-stream' > "$directory/$name"
-          done
-          node scripts/windows-repair.mjs --verify-draft "$TAG" "$directory/$asset" "$directory/$asset.sig" "$directory/assets.txt"
-
       # tauri-action leaves `notes` empty when it uploads to an existing release; fill it from the
       # release body (the release-please changelog) so the update question shows what is new.
       - name: Put the changelog into latest.json
@@ -402,6 +386,21 @@ jobs:
           id=$(gh api "$api/releases/$RELEASE_ID" --jq '.assets[] | select(.name == "latest.json") | .id')
           gh api "$api/releases/assets/$id" -H "Accept: application/octet-stream" > latest.final.json
           node scripts/check-latest.mjs latest.final.json assets.json "${TAG#v}"
+      - name: Verify the exact draft repair payload and updater signatures
+        shell: bash
+        run: |
+          set -euo pipefail
+          directory="$(mktemp -d)"
+          api="repos/$GITHUB_REPOSITORY/releases"
+          gh api "$api/$RELEASE_ID" > "$directory/release.json"
+          jq -e --arg tag "$TAG" '.draft and .tag_name == $tag' "$directory/release.json" > /dev/null
+          jq -r '.assets[].name' "$directory/release.json" > "$directory/assets.txt"
+          asset=hedgerow-repair-windows-x64-v1.hrp
+          for name in "$asset" "$asset.sig"; do
+            id="$(jq -er --arg name "$name" '[.assets[] | select(.name == $name) | .id] | if length == 1 then .[0] else error("expected one draft asset") end' "$directory/release.json")"
+            gh api "$api/assets/$id" -H 'Accept: application/octet-stream' > "$directory/$name"
+          done
+          node scripts/windows-repair.mjs --verify-draft "$TAG" "$directory/$asset" "$directory/$asset.sig" "$directory/assets.txt"
       - name: Publish release
         run: |
           gh api -X PATCH "repos/${{ github.repository }}/releases/$RELEASE_ID" \
