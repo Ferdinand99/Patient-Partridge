@@ -21,9 +21,16 @@ export const REQUIRED = {
   "windows-x86_64": /\.(exe|msi)$/i,
   "windows-x86_64-nsis": /-setup\.exe$/i,
   "windows-x86_64-msi": /\.msi$/i,
+  // The universal Mac bundle provides both native architecture aliases.
+  // The updater tries the installer-specific key before the plain key.
   "darwin-aarch64": /\.app\.tar\.gz$/,
+  "darwin-aarch64-app": /\.app\.tar\.gz$/,
   "darwin-x86_64": /\.app\.tar\.gz$/,
+  "darwin-x86_64-app": /\.app\.tar\.gz$/,
+  "darwin-universal": /\.app\.tar\.gz$/,
+  "darwin-universal-app": /\.app\.tar\.gz$/,
   "linux-x86_64": /\.AppImage(\.tar\.gz)?$/,
+  "linux-x86_64-appimage": /\.AppImage(\.tar\.gz)?$/,
 };
 
 /** The asset that an address of latest.json points to, or null. */
@@ -42,7 +49,7 @@ export function assetOf(address, assets) {
 }
 
 /** The problems of a manifest, as sentences. An empty list means it is fine. */
-export function problemsOf(latest, assets, version, required = REQUIRED) {
+export function problemsOf(latest, assets, version, required = REQUIRED, repository) {
   const problems = [];
   if (!latest || typeof latest !== "object") return ["latest.json is not an object"];
   if (String(latest.version ?? "").replace(/^v/, "") !== version) {
@@ -62,7 +69,11 @@ export function problemsOf(latest, assets, version, required = REQUIRED) {
       problems.push(`${system} has no usable address`);
       continue;
     }
-    const asset = assetOf(entry.url, assets);
+    const asset = repository
+      ? assets.find(({ id, name }) =>
+        entry.url === `https://api.github.com/repos/${repository}/releases/assets/${id}` ||
+        entry.url === `https://github.com/${repository}/releases/download/v${version}/${encodeURIComponent(name)}`)
+      : assetOf(entry.url, assets);
     if (!asset) {
       problems.push(`${system} points to ${entry.url}, which is not an asset of the release`);
       continue;

@@ -41,21 +41,11 @@ describe("the real latest.json of Nimble Newt v0.3.0", () => {
     );
   });
 
-  it("asks for Linux when Linux is required, as it is for Patient Partridge", () => {
-    expect(problemsOf(real, assets, "0.3.0")).toEqual(["linux-x86_64 is missing from latest.json"]);
-  });
-
-  it("passes for four systems when Linux is written the way tauri-action writes the others", () => {
-    const linuxAssets = [
-      ...assets,
-      { id: 700000001, name: "Patient.Partridge_0.3.0_amd64.AppImage" },
-      { id: 700000002, name: "Patient.Partridge_0.3.0_amd64.AppImage.sig" },
-    ];
-    const withLinux = {
-      ...real,
-      platforms: { ...real.platforms, "linux-x86_64": { signature: real.platforms["windows-x86_64"].signature, url: api(700000001) } },
-    };
-    expect(problemsOf(withLinux, linuxAssets, "0.3.0")).toEqual([]);
+  it("requires both Linux entries for the Partridge matrix", () => {
+    expect(problemsOf(real, assets, "0.3.0")).toEqual([
+      "linux-x86_64 is missing from latest.json",
+      "linux-x86_64-appimage is missing from latest.json",
+    ]);
   });
 
   it("notices an address with a number that is not an asset of the release", () => {
@@ -99,5 +89,60 @@ describe("addresses that end in a file name", () => {
 describe("something that is not a manifest", () => {
   it("is refused", () => {
     expect(problemsOf(null, [], "0.2.0")).toHaveLength(1);
+  });
+});
+
+it("checks that a required update URL belongs to the expected repository when preparing a release", () => {
+  const wrong = {
+    ...real,
+    platforms: {
+      ...real.platforms,
+      "windows-x86_64": { ...real.platforms["windows-x86_64"], url: api(686300632).replace("Ferdinand99/", "elsewhere/") },
+    },
+  };
+  expect(problemsOf(real, assets, "0.3.0", hasWindowsAndMac, "Ferdinand99/Nimble-Newt")).toEqual([]);
+  expect(problemsOf(wrong, assets, "0.3.0", hasWindowsAndMac, "Ferdinand99/Nimble-Newt")[0]).toContain(
+    "which is not an asset of the release",
+  );
+});
+
+describe("the Partridge release matrix", () => {
+  const repository = "Ferdinand99/Patient-Partridge";
+  const linux = {
+    signature: real.platforms["windows-x86_64"].signature,
+    url: `https://api.github.com/repos/${repository}/releases/assets/700000001`,
+  };
+  const fullAssets = [
+    ...assets,
+    { id: 700000001, name: "Patient.Partridge_0.3.0_amd64.AppImage" },
+    { id: 700000002, name: "Patient.Partridge_0.3.0_amd64.AppImage.sig" },
+  ];
+  const platforms = {
+    ...Object.fromEntries(Object.entries(real.platforms).map(([name, entry]) => [
+      name, { ...entry, url: entry.url.replace("Ferdinand99/Nimble-Newt", repository) },
+    ])),
+    "linux-x86_64": linux,
+    "linux-x86_64-appimage": linux,
+  };
+  const full = { ...real, platforms };
+  const check = (latest) => problemsOf(latest, fullAssets, "0.3.0", REQUIRED, repository);
+
+  it("accepts all eleven updater entries", () => {
+    expect(Object.keys(full.platforms)).toHaveLength(11);
+    expect(check(full)).toEqual([]);
+  });
+
+  it("rejects a wrong tag in the preferred Apple Silicon entry even when its fallback is valid", () => {
+    const url = `https://github.com/${repository}/releases/download/v0.2.0/Nimble.Newt_0.3.0_universal.app.tar.gz`;
+    const preferred = { ...platforms["darwin-aarch64-app"], url };
+    expect(check({ ...full, platforms: { ...platforms, "darwin-aarch64-app": preferred } })).toEqual([
+      `darwin-aarch64-app points to ${url}, which is not an asset of the release`,
+    ]);
+  });
+
+  it.each(["darwin-aarch64-app", "linux-x86_64-appimage"])("requires the generated %s entry", (alias) => {
+    const incomplete = { ...platforms };
+    delete incomplete[alias];
+    expect(check({ ...full, platforms: incomplete })).toEqual([`${alias} is missing from latest.json`]);
   });
 });
