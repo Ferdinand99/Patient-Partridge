@@ -101,3 +101,17 @@ describe("something that is not a manifest", () => {
     expect(problemsOf(null, [], "0.2.0")).toHaveLength(1);
   });
 });
+
+it("checks that a required update URL belongs to the expected repository when preparing a release", () => {
+  const wrong = {
+    ...real,
+    platforms: {
+      ...real.platforms,
+      "windows-x86_64": { ...real.platforms["windows-x86_64"], url: api(686300632).replace("Ferdinand99/", "elsewhere/") },
+    },
+  };
+  expect(problemsOf(real, assets, "0.3.0", hasWindowsAndMac, "Ferdinand99/Nimble-Newt")).toEqual([]);
+  expect(problemsOf(wrong, assets, "0.3.0", hasWindowsAndMac, "Ferdinand99/Nimble-Newt")[0]).toContain(
+    "which is not an asset of the release",
+  );
+});
