@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/Ferdinand99/Patient-Partridge/compare/v0.3.1...v0.3.2) (2026-12-29)
+
+
+### Bug Fixes
+
+* **deps:** update zbus to 5.19.1 ([#110](https://github.com/Ferdinand99/Patient-Partridge/issues/110)) ([144b2fb](https://github.com/Ferdinand99/Patient-Partridge/commit/144b2fb4c2e95d5eb5a71326b92a2266fdb399ca))
+
 ## [0.3.1](https://github.com/Ferdinand99/Patient-Partridge/compare/v0.3.0...v0.3.1) (2026-12-16)
 
 
